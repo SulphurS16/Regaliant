@@ -22821,6 +22821,39 @@ impl Lister {
         }
     }
 
+    /// A T# read at its use that looks half written: view levels past the first of a resource of one
+    /// (MAX_MIP lies in its second half, zero until the title's second 16 bytes land; players'
+    /// logs name such T#s of static textures met at the walk). Read again for a few microseconds
+    /// until its words change. [met, settled so, left as they were].
+    fn settle_tsharp(&mut self, guest: &mut super::shadow::Guest, a: u64, now: &mut [u32; 8]) {
+        let torn = |w: &[u32; 8]| {
+            let t = crate::gpu::desc::Tsharp::decode(w);
+            (9..=13).contains(&t.ty) && t.max_mip == 0 && t.last_level > 0
+        };
+        if !torn(now) {
+            return;
+        }
+        static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let n = N[0].fetch_add(1, Ordering::Relaxed);
+        let was = *now;
+        let t0 = Instant::now();
+        while torn(now) && t0.elapsed() < Duration::from_micros(50) {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            if !::native::record::Memory::read(guest, a, now) {
+                *now = was;
+                break;
+            }
+        }
+        let left = torn(now);
+        N[if left { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        if n < 24 || n.is_power_of_two() {
+            let t = crate::gpu::desc::Tsharp::decode(&was);
+            crate::info!("native exec: a T# at {a:#x} read half written at its use at flip {} ({:#x} {}x{} format {} type {}, levels {}..{}, words {:08x?}): {} after {:.1} us, now {:08x?}; {} met so far, {} settled, {} left", self.flips, t.base, t.width, t.height, t.format, t.ty, t.base_level, t.last_level, was, if left { "as it was" } else { "settled" }, t0.elapsed().as_nanos() as f64 / 1e3, now, n + 1, N[1].load(Ordering::Relaxed), N[2].load(Ordering::Relaxed));
+        }
+    }
+
     /// `redo_tsharps` with the takes (alone mode): each T# read from guest memory where the walk
     /// found it. One in a page GPU work wrote that guest memory does not hold yet keeps the walk's
     /// index, as does one not readable (`tsharp_walk`); one whose image is the walk's keeps it too
@@ -22856,7 +22889,13 @@ impl Lister {
                     now = t;
                     true
                 }
-                None => !unlanded && ::native::record::Memory::read(&mut guest, a, &mut now),
+                None => {
+                    let r = !unlanded && ::native::record::Memory::read(&mut guest, a, &mut now);
+                    if r {
+                        self.settle_tsharp(&mut guest, a, &mut now);
+                    }
+                    r
+                }
             };
             if slot_force() && cpw_trace().contains(&a) {
                 if let Some(t) = slot_full(a) {
