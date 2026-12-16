@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A few percent more frames in places with much scenery.
 - Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
 
 ## 0.2.3
