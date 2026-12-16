@@ -6,6 +6,10 @@
 /// The Quality Preset choice's options: 0 Custom, then the presets in order.
 pub const NAMES: [&str; 5] = ["Custom", "Low", "Medium", "High", "Ultra"];
 
+/// The row's default, which Reset gives: High, whose settings are the settings' own defaults.
+/// (Custom until 2026-12-16: Reset showed it though nothing had changed.)
+pub const DEFAULT: u32 = 3;
+
 /// Each preset's settings: (PC setting id, option index). High is the PS5's own quality (the
 /// settings' defaults: the Visual Mode's render size, tessellation and texture filtering);
 /// Ultra goes beyond it (the screen's own resolution, the finest tessellation, 16x filtering),
@@ -50,6 +54,12 @@ pub fn apply(choice: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_is_the_original() {
+        assert_eq!(NAMES[DEFAULT as usize], "High");
+        assert!(PRESETS[DEFAULT as usize - 1].iter().all(|&(_, v)| v == 0));
+    }
 
     #[test]
     fn presets_differ() {

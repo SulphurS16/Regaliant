@@ -122,7 +122,7 @@ impl Item {
             ItemKind::AudioDevice => (store::Kind::Int, 0, Some(store::Live::AudioDevice)),
             ItemKind::Display(k) => (store::Kind::Int, 0, Some(store::Live::Display(*k))),
             ItemKind::AntiAliasing => (store::Kind::Int, AA_TAA, Some(store::Live::AntiAliasing)),
-            ItemKind::Preset(_) => (store::Kind::Int, 0, Some(store::Live::Preset)),
+            ItemKind::Preset(_) => (store::Kind::Int, presets::DEFAULT, Some(store::Live::Preset)),
         };
         store::Def { name: self.key(), kind, default, live }
     }
@@ -982,7 +982,7 @@ fn edit_data_source(p: &mut Payload, item: &Item) -> Result<(), String> {
             };
             (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(n.max(1) as u32 - 1)))
         }
-        ItemKind::Preset(opts) => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(opts.len().max(1) as u32 - 1))),
+        ItemKind::Preset(opts) => (raw_u32(presets::DEFAULT), Some(raw_u32(0)), Some(raw_u32(opts.len().max(1) as u32 - 1))),
         ItemKind::Choice(opts, d) => {
             let n = opts.len().max(1) as u32;
             (raw_u32(*d), Some(raw_u32(0)), Some(raw_u32(n - 1)))

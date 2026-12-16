@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
+
 ## 0.2.3
 
 - A stutter that came back about every second is fixed. It came on PCs with less than about 4 GB
