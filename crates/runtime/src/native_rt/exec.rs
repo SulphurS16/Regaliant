@@ -2215,6 +2215,7 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
         "walkhelps" => &AB_WALK_HELPS,
+        "drawruns" => &crate::hle::libs::agc_cmd::DRAW_RUNS,
         "itembatch" => &AB_ITEM_BATCH,
         "lookearly" => &AB_LOOK_EARLY,
         "splitflat" => &AB_SPLIT_FLAT,

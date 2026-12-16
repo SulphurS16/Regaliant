@@ -125,6 +125,75 @@ pub fn emit_status() -> String {
     )
 }
 
+/// `native set drawruns 0|1` (`DS_DRAW_RUNS=0`: off): consecutive indirect draws made one packet
+/// where the title records them (NATIVE-DESIGN.md 12 step 3 (a)).
+pub static DRAW_RUNS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// The title's indexed indirect draws, those that became one more record of the packet before
+/// them, and the packets that hold more than one.
+pub static DRAW_RUN_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn draw_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match DRAW_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => *ON.get_or_init(|| std::env::var("DS_DRAW_RUNS").ok().as_deref() != Some("0")),
+        v => v == 1,
+    }
+}
+
+/// The draw of the 20-byte record at `offset` made the next record of the packet the command
+/// buffer ends with, where that is an indexed indirect draw like it of the records just before:
+/// the packet's address. The title's loops over a set's visible objects record nothing between the
+/// draws of one material and mesh (eboot+0xad92f0, +0xad8bc0). A packet of one draw grows into a
+/// DRAW_INDEX_INDIRECT_MULTI in place, by the 5 dwords behind it.
+fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    const ONE: u32 = pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, DCB);
+    const MANY: u32 = pm4_hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB);
+    let at = |o: u64| unsafe { std::ptr::read_volatile((cb + o) as *const u64) };
+    let (start, up) = (at(super::agc::cb::BOTTOM), at(super::agc::cb::CURSOR_UP));
+    let word = |p: u64, i: u64| unsafe { std::ptr::read((p + 4 * i) as *const u32) };
+    let note = |p: u64, n: usize| {
+        if crate::native_rt::cmdcheck::on() {
+            let v: Vec<u32> = (0..n as u64).map(|i| word(p, i)).collect();
+            crate::native_rt::cmdcheck::wrote(p, &v);
+        }
+    };
+    // One more record of a packet of ours (its count address, unused without the indirect count,
+    // names it).
+    if up >= start + 40 {
+        let p = up - 40;
+        if word(p, 0) == MANY && word(p, 4) == 0 && word(p, 6) == DS_MAGIC && word(p, 7) == op::DRAW_INDEX_INDIRECT && word(p, 8) == 20 && word(p, 9) == init {
+            let n = word(p, 5);
+            if n < 0x8000 && word(p, 1).wrapping_add(20 * n) == offset {
+                unsafe { std::ptr::write((p + 20) as *mut u32, n + 1) };
+                note(p, 10);
+                DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return Some(p);
+            }
+        }
+    }
+    if up >= start + 20 {
+        let p = up - 20;
+        let first = word(p, 1);
+        if word(p, 0) == ONE && first.wrapping_add(20) == offset && word(p, 2) == 0 && word(p, 3) == 0 && word(p, 4) == init {
+            let q = alloc_dw(cb, 5);
+            if q == 0 {
+                return Some(0);
+            }
+            // (The buffer grew into another piece of memory: a packet of its own there.)
+            let (p, dw): (u64, &[u32]) = if q == up { (p, &[MANY, first, 0, 0, 0, 2, DS_MAGIC, op::DRAW_INDEX_INDIRECT, 20, init]) } else { (q, &[ONE, offset, 0, 0, init]) };
+            unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+            note(p, dw.len());
+            if q == up {
+                DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                DRAW_RUN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn emit(cb: u64, dw: &[u32]) -> u64 {
     if emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -163,10 +232,24 @@ fn split_reg(r: u64) -> (u32, u32) {
 /// Draw initiator from an Agc draw modifier (bit 8 -> USE_OPAQUE; bit 32
 /// selects a variant without it). Source select is added by each draw.
 fn draw_initiator(modifier: u64, source_select: u32) -> u32 {
-    // Each distinct modifier once (its layout is not fully known).
+    // Each distinct modifier once (its layout is not fully known). The first few in a table read
+    // without a lock: the title's 13 job threads make thousands of draws a frame through here.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static KNOWN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u32)>>> = parking_lot::Mutex::new(None);
-    if SEEN.lock().get_or_insert_with(Default::default).insert((modifier, source_select)) {
-        crate::info!("agc: draw modifier {modifier:#018x} (source select {source_select})");
+    // (Bits 40 up of every modifier met are 0; one with them, or past the table, takes the lock.)
+    let key = modifier << 2 | source_select as u64 & 3 | 1 << 63;
+    if modifier >> 60 != 0 || !KNOWN.iter().map(|k| k.load(Ordering::Relaxed)).take_while(|&k| k != 0).any(|k| k == key) {
+        let mut g = SEEN.lock();
+        let g = g.get_or_insert_with(Default::default);
+        if g.insert((modifier, source_select)) {
+            crate::info!("agc: draw modifier {modifier:#018x} (source select {source_select})");
+            if modifier >> 60 == 0 {
+                if let Some(k) = KNOWN.iter().find(|k| k.load(Ordering::Relaxed) == 0) {
+                    k.store(key, Ordering::Relaxed);
+                }
+            }
+        }
     }
     let extra = if modifier & (1 << 32) != 0 { 0 } else { ((modifier as u32) >> 3) & 0x20 };
     source_select | extra
@@ -603,12 +686,19 @@ sysv! {
         emit(cb, &[hdr(op::SET_BASE, 3, compute), if compute { 2 } else { 1 }, lo(addr), hi(addr)])
     }
     fn sceAgcDcbDrawIndexIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
-        if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {
-            crate::info!("agc: DrawIndexIndirect modifier {modifier:#018x}");
-        }
         indirect_trace("DrawIndexIndirect", offset);
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
+        let init = draw_initiator(modifier, 0);
+        let n = DRAW_RUN_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % (1 << 20) == (1 << 20) - 1 {
+            let c = |i: usize| DRAW_RUN_COUNTS[i].load(std::sync::atomic::Ordering::Relaxed);
+            crate::info!("agc: indexed indirect draws so far {}: {} of them one more record of the packet before, {} packets of several", n + 1, c(1), c(2));
+        }
+        if cb != 0 && draw_runs_on() {
+            if let Some(p) = extend_draw(cb, offset, init) {
+                return p;
+            }
+        }
+        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, init])
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
