@@ -14,6 +14,7 @@
 //! packet; `0` takes them from the buffers as before.
 
 pub mod drain;
+pub mod streaming;
 pub mod textures;
 
 /// How the renderer gets the engine's commands (`DS_TAPE`).
@@ -79,6 +80,7 @@ pub fn tables() -> Vec<crate::own::Replace> {
     }
     let mut t = textures::table();
     t.extend(drain::table());
+    t.extend(streaming::table());
     t
 }
 
@@ -89,6 +91,8 @@ pub fn status() -> String {
     }
     let mut s = textures::status();
     s += &drain::status();
+    s += &streaming::status();
+    s += &crate::native_rt::watch::maker_line();
     if agc::tape::on() {
         s += &format!("    half: tape: {}\n", agc::tape::status());
         s += &crate::native_rt::tape::status();

@@ -87,6 +87,13 @@ crate::own::own! {
 }
 
 /// The texture the engine made at object `t`, if it did.
+/// The name of the texture the engine's maker made at memory `base` (the texture check's notes).
+pub fn named(base: u64) -> Option<String> {
+    let g = MADE.lock();
+    let m = g.as_ref()?.values().find(|e| e.base == base)?;
+    Some(format!("'{}' usage {}", m.name, m.usage))
+}
+
 #[allow(dead_code)]
 pub fn made(t: u64) -> Option<Made> {
     MADE.lock().as_ref().and_then(|m| m.get(&t).cloned())

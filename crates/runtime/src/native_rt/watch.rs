@@ -175,12 +175,94 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: 
     r
 }
 
+/// The engine's makers wrote guest [base, base+len) with a texture's pixels (the new half's
+/// `half::streaming`: a texture file's resident part, a streamed part raised): the regions there
+/// are written, at once and exactly.
+pub fn maker_write(base: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    MAKER[0].fetch_add(1, Ordering::Relaxed);
+    MAKER[1].fetch_add(len, Ordering::Relaxed);
+    announce(base, len, 0);
+    mark(base, len, None, 7);
+}
+
+/// `texcheck`: the pages of [base, base+len) written by a known writer (`src`: 0 a maker, 1 the
+/// executor's write-backs, 2 the host, 3 a mapping change).
+fn announce(base: u64, len: u64, src: u8) {
+    if !texcheck() || len == 0 {
+        return;
+    }
+    let mut a = ANNOUNCED.lock();
+    let a = a.get_or_insert_with(Default::default);
+    for p in (base & !(PAGE - 1)..base + len).step_by(PAGE as usize) {
+        a.entry(p).or_insert(src);
+    }
+}
+
+/// The engine's makers gave guest [base, base+len) back (a streamed texture's parts lowered).
+pub fn maker_gone(base: u64, len: u64) {
+    MAKER[2].fetch_add(1, Ordering::Relaxed);
+    mark(base, len, None, 7);
+}
+
+/// The makers' announcements: writes, their bytes, ranges given back; with `DS_HALF_TEXCHECK=1`,
+/// pages a take found written in the textures' regions that a maker had announced, those no known
+/// writer had (written by something else: what still needs the write watch), and those the
+/// executor's write-backs, the host's writes and mapping changes had.
+static MAKER: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// `DS_HALF_TEXCHECK=1`: each page the write watch finds written in a texture's region checked
+/// against the makers' announcements since its last take.
+fn texcheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_TEXCHECK").ok().as_deref() == Some("1"))
+}
+
+/// Pages a known writer announced and no take has found yet, with the writer (`texcheck`).
+static ANNOUNCED: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
+
+/// A few of the unannounced pages for the log: (page, its region's base and size).
+static UNANNOUNCED_SEEN: AtomicU64 = AtomicU64::new(0);
+/// The unannounced pages by their region's base (`texcheck`): pages, first and last seen (s).
+static UNANNOUNCED_BY: Mutex<Option<HashMap<u64, (u64, u64, u64)>>> = Mutex::new(None);
+
 /// Pages a take found written: the regions on them but `except` marked.
 fn cpu_pages(pages: &[u64], except: Option<u32>) {
     let mut g = TRACK.lock();
     let Some(t) = g.as_mut() else { return };
     if t.buckets.is_empty() {
         return;
+    }
+    if texcheck() {
+        let mut a = ANNOUNCED.lock();
+        let a = a.get_or_insert_with(Default::default);
+        for &p in pages {
+            let mut region = None;
+            t.each_overlapping(p, PAGE, |_, r| region = Some((r.base, r.size)));
+            let Some((rb, rs)) = region else { continue };
+            match a.remove(&p) {
+                Some(0) => MAKER[3].fetch_add(1, Ordering::Relaxed),
+                Some(1) => MAKER[5].fetch_add(1, Ordering::Relaxed),
+                Some(2) => MAKER[6].fetch_add(1, Ordering::Relaxed),
+                Some(_) => MAKER[7].fetch_add(1, Ordering::Relaxed),
+                None => {
+                    {
+                        let t = crate::log::elapsed_ms() as u64 / 1000;
+                        let mut g = UNANNOUNCED_BY.lock();
+                        let e = g.get_or_insert_with(Default::default).entry(rb).or_insert((0, t, t));
+                        e.0 += 1;
+                        e.2 = t;
+                    }
+                    if UNANNOUNCED_SEEN.fetch_add(1, Ordering::Relaxed) < 24 {
+                        let name = crate::half::textures::named(rb).or_else(|| crate::half::streaming::file_at(rb).map(|n| format!("a texture file's, {n} bytes resident"))).unwrap_or_else(|| "a texture no maker made".into());
+                        crate::warn!("half: texture check: the page {p:#x} of the texture region {rb:#x} (+{rs:#x}, {name}) was written, and no known writer announced it");
+                    }
+                    MAKER[4].fetch_add(1, Ordering::Relaxed)
+                }
+            };
+        }
     }
     let mut told = 0u64;
     // (Runs of consecutive pages as one range: a take's pages come sorted.)
@@ -221,6 +303,7 @@ fn mark(base: u64, len: u64, except: Option<u32>, i: usize) {
 /// between the two reads the first bytes only.
 pub fn host_write(base: u64, len: u64) {
     add(4, 1);
+    announce(base, len, 2);
     mark(base, len, None, 7);
 }
 
@@ -231,6 +314,7 @@ pub fn host_write_end(base: u64, len: u64) {
 /// The mapping or protection of guest [base, base+len) changed (`memhooks`).
 pub fn remapped(base: u64, len: u64) {
     add(5, 1);
+    announce(base, len, 3);
     mark(base, len, None, 7);
 }
 
@@ -238,7 +322,24 @@ pub fn remapped(base: u64, len: u64) {
 pub fn landed(base: u64, len: u64) {
     super::ww::zero_clear(base, len, super::ww::ZC_LANDED);
     add(6, 1);
+    announce(base, len, 1);
     mark(base, len, None, 7);
+}
+
+/// The makers' announcements for the status report.
+pub fn maker_line() -> String {
+    let m = |i: usize| MAKER[i].load(Ordering::Relaxed);
+    let check = if texcheck() {
+        let by = UNANNOUNCED_BY.lock().as_ref().map(|m| {
+            let mut v: Vec<(u64, u64, u64, u64)> = m.iter().map(|(&b, &(n, t0, t1))| (n, b, t0, t1)).collect();
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.iter().take(12).map(|(n, b, t0, t1)| format!("{b:#x} {} {n} pages, seen {t0}-{t1} s", crate::half::textures::named(*b).or_else(|| crate::half::streaming::file_at(*b).map(|r| format!("a texture file's ({r} bytes resident)"))).unwrap_or_else(|| "(no maker's)".into()))).collect::<Vec<_>>().join("; ")
+        });
+        format!("; the write watch's pages in textures' regions: {} announced by a maker, {} by the executor's write-backs, {} by the host, {} by a mapping change, {} by no known writer, by region: {}", m(3), m(5), m(6), m(7), m(4), by.unwrap_or_default())
+    } else {
+        String::new()
+    };
+    format!("    half: the makers told the textures' tracker {} writes ({} MiB) and {} ranges given back{check}\n", m(0), m(1) >> 20, m(2))
 }
 
 /// One line for the window's report.
