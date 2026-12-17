@@ -7,10 +7,11 @@
 //!
 //! `DS_HALF=0` leaves every replacement of the new half out (the port as it was before it).
 //!
-//! The direct path of commands (`agc::tape`), `DS_TAPE`: `check` keeps the engine's commands as
-//! it records them and compares them, packet by packet, with what the command reader decodes from
-//! the buffers; `1` gives the renderer the kept commands instead, and nothing reads the command
-//! buffers back. Off by default until it has drawn everything the reader draws.
+//! The direct path of commands (`agc::tape`), `DS_TAPE`: by default the renderer takes the
+//! engine's commands as it recorded them, and nothing reads the command buffers back (since
+//! 2026-12-17: 280 million commands compared with the reader's decode, all the same, and the tour
+//! drawn from them); `check` takes them from the buffers and compares the kept ones packet by
+//! packet; `0` takes them from the buffers as before.
 
 pub mod drain;
 pub mod textures;
@@ -28,11 +29,15 @@ pub enum Tape {
 
 pub fn tape() -> Tape {
     static T: std::sync::OnceLock<Tape> = std::sync::OnceLock::new();
-    *T.get_or_init(|| match std::env::var("DS_TAPE").ok().as_deref().map(str::trim) {
+    *T.get_or_init(|| tape_of(std::env::var("DS_TAPE").ok().as_deref()))
+}
+
+fn tape_of(v: Option<&str>) -> Tape {
+    match v.map(str::trim) {
         Some("check") => Tape::Check,
-        Some("1") => Tape::Drive,
-        _ => Tape::Off,
-    })
+        Some("0") => Tape::Off,
+        _ => Tape::Drive,
+    }
 }
 
 /// At start, before the game's code runs: the engine's commands kept from its first one when the
@@ -41,7 +46,22 @@ pub fn init() {
     let t = tape();
     if t != Tape::Off {
         agc::tape::set_on(true);
-        crate::info!("half: the engine's commands kept as it records them (DS_TAPE={}): {}", if t == Tape::Check { "check" } else { "1" }, if t == Tape::Check { "compared with the command reader's decode" } else { "the renderer takes them, the command buffers are not read back" });
+        crate::info!("half: the engine's commands kept as it records them (DS_TAPE={}): {}", if t == Tape::Check { "check" } else { "1, the default" }, if t == Tape::Check { "compared with the command reader's decode" } else { "the renderer takes them, the command buffers are not read back" });
+    } else {
+        crate::info!("half: the engine's commands taken from the command buffers (DS_TAPE=0)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_direct_path_is_the_default() {
+        assert_eq!(tape_of(None), Tape::Drive);
+        assert_eq!(tape_of(Some("1")), Tape::Drive);
+        assert_eq!(tape_of(Some(" check ")), Tape::Check);
+        assert_eq!(tape_of(Some("0")), Tape::Off);
     }
 }
 
