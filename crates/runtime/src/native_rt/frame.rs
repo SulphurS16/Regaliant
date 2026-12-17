@@ -35,6 +35,14 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW").ok().as_deref() == Some("1"))
 }
 
+/// `DS_HALF_DRAW_BURST=<n>`: from the first courtyard-sized frame on, n frames drawn one after the
+/// other (every other flip), the GPU's state carried from each to the next as the game's own frames
+/// carry it; pictures of the last one.
+fn burst() -> u32 {
+    static B: OnceLock<u32> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_HALF_DRAW_BURST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 fn every() -> std::time::Duration {
     static S: OnceLock<u64> = OnceLock::new();
     std::time::Duration::from_secs(*S.get_or_init(|| std::env::var("DS_HALF_DRAW_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10)))
@@ -52,6 +60,11 @@ static SHOT: Mutex<Option<String>> = Mutex::new(None);
 pub fn shot(name: &str) {
     if on() {
         *SHOT.lock() = Some(name.to_string());
+        // (`DS_HALF_DRAW_DUMP_OLD=1`: the current renderer's images of that moment dumped too,
+        // `frame-<flip>/` in the run folder, to compare with the builder's raw ones.)
+        if std::env::var("DS_HALF_DRAW_DUMP_OLD").ok().as_deref() == Some("1") {
+            super::exec::request_frame_dump();
+        }
     }
 }
 
@@ -221,7 +234,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     };
     crate::info!("half: frame builder on ({name}): a frame of the kept commands drawn every {} s beside the current renderer", every().as_secs());
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, drawing: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashSet::new(), gpu_written: HashMap::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), readback: Vec::new(), force_trace: false, stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashSet::new(), gpu_written: HashMap::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -241,7 +254,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         let mut n = 0;
         let mut t0 = std::time::Instant::now();
         loop {
-            if CAPTURE.load(Relaxed) == 2 && n == 0 && (last.elapsed() >= every() || SHOT.lock().is_some()) {
+            if CAPTURE.load(Relaxed) == 2 && n == 0 && (last.elapsed() >= every() || SHOT.lock().is_some() || b.burst_left > 0) {
                 b.shot = SHOT.lock().take();
                 CAPTURE.store(0, Relaxed);
                 crate::info!("half: frame builder: frame {} taken from the next flip on{}", b.frame + 1, b.shot.as_ref().map_or(String::new(), |s| format!(" (the shot {s})")));
@@ -288,10 +301,45 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
             g.clear();
         }
-        b.pictures();
+        // (A burst starts at the first frame of 4,000 draws or more, its pictures at its end.)
+        if burst() > 0 && !b.burst_done && b.burst_left == 0 && COUNTS[1].load(Relaxed) >= 4000 && b.frame >= 2 {
+            b.burst_left = burst();
+            b.burst_done = true;
+            crate::info!("half: frame builder: a burst of {} frames from frame {} on", burst(), b.frame + 1);
+        }
+        if b.burst_left > 0 {
+            b.burst_left -= 1;
+            b.hdr_stats();
+        }
+        if b.burst_left == 0 {
+            b.pictures();
+        }
         b.imgs.used.clear();
         b.shot = None;
         b.traced.clear();
+        // (`DS_HALF_DRAW_TRACE`: the first traced address's 64 bytes as the builder's GPU holds
+        // them after the frame, beside the CPU's.)
+        if let Some(&t) = trace_bases().first() {
+            let a = t & !3;
+            if let Ok(g) = b.ex.read_mirror(a, 64) {
+                let gw: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let cw: Vec<u32> = if crate::gpu::cp::guest_readable(a, 64) { unsafe { std::slice::from_raw_parts(a as *const u32, 16) }.to_vec() } else { Vec::new() };
+                crate::info!("half: frame builder: trace: frame {}: {a:#x} on the builder's GPU {gw:x?}, the CPU's {cw:x?}", b.frame);
+            }
+        }
+        for (h, r, base) in std::mem::take(&mut b.readback) {
+            let a = base & !3;
+            if let Ok(g) = b.ex.read_mirror(a, 64) {
+                let gw: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let cw: Vec<u32> = if crate::gpu::cp::guest_readable(a, 64) { unsafe { std::slice::from_raw_parts(a as *const u32, 16) }.to_vec() } else { Vec::new() };
+                crate::info!("half: frame builder: trace: frame {}: program {h:016x}'s resource {r} at {a:#x}: the builder's GPU {gw:x?}, the CPU's {cw:x?}", b.frame);
+            }
+        }
+        if b.frame == 5 || b.shot.is_some() {
+            crate::info!("half: frame builder: frame {}'s command-processor effects by opcode (0x1xxxx: left out): {:x?}", b.frame, b.effects);
+        }
+        b.effects.clear();
+        b.traced_buffers.clear();
         for (h, n) in std::mem::take(&mut b.traced_runs) {
             crate::info!("half: frame builder: trace: frame {}: program {h:016x}: {} recorded, {} waiting for their pipeline, {} left out", b.frame, n[0], n[1], n[2]);
         }
@@ -307,12 +355,23 @@ struct Builder {
     drawing: bool,
     /// The test script's shot this frame is taken for.
     shot: Option<String>,
+    /// `DS_HALF_DRAW_BURST`'s frames still to draw one after the other.
+    burst_left: u32,
+    burst_done: bool,
     /// The display buffer the frame's flip shows.
     display: Option<u64>,
     /// `DS_HALF_DRAW_TRACE`'s programs logged this frame.
     traced: HashSet<u64>,
     /// Their dispatches and draws this frame: recorded, waiting for a pipeline, left out.
     traced_runs: HashMap<u64, [u32; 3]>,
+    /// The next record traced whole (a draw into a traced colour target's pixel program).
+    force_trace: bool,
+    /// `DS_HALF_DRAW_TRACE_PROG`'s written buffers to read back after the frame.
+    readback: Vec<(u64, usize, u64)>,
+    /// `DS_HALF_DRAW_TRACE`'s buffers named this frame (program, resource).
+    traced_buffers: HashSet<(u64, usize)>,
+    /// The frame's command-processor effects by opcode (0x1_0000 | op: left out).
+    effects: std::collections::BTreeMap<u32, u32>,
     cpipes: HashMap<(u64, u64, u32, u64), Option<Pipe>>,
     /// Each queue's context stack (the port's private op 12).
     stacks: HashMap<u32, Vec<Vec<u32>>>,
@@ -328,8 +387,8 @@ struct Builder {
     pipes: HashMap<(u64, u64, u64), Option<GfxPipe>>,
     /// The images the GPU writes (targets and storage images), one per address.
     imgs: Imgs,
-    /// Their attachment views by level and layer.
-    views: HashMap<((u64, i32, u32, u32, u32, u32), u32, u32), vk::ImageView>,
+    /// Their attachment views by image, format, level and layer.
+    views: HashMap<((u64, i32, u32, u32, u32, u32), i32, u32, u32), vk::ImageView>,
     /// The 64 KiB pieces of the game's memory copied to the card this frame.
     uploaded: HashSet<u64>,
     /// The pieces the GPU wrote (a program's written buffers), with a hash of what the CPU held
@@ -357,6 +416,13 @@ struct Reg<'a> {
 /// `DS_HALF_DRAW_TRACE=<address>[;<address>...]` (hex, `;` `+` or `,` between): the programs whose records name an image
 /// at one of these addresses logged, once a frame each, with every image they name and what the
 /// builder gave it.
+/// `DS_HALF_DRAW_TRACE_PROG=<hash>[;...]`: these programs' records traced whole (every buffer and
+/// image), their written buffers read back after the frame beside the CPU's.
+fn trace_progs() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_HALF_DRAW_TRACE_PROG").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+}
+
 fn trace_bases() -> &'static [u64] {
     static B: OnceLock<Vec<u64>> = OnceLock::new();
     B.get_or_init(|| std::env::var("DS_HALF_DRAW_TRACE").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
@@ -382,6 +448,9 @@ struct Imgs {
 #[derive(Default)]
 struct Texes {
     index: HashMap<([u32; 8], u8), u32>,
+    /// The images by identity (address, format, size, layers, type, layout, levels): one image
+    /// for every T# of it, whatever levels, channel selects or LOD clamp each views.
+    by_id: HashMap<(u64, u16, u32, u32, u32, u32, u32, u32), usize>,
     images: Vec<NImage>,
     bytes: u64,
 }
@@ -457,6 +526,9 @@ struct Zeros {
     /// an image by its view's index), the part's first one a view of zeros.
     next: HashMap<(bool, u8), u32>,
     sampler: u32,
+    /// The samplers made by S# (and depth comparison), their heap indices.
+    samplers: HashMap<([u32; 4], bool), u32>,
+    next_sampler: u32,
 }
 
 impl Zeros {
@@ -593,7 +665,8 @@ impl Reg<'_> {
         if size == 0 || size > (256 << 20) {
             return Err("its size".into());
         }
-        if tex.bytes + size > TEX_BUDGET {
+        let made = tex.by_id.contains_key(&(ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels));
+        if !made && tex.bytes + size > TEX_BUDGET {
             TEX_COUNTS[2].fetch_add(1, Relaxed);
             return Err("this frame's budget".into());
         }
@@ -623,23 +696,32 @@ impl Reg<'_> {
             copy = v;
             &copy
         };
-        tex.bytes += size;
-        let img = self.ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
-        let mut buf = Vec::new();
-        match &lay {
-            Lay::Flat(l) => {
-                for mip in 0..levels {
-                    for layer in 0..image_layers {
-                        l.detile(src, mip as usize, layer, &mut buf);
-                        self.ex.upload_level(&img, mip, layer, 1, &buf)?;
+        let ident = (ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels);
+        let have = tex.by_id.get(&ident).copied();
+        if have.is_none() {
+            tex.bytes += size;
+            let img = self.ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
+            let mut buf = Vec::new();
+            match &lay {
+                Lay::Flat(l) => {
+                    for mip in 0..levels {
+                        for layer in 0..image_layers {
+                            l.detile(src, mip as usize, layer, &mut buf);
+                            self.ex.upload_level(&img, mip, layer, 1, &buf)?;
+                        }
                     }
                 }
+                Lay::Vol(l) => {
+                    l.detile(src, &mut buf);
+                    self.ex.upload_level(&img, 0, 0, 1, &buf)?;
+                }
             }
-            Lay::Vol(l) => {
-                l.detile(src, &mut buf);
-                self.ex.upload_level(&img, 0, 0, 1, &buf)?;
-            }
+            tex.images.push(img);
+            tex.by_id.insert(ident, tex.images.len() - 1);
+            TEX_COUNTS[0].fetch_add(1, Relaxed);
+            TEX_COUNTS[1].fetch_add(size, Relaxed);
         }
+        let img = &tex.images[tex.by_id[&ident]];
         let sel = |s: u16| match s & 7 {
             0 => vk::ComponentSwizzle::ZERO,
             1 => vk::ComponentSwizzle::ONE,
@@ -649,16 +731,16 @@ impl Reg<'_> {
             _ => vk::ComponentSwizzle::A,
         };
         let comps = vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) };
-        let base = ts.base_level.min(levels - 1);
-        let count = (ts.last_level.max(ts.base_level) - ts.base_level + 1).min(levels - base);
-        let v = self.ex.image_view(&img, vt, format, comps, base, count, first, count_layers, false)?;
+        // (Its first level the T#'s LOD clamp's whole part (MIN_LOD, 4.8 fixed point) at least: a
+        // streamed texture's levels not yet in memory are past it, as the GPU's sampling keeps.)
+        let clamp = (ts.min_lod >> 8).min(levels - 1);
+        let base = ts.base_level.max(clamp).min(levels - 1);
+        let count = (ts.last_level.max(base) - base + 1).min(levels - base);
+        let v = self.ex.image_view(img, vt, format, comps, base, count, first, count_layers, false)?;
         let class = native_class(format);
         let i = self.zero.take(false, class, 1).ok_or("the sampled heap's part is full")?;
         self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLED, i, v, vk::Sampler::null());
-        tex.images.push(img);
         tex.index.insert((*t, dim_code), i);
-        TEX_COUNTS[0].fetch_add(1, Relaxed);
-        TEX_COUNTS[1].fetch_add(size, Relaxed);
         Ok(i)
     }
 }
@@ -681,14 +763,14 @@ impl Reg<'_> {
         // (A depth target sampled: its depth aspect as a float texture; its stencil plane, at the
         // plane's own address, as an unsigned one.)
         let stencil_key = imgs.stencil_of.get(&ts.base).copied();
-        let depth_key = stencil_key.or_else(|| imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == ts.width && k.3 == ts.height && crate::gpu::images::is_depth(vk::Format::from_raw(k.1)))));
+        let depth_key = stencil_key.or_else(|| imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && crate::gpu::images::is_depth(vk::Format::from_raw(k.1))).max_by_key(|k| k.4)));
         if let Some(k) = depth_key {
             if view.storage {
                 return None;
             }
             let stencil = stencil_key.is_some();
             let class = if stencil { NumClass::Uint } else { NumClass::Float };
-            let vkey = (ts.base, k.1, false, u32::MAX, stencil as u32, class as u8, array, false);
+            let vkey = (ts.base, k.1, false, ts.dst_sel as u32 | 0x8000_0000, stencil as u32, class as u8, array, false);
             if !imgs.used.contains(&k) {
                 imgs.used.push(k);
             }
@@ -700,7 +782,18 @@ impl Reg<'_> {
                 return None;
             }
             let (vt, layers) = if array { (vk::ImageViewType::TYPE_2D_ARRAY, img.desc.layers.max(1)) } else { (vk::ImageViewType::TYPE_2D, 1) };
-            let made = if stencil { ex.stencil_view(img, vt, vk::ComponentMapping::default(), 0, layers) } else { ex.depth_view(img, vt, vk::ComponentMapping::default(), 0, layers) };
+            // (The T#'s channel selects, as the current renderer's stencil views take them: the
+            // tiles' classification reads the stencil in G, `image_load ... dmask:0x2`.)
+            let sel = |s: u16| match s & 7 {
+                0 => vk::ComponentSwizzle::ZERO,
+                1 => vk::ComponentSwizzle::ONE,
+                4 => vk::ComponentSwizzle::R,
+                5 => vk::ComponentSwizzle::G,
+                6 => vk::ComponentSwizzle::B,
+                _ => vk::ComponentSwizzle::A,
+            };
+            let comps = vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) };
+            let made = if stencil { ex.stencil_view(img, vt, comps, 0, layers) } else { ex.depth_view(img, vt, comps, 0, layers) };
             let v = match made {
                 Ok(v) => v,
                 Err(e) => {
@@ -729,7 +822,7 @@ impl Reg<'_> {
         if view.storage && name.contains("_SRGB") {
             fmt = vk::Format::from_raw(fmt.as_raw() - 6);
         }
-        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)))) {
+        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1))).max_by_key(|k| k.4)) {
             Some(k) => k,
             _ if !view.storage => return None,
             _ => {
@@ -808,15 +901,34 @@ impl Registry for Reg<'_> {
         }
         Ok(i)
     }
-    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        // (Indices 0 and 1 a plain linear sampler, for records' samplers nothing named.)
         if self.zero.sampler == 0 {
             let info = vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).mipmap_mode(vk::SamplerMipmapMode::LINEAR).max_lod(16.0);
             if let Ok(sm) = unsafe { self.ex.gpu.device.create_sampler(&info, None) } {
+                self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLERS, 0, vk::ImageView::null(), sm);
                 self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLERS, 1, vk::ImageView::null(), sm);
                 self.zero.sampler = 1;
             }
         }
-        Ok(self.zero.sampler)
+        // (The sampler the S# describes, as the current renderer makes it: `Gpu::sampler_from`,
+        // the title's own filtering, no upscaler bias.)
+        if let Some(&i) = self.zero.samplers.get(&(*s, compare)) {
+            return Ok(i);
+        }
+        let i = self.zero.next_sampler.max(2);
+        if i >= ::native::gpu::HEAP_SAMPLERS_MAX {
+            return Ok(self.zero.sampler);
+        }
+        match self.ex.gpu.sampler_from(s, compare, 0, 0) {
+            Ok(sm) => {
+                self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLERS, i, vk::ImageView::null(), sm);
+                self.zero.samplers.insert((*s, compare), i);
+                self.zero.next_sampler = i + 1;
+                Ok(i)
+            }
+            Err(_) => Ok(self.zero.sampler),
+        }
     }
     fn none(&mut self, view: View) -> u32 {
         self.zero_view(view)
@@ -857,7 +969,10 @@ impl Builder {
                     Some(Command::ClearState) => shadow::clear_context(&mut regs),
                     // (The game's flushes, cache operations, label writes and waits: what was
                     // recorded before comes first, as the current renderer orders them.)
-                    Some(Command::Effect { .. }) if self.drawing => self.ex.order(),
+                    Some(Command::Effect { op, payload }) if self.drawing => {
+                        self.ex.order();
+                        self.effect(op, &payload);
+                    }
                     // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared
                     // registers come back when it pops them.)
                     Some(Command::Private { op: 12, args }) => {
@@ -993,13 +1108,38 @@ impl Builder {
     /// card) and the classes of the images it binds.
     fn record(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32]) -> Option<(Vec<u32>, Vec<(usize, rdna::translate::NumClass)>)> {
         let mut rec = vec![0u32; w.dwords()];
-        let tracing = !trace_bases().is_empty() && !self.traced.contains(&p.hash);
+        let whole = (trace_progs().contains(&p.hash) || std::mem::take(&mut self.force_trace)) && !self.traced.contains(&p.hash);
+        let tracing = (!trace_bases().is_empty() || whole) && !self.traced.contains(&p.hash);
         let mut trace = Vec::new();
         let r = {
             let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace) };
             w.write(user, code, &mut Guest, &mut reg, &mut rec)
         };
-        if tracing && trace.iter().any(|(b, _, _)| trace_bases().contains(b)) {
+        if whole {
+            self.traced.insert(p.hash);
+            // (Its instructions, once a run, beside the pictures.)
+            static WRITTEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+            if !WRITTEN.lock().contains(&p.hash) {
+                WRITTEN.lock().push(p.hash);
+                if let Some(dir) = crate::run_dir().map(|d| d.join("half-frames")) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let text: String = p.insts.iter().map(|i| rdna::disasm(i) + "\n").collect();
+                    let _ = std::fs::write(dir.join(format!("prog-{:016x}.txt", p.hash)), text);
+                }
+            }
+            crate::info!("half: frame builder: trace: frame {} program {:016x} at {code:#x}, user {user:x?}:", self.frame + 1, p.hash);
+            for (_, _, l) in trace.iter().take(48) {
+                crate::info!("half: frame builder: trace:   image {l}");
+            }
+            for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+                let res = p.plan.resources.get(r);
+                let written = res.is_some_and(|x| x.written);
+                crate::info!("half: frame builder: trace:   resource {r} {:?} at {base:#x}+{size:#x}{}", res.map(|x| x.kind), if written { " written" } else { "" });
+                if written {
+                    self.readback.push((p.hash, r, base));
+                }
+            }
+        } else if tracing && trace.iter().any(|(b, _, _)| trace_bases().contains(b)) {
             self.traced.insert(p.hash);
             let writes = trace.iter().any(|(b, st, _)| *st && trace_bases().contains(b));
             crate::info!("half: frame builder: trace: frame {} program {:016x} at {code:#x} ({} images{}):", self.frame + 1, p.hash, trace.len(), if writes { ", writes a traced one" } else { "" });
@@ -1026,6 +1166,16 @@ impl Builder {
         for (_, addr, dwords) in w.load_sources(user, code, &mut Guest) {
             self.upload(addr, 4 * dwords as u64);
         }
+        // (`DS_HALF_DRAW_TRACE`: a buffer of its covering a traced address, named once a frame.)
+        if !trace_bases().is_empty() {
+            for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+                if let Some(&t) = trace_bases().iter().find(|&&t| t >= base && t < base + size.max(4)) {
+                    if self.traced_buffers.insert((p.hash, r)) {
+                        crate::info!("half: frame builder: trace: frame {} program {:016x} at {code:#x}: resource {r} {:?} at {base:#x}+{size:#x} covers {t:#x}{}", self.frame + 1, p.hash, p.plan.resources.get(r).map(|x| x.kind), if p.plan.resources.get(r).is_some_and(|x| x.written) { ", written" } else { ", read" });
+                    }
+                }
+            }
+        }
         // (The pieces its written buffers cover: the GPU's from now on, `gpu_written`.)
         for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
             if size == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
@@ -1047,42 +1197,139 @@ impl Builder {
         Some((rec, classes))
     }
 
-    fn target(&mut self, key: &crate::gpu::images::ImageKey, mip: u32, slice: u32) -> Option<vk::ImageView> {
-        let mut id = (key.base, key.format.as_raw(), key.width, key.height, key.layers, key.levels);
-        // (The image already at this address, a storage image a dispatch wrote, when it has this
-        // size and texel size: one image per address.)
-        if !self.imgs.targets.contains_key(&id) {
-            let found = self.imgs.by_base.get(&key.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == key.width && k.3 == key.height && k.4 == key.layers.max(1) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == crate::gpu::images::texel_bytes(key.format)));
-            if let Some(k) = found.filter(|_| !crate::gpu::images::is_depth(key.format)) {
-                id = k;
-            }
-        }
-        if !self.imgs.targets.contains_key(&id) {
-            let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers: key.layers.max(1), levels: key.levels.max(1), ty3d: key.ty3d, cube: key.cube };
-            match self.ex.make_image(&d) {
-                Ok(img) => {
-                    self.imgs.targets.insert(id, (img, key.format, Vec::new()));
-                    self.imgs.by_base.entry(key.base).or_default().push(id);
-                }
-                Err(e) => {
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    if N.fetch_add(1, Relaxed) < 8 {
-                        crate::warn!("half: frame builder: no target {key:?}: {e}");
+    /// A draw's target: the image at its address with this size and enough layers for the slices
+    /// drawn into it (`need`: the draw's highest slice at this address and one; several MRTs or
+    /// shadow cascades are slices of one array, though each target names one layer), this format's
+    /// or a storage image's of the same texel size; made (its layers rounded up to a power of two)
+    /// where none fits. Its attachment view of `slice`.
+    fn target(&mut self, key: &crate::gpu::images::ImageKey, mip: u32, slice: u32, need: u32) -> Option<vk::ImageView> {
+        let need = if key.ty3d { key.layers.max(1) } else { key.layers.max(need).max(slice + 1).max(1) };
+        let depth = crate::gpu::images::is_depth(key.format);
+        let found = self.imgs.by_base.get(&key.base).and_then(|ks| {
+            ks.iter()
+                .copied()
+                .filter(|k| {
+                    let f = vk::Format::from_raw(k.1);
+                    k.2 == key.width && k.3 == key.height && k.4 >= need && k.5 > mip && (k.1 == key.format.as_raw() || (!depth && !crate::gpu::images::is_depth(f) && crate::gpu::images::texel_bytes(f) == crate::gpu::images::texel_bytes(key.format)))
+                })
+                .max_by_key(|k| k.4)
+        });
+        let id = match found {
+            Some(k) => k,
+            None => {
+                let layers = if need > 1 { need.next_power_of_two().min(2048) } else { 1 };
+                let levels = key.levels.max(mip + 1).max(1);
+                let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers, levels, ty3d: key.ty3d, cube: key.cube };
+                match self.ex.make_image(&d) {
+                    Ok(img) => {
+                        let id = (key.base, key.format.as_raw(), key.width, key.height, layers, levels);
+                        self.imgs.targets.insert(id, (img, key.format, Vec::new()));
+                        self.imgs.by_base.entry(key.base).or_default().push(id);
+                        id
                     }
-                    return None;
+                    Err(e) => {
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        if N.fetch_add(1, Relaxed) < 8 {
+                            crate::warn!("half: frame builder: no target {key:?}: {e}");
+                        }
+                        return None;
+                    }
                 }
             }
-        }
+        };
         if !self.imgs.used.contains(&id) {
             self.imgs.used.push(id);
         }
-        if let Some(&v) = self.views.get(&(id, mip, slice)) {
+        let vk_ = (id, key.format.as_raw(), mip, slice);
+        if let Some(&v) = self.views.get(&vk_) {
             return Some(v);
         }
         let (img, _, _) = self.imgs.targets.get(&id)?;
         let v = self.ex.attachment_view(img, key.format, mip, slice).ok()?;
-        self.views.insert((id, mip, slice), v);
+        self.views.insert(vk_, v);
         Some(v)
+    }
+
+    /// The command processor's memory work as the current renderer runs it (`exec::Front::effect`):
+    /// WRITE_DATA and RELEASE_MEM's data as CP writes, DMA_DATA's fills and copies; then ordered
+    /// before what follows (`Exec::order`). Counted by opcode for the frame (`EFFECTS`).
+    fn effect(&mut self, op: u32, p: &[u32]) {
+        use ::native::pm4::op as o;
+        let w = |k: usize| p.get(k).copied().unwrap_or(0);
+        let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+        *self.effects.entry(op).or_insert(0) += 1;
+        let mut wrote: Option<(u64, u64)> = None;
+        match op {
+            o::RELEASE_MEM => {
+                let data_sel = (w(1) >> 29) & 7;
+                let a = a64(w(2) & !3, w(3));
+                let data = a64(w(4), w(5));
+                let vals: Vec<u32> = match data_sel {
+                    1 => vec![data as u32],
+                    2 => vec![data as u32, (data >> 32) as u32],
+                    _ => Vec::new(),
+                };
+                if !vals.is_empty() {
+                    self.upload(a & !0xFFFF, 4);
+                    if self.ex.write(a, &vals).is_ok() {
+                        wrote = Some((a, 4 * vals.len() as u64));
+                    }
+                }
+            }
+            o::WRITE_DATA => {
+                let c = w(0);
+                let dst = (c >> 8) & 0xF;
+                let no_incr = (c >> 16) & 1 != 0;
+                if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
+                    let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    let a = a64(w(1), w(2));
+                    self.upload(a, 4 * vals.len() as u64);
+                    if self.ex.write(a, &vals).is_ok() {
+                        wrote = Some((a, 4 * vals.len() as u64));
+                    }
+                }
+            }
+            o::DMA_DATA => {
+                let (c1, c6) = (w(0), w(5));
+                let src_sel = (c1 >> 29) & 3;
+                let dst_sel = (c1 >> 20) & 3;
+                let bytes = (c6 & 0x03FF_FFFF) as u64;
+                let (sas, das, saic, daic) = ((c6 >> 26) & 1 != 0, (c6 >> 27) & 1 != 0, (c6 >> 28) & 1 != 0, (c6 >> 29) & 1 != 0);
+                let (src, dst) = (a64(w(1), w(2)), a64(w(3), w(4)));
+                if bytes == 0 || dst_sel != 0 || das || daic || saic || bytes & 3 != 0 || !self.ex.mirror.contains(dst, bytes) {
+                    *self.effects.entry(0x1_0000 | op).or_insert(0) += 1;
+                } else if src_sel == 2 {
+                    self.upload(dst, bytes);
+                    if self.ex.fill(dst, bytes, src as u32).is_ok() {
+                        wrote = Some((dst, bytes));
+                    }
+                } else if matches!(src_sel, 0 | 3) && !sas && self.ex.mirror.contains(src, bytes) && bytes <= 32 << 20 {
+                    self.upload(src, bytes);
+                    self.upload(dst, bytes);
+                    if self.ex.copy(src, dst, bytes).is_ok() {
+                        wrote = Some((dst, bytes));
+                    }
+                } else {
+                    *self.effects.entry(0x1_0000 | op).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+        if let Some((a, n)) = wrote {
+            // (The GPU's from now on, `gpu_written`; and named when it covers a traced range.)
+            const CH: u64 = 64 << 10;
+            let mut c = a & !(CH - 1);
+            while c < a + n.min(256 << 20) {
+                if !self.gpu_written.contains_key(&c) && crate::gpu::cp::guest_readable(c, CH) {
+                    let h = piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) });
+                    self.gpu_written.insert(c, h);
+                }
+                c += CH;
+            }
+            if trace_bases().iter().any(|&b| b <= a + n && a < b + (64 << 10)) {
+                crate::info!("half: frame builder: trace: frame {}: effect {op:#x} wrote {a:#x}+{n:#x}", self.frame + 1);
+            }
+        }
     }
 
     /// The engine's GPU copies recorded before this submission, laid over the memory on the card
@@ -1258,6 +1505,12 @@ impl Builder {
         }
         if traced {
             let e = self.traced_runs.entry(p.hash).or_default();
+            if e[0] + e[1] + e[2] == 0 {
+                crate::info!("half: frame builder: trace: frame {} program {:016x}'s first dispatch: {groups:?}{}", self.frame + 1, p.hash, match groups {
+                    Groups::Indirect(a) if crate::gpu::cp::guest_readable(a, 12) => format!(" (the CPU's view of its arguments: {:?})", unsafe { std::slice::from_raw_parts(a as *const u32, 3) }),
+                    _ => String::new(),
+                });
+            }
             if matches!(self.cpipes.get(&key), Some(Some(_))) {
                 e[0] += 1;
             } else {
@@ -1313,17 +1566,18 @@ impl Builder {
                 crate::info!("half: frame builder: a draw with a pixel program and no colour target: CB_COLOR_CONTROL {:08x} CB_TARGET_MASK {:08x} CB_SHADER_MASK {:08x} SPI_SHADER_COL_FORMAT {:08x} exports {:x} CB_COLOR0_INFO {:08x}", t.0, t.1, t.2, t.3, t.4, t.5);
             }
         }
-        // Its targets.
+        // Its targets (the slices of one address the draw writes: that image's layers at least).
+        let need = |base: u64| plan.colors.iter().flatten().filter(|c| c.key.base == base).map(|c| c.slice + 1).max().unwrap_or(1);
         let mut colors = [None; 8];
         for (i, c) in plan.colors.iter().enumerate() {
             if let Some(s) = c {
-                colors[i] = self.target(&s.key, s.mip, s.slice);
+                colors[i] = self.target(&s.key, s.mip, s.slice, need(s.key.base));
             }
         }
-        let depth = plan.depth.as_ref().and_then(|(s, w)| self.target(&s.key, s.mip, s.slice).map(|v| (v, *w)));
+        let depth = plan.depth.as_ref().and_then(|(s, w)| self.target(&s.key, s.mip, s.slice, s.slice + 1).map(|v| (v, *w)));
         if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.stencil != 0) {
-            let id = (s.key.base, s.key.format.as_raw(), s.key.width, s.key.height, s.key.layers, s.key.levels);
-            if self.imgs.targets.contains_key(&id) {
+            let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
+            if let Some(id) = id {
                 self.imgs.stencil_of.insert(s.stencil, id);
             }
         }
@@ -1338,6 +1592,16 @@ impl Builder {
             (a, z, sv)
         });
         let targets = Targets { colors, depth, extent: plan.extent, ds_clear };
+        // (Diagnosis: a draw into the traced address's colour target, its whole target list.)
+        if let Some(&t) = trace_bases().first() {
+            if plan.colors.iter().flatten().any(|c| c.key.base == t) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 6 {
+                    let list: Vec<String> = plan.colors.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| format!("MRT{i} {:#x} {:?} {}x{}x{} slice {} mip {} mask {:x}", c.key.base, c.key.format, c.key.width, c.key.height, c.key.layers, c.slice, c.mip, plan.desc.masks[i]))).collect();
+                    crate::info!("half: frame builder: trace: a draw into {t:#x}: exports {:x}, {list:?}, ps state {:?}", ps.as_ref().map_or(0, |p| p.0.mrt), plan.ps);
+                }
+            }
+        }
         // (Diagnosis: the draws into colour targets, by their first target and depth state.)
         if let Some(c) = plan.colors.iter().flatten().next() {
             let d = &plan.dynamic;
@@ -1355,6 +1619,9 @@ impl Builder {
             COUNTS[2].fetch_add(1, Relaxed);
             return;
         };
+        // (`DS_HALF_DRAW_TRACE`: a draw into a traced address's colour target, its pixel program's
+        // record traced whole, once a frame.)
+        self.force_trace = trace_bases().iter().any(|t| plan.colors.iter().flatten().any(|c| c.key.base == *t));
         let (prec, pclasses) = match &ps {
             Some((p, w, code, user)) => match self.record(p, w, *code, user) {
                 Some((r, c)) => (Some(r), c),
@@ -1366,6 +1633,7 @@ impl Builder {
             },
             None => (None, Vec::new()),
         };
+        self.force_trace = false;
         // Its pipeline.
         let (vspec, pspec) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), &vclasses, &pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, self.ex.gpu.partitioned);
         // (No written-bit map on this executor: its stores mark nothing.)
@@ -1419,6 +1687,30 @@ impl Builder {
         }
     }
 
+    /// A burst frame's HDR target, its raw range (`pictures`' line without the picture).
+    fn hdr_stats(&mut self) {
+        let keys: Vec<TKey> = self.imgs.used.iter().copied().filter(|k| k.1 == vk::Format::R16G16B16A16_SFLOAT.as_raw() && k.2 == 2560 && k.3 == 1440).collect();
+        for id in keys {
+            let Some((img, _, _)) = self.imgs.targets.get(&id) else { continue };
+            let len = id.2 as u64 * id.3 as u64 * 8;
+            let Ok(raw) = self.ex.read_level(img, 0, 0, 1, len) else { continue };
+            let (mut lo, mut hi, mut bad, mut nz) = (f32::MAX, f32::MIN, 0u64, 0u64);
+            for c in raw.chunks_exact(8) {
+                for j in 0..3 {
+                    let v = super::exec::f16_to_f32(u16::from_le_bytes([c[2 * j], c[2 * j + 1]]));
+                    if !v.is_finite() {
+                        bad += 1;
+                    } else {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                        nz += (v != 0.0) as u64;
+                    }
+                }
+            }
+            crate::info!("half: frame builder: burst frame {}: {:x} from {lo} to {hi}, {nz} channels not zero, {bad} not finite", self.frame, id.0);
+        }
+    }
+
     /// The frame's targets as pictures in the run folder: depth as grey, 8-bit colour as it is.
     fn pictures(&mut self) {
         let Some(dir) = crate::run_dir().map(|d| d.join("half-frames")) else { return };
@@ -1443,8 +1735,28 @@ impl Builder {
                 }
             };
             let len = w as u64 * h as u64 * bpp;
+            // (A depth target's stencil too: its values counted, and a picture of them.)
+            if *fmt == vk::Format::D32_SFLOAT_S8_UINT {
+                if let Ok(st) = self.ex.read_level_aspect(img, 0, 0, 1, w as u64 * h as u64, vk::ImageAspectFlags::STENCIL) {
+                    let mut hist = std::collections::BTreeMap::new();
+                    for &v in &st {
+                        *hist.entry(v).or_insert(0u32) += 1;
+                    }
+                    let top: Vec<_> = { let mut v: Vec<_> = hist.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1)); v.into_iter().take(8).collect() };
+                    crate::info!("half: frame builder: target {k} {:x}'s stencil: values by count {top:?}", id.0);
+                    let rgba: Vec<u8> = st.iter().flat_map(|&v| [v, v, v, 255]).collect();
+                    let _ = std::fs::write(dir.join(format!("stencil-{}-{k:02}-{:x}.png", self.frame, id.0)), crate::gpu::png::encode(w, h, &rgba));
+                }
+            }
             let raw = if *fmt == vk::Format::D32_SFLOAT_S8_UINT { self.ex.read_level_aspect(img, 0, 0, 1, len, vk::ImageAspectFlags::DEPTH) } else { self.ex.read_level(img, 0, 0, 1, len) };
             let Ok(raw) = raw else { continue };
+            // (The shot's images raw too, layer 0, to compare with the current renderer's dump.)
+            if let Some(sh) = &self.shot {
+                // (Every layer, up to 8.)
+                let n = id.4.clamp(1, 8);
+                let all = if n > 1 && *fmt != vk::Format::D32_SFLOAT_S8_UINT { self.ex.read_level(img, 0, 0, n, len * n as u64).ok() } else { None };
+                let _ = std::fs::write(dir.join(format!("shot-{sh}-{k:02}-{:x}-{:?}-{w}x{h}x{}.bin", id.0, fmt, if all.is_some() { n } else { 1 })), all.as_deref().unwrap_or(&raw));
+            }
             let mut rgba = vec![0u8; (w * h * 4) as usize];
             match *fmt {
                 vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => {
