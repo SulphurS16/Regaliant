@@ -854,6 +854,9 @@ fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
             if end <= start {
                 continue;
             }
+            // (The write probe's read-only ranges there given up first, `DS_WRITE_PROBE`: a probe
+            // run crashed in this thread 0.3 s after one was armed beside an import, -161655.)
+            crate::probe::disarm(start, end - start);
             // (The parts of [start, end) no import covers.)
             let gaps = {
                 let live = LIVE.lock();

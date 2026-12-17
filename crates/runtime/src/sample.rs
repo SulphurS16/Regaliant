@@ -43,8 +43,22 @@ fn run(names: Vec<String>, us: u64, every: u64) {
         std::thread::sleep(Duration::from_micros(us));
         if refreshed.elapsed() >= Duration::from_secs(2) {
             refreshed = Instant::now();
-            for (tid, name) in crate::thread::native_threads() {
-                if names.contains(&name) && !targets.iter().any(|t| t.0 == tid) {
+            // (The port's own native threads by name; the title's threads by a prefix of theirs,
+            // pooled under the prefix: `BPE JobWorkerThread` samples all thirteen workers as one.)
+            let mut found = crate::thread::native_threads().into_iter().filter(|(_, n)| names.contains(n)).collect::<Vec<_>>();
+            if let Some(list) = crate::thread::THREADS.try_lock() {
+                for t in list.iter() {
+                    let (tid, gn) = (t.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, t.name.lock().clone());
+                    if tid == 0 || t.exit_ms.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                        continue;
+                    }
+                    if let Some(n) = names.iter().find(|n| gn.starts_with(n.as_str())) {
+                        found.push((tid, n.clone()));
+                    }
+                }
+            }
+            for (tid, name) in found {
+                if !targets.iter().any(|t| t.0 == tid) {
                     let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid) };
                     if !h.is_null() {
                         crate::info!("sample: thread {name} ({tid}) sampled");

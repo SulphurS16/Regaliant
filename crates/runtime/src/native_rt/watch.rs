@@ -254,6 +254,11 @@ fn cpu_pages(pages: &[u64], except: Option<u32>) {
                         let e = g.get_or_insert_with(Default::default).entry(rb).or_insert((0, t, t));
                         e.0 += 1;
                         e.2 = t;
+                        // (`DS_WRITE_PROBE`: the region's next writer named.)
+                        if e.0 == 1 {
+                            let name = crate::half::textures::named(rb).or_else(|| crate::half::streaming::file_at(rb).map(|n| format!("a texture file's, {n} bytes resident"))).unwrap_or_else(|| "no maker's".into());
+                            crate::probe::arm(rb, rs, &format!("the texture region {rb:#x} (+{rs:#x}, {name})"));
+                        }
                     }
                     if UNANNOUNCED_SEEN.fetch_add(1, Ordering::Relaxed) < 24 {
                         let name = crate::half::textures::named(rb).or_else(|| crate::half::streaming::file_at(rb).map(|n| format!("a texture file's, {n} bytes resident"))).unwrap_or_else(|| "a texture no maker made".into());

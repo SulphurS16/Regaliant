@@ -28,6 +28,9 @@ impl Drop for HostWrite {
 /// before and after the write (the guard's drop).
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     if crate::native_rt::own() {
+        // (The write probe's read-only ranges given up first, `DS_WRITE_PROBE`: a kernel write
+        // into a read-only page fails instead of faulting.)
+        crate::probe::disarm(base, len);
         // (Held pages released first, their newest words put back: a kernel write fails on a
         // no-access page, and the write may cover a page in part.)
         crate::native_rt::hold::release_sync(base, len);
