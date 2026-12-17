@@ -412,10 +412,50 @@ fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
     }
 }
 
-/// The system's controllers, keyboard and mouse are not read (the shader preparation's self-play,
-/// `prepplay`: it plays by its own presses while the player may be using the PC); the presses
-/// and sticks given through `press_for`, `hold_stick` and the control channel still reach the game.
+/// The system's controllers, keyboard and mouse are neither read nor sent anything (no vibration,
+/// no light bar), and the window takes no cursor: the shader preparation's self-play (`prepplay`:
+/// it plays by its own presses while the player may be using the PC) and every test run
+/// (`devices_off_for_tests`). Filtered where the input enters (the window's messages, XInput, the
+/// PlayStation pads), so the presses, sticks, keys, mouse motion and pointer given through the
+/// control channel and the title's automation still reach the game the way a player's do.
 pub static SYSTEM_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test run reads none of the system's devices (the brief: a run behind the owner's window
+/// never takes or reacts to their mouse, keyboard or controller): `DS_NO_DEVICES=1` (every run of
+/// scripts/gpu-run.ps1 but the owner's own `-Play`), or a window behind the others
+/// (`DS_WINDOW_BEHIND=1`, the end-to-end tests' launcher and game too) unless `DS_NO_DEVICES=0`.
+/// Before any thread or window: `SYSTEM_OFF` from the first message on. True when off.
+pub fn devices_off_for_tests() -> bool {
+    let off = devices_off(std::env::var("DS_NO_DEVICES").ok().as_deref(), std::env::var("DS_WINDOW_BEHIND").ok().as_deref());
+    if off {
+        SYSTEM_OFF.store(true, Relaxed);
+    }
+    off
+}
+
+/// `DS_NO_DEVICES` and `DS_WINDOW_BEHIND` as `devices_off_for_tests` reads them.
+fn devices_off(no_devices: Option<&str>, behind: Option<&str>) -> bool {
+    match no_devices.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => behind.map(str::trim) == Some("1"),
+    }
+}
+
+#[cfg(test)]
+mod devices_off_tests {
+    use super::devices_off;
+
+    #[test]
+    fn test_runs_read_no_devices() {
+        assert!(!devices_off(None, None), "a player's game reads its devices");
+        assert!(devices_off(Some("1"), None));
+        assert!(devices_off(None, Some("1")), "a window behind the others is a test's");
+        assert!(devices_off(Some(" 1 "), Some("0")));
+        assert!(!devices_off(Some("0"), Some("1")), "DS_NO_DEVICES=0 for a test of the devices themselves");
+        assert!(!devices_off(Some(""), Some("0")));
+    }
+}
 /// An XInput controller connected at some point of the session (`pspad`'s summary when none was).
 pub static XINPUT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -544,6 +584,10 @@ static RUMBLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// controllers connected and the PlayStation controllers (`pspad`). Speeds already set are not
 /// sent again.
 pub fn rumble(left: u16, right: u16) {
+    // (Nothing goes to a device the run does not read: `SYSTEM_OFF`.)
+    if SYSTEM_OFF.load(Relaxed) {
+        return;
+    }
     let packed = (left as u32) << 16 | right as u32;
     if RUMBLE.swap(packed, Relaxed) == packed {
         return;
@@ -1483,9 +1527,10 @@ fn mouse_look(st: &mut PadState, l: &Layout) {
 const WALK_TILT: f32 = 0.4;
 
 fn keyboard_mouse(st: &mut PadState) {
-    // A key binding being captured: the keyboard and mouse are the menu's alone; none at all in
-    // the shader preparation's self-play (`SYSTEM_OFF`).
-    if crate::pcsettings::bindings::capturing() || SYSTEM_OFF.load(Relaxed) {
+    // A key binding being captured: the keyboard and mouse are the menu's alone. (With
+    // `SYSTEM_OFF` the window keeps the system's keys and mouse out where they enter, so only the
+    // control channel's reach here: a test run's keyboard and mouse, none in the self-play.)
+    if crate::pcsettings::bindings::capturing() {
         return;
     }
     let l = layout();

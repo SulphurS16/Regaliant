@@ -30,6 +30,7 @@ mod mem;
 mod memhooks;
 mod sections;
 mod spatial;
+mod own;
 mod patch;
 mod pcsettings;
 mod perfhud;
@@ -3005,6 +3006,8 @@ This happens when other software takes that range. Restart the PC and try again.
     if let Some(stage) = cfg.prepare_play {
         prepplay::setup(stage, &mut cfg);
     }
+    // A test run reads none of the system's devices (before the window and the input's threads).
+    let no_devices = input::devices_off_for_tests();
     PATHS.set(cfg.paths.clone()).ok();
     HEADLESS.store(cfg.headless, std::sync::atomic::Ordering::Relaxed);
     // (The run's own logs folder: the self-play's log is among the player's.)
@@ -3033,6 +3036,9 @@ This happens when other software takes that range. Restart the PC and try again.
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
     info!("Regaliant {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("REGALIANT_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
     info!("start: {}", system_line());
+    if no_devices {
+        info!("input: a test run (DS_NO_DEVICES, DS_WINDOW_BEHIND): no controller, keyboard or mouse of the system is read or sent anything, the window takes no cursor; the control channel's input reaches the game");
+    }
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

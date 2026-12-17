@@ -98,7 +98,13 @@ pub struct Patcher<'a> {
 }
 
 impl<'a> Patcher<'a> {
-    fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
+    /// Where the next trampoline goes (`emit_trampoline`).
+    pub(crate) fn next_trampoline(&self) -> u64 {
+        self.tramp_base + self.tramp_used as u64
+    }
+
+    /// Copies `code` into the trampoline space near the module; its address, None when full.
+    pub(crate) fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
         if self.tramp_used + code.len() > self.tramp.len() {
             return None;
         }

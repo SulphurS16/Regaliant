@@ -457,6 +457,8 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         // title fixes.)
         crate::engine::init(p.base, p.image);
         crate::titlefix::apply(&mut p, &ranges);
+        // Our functions in place of the game's (`own`: the tables, after the fixes).
+        crate::own::install(&mut p, &crate::own::all());
     }
     let tramp_used = p.tramp_used;
     // Protections. Segments can share a page (PS5: the end of .bss and the

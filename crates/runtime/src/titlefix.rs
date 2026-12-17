@@ -4,7 +4,10 @@
 //! (`camhook`). Each fix checks the original bytes first (another
 //! title version is left alone and the mismatch logged), every applied fix is
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
-//! underlying problem).
+//! underlying problem). With the `own!` tables (whole functions replaced by
+//! ours, `own`), `FIXES` is the port's table of changes to the game's code:
+//! nothing else patches a function of the game by its address but the
+//! diagnostics (text hooks, breakpoints).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

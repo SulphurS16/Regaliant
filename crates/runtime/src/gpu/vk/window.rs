@@ -256,7 +256,9 @@ fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
 /// (held at the client area's centre: Raw Input keeps reporting motion),
 /// else releases it.
 unsafe fn update_capture(hwnd: HWND) {
-    if FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() {
+    // (Never in a run that reads none of the system's devices, `input::SYSTEM_OFF`: a click of
+    // the owner's into a test's window must not take their cursor.)
+    if FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() && !crate::input::SYSTEM_OFF.load(Ordering::Relaxed) {
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(hwnd, &mut r) };
         let mut p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
@@ -536,7 +538,25 @@ unsafe fn raw_input(lp: LPARAM) {
 /// The key that closed the system text box (`ime_dialog`), kept from the game until released.
 static IME_SWALLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The keyboard's and the mouse's messages to the window (WM_KEYFIRST..WM_KEYLAST,
+/// WM_MOUSEFIRST..WM_MOUSELAST, raw input).
+fn device_message(msg: u32) -> bool {
+    matches!(msg, 0x0100..=0x0109 | 0x0200..=0x020E) || msg == WM_INPUT
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // A run that reads none of the system's devices (`input::SYSTEM_OFF`: test runs, the
+    // self-play): the keyboard's and the mouse's messages are not the game's and nothing in them
+    // is acted on (Alt+F4, F10, F11 and clicks too); the cursor over the window stays the
+    // system's. Raw input is not asked for in such a run; one that still arrives is the system's.
+    if crate::input::SYSTEM_OFF.load(Ordering::Relaxed) {
+        if msg == WM_INPUT || msg == WM_SETCURSOR {
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        if device_message(msg) {
+            return 0;
+        }
+    }
     match msg {
         WM_CLOSE => {
             CLOSED.store(true, Ordering::SeqCst);
@@ -785,7 +805,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // moves no mouse and presses no key Windows sees; the execution state set at creation
         // keeps the display on, this keeps the screen saver off too).
         // (SC_SCREENSAVE 0xF140, SC_MONITORPOWER 0xF170.)
-        WM_SYSCOMMAND if matches!(wp & 0xFFF0, 0xF140 | 0xF170) && FOCUSED.load(Ordering::Relaxed) => 0,
+        WM_SYSCOMMAND if matches!(wp & 0xFFF0, 0xF140 | 0xF170) && FOCUSED.load(Ordering::Relaxed) && !crate::input::SYSTEM_OFF.load(Ordering::Relaxed) => 0,
         WM_DISPLAYCHANGE => {
             // A monitor's mode or the desktop's layout changed (the port's own exclusive mode,
             // or the player's): a fullscreen window covers its monitor again.
@@ -947,9 +967,11 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
             CLIENT_H.store(height, Ordering::Relaxed);
             place_initial(hwnd, style, width, height);
             // The mouse as a Raw Input device of this window (motion
-            // without pointer acceleration; only while it is in front).
+            // without pointer acceleration; only while it is in front). None in a run that
+            // reads no device of the system's (`input::SYSTEM_OFF`).
+            let no_devices = crate::input::SYSTEM_OFF.load(Ordering::Relaxed);
             let dev = windows_sys::Win32::UI::Input::RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: 0, hwndTarget: hwnd };
-            if windows_sys::Win32::UI::Input::RegisterRawInputDevices(&dev, 1, std::mem::size_of::<windows_sys::Win32::UI::Input::RAWINPUTDEVICE>() as u32) == 0 {
+            if !no_devices && windows_sys::Win32::UI::Input::RegisterRawInputDevices(&dev, 1, std::mem::size_of::<windows_sys::Win32::UI::Input::RAWINPUTDEVICE>() as u32) == 0 {
                 crate::warn!("window: no raw mouse input ({}): no mouse look", std::io::Error::last_os_error());
             }
             if std::env::var("DS_WINDOW_BEHIND").is_ok_and(|v| v.trim() == "1") {
@@ -980,10 +1002,12 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
                 });
             }
             // No screen saver or display sleep while the game runs (a controller alone moves
-            // no mouse and presses no key Windows sees).
-            windows_sys::Win32::System::Power::SetThreadExecutionState(
-                windows_sys::Win32::System::Power::ES_CONTINUOUS | windows_sys::Win32::System::Power::ES_DISPLAY_REQUIRED | windows_sys::Win32::System::Power::ES_SYSTEM_REQUIRED,
-            );
+            // no mouse and presses no key Windows sees). A test run (`input::SYSTEM_OFF`) leaves
+            // the owner's display to its own settings and only keeps the PC from sleeping.
+            {
+                use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | if no_devices { 0 } else { ES_DISPLAY_REQUIRED });
+            }
             // `DS_FULLSCREEN` (0, 1 or 2) over the PC tab's Window Mode; a windowed start on
             // the PC tab's Monitor.
             let mode = match std::env::var("DS_FULLSCREEN") {

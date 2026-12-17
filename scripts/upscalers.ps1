@@ -7,8 +7,10 @@
 # (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll,
 # amd_fidelityfx_framegeneration_vk.dll), each with
 # its license texts, from the vendors' release archives on GitHub - pinned
-# versions and SHA-256 hashes. The archives are kept in
-# local-data\downloads\<name>\ and reused when present; every DLL must carry a
+# versions and SHA-256 hashes. The archives are taken from the tool folders
+# scripts\tools.ps1 finds (xess-sdk-3.0.2, streamline-sdk-2.14.16,
+# fidelityfx-sdk-2.4.0), else from local-data\downloads\<name>\, where they are
+# downloaded when missing; every DLL must carry a
 # valid Authenticode signature. The package script ships the folder as
 # `upscalers` beside dsport.exe (gpu::upscale loads them from there).
 #   .\scripts\upscalers.ps1 [-Offline]
@@ -19,6 +21,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $sdks = @(
   @{
     name = 'xess-3.0.2'
+    tool = 'xess-sdk-3.0.2'
     url = 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip'
     sha = '88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990'
     files = [ordered]@{
@@ -29,6 +32,7 @@ $sdks = @(
   },
   @{
     name = 'streamline-2.14.16'
+    tool = 'streamline-sdk-2.14.16'
     url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
     sha = '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b'
     files = [ordered]@{
@@ -49,6 +53,7 @@ $sdks = @(
   },
   @{
     name = 'fidelityfx-2.4.0'
+    tool = 'fidelityfx-sdk-2.4.0'
     url = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v2.4.0.zip'
     file = 'FidelityFX-SDK-2.4.0.zip'
     sha = '27120e3bbe0d0b30213825ad40f19077563f04f04572e252109a392d5fb522cb'
@@ -62,9 +67,12 @@ $sdks = @(
 )
 $out = Join-Path $root 'local-data\upscalers'
 New-Item -ItemType Directory -Force $out | Out-Null
+. (Join-Path $PSScriptRoot 'tools.ps1')
 foreach ($s in $sdks) {
   $dir = Join-Path $root "local-data\downloads\$($s.name)"
-  $zip = Join-Path $dir $(if ($s.file) { $s.file } else { [IO.Path]::GetFileName($s.url) })
+  $name = $(if ($s.file) { $s.file } else { [IO.Path]::GetFileName($s.url) })
+  $zip = Find-PortTool $s.tool $name -Quiet
+  if (-not $zip) { $zip = Join-Path $dir $name }
   if (-not (Test-Path $zip)) {
     if ($Offline) { Write-Host "missing $zip (offline)"; exit 1 }
     New-Item -ItemType Directory -Force $dir | Out-Null

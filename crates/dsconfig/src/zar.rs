@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -506,6 +505,19 @@ impl Archive {
     }
 }
 
+/// A read of `buf.len()` bytes at most at `off`, on every system (Windows moves the file's own
+/// position, Linux and macOS leave it: nothing here uses it).
+fn read_file_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(f, buf, off)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(f, buf, off)
+    }
+}
+
 trait SeekReadExact {
     fn seek_read_exact(&self, buf: &mut [u8], off: u64) -> io::Result<()>;
 }
@@ -513,7 +525,7 @@ trait SeekReadExact {
 impl SeekReadExact for File {
     fn seek_read_exact(&self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
         while !buf.is_empty() {
-            match self.seek_read(buf, off) {
+            match read_file_at(self, buf, off) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the archive ends early")),
                 Ok(n) => {
                     buf = &mut buf[n..];
@@ -547,7 +559,7 @@ pub enum SourceFile {
 impl SourceFile {
     pub fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            SourceFile::Host(f) => f.seek_read(buf, off),
+            SourceFile::Host(f) => read_file_at(f, buf, off),
             SourceFile::Zar { archive, node } => archive.read_at(*node, off, buf),
         }
     }

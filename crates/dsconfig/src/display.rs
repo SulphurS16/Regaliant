@@ -6,8 +6,11 @@
 //! highest one at another resolution).
 
 use std::path::Path;
+#[cfg(windows)]
 use windows_sys::Win32::Devices::Display::*;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{LPARAM, RECT};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::*;
 
 /// A monitor as Windows lists it now.
@@ -35,15 +38,18 @@ pub struct Mode {
     pub hz: u32,
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn from_wide(w: &[u16]) -> String {
     let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     String::from_utf16_lossy(&w[..n])
 }
 
+#[cfg(windows)]
 /// Per GDI device name: the monitor's own name and its HDR state (DisplayConfig).
 pub fn targets() -> Vec<(String, String, bool, bool, f32)> {
     let mut out = Vec::new();
@@ -99,6 +105,7 @@ pub fn targets() -> Vec<(String, String, bool, bool, f32)> {
     out
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> windows_sys::core::BOOL {
     let list = unsafe { &mut *(data as *mut Vec<Monitor>) };
     let mut mi: MONITORINFOEXW = unsafe { std::mem::zeroed() };
@@ -118,6 +125,7 @@ unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, dat
     1
 }
 
+#[cfg(windows)]
 /// The monitors Windows lists now, the primary first, then left to right.
 pub fn monitors() -> Vec<Monitor> {
     let mut list: Vec<Monitor> = Vec::new();
@@ -135,12 +143,14 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
+#[cfg(windows)]
 pub fn devmode() -> DEVMODEW {
     let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
     dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
     dm
 }
 
+#[cfg(windows)]
 /// A monitor's modes (32 bits per pixel, progressive), largest and fastest first.
 pub fn modes(device: &str) -> Vec<Mode> {
     let dev = wide(device);
@@ -165,6 +175,7 @@ pub fn modes(device: &str) -> Vec<Mode> {
     out
 }
 
+#[cfg(windows)]
 /// A monitor's mode now.
 pub fn current_mode(device: &str) -> Option<Mode> {
     let dev = wide(device);
@@ -172,6 +183,7 @@ pub fn current_mode(device: &str) -> Option<Mode> {
     (unsafe { EnumDisplaySettingsExW(dev.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm, 0) } != 0).then_some(Mode { w: dm.dmPelsWidth, h: dm.dmPelsHeight, hz: dm.dmDisplayFrequency })
 }
 
+#[cfg(windows)]
 /// Its mode in the registry (what Windows puts back when the port's mode ends).
 pub fn registry_mode(device: &str) -> Option<Mode> {
     let dev = wide(device);
@@ -179,6 +191,7 @@ pub fn registry_mode(device: &str) -> Option<Mode> {
     (unsafe { EnumDisplaySettingsExW(dev.as_ptr(), ENUM_REGISTRY_SETTINGS, &mut dm, 0) } != 0).then_some(Mode { w: dm.dmPelsWidth, h: dm.dmPelsHeight, hz: dm.dmDisplayFrequency })
 }
 
+#[cfg(windows)]
 /// The signal Windows sends `device`'s monitor now: its colour encoding (RGB, YCbCr 4:4:4,
 /// 4:2:2 or 4:2:0) and bits per colour channel (DisplayConfig's advanced colour information).
 pub fn signal(device: &str) -> Option<(&'static str, u32)> {
@@ -222,6 +235,39 @@ pub fn signal(device: &str) -> Option<(&'static str, u32)> {
     }
     None
 }
+
+/// Linux and macOS: monitors and modes come with the window's platform part (SDL 3, the
+/// rebuild's step 4). Until then none are listed and the game keeps the desktop's mode.
+#[cfg(not(windows))]
+mod other {
+    use super::{Mode, Monitor};
+
+    pub fn targets() -> Vec<(String, String, bool, bool, f32)> {
+        Vec::new()
+    }
+
+    pub fn monitors() -> Vec<Monitor> {
+        Vec::new()
+    }
+
+    pub fn modes(_device: &str) -> Vec<Mode> {
+        Vec::new()
+    }
+
+    pub fn current_mode(_device: &str) -> Option<Mode> {
+        None
+    }
+
+    pub fn registry_mode(_device: &str) -> Option<Mode> {
+        None
+    }
+
+    pub fn signal(_device: &str) -> Option<(&'static str, u32)> {
+        None
+    }
+}
+#[cfg(not(windows))]
+pub use other::*;
 
 /// The display choices (display.txt).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
