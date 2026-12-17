@@ -14,8 +14,9 @@
 //! the copy hook. At the frame's flip its targets are written as pictures into the run folder
 //! (`half-frames/half-frame-<frame>-<n>-<address>-<format>.png`). The frame's dispatches run too
 //! (`DS_HALF_DRAW_COMPUTE`); targets, the storage images dispatches write and sampled views of
-//! either are one image per memory address. Not yet: depth images sampled, texture arrays, cubes
-//! and 3D textures, the GPU's memory writes and labels, presenting, every frame.
+//! either are one image per memory address, depth targets sampled through their depth or stencil
+//! aspect. Not yet: texture arrays, cubes and 3D textures from memory, the GPU's memory writes and
+//! labels, presenting, every frame.
 
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
@@ -145,7 +146,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets)\n",
         c(0),
         c(1),
         c(5),
@@ -162,7 +163,8 @@ pub fn status() -> String {
         TEX_COUNTS[1].load(Relaxed) >> 20,
         TEX_COUNTS[2].load(Relaxed),
         TEX_COUNTS[3].load(Relaxed),
-        GPU_VIEWS.load(Relaxed)
+        GPU_VIEWS.load(Relaxed),
+        DEPTH_VIEWS.load(Relaxed)
     )
 }
 
@@ -315,7 +317,7 @@ type TKey = (u64, i32, u32, u32, u32, u32);
 #[derive(Default)]
 struct Imgs {
     targets: HashMap<TKey, (NImage, vk::Format, Vec<vk::ImageView>)>,
-    by_base: HashMap<u64, TKey>,
+    by_base: HashMap<u64, Vec<TKey>>,
     views: HashMap<(u64, i32, bool, u32, u32, u8, bool, bool), u32>,
     used: Vec<TKey>,
 }
@@ -334,6 +336,8 @@ const TEX_BUDGET: u64 = 768 << 20;
 static TEX_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Views of the images the GPU writes (targets and storage images) put in the heap.
 static GPU_VIEWS: AtomicU64 = AtomicU64::new(0);
+/// Of them, depth targets sampled (their depth or stencil aspect).
+static DEPTH_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 /// The views of zeros by kind (dimension, class, storage) and the heap's next free indices.
 #[derive(Default)]
@@ -502,7 +506,47 @@ impl Reg<'_> {
         let imgs = imgs.as_deref_mut()?;
         let ts = crate::gpu::desc::Tsharp::decode(t);
         let array = matches!(view.dim, ImageDim::D2Array);
-        if ts.base == 0 || view.depth || !(matches!(view.dim, ImageDim::D2) || array) {
+        if ts.base == 0 || !(matches!(view.dim, ImageDim::D2) || array) {
+            return None;
+        }
+        // (A depth target sampled: its depth aspect as a float texture, its stencil as an
+        // unsigned one.)
+        let depth_key = imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == ts.width && k.3 == ts.height && crate::gpu::images::is_depth(vk::Format::from_raw(k.1))));
+        if let Some(k) = depth_key {
+            if view.storage {
+                return None;
+            }
+            let stencil = matches!(view.class, NumClass::Uint);
+            if !stencil && !matches!(view.class, NumClass::Float) {
+                return None;
+            }
+            let vkey = (ts.base, k.1, false, u32::MAX, stencil as u32, view.class as u8, array, false);
+            if !imgs.used.contains(&k) {
+                imgs.used.push(k);
+            }
+            if let Some(&i) = imgs.views.get(&vkey) {
+                return Some(i);
+            }
+            let (img, _, _) = imgs.targets.get(&k)?;
+            let (vt, layers) = if array { (vk::ImageViewType::TYPE_2D_ARRAY, img.desc.layers.max(1)) } else { (vk::ImageViewType::TYPE_2D, 1) };
+            let made = if stencil { ex.stencil_view(img, vt, vk::ComponentMapping::default(), 0, layers) } else { ex.depth_view(img, vt, vk::ComponentMapping::default(), 0, layers) };
+            let v = match made {
+                Ok(v) => v,
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no {} view of the depth target at {:#x}: {e}", if stencil { "stencil" } else { "depth" }, ts.base);
+                    }
+                    return None;
+                }
+            };
+            let i = zero.take(false, view.class, 1)?;
+            ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLED, i, v, vk::Sampler::null());
+            imgs.views.insert(vkey, i);
+            DEPTH_VIEWS.fetch_add(1, Relaxed);
+            return Some(i);
+        }
+        if view.depth {
             return None;
         }
         let mut fmt = crate::gpu::images::vk_format(ts.format)?;
@@ -513,8 +557,8 @@ impl Reg<'_> {
         if view.storage && name.contains("_SRGB") {
             fmt = vk::Format::from_raw(fmt.as_raw() - 6);
         }
-        let key = match imgs.by_base.get(&ts.base) {
-            Some(&k) if k.2 == ts.width && k.3 == ts.height => k,
+        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)))) {
+            Some(k) => k,
             _ if !view.storage => return None,
             _ => {
                 let levels = (ts.max_mip + 1).clamp(1, 16);
@@ -522,7 +566,7 @@ impl Reg<'_> {
                 let img = ex.make_image(&ImageDesc { format: fmt, width: ts.width, height: ts.height, layers, levels, ty3d: false, cube: false }).ok()?;
                 let k = (ts.base, fmt.as_raw(), ts.width, ts.height, layers, levels);
                 imgs.targets.insert(k, (img, fmt, Vec::new()));
-                imgs.by_base.insert(ts.base, k);
+                imgs.by_base.entry(ts.base).or_default().push(k);
                 k
             }
         };
@@ -784,11 +828,9 @@ impl Builder {
         // (The image already at this address, a storage image a dispatch wrote, when it has this
         // size and texel size: one image per address.)
         if !self.imgs.targets.contains_key(&id) {
-            if let Some(&k) = self.imgs.by_base.get(&key.base) {
-                let same = k.2 == key.width && k.3 == key.height && k.4 == key.layers.max(1) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == crate::gpu::images::texel_bytes(key.format);
-                if same && !crate::gpu::images::is_depth(key.format) {
-                    id = k;
-                }
+            let found = self.imgs.by_base.get(&key.base).and_then(|ks| ks.iter().copied().find(|k| k.2 == key.width && k.3 == key.height && k.4 == key.layers.max(1) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == crate::gpu::images::texel_bytes(key.format)));
+            if let Some(k) = found.filter(|_| !crate::gpu::images::is_depth(key.format)) {
+                id = k;
             }
         }
         if !self.imgs.targets.contains_key(&id) {
@@ -796,7 +838,7 @@ impl Builder {
             match self.ex.make_image(&d) {
                 Ok(img) => {
                     self.imgs.targets.insert(id, (img, key.format, Vec::new()));
-                    self.imgs.by_base.insert(key.base, id);
+                    self.imgs.by_base.entry(key.base).or_default().push(id);
                 }
                 Err(e) => {
                     static N: AtomicU64 = AtomicU64::new(0);
