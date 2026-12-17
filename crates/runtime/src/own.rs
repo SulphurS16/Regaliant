@@ -34,7 +34,7 @@ pub struct Replace {
 
 /// Every `own!` table of the port, in the order they go in.
 pub fn all() -> Vec<Replace> {
-    Vec::new()
+    crate::half::tables()
 }
 
 /// Puts the table's functions in; how many it were.

@@ -30,6 +30,7 @@ mod mem;
 mod memhooks;
 mod sections;
 mod spatial;
+mod half;
 mod own;
 mod patch;
 mod pcsettings;
@@ -1461,7 +1462,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}{}", thread_summary(), hle::libs::agc_cmd::emit_status(), native_rt::cmdcheck::origin_status());
+                info!("status at flip {flip}:\n{}{}{}{}", thread_summary(), hle::libs::agc_cmd::emit_status(), native_rt::cmdcheck::origin_status(), half::status());
                 Ok(())
             }
             "waits" => {
