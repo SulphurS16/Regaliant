@@ -20,6 +20,8 @@ dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }
 # The native renderer's parts (the native line, docs/NATIVE.md): its in-game side is src/native_rt.
 native = { path = "../native", default-features = false }
+# The new half of the renderer's general PS5 part (docs/rebuild/PLAN.md section 2): the engine's commands as it records them.
+agc = { path = "../agc" }
 rspirv = "0.13"
 parking_lot = "0.12"
 # (Small inline lists: the walk's per-command written ranges, without a heap allocation each.)

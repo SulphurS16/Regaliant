@@ -22,6 +22,7 @@
 use super::agc::{alloc_dw, pm4_hdr};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
+use agc::tape::{self, Op, Span};
 
 // PM4 type-3 opcodes (gfx10; AMD's open-source headers, see docs/PROVENANCE.md).
 pub mod op {
@@ -167,6 +168,11 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
             if n < 0x8000 && word(p, 1).wrapping_add(20 * n) == offset {
                 unsafe { std::ptr::write((p + 20) as *mut u32, n + 1) };
                 note(p, 10);
+                tape_words(p, |w| {
+                    if let Some(c) = w.get_mut(4) {
+                        *c = n + 1;
+                    }
+                });
                 DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 return Some(p);
             }
@@ -184,6 +190,13 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
             let (p, dw): (u64, &[u32]) = if q == up { (p, &[MANY, first, 0, 0, 0, 2, DS_MAGIC, op::DRAW_INDEX_INDIRECT, 20, init]) } else { (q, &[ONE, offset, 0, 0, init]) };
             unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
             note(p, dw.len());
+            if tape::on() {
+                let kind = if q == up { op::DRAW_INDEX_INDIRECT_MULTI } else { op::DRAW_INDEX_INDIRECT };
+                let draw = Op::DrawIndirect { kind, words: Span::default() };
+                if q != up || !tape::replace(p, dw.len() as u32, draw, &dw[1..]) {
+                    tape::put(cb, p, dw.len() as u32, draw, &dw[1..]);
+                }
+            }
             if q == up {
                 DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 DRAW_RUN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
@@ -214,7 +227,51 @@ fn private(cb: u64, compute: bool, operation: u32, args: &[u32]) -> u64 {
     v.push(DS_MAGIC);
     v.push(operation);
     v.extend_from_slice(args);
-    emit(cb, &v)
+    emit_op(cb, &v, Op::Private { op: operation, words: Span::default() }, args)
+}
+
+/// `emit`, and the command it is put on the engine's list of commands (`agc::tape`, the new half's
+/// direct path) as its writer knows it: `op` and its words.
+fn emit_op(cb: u64, dw: &[u32], op: Op, words: &[u32]) -> u64 {
+    let p = emit(cb, dw);
+    if p != 0 && tape::on() {
+        tape::put(cb, p, dw.len() as u32, op, words);
+    }
+    p
+}
+
+/// `emit_op` of synchronization or memory work (`opcode` the packet's): the executor takes it as the
+/// words after the header.
+fn emit_effect(cb: u64, opcode: u32, dw: &[u32]) -> u64 {
+    emit_op(cb, dw, Op::Effect { op: opcode, words: Span::default() }, &dw[1..])
+}
+
+/// The register space a register writer's packet names.
+fn tape_space(opcode: u32) -> tape::Space {
+    match opcode {
+        op::SET_SH_REG | op::SET_SH_REG_INDEX | op::LOAD_SH_REG_INDEX => tape::Space::Sh,
+        op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX | op::LOAD_CONTEXT_REG_INDEX => tape::Space::Context,
+        op::SET_CONFIG_REG => tape::Space::Config,
+        _ => tape::Space::Uconfig,
+    }
+}
+
+/// A patch function's change to the kept command's words (`agc::tape::patch`).
+fn tape_words(cmd: u64, f: impl FnOnce(&mut [u32])) {
+    if tape::on() {
+        tape::patch(cmd, |_, w| f(w));
+    }
+}
+
+/// An indirect register writer's patch to the kept command: its pairs' address and count.
+fn tape_pairs(cmd: u64, f: impl FnOnce(&mut u64, &mut u32)) {
+    if tape::on() {
+        tape::patch(cmd, |e, _| {
+            if let Op::Pairs { addr, n, .. } = &mut e.op {
+                f(addr, n);
+            }
+        });
+    }
 }
 
 fn lo(v: u64) -> u32 {
@@ -296,9 +353,9 @@ fn wait_reg_mem(cb: u64, compute: bool, size: u32, func: u32, operation: u32, ca
     let control = (func & 7) | (1 << 4) | ((operation & 3) << 6) | ((cache_policy & 3) << 25);
     let poll = poll.clamp(1, 0xFFFF);
     if size & 0xFF == 1 {
-        emit(cb, &[hdr(op::WAIT_REG_MEM64, 8, compute), control, lo(addr) & !7, hi(addr), lo(reference), hi(reference), lo(mask), hi(mask), poll])
+        emit_effect(cb, op::WAIT_REG_MEM64, &[hdr(op::WAIT_REG_MEM64, 8, compute), control, lo(addr) & !7, hi(addr), lo(reference), hi(reference), lo(mask), hi(mask), poll])
     } else {
-        emit(cb, &[hdr(op::WAIT_REG_MEM, 6, compute), control, lo(addr) & !3, hi(addr), lo(reference), lo(mask), poll])
+        emit_effect(cb, op::WAIT_REG_MEM, &[hdr(op::WAIT_REG_MEM, 6, compute), control, lo(addr) & !3, hi(addr), lo(reference), lo(mask), poll])
     }
 }
 
@@ -326,7 +383,7 @@ unsafe fn write_data(cb: u64, compute: bool, dst: u32, cache_policy: u32, addr: 
     let control = (sel << 8) | ((increment & 1) << 16) | (confirm << 20) | ((cache_policy & 3) << 25) | (engine << 30);
     let mut v = vec![hdr(op::WRITE_DATA, 3 + n, compute), control, lo(addr), hi(addr)];
     v.extend_from_slice(unsafe { std::slice::from_raw_parts(data, n as usize) });
-    emit(cb, &v)
+    emit_effect(cb, op::WRITE_DATA, &v)
 }
 
 // ---- COPY_DATA: dw1 = src_sel | dst_sel<<8 | src_cp<<13 | count_sel<<16 |
@@ -335,7 +392,7 @@ fn copy_data(cb: u64, compute: bool, dst: u32, dst_cp: u32, dst_addr: u64, src: 
     let (ssel, engine) = agc_sel(src);
     let (dsel, _) = agc_sel(dst);
     let control = ssel | (dsel << 8) | ((src_cp & 3) << 13) | ((item_size & 1) << 16) | ((confirm & 1) << 20) | ((dst_cp & 3) << 25) | (engine << 30);
-    emit(cb, &[hdr(op::COPY_DATA, 5, compute), control, lo(src_v), hi(src_v), lo(dst_addr), hi(dst_addr)])
+    emit_effect(cb, op::COPY_DATA, &[hdr(op::COPY_DATA, 5, compute), control, lo(src_v), hi(src_v), lo(dst_addr), hi(dst_addr)])
 }
 
 // ---- DMA_DATA: dw1 = engine | src_cp<<13 | dst_sel<<20 | dst_cp<<25 |
@@ -352,7 +409,7 @@ fn dma_data(cb: u64, compute: bool, engine: u32, dst: u32, dst_cp: u32, dst_v: u
         | (((dst >> 3) & 1) << 29)
         | ((wait_prev & 1) << 30)
         | ((confirm & 1) << 31);
-    let p = emit(cb, &[hdr(op::DMA_DATA, 6, compute), c1, lo(src_v), hi(src_v), lo(dst_v), hi(dst_v), c6]);
+    let p = emit_effect(cb, op::DMA_DATA, &[hdr(op::DMA_DATA, 6, compute), c1, lo(src_v), hi(src_v), lo(dst_v), hi(dst_v), c6]);
     if p != 0 && (src >> 4) != 0 {
         crate::hle::stub_log("agc: DMA_DATA from a special Agc source (register/counter) seen", src as i64);
     }
@@ -363,8 +420,9 @@ fn dma_data(cb: u64, compute: bool, engine: u32, dst: u32, dst_cp: u32, dst_v: u
 // (256-byte units), base lo/hi (256-byte units), poll interval, gcr_cntl.
 fn acquire_mem(cb: u64, compute: bool, engine: u32, cb_db_op: u32, gcr_cntl: u32, base: u64, size: u64, poll: u32) -> u64 {
     let (b, s) = if size == 0 || size == u64::MAX { (0, u64::MAX >> 8) } else { (base >> 8, size.div_ceil(256)) };
-    emit(
+    emit_effect(
         cb,
+        op::ACQUIRE_MEM,
         &[hdr(op::ACQUIRE_MEM, 7, compute), cb_db_op | ((engine & 1) << 31), lo(s), hi(s) & 0xFF, lo(b), hi(b) & 0xFF, (poll / 40).min(0xFFFF), gcr_cntl & 0x7FFFF],
     )
 }
@@ -373,12 +431,13 @@ fn cond_exec(cb: u64, compute: bool, addr: u64, n: u32) -> u64 {
     if n > 0x3FFF {
         return 0;
     }
-    emit(cb, &[hdr(op::COND_EXEC, 4, compute), lo(addr) & !3, hi(addr), 0, n])
+    emit_effect(cb, op::COND_EXEC, &[hdr(op::COND_EXEC, 4, compute), lo(addr) & !3, hi(addr), 0, n])
 }
 
 fn jump(cb: u64, compute: bool, chain: u32, cache_policy: u32, target: u64, size: u32) -> u64 {
     let control = (size & 0xF_FFFF) | ((chain & 1) << 20) | (1 << 23) | ((cache_policy & 3) << 28);
-    emit(cb, &[hdr(op::INDIRECT_BUFFER, 3, compute), lo(target) & !3, hi(target), control])
+    let call = Op::Call { addr: (lo(target) & !3) as u64 | ((hi(target) as u64 & 0xFFFF) << 32), dwords: size & 0xF_FFFF, chain: chain & 1 != 0 };
+    emit_op(cb, &[hdr(op::INDIRECT_BUFFER, 3, compute), lo(target) & !3, hi(target), control], call, &[])
 }
 
 /// `DS_DRAW_TRACE=<index count>` (diagnosis): the guest call chains of the
@@ -445,9 +504,9 @@ fn event_write(cb: u64, compute: bool, t: u32, addr: u64) -> u64 {
     let t = t & 0x3F;
     let cntl = t | (event_index(t) << 8);
     if t & 0x3E == 0x38 {
-        emit(cb, &[hdr(op::EVENT_WRITE, 3, compute), cntl, lo(addr) & !7, hi(addr)])
+        emit_effect(cb, op::EVENT_WRITE, &[hdr(op::EVENT_WRITE, 3, compute), cntl, lo(addr) & !7, hi(addr)])
     } else {
-        emit(cb, &[hdr(op::EVENT_WRITE, 1, compute), cntl])
+        emit_effect(cb, op::EVENT_WRITE, &[hdr(op::EVENT_WRITE, 1, compute), cntl])
     }
 }
 
@@ -463,8 +522,9 @@ fn release_mem(cb: u64, compute: bool, action: u32, gcr: u32, dst: u32, cache_po
     let action = action & 0x3F;
     let index = if action >= 0x2F { 6 } else { 5 };
     let data = if data_sel & 7 == 5 { (gds_off as u64 & 0xFFFF) | ((gds_size as u64 & 0xFFFF) << 16) } else { data };
-    emit(
+    emit_effect(
         cb,
+        op::RELEASE_MEM,
         &[
             hdr(op::RELEASE_MEM, 7, compute),
             action | (index << 8) | ((gcr & 0xFFF) << 12) | ((cache_policy & 3) << 25),
@@ -480,11 +540,13 @@ fn release_mem(cb: u64, compute: bool, action: u32, gcr: u32, dst: u32, cache_po
 
 fn set_reg(cb: u64, compute: bool, opcode: u32, r: u64) -> u64 {
     let (off, val) = split_reg(r);
-    emit(cb, &[hdr(opcode, 2, compute), off & 0xFFFF, val])
+    let set = Op::Set { space: tape_space(opcode), reg: off & 0xFFFF, words: Span::default(), filled: false, index: false };
+    emit_op(cb, &[hdr(opcode, 2, compute), off & 0xFFFF, val], set, &[val])
 }
 
 fn set_regs_indirect(cb: u64, compute: bool, opcode: u32, regs: u64, n: u32) -> u64 {
-    emit(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n])
+    let pairs = Op::Pairs { space: tape_space(opcode), addr: lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32), n, words: Span::default() };
+    emit_op(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n], pairs, &[])
 }
 
 /// One SET_*_REG packet per register (ShaderRegister array).
@@ -497,7 +559,13 @@ unsafe fn set_regs_direct(cb: u64, compute: bool, opcode: u32, regs: *const u32,
         let (off, val) = unsafe { (*regs.add(2 * i), *regs.add(2 * i + 1)) };
         v.extend_from_slice(&[hdr(opcode, 2, compute), off & 0xFFFF, val]);
     }
-    emit(cb, &v)
+    let p = emit(cb, &v);
+    if p != 0 && tape::on() {
+        for (i, c) in v.chunks(3).enumerate() {
+            tape::put(cb, p + 12 * i as u64, 3, Op::Set { space: tape_space(opcode), reg: c[1], words: Span::default(), filled: false, index: false }, &c[2..]);
+        }
+    }
+    p
 }
 
 /// With `values` NULL the packet is reserved (values zeroed) for the title to
@@ -512,7 +580,22 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
     } else {
         v.extend_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
     }
-    emit(cb, &v)
+    let set = Op::Set { space: tape_space(opcode), reg: offset & 0xFFFF, words: Span::default(), filled: values.is_null(), index: false };
+    emit_op(cb, &v, set, &v[2..])
+}
+
+/// `words[at..]` = `v`, as far as the kept command has words.
+fn set_words(words: &mut [u32], at: usize, v: &[u32]) {
+    for (k, &x) in v.iter().enumerate() {
+        if let Some(w) = words.get_mut(at + k) {
+            *w = x;
+        }
+    }
+}
+
+/// VGT_INDEX_TYPE set (its `*_INDEX` form), for the tape.
+fn index_type_op() -> Op {
+    Op::Set { space: tape::Space::Uconfig, reg: REG_VGT_INDEX_TYPE, words: Span::default(), filled: false, index: true }
 }
 
 /// Patch helpers receive the packet address returned by a writer.
@@ -550,12 +633,12 @@ const ERR_INVALID: i32 = 0x8A6C_0001u32 as i32;
 sysv! {
     // ---- queue reset / pipeline sync
     fn sceAgcDcbResetQueue(cb: u64, operation: u32, state: u32) -> u64 {
-        emit(cb, &[hdr(op::CLEAR_STATE, 1, DCB), state & 0xF])
+        emit_op(cb, &[hdr(op::CLEAR_STATE, 1, DCB), state & 0xF], Op::ClearState, &[])
     }
     fn sceAgcAcbResetQueue(cb: u64, operation: u32) -> u64 {
         private(cb, ACB, pop::ACB_RESET, &[operation])
     }
-    fn sceAgcDcbStallCommandBufferParser(cb: u64) -> u64 { emit(cb, &[hdr(op::PFP_SYNC_ME, 1, DCB), 0]) }
+    fn sceAgcDcbStallCommandBufferParser(cb: u64) -> u64 { emit_effect(cb, op::PFP_SYNC_ME, &[hdr(op::PFP_SYNC_ME, 1, DCB), 0]) }
     fn sceAgcDcbStallCommandBufferParserGetSize() -> u64 { 8 }
     fn sceAgcDcbContextStateOpGetSize(operation: u32) -> u64 { 4 * context_state_dwords(operation) as u64 }
     /// Unnamed export qj7QZpgr9Uw (context state operation; role per public sources,
@@ -569,7 +652,7 @@ sysv! {
         v[1] = DS_MAGIC;
         v[2] = pop::CONTEXT_STATE;
         v[3] = operation;
-        emit(cb, &v)
+        emit_op(cb, &v, Op::Private { op: pop::CONTEXT_STATE, words: Span::default() }, &v[3..])
     }
 
     // ---- display synchronisation and workloads
@@ -632,20 +715,21 @@ sysv! {
     fn sceAgcCbSetUcRegistersDirect(cb: u64, regs: *const u32, n: u32) -> u64 { set_regs_direct(cb, DCB, op::SET_UCONFIG_REG, regs, n) }
     fn sceAgcCbSetUcRegistersDirectGetSize(n: u32) -> u64 { 12 * n as u64 }
 
-    fn sceAgcSetCxRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetShRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetUcRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); OK }
-    fn sceAgcSetCxRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetShRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetUcRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; OK }
-    fn sceAgcSetCxRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
-    fn sceAgcSetShRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
-    fn sceAgcSetUcRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; OK }
+    fn sceAgcSetCxRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); tape_pairs(cmd, |a, _| *a = lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32)); OK }
+    fn sceAgcSetShRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); tape_pairs(cmd, |a, _| *a = lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32)); OK }
+    fn sceAgcSetUcRegIndirectPatchSetAddress(cmd: u64, regs: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(regs); *dw(cmd, 2) = hi(regs); tape_pairs(cmd, |a, _| *a = lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32)); OK }
+    fn sceAgcSetCxRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; tape_pairs(cmd, |_, k| *k = n); OK }
+    fn sceAgcSetShRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; tape_pairs(cmd, |_, k| *k = n); OK }
+    fn sceAgcSetUcRegIndirectPatchSetNumRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = n; tape_pairs(cmd, |_, k| *k = n); OK }
+    fn sceAgcSetCxRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; tape_pairs(cmd, |_, k| *k = k.wrapping_add(n)); OK }
+    fn sceAgcSetShRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; tape_pairs(cmd, |_, k| *k = k.wrapping_add(n)); OK }
+    fn sceAgcSetUcRegIndirectPatchAddRegisters(cmd: u64, n: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) += n; tape_pairs(cmd, |_, k| *k = k.wrapping_add(n)); OK }
 
     // ---- index state and draws
     /// gfx9+ form: SET_UCONFIG_REG_INDEX (index 2) on VGT_INDEX_TYPE.
     fn sceAgcDcbSetIndexSize(cb: u64, size: u32, cache_policy: u32) -> u64 {
-        emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, (size & 3) | ((cache_policy & 3) << 6)])
+        let v = (size & 3) | ((cache_policy & 3) << 6);
+        emit_op(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v], index_type_op(), &[v])
     }
     fn sceAgcDcbSetIndexSizeGetSize() -> u64 { 12 }
     /// Unnamed export -KRzWekV120: VGT_INDEX_TYPE with index type, buffer
@@ -653,26 +737,30 @@ sysv! {
     /// called at eboot+0x9145c0).
     fn ds_agc_dcb_set_index_type(cb: u64, index_type: u32, policy: u32, disable_packing: u32) -> u64 {
         let v = (index_type & 3) | ((policy & 3) << 6) | ((disable_packing & 1) << 14);
-        emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v])
+        emit_op(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v], index_type_op(), &[v])
     }
-    fn sceAgcDcbSetIndexBuffer(cb: u64, addr: u64) -> u64 { emit(cb, &[hdr(op::INDEX_BASE, 2, DCB), lo(addr) & !1, hi(addr)]) }
+    fn sceAgcDcbSetIndexBuffer(cb: u64, addr: u64) -> u64 { emit_op(cb, &[hdr(op::INDEX_BASE, 2, DCB), lo(addr) & !1, hi(addr)], Op::IndexBase((lo(addr) & !1) as u64 | ((hi(addr) as u64 & 0xFFFF) << 32)), &[]) }
     fn sceAgcDcbSetIndexBufferGetSize() -> u64 { 12 }
-    fn sceAgcDcbSetIndexCount(cb: u64, n: u32) -> u64 { emit(cb, &[hdr(op::INDEX_BUFFER_SIZE, 1, DCB), n]) }
+    fn sceAgcDcbSetIndexCount(cb: u64, n: u32) -> u64 { emit_op(cb, &[hdr(op::INDEX_BUFFER_SIZE, 1, DCB), n], Op::IndexSize(n), &[]) }
     fn sceAgcDcbSetIndexCountGetSize() -> u64 { 8 }
-    fn sceAgcDcbSetNumInstances(cb: u64, n: u32) -> u64 { emit(cb, &[hdr(op::NUM_INSTANCES, 1, DCB), n]) }
+    fn sceAgcDcbSetNumInstances(cb: u64, n: u32) -> u64 { emit_op(cb, &[hdr(op::NUM_INSTANCES, 1, DCB), n], Op::Instances(n), &[]) }
     fn sceAgcDcbSetNumInstancesGetSize() -> u64 { 8 }
     fn sceAgcDcbDrawIndex(cb: u64, count: u32, addr: u64, modifier: u64) -> u64 {
         draw_trace("DrawIndex", count);
-        emit(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), count.max(1), lo(addr), hi(addr), count, draw_initiator(modifier, 0)])
+        let init = draw_initiator(modifier, 0);
+        let draw = Op::Draw { kind: op::DRAW_INDEX_2, count, offset: 0, initiator: init, index: Some((lo(addr) as u64 | ((hi(addr) as u64 & 0xFFFF) << 32), count.max(1))) };
+        emit_op(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), count.max(1), lo(addr), hi(addr), count, init], draw, &[])
     }
     fn sceAgcDcbDrawIndexGetSize() -> u64 { 24 }
     fn sceAgcDcbDrawIndexAuto(cb: u64, count: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, draw_initiator(modifier, 2)])
+        let init = draw_initiator(modifier, 2);
+        emit_op(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, init], Op::Draw { kind: op::DRAW_INDEX_AUTO, count, offset: 0, initiator: init, index: None }, &[])
     }
     fn sceAgcDcbDrawIndexAutoGetSize() -> u64 { 12 }
     fn sceAgcDcbDrawIndexOffset(cb: u64, offset: u32, count: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexOffset", count);
-        emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)])
+        let init = draw_initiator(modifier, 0);
+        emit_op(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, init], Op::Draw { kind: op::DRAW_INDEX_OFFSET_2, count, offset, initiator: init, index: None }, &[])
     }
     fn sceAgcDcbDrawIndexOffsetGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndexMultiInstanced(cb: u64, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64) -> u64 {
@@ -683,7 +771,8 @@ sysv! {
     /// graphics/compute; compute uses index 2 here).
     fn sceAgcDcbSetBaseIndirectArgs(cb: u64, shader_type: u32, addr: u64) -> u64 {
         let compute = shader_type == 1;
-        emit(cb, &[hdr(op::SET_BASE, 3, compute), if compute { 2 } else { 1 }, lo(addr), hi(addr)])
+        let index = if compute { 2 } else { 1 };
+        emit_op(cb, &[hdr(op::SET_BASE, 3, compute), index, lo(addr), hi(addr)], Op::Base { index, addr: lo(addr) as u64 | (hi(addr) as u64) << 32 }, &[])
     }
     fn sceAgcDcbDrawIndexIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         indirect_trace("DrawIndexIndirect", offset);
@@ -698,22 +787,25 @@ sysv! {
                 return p;
             }
         }
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, init])
+        emit_op(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, init], Op::DrawIndirect { kind: op::DRAW_INDEX_INDIRECT, words: Span::default() }, &[offset, 0, 0, init])
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 2)])
+        let init = draw_initiator(modifier, 2);
+        emit_op(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, 0, init], Op::DrawIndirect { kind: op::DRAW_INDIRECT, words: Span::default() }, &[offset, 0, 0, init])
     }
     fn sceAgcDcbDrawIndirectGetSize() -> u64 { 20 }
     /// DRAW_INDIRECT_MULTI: offset, base vtx loc, start inst loc, flags
     /// (count_indirect_enable bit 30), count, count addr lo/hi, stride, initiator.
     fn sceAgcDcbDrawIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)])
+        let v = [hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)];
+        emit_op(cb, &v, Op::DrawIndirect { kind: op::DRAW_INDIRECT_MULTI, words: Span::default() }, &v[1..])
     }
     fn sceAgcDcbDrawIndirectMultiGetSize() -> u64 { 40 }
     fn sceAgcDcbDrawIndexIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
         indirect_trace("DrawIndexIndirectMulti", offset);
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
+        let v = [hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)];
+        emit_op(cb, &v, Op::DrawIndirect { kind: op::DRAW_INDEX_INDIRECT_MULTI, words: Span::default() }, &v[1..])
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
@@ -722,16 +814,20 @@ sysv! {
         if emit_census() {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        emit(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, dispatch_initiator(modifier)])
+        let init = dispatch_initiator(modifier);
+        emit_op(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, init], Op::Dispatch { groups: [x, y, z], initiator: init }, &[])
     }
     fn sceAgcCbDispatchGetSize() -> u64 { 20 }
     fn sceAgcDcbDispatchIndirect(cb: u64, offset: u32, flags: u32) -> u64 {
-        emit(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, dispatch_initiator(flags)])
+        let init = dispatch_initiator(flags);
+        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, init], Op::DispatchIndirect { addr: None, offset, initiator: init }, &[])
     }
     fn sceAgcDcbDispatchIndirectGetSize() -> u64 { 12 }
     /// Compute queues take the argument address in the packet.
     fn sceAgcAcbDispatchIndirect(cb: u64, args: u64, modifier: u32) -> u64 {
-        emit(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), dispatch_initiator(modifier)])
+        let init = dispatch_initiator(modifier);
+        let at = lo(args) as u64 | ((hi(args) as u64 & 0xFFFF) << 32);
+        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), init], Op::DispatchIndirect { addr: Some(at), offset: 0, initiator: init }, &[])
     }
     fn sceAgcAcbDispatchIndirectGetSize() -> u64 { 16 }
 
@@ -754,8 +850,8 @@ sysv! {
     }
     fn sceAgcCbReleaseMemGetSize() -> u64 { 32 }
     fn sceAgcCbQueueEndOfPipeActionGetSize() -> u64 { 32 }
-    fn sceAgcQueueEndOfPipeActionPatchAddress(cmd: u64, label: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = lo(label) & !3; *dw(cmd, 4) = hi(label); OK }
-    fn sceAgcQueueEndOfPipeActionPatchData(cmd: u64, data: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 5) = lo(data); *dw(cmd, 6) = hi(data); OK }
+    fn sceAgcQueueEndOfPipeActionPatchAddress(cmd: u64, label: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = lo(label) & !3; *dw(cmd, 4) = hi(label); tape_words(cmd, |w| set_words(w, 2, &[lo(label) & !3, hi(label)])); OK }
+    fn sceAgcQueueEndOfPipeActionPatchData(cmd: u64, data: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 5) = lo(data); *dw(cmd, 6) = hi(data); tape_words(cmd, |w| set_words(w, 4, &[lo(data), hi(data)])); OK }
 
     fn sceAgcDcbWaitRegMem(cb: u64, size: u32, func: u32, operation: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
         wait_reg_mem(cb, DCB, size, func, operation, cache_policy, addr, reference, mask, poll)
@@ -765,11 +861,14 @@ sysv! {
         wait_reg_mem(cb, ACB, size, func, 0, cache_policy, addr, reference, mask, poll)
     }
     fn sceAgcAcbWaitOnAddressGetSize(size: u32) -> u64 { wait_size_bytes(size) }
-    fn sceAgcWaitRegMemPatchAddress(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(addr) & !3; *dw(cmd, 3) = hi(addr); OK }
+    fn sceAgcWaitRegMemPatchAddress(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(addr) & !3; *dw(cmd, 3) = hi(addr); tape_words(cmd, |w| set_words(w, 1, &[lo(addr) & !3, hi(addr)])); OK }
     fn sceAgcWaitRegMemPatchReference(cmd: u64, reference: u64) -> i32 {
         if cmd == 0 { return ERR_INVALID; }
         *dw(cmd, 4) = lo(reference);
-        if (*dw(cmd, 0) >> 8) & 0xFF == op::WAIT_REG_MEM64 { *dw(cmd, 5) = hi(reference); }
+        let wide = (*dw(cmd, 0) >> 8) & 0xFF == op::WAIT_REG_MEM64;
+        if wide { *dw(cmd, 5) = hi(reference); }
+        let r = [lo(reference), hi(reference)];
+        tape_words(cmd, |w| set_words(w, 3, if wide { &r } else { &r[..1] }));
         OK
     }
 
@@ -780,16 +879,18 @@ sysv! {
     /// End = first dword after the conditional block.
     fn sceAgcCondExecPatchSetEnd(cmd: u64, end: u64) -> i32 {
         if cmd == 0 || end < cmd + 20 { return ERR_INVALID; }
-        *dw(cmd, 4) = ((end - (cmd + 20)) / 4) as u32;
+        let n = ((end - (cmd + 20)) / 4) as u32;
+        *dw(cmd, 4) = n;
+        tape_words(cmd, |w| set_words(w, 3, &[n]));
         OK
     }
-    fn sceAgcCondExecPatchSetCommandAddress(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(addr) & !3; *dw(cmd, 2) = hi(addr); OK }
+    fn sceAgcCondExecPatchSetCommandAddress(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(addr) & !3; *dw(cmd, 2) = hi(addr); tape_words(cmd, |w| set_words(w, 0, &[lo(addr) & !3, hi(addr)])); OK }
 
     // ---- predication
     /// SET_PREDICATION: control (pred_op<<16 | wait<<12 | condition<<8),
     /// addr lo/hi, count (dwords covered; 0 = until changed).
     fn sceAgcDcbSetPredication(cb: u64, condition: u32, operation: u32, wait: u32, addr: u64, count: u32) -> u64 {
-        emit(cb, &[hdr(op::SET_PREDICATION, 4, DCB), ((condition & 1) << 8) | ((wait & 1) << 12) | ((operation & 7) << 16), lo(addr) & !0xF, hi(addr), count])
+        emit_effect(cb, op::SET_PREDICATION, &[hdr(op::SET_PREDICATION, 4, DCB), ((condition & 1) << 8) | ((wait & 1) << 12) | ((operation & 7) << 16), lo(addr) & !0xF, hi(addr), count])
     }
     fn sceAgcSetPacketPredication(packet: u64, predicate: u32) -> i32 {
         if packet == 0 { return ERR_INVALID; }
@@ -817,12 +918,14 @@ sysv! {
         write_data(cb, ACB, dst, cache_policy, addr, data, n, increment, confirm)
     }
     fn sceAgcAcbWriteDataGetSize(n: u32) -> u64 { 16 + 4 * n as u64 }
-    fn sceAgcWriteDataPatchSetAddressOrOffset(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(addr); *dw(cmd, 3) = hi(addr); OK }
+    fn sceAgcWriteDataPatchSetAddressOrOffset(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(addr); *dw(cmd, 3) = hi(addr); tape_words(cmd, |w| set_words(w, 1, &[lo(addr), hi(addr)])); OK }
     fn sceAgcWriteDataPatchSetDst(cmd: u64, dst: u32) -> i32 {
         if cmd == 0 { return ERR_INVALID; }
         let (sel, engine) = agc_sel(dst);
         let c = dw(cmd, 1);
         *c = (*c & !(0xF00 | (1 << 30))) | (sel << 8) | (engine << 30);
+        let v = *c;
+        tape_words(cmd, |w| set_words(w, 0, &[v]));
         OK
     }
 
@@ -845,8 +948,8 @@ sysv! {
         dma_data(cb, ACB, 0, dst, dst_cp, dst_v, src, src_cp, src_v, bytes, wait_prev, confirm, 0)
     }
     fn sceAgcAcbDmaDataGetSize() -> u64 { 28 }
-    fn sceAgcDmaDataPatchSetDstAddressOrOffset(cmd: u64, v: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 4) = lo(v); *dw(cmd, 5) = hi(v); OK }
-    fn sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate(cmd: u64, v: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(v); *dw(cmd, 3) = hi(v); OK }
+    fn sceAgcDmaDataPatchSetDstAddressOrOffset(cmd: u64, v: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 4) = lo(v); *dw(cmd, 5) = hi(v); tape_words(cmd, |w| set_words(w, 3, &[lo(v), hi(v)])); OK }
+    fn sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate(cmd: u64, v: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 2) = lo(v); *dw(cmd, 3) = hi(v); tape_words(cmd, |w| set_words(w, 1, &[lo(v), hi(v)])); OK }
 
     // ---- control flow
     /// mode 1 = chain (continue in the target), 0 = call and return.
@@ -855,11 +958,11 @@ sysv! {
     fn sceAgcAcbJump(cb: u64, cache_policy: u32, target: u64, size: u32) -> u64 { jump(cb, ACB, 1, cache_policy, target, size) }
     fn sceAgcAcbJumpGetSize() -> u64 { 16 }
     /// REWIND: the parser waits until bit 31 (valid) is set, then refetches.
-    fn sceAgcDcbRewind(cb: u64, state: u32) -> u64 { emit(cb, &[hdr(op::REWIND, 1, DCB), (state & 1) << 31]) }
+    fn sceAgcDcbRewind(cb: u64, state: u32) -> u64 { emit_effect(cb, op::REWIND, &[hdr(op::REWIND, 1, DCB), (state & 1) << 31]) }
     fn sceAgcDcbRewindGetSize() -> u64 { 8 }
-    fn sceAgcAcbRewind(cb: u64, state: u32) -> u64 { emit(cb, &[hdr(op::REWIND, 1, ACB), (state & 1) << 31]) }
+    fn sceAgcAcbRewind(cb: u64, state: u32) -> u64 { emit_effect(cb, op::REWIND, &[hdr(op::REWIND, 1, ACB), (state & 1) << 31]) }
     fn sceAgcAcbRewindGetSize() -> u64 { 8 }
-    fn sceAgcRewindPatchSetRewindState(cmd: u64, state: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = (state & 1) << 31; OK }
+    fn sceAgcRewindPatchSetRewindState(cmd: u64, state: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = (state & 1) << 31; tape_words(cmd, |w| set_words(w, 0, &[(state & 1) << 31])); OK }
     #[allow(clippy::too_many_arguments)]
     fn sceAgcCbBranch(cb: u64, mode: u32, func: u32, cmp: u64, mask: u64, reference: u64, cp1: u32, b1: u64, s1: u32, cp2: u32, b2: u64, s2: u32) -> u64 {
         private(cb, DCB, pop::BRANCH, &[
@@ -871,11 +974,11 @@ sysv! {
     fn sceAgcCbNop(cb: u64, n: u32) -> u64 {
         match n {
             0 => 0,
-            1 => emit(cb, &[hdr(op::NOP, 1, DCB) | 0x3FFF_0000]),
+            1 => emit_op(cb, &[hdr(op::NOP, 1, DCB) | 0x3FFF_0000], Op::Nop, &[]),
             _ => {
                 let mut v = vec![0u32; n as usize];
                 v[0] = hdr(op::NOP, n - 1, DCB);
-                emit(cb, &v)
+                emit_op(cb, &v, Op::Nop, &[])
             }
         }
     }

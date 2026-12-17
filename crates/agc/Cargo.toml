@@ -1,0 +1,10 @@
+[package]
+name = "agc"
+description = "The PS5 graphics library's work done natively: the engine's commands as it records them (the new half of the renderer, docs/rebuild/PLAN.md section 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+parking_lot = "0.12"

@@ -3043,6 +3043,8 @@ This happens when other software takes that range. Restart the PC and try again.
     if no_devices {
         info!("input: a test run (DS_NO_DEVICES, DS_WINDOW_BEHIND): no controller, keyboard or mouse of the system is read or sent anything, the window takes no cursor; the control channel's input reaches the game");
     }
+    // The new half's direct path of commands, before the game's code writes its first one.
+    half::init();
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

@@ -3497,9 +3497,9 @@ struct PreSub {
 static PRE_SUBS: Mutex<std::collections::BTreeMap<u64, PreSub>> = Mutex::new(std::collections::BTreeMap::new());
 /// Submissions pre-walked.
 static PREWALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64)>> = OnceLock::new();
+static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>> = OnceLock::new();
 /// The split pre-walk's ranges thread (`prewalk_split`).
-static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64)>> = OnceLock::new();
+static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>> = OnceLock::new();
 /// A made program, as the walk's cache holds it (None: none could be made).
 type Made = Option<(&'static Prog, &'static Writer<'static>)>;
 /// The walk's programs by (address, stage kind, user dwords) for the pre-walk.
@@ -3908,7 +3908,7 @@ fn pre_slab_on() -> bool {
     ::native::exec::ab(&AB_PRE_SLAB, || std::env::var("DS_NATIVE_PRE_SLAB").ok().as_deref() != Some("0"))
 }
 
-fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ranges: bool, records: bool) {
+fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
     if records {
@@ -3933,7 +3933,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
             crate::info!("native shadow: the records' pre-walk decodes and lists, its records written in order on a thread of their own (DS_NATIVE_REC_THREAD)");
         }
     }
-    while let Ok((q, b, hand)) = rx.recv() {
+    while let Ok((q, b, hand, snap)) = rx.recv() {
         let _slab = pre_slab_on().then(|| crate::recslab::Scope::enter_as(2));
         let delay = if records { pre_delay_ns() } else { 0 };
         if delay > 0 {
@@ -3959,8 +3959,11 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
             drop(g);
             PRE_POS.store(ps.seq << 24, Ordering::Release);
         }
+        if records && snap.is_some() && crate::half::tape() == crate::half::Tape::Drive {
+            super::tape::DRIVE[3].fetch_add(1, Ordering::Relaxed);
+        }
         for &(addr, dwords) in &b {
-            pre_walk(&mut ps, q, addr, dwords, 0, &mut sub);
+            pre_walk(&mut ps, q, addr, dwords, 0, &mut sub, snap.as_deref());
         }
         let v = &mut sub.ranges;
         v.sort_unstable();
@@ -4031,7 +4034,17 @@ pub(super) static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// `walk`'s register state and command buffers without its records and ops: each command's written
 /// ranges into `sub`.
-fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, sub: &mut PreSub) {
+fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, sub: &mut PreSub, snap: Option<&agc::tape::Snapshot>) {
+    // (`DS_TAPE=1`: the submission's kept commands instead of its buffers, `pre_walk_list`.)
+    if let Some(s) = snap.filter(|_| crate::half::tape() == crate::half::Tape::Drive) {
+        match s.list(addr, dwords) {
+            Some(l) => return pre_walk_list(ps, queue, s, l, depth, sub),
+            None => {
+                super::tape::DRIVE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::tape::missing(addr, dwords, "was to walk (read from the buffer instead)");
+            }
+        }
+    }
     let (mut addr, mut dwords) = (addr, dwords);
     // (A queue's state lives as long as the queue: never in a slab, `recslab`.)
     let (mut regs, mut ds) = ps.queues.remove(&queue).unwrap_or_else(|| {
@@ -4044,180 +4057,50 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
             break;
         }
         let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        // (`DS_TAPE=check`: the range's kept commands, compared with the packets as they come.)
+        let kept = match snap {
+            Some(s) if ps.list_on => {
+                let l = s.list(addr, dwords);
+                if l.is_none() {
+                    super::tape::missing(addr, dwords, "walked");
+                }
+                l
+            }
+            _ => None,
+        };
         let mut next: Option<(u64, u32)> = None;
-        // (The walk's list: the dword a COND_EXEC's packets end before, as `walk` keeps it.)
-        let mut cond_end: Option<usize> = None;
+        // (The walk's list: the address a COND_EXEC's packets end before, as `walk` keeps it.)
+        let mut cond_end: Option<u64> = None;
         for p in Walk::new(words) {
             let Ok(p) = p else { break };
-            if ps.list_on && cond_end.is_some_and(|e| p.at >= e) {
+            let at = addr + 4 * p.at as u64;
+            if ps.list_on && cond_end.is_some_and(|e| at >= e) {
                 cond_end = None;
                 ps.list.push(PreCmd::Cond(None));
             }
             if super::cmdcheck::on() && ps.list_on && p.payload.len() == 2 && matches!(p.op, 0x69 | 0x76 | 0x79) {
-                super::cmdcheck::packet(addr + 4 * p.at as u64, [words[p.at], p.payload[0], p.payload[1]], queue, p.at, words.len());
+                super::cmdcheck::packet(at, [words[p.at], p.payload[0], p.payload[1]], queue, p.at, words.len());
             }
             if super::cmdcheck::on() && ps.list_on {
-                super::cmdcheck::origin(addr + 4 * p.at as u64, words[p.at], p.op);
+                super::cmdcheck::origin(at, words[p.at], p.op);
+            }
+            if let Some(l) = kept {
+                super::tape::compare(&p, at, l, &ds, &mut |a, out| Guest.read(a, out));
             }
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
-            match cmd {
-                Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
-                    let idx = ps.cmd_idx;
-                    ps.cmd_idx += 1;
-                    if ps.list_on {
-                        let stage = pre_stage_list(ps, &regs, 0);
-                        if skip_prog(&stage) {
-                            pre_done(ps, idx);
-                            continue;
-                        }
-                        let (groups, initiator) = match c {
-                            Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
-                            Command::DispatchIndirect { addr, initiator } => {
-                                // (Arguments outside guest memory: the queue's SET_BASE bases named,
-                                // so the next one shows whether the base was never set (the offset
-                                // alone) or the packet's address word lost its high half: W7's
-                                // 0x817b000 and 0x4008ecff20 beside the guest's 0x10xxxxxxxx.)
-                                if super::exec::guest_value(addr, false).is_none() {
-                                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                                        crate::warn!("native shadow: queue {queue:#x}'s indirect dispatch reads its arguments at {addr:#x}, outside guest memory: the queue's SET_BASE bases {:x?}, its packet (op {:#x}, compute {}) words {:x?}", ds.bases, p.op, p.compute, p.payload);
-                                    }
-                                }
-                                (::native::exec::Groups::Indirect(addr), initiator)
-                            }
-                            _ => unreachable!(),
-                        };
-                        let local = dispatch_local(&regs);
-                        if !super::exec::group_ok(local) {
-                            group_note(&regs, None, local, "pre-walk");
-                        }
-                        // (A shape the title made no object in for its code: a misread of the
-                        // group registers, refused before any pipeline is made for it,
-                        // `exec::shape_made`.)
-                        let code = (regs.get(Space::Sh, 0x20C) as u64) << 8 | (regs.get(Space::Sh, 0x20D) as u64 & 0xFF) << 40;
-                        let rsrc2 = regs.get(Space::Sh, 0x213);
-                        if !ps.shapes.contains(&(code, local, rsrc2)) {
-                            if super::exec::shape_made(code, local, rsrc2) {
-                                let _p = crate::recslab::Pause::new();
-                                ps.shapes.insert((code, local, rsrc2));
-                            } else {
-                                shape_note(&regs, code, local, rsrc2);
-                                pre_done(ps, idx);
-                                continue;
-                            }
-                        }
-                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 });
-                        if ps.list.len() >= PRE_CHUNK {
-                            pre_send(ps, false);
-                        }
-                    } else {
-                        pre_stage(ps, &regs, 0, sub, idx);
-                    }
-                    pre_done(ps, idx);
-                }
-                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
-                    let idx = ps.cmd_idx;
-                    ps.cmd_idx += 1;
-                    if ps.list_on {
-                        let stages = vec![pre_stage_list(ps, &regs, 2), pre_stage_list(ps, &regs, 1)];
-                        if skip_prog(&stages[0]) || skip_prog(&stages[1]) {
-                            pre_done(ps, idx);
-                            continue;
-                        }
-                        if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
-                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver, group_src: regs.group_src });
-                            ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds, cmd: c });
-                        } else {
-                            // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
-                            // whether a stage writes memory.)
-                            let ps_mrt = stages.iter().find_map(|s| match s {
-                                PreStage::Done { kind: 1, prog, .. } | PreStage::Todo { kind: 1, prog, .. } => Some(prog.mrt),
-                                _ => None,
-                            });
-                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Todo { prog, .. } if prog.writes));
-                            let planned = if super::draws::on() { pre_plan(ps, &regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
-                            ps.list.push(PreCmd::Draw { stages, planned });
-                        if ps.list.len() >= PRE_CHUNK {
-                            pre_send(ps, false);
-                        }
-                        }
-                    } else {
-                        pre_stage(ps, &regs, 2, sub, idx);
-                        pre_stage(ps, &regs, 1, sub, idx);
-                    }
-                    pre_done(ps, idx);
-                }
-                Some(Command::Effect { op, payload }) if ps.list_on => {
-                    if op == pm4::op::COND_EXEC && payload.len() >= 4 {
-                        let a = payload[0] as u64 | ((payload[1] as u64) << 32);
-                        cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
-                        ps.list.push(PreCmd::Cond(Some(a)));
-                    } else {
-                        ps.list.push(PreCmd::Effect { op, payload });
-                    }
-                }
-                Some(Command::Private { op: 1, args }) => {
-                    ps.flips += 1;
-                    if ps.flips % 100 == 0 {
-                        if let Some(c) = ps.census.as_mut() {
-                            c.report(ps.flips);
-                        }
-                    }
-                    if ps.flips % 1000 == 0 && ps.plan_stats[0] + ps.plan_stats[1] > 0 {
-                        let [kept, made, unlike] = ps.plan_stats;
-                        crate::info!("native shadow: draw states at pre-walk flip {}: {kept} kept from the draw before, {made} made ({:.1}% kept){} (DS_NATIVE_PLAN_KEEP)", ps.flips, 100.0 * kept as f64 / (kept + made) as f64, if plan_keep() == 2 { format!(", {unlike} kept ones unlike one made again") } else { String::new() });
-                    }
-                    if ps.list_on {
-                        ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64, stamps: [0; 2] });
-                        ps.flip_listed = true;
-                    }
-                }
-                Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),
-                Some(Command::Private { op: 2, args }) if ps.list_on && super::exec::alone() && args.len() >= 2 => ps.list.push(PreCmd::SafeWait(args[0] as i32, args[1] as i32)),
-                Some(Command::Call { addr: a, dwords: n, chain: true }) => {
+            match pre_command(ps, queue, &mut regs, &mut ds, cmd, at, 1 + p.payload.len() as u32, &mut cond_end, sub, (p.op, p.compute, p.payload)) {
+                Next::Go => {}
+                Next::Chain(a, n) => {
                     next = Some((a, n));
                     break;
                 }
-                Some(Command::Call { addr: a, dwords: n, chain: false }) => {
+                Next::Call(a, n) => {
                     ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
-                    pre_walk(ps, queue, a, n, depth + 1, sub);
+                    pre_walk(ps, queue, a, n, depth + 1, sub, snap);
                     let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
                     regs = r;
                     ds = d;
                 }
-                // (The Agc branch as the walk takes it, `branch_pick`.)
-                Some(Command::Private { op: 8, args }) => {
-                    if let Some((a, n)) = branch_pick(&args) {
-                        ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
-                        pre_walk(ps, queue, a, n, depth + 1, sub);
-                        let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
-                        regs = r;
-                        ds = d;
-                    }
-                }
-                Some(Command::ClearState) => clear_context(&mut regs),
-                Some(Command::Private { op: 12, args }) => {
-                    // (The context stacks and what they hold become the queue's: on the heap.)
-                    let _p = crate::recslab::Pause::new();
-                    let stack = ps.ctx_stacks.entry(queue).or_default();
-                    match args.first().copied() {
-                        Some(0) => clear_context(&mut regs),
-                        Some(1) => stack.push(regs.ctx.clone()),
-                        Some(2) => {
-                            if let Some(c) = stack.pop() {
-                                regs.ctx = c;
-                                regs.ctx_changed();
-                            }
-                        }
-                        Some(3) => {
-                            stack.push(regs.ctx.clone());
-                            clear_context(&mut regs);
-                        }
-                        _ => {}
-                    }
-                }
-                Some(Command::Effect { op, payload }) if ps.ranges => pre_effect(op, &payload, sub),
-                _ => {}
             }
         }
         if ps.list_on && cond_end.is_some() {
@@ -4233,6 +4116,233 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
         }
     }
     ps.queues.insert(queue, (regs, ds));
+}
+
+/// `DS_TAPE=1`: `pre_walk` of a range from the submission's kept commands (`agc::tape`): the
+/// engine's commands as it recorded them, applied as the reader applies its packets, with the same
+/// work for each (`pre_command`). Ranges the copy lacks are read from the buffer, and counted.
+fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc::tape::List, depth: u32, sub: &mut PreSub) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut regs, mut ds) = ps.queues.remove(&queue).unwrap_or_else(|| {
+        let _p = crate::recslab::Pause::new();
+        Default::default()
+    });
+    let mut cur = l;
+    let mut chains = 0u32;
+    loop {
+        if depth > 4 {
+            break;
+        }
+        super::tape::DRIVE[1].fetch_add(1, Relaxed);
+        let mut next: Option<(u64, u32)> = None;
+        let mut cond_end: Option<u64> = None;
+        for e in &cur.entries {
+            if ps.list_on && cond_end.is_some_and(|c| e.at >= c) {
+                cond_end = None;
+                ps.list.push(PreCmd::Cond(None));
+            }
+            super::tape::DRIVE[0].fetch_add(1, Relaxed);
+            let cmd = super::tape::apply(e, cur, &mut regs, &mut ds);
+            match pre_command(ps, queue, &mut regs, &mut ds, cmd, e.at, e.dwords, &mut cond_end, sub, (0, false, cur.words(e))) {
+                Next::Go => {}
+                Next::Chain(a, n) => {
+                    next = Some((a, n));
+                    break;
+                }
+                Next::Call(a, n) => {
+                    ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                    pre_walk(ps, queue, a, n, depth + 1, sub, Some(s));
+                    let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
+                    regs = r;
+                    ds = d;
+                }
+            }
+        }
+        if ps.list_on && cond_end.is_some() {
+            ps.list.push(PreCmd::Cond(None));
+        }
+        match next {
+            Some((a, n)) if chains < 65536 => {
+                chains += 1;
+                match s.list(a, n) {
+                    Some(x) => cur = x,
+                    None => {
+                        // (Walked from the buffer, the queue's state handed over.)
+                        super::tape::DRIVE[2].fetch_add(1, Relaxed);
+                        super::tape::missing(a, n, "jumps to (read from the buffer instead)");
+                        ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                        pre_walk(ps, queue, a, n, depth, sub, None);
+                        return;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    ps.queues.insert(queue, (regs, ds));
+}
+
+/// What the pre-walk of a range does after a command: go on, walk another range and come back (a
+/// call, the branch's pick), or go on in another range for good (a jump).
+enum Next {
+    Go,
+    Call(u64, u32),
+    Chain(u64, u32),
+}
+
+/// The pre-walk's work for one command, wherever it came from (the buffer's packet or the kept
+/// command): `at` its address and `dwords` its length in its buffer (a conditional block ends
+/// counted from there), `why` its packet's opcode, kind and payload for the diagnoses (opcode 0:
+/// a kept command).
+#[allow(clippy::too_many_arguments)]
+fn pre_command(ps: &mut PreState, queue: u32, regs: &mut Regs, ds: &mut DrawState, cmd: Option<Command>, at: u64, dwords: u32, cond_end: &mut Option<u64>, sub: &mut PreSub, why: (u32, bool, &[u32])) -> Next {
+    match cmd {
+        Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
+            let idx = ps.cmd_idx;
+            ps.cmd_idx += 1;
+            if ps.list_on {
+                let stage = pre_stage_list(ps, regs, 0);
+                if skip_prog(&stage) {
+                    pre_done(ps, idx);
+                    return Next::Go;
+                }
+                let (groups, initiator) = match c {
+                    Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
+                    Command::DispatchIndirect { addr, initiator } => {
+                        // (Arguments outside guest memory: the queue's SET_BASE bases named,
+                        // so the next one shows whether the base was never set (the offset
+                        // alone) or the packet's address word lost its high half: W7's
+                        // 0x817b000 and 0x4008ecff20 beside the guest's 0x10xxxxxxxx.)
+                        if super::exec::guest_value(addr, false).is_none() {
+                            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                crate::warn!("native shadow: queue {queue:#x}'s indirect dispatch reads its arguments at {addr:#x}, outside guest memory: the queue's SET_BASE bases {:x?}, its packet (op {:#x}, compute {}) words {:x?}", ds.bases, why.0, why.1, why.2);
+                            }
+                        }
+                        (::native::exec::Groups::Indirect(addr), initiator)
+                    }
+                    _ => unreachable!(),
+                };
+                let local = dispatch_local(regs);
+                if !super::exec::group_ok(local) {
+                    group_note(regs, None, local, "pre-walk");
+                }
+                // (A shape the title made no object in for its code: a misread of the
+                // group registers, refused before any pipeline is made for it,
+                // `exec::shape_made`.)
+                let code = (regs.get(Space::Sh, 0x20C) as u64) << 8 | (regs.get(Space::Sh, 0x20D) as u64 & 0xFF) << 40;
+                let rsrc2 = regs.get(Space::Sh, 0x213);
+                if !ps.shapes.contains(&(code, local, rsrc2)) {
+                    if super::exec::shape_made(code, local, rsrc2) {
+                        let _p = crate::recslab::Pause::new();
+                        ps.shapes.insert((code, local, rsrc2));
+                    } else {
+                        shape_note(regs, code, local, rsrc2);
+                        pre_done(ps, idx);
+                        return Next::Go;
+                    }
+                }
+                ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 });
+                if ps.list.len() >= PRE_CHUNK {
+                    pre_send(ps, false);
+                }
+            } else {
+                pre_stage(ps, regs, 0, sub, idx);
+            }
+            pre_done(ps, idx);
+        }
+        Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
+            let idx = ps.cmd_idx;
+            ps.cmd_idx += 1;
+            if ps.list_on {
+                let stages = vec![pre_stage_list(ps, regs, 2), pre_stage_list(ps, regs, 1)];
+                if skip_prog(&stages[0]) || skip_prog(&stages[1]) {
+                    pre_done(ps, idx);
+                    return Next::Go;
+                }
+                if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
+                    let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver, group_src: regs.group_src });
+                    ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds: *ds, cmd: c });
+                } else {
+                    // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
+                    // whether a stage writes memory.)
+                    let ps_mrt = stages.iter().find_map(|s| match s {
+                        PreStage::Done { kind: 1, prog, .. } | PreStage::Todo { kind: 1, prog, .. } => Some(prog.mrt),
+                        _ => None,
+                    });
+                    let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Todo { prog, .. } if prog.writes));
+                    let planned = if super::draws::on() { pre_plan(ps, regs, ds, &c, ps_mrt, writes) } else { Err("draws off") };
+                    ps.list.push(PreCmd::Draw { stages, planned });
+                    if ps.list.len() >= PRE_CHUNK {
+                        pre_send(ps, false);
+                    }
+                }
+            } else {
+                pre_stage(ps, regs, 2, sub, idx);
+                pre_stage(ps, regs, 1, sub, idx);
+            }
+            pre_done(ps, idx);
+        }
+        Some(Command::Effect { op, payload }) if ps.list_on => {
+            if op == pm4::op::COND_EXEC && payload.len() >= 4 {
+                let a = payload[0] as u64 | ((payload[1] as u64) << 32);
+                *cond_end = Some(at + 4 * dwords as u64 + 4 * (payload[3] & 0x3FFF) as u64);
+                ps.list.push(PreCmd::Cond(Some(a)));
+            } else {
+                ps.list.push(PreCmd::Effect { op, payload });
+            }
+        }
+        Some(Command::Private { op: 1, args }) => {
+            ps.flips += 1;
+            if ps.flips % 100 == 0 {
+                if let Some(c) = ps.census.as_mut() {
+                    c.report(ps.flips);
+                }
+            }
+            if ps.flips % 1000 == 0 && ps.plan_stats[0] + ps.plan_stats[1] > 0 {
+                let [kept, made, unlike] = ps.plan_stats;
+                crate::info!("native shadow: draw states at pre-walk flip {}: {kept} kept from the draw before, {made} made ({:.1}% kept){} (DS_NATIVE_PLAN_KEEP)", ps.flips, 100.0 * kept as f64 / (kept + made) as f64, if plan_keep() == 2 { format!(", {unlike} kept ones unlike one made again") } else { String::new() });
+            }
+            if ps.list_on {
+                ps.list.push(PreCmd::Flip { args, at, stamps: [0; 2] });
+                ps.flip_listed = true;
+            }
+        }
+        Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),
+        Some(Command::Private { op: 2, args }) if ps.list_on && super::exec::alone() && args.len() >= 2 => ps.list.push(PreCmd::SafeWait(args[0] as i32, args[1] as i32)),
+        Some(Command::Call { addr: a, dwords: n, chain: true }) => return Next::Chain(a, n),
+        Some(Command::Call { addr: a, dwords: n, chain: false }) => return Next::Call(a, n),
+        // (The Agc branch as the walk takes it, `branch_pick`.)
+        Some(Command::Private { op: 8, args }) => {
+            if let Some((a, n)) = branch_pick(&args) {
+                return Next::Call(a, n);
+            }
+        }
+        Some(Command::ClearState) => clear_context(regs),
+        Some(Command::Private { op: 12, args }) => {
+            // (The context stacks and what they hold become the queue's: on the heap.)
+            let _p = crate::recslab::Pause::new();
+            let stack = ps.ctx_stacks.entry(queue).or_default();
+            match args.first().copied() {
+                Some(0) => clear_context(regs),
+                Some(1) => stack.push(regs.ctx.clone()),
+                Some(2) => {
+                    if let Some(c) = stack.pop() {
+                        regs.ctx = c;
+                        regs.ctx_changed();
+                    }
+                }
+                Some(3) => {
+                    stack.push(regs.ctx.clone());
+                    clear_context(regs);
+                }
+                _ => {}
+            }
+        }
+        Some(Command::Effect { op, payload }) if ps.ranges => pre_effect(op, &payload, sub),
+        _ => {}
+    }
+    Next::Go
 }
 
 /// The pre-walk past command `idx` of its submission (`pre_records`).
@@ -4822,8 +4932,15 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         let h = super::exec::look_clock();
         let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         if prewalk_mode() != 0 {
+            // (The new half's direct path: the submission's commands as the engine recorded them,
+            // copied here in the engine's thread, before it may write the buffers again.)
+            let snap = (crate::half::tape() != crate::half::Tape::Off).then(|| {
+                let s = agc::tape::snapshot(buffers, &mut |a, out| Guest.read(a, out));
+                super::tape::gaps(&s);
+                std::sync::Arc::new(s)
+            });
             let ptx = PRE_TX.get_or_init(|| {
-                let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64)>();
+                let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>();
                 let split = prewalk_split();
                 std::thread::Builder::new().name("native-prewalk".into()).spawn(move || prewalk_thread(prx, !split, true)).expect("the native pre-walk's thread");
                 crate::info!("native shadow: alone mode: each submission pre-walked for its written ranges (DS_NATIVE_PREWALK){}", if split { ", on a thread of their own beside the records' (DS_NATIVE_PREWALK_SPLIT)" } else { "" });
@@ -4831,13 +4948,13 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             });
             if prewalk_split() {
                 let rtx = PRE_RANGES_TX.get_or_init(|| {
-                    let (rtx, rrx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64)>();
+                    let (rtx, rrx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>();
                     std::thread::Builder::new().name("native-preranges".into()).spawn(move || prewalk_thread(rrx, true, false)).expect("the native pre-walk's ranges thread");
                     rtx
                 });
-                let _ = rtx.send((queue, buffers.to_vec(), hand_clock_ns()));
+                let _ = rtx.send((queue, buffers.to_vec(), hand_clock_ns(), snap.clone()));
             }
-            let _ = ptx.send((queue, buffers.to_vec(), hand_clock_ns()));
+            let _ = ptx.send((queue, buffers.to_vec(), hand_clock_ns(), snap));
         }
         let t = Instant::now();
         let hand_ns = hand_clock_ns();
