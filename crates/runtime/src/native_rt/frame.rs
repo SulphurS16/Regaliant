@@ -12,10 +12,10 @@
 //! textures made from the game's memory (other images read as zeros), the memory each record,
 //! index buffer and indirect argument names copied to the card, the engine's GPU copies laid from
 //! the copy hook. At the frame's flip its targets are written as pictures into the run folder
-//! (`half-frame-<frame>-<n>-<address>-<format>.png`). The frame's dispatches run too
-//! (`DS_HALF_DRAW_COMPUTE`). Not yet: one image per memory address for targets, storage images and
-//! textures (the engine shades in compute through storage views of its targets), the GPU's memory
-//! writes and labels, presenting, every frame.
+//! (`half-frames/half-frame-<frame>-<n>-<address>-<format>.png`). The frame's dispatches run too
+//! (`DS_HALF_DRAW_COMPUTE`); targets, the storage images dispatches write and sampled views of
+//! either are one image per memory address. Not yet: depth images sampled, texture arrays, cubes
+//! and 3D textures, the GPU's memory writes and labels, presenting, every frame.
 
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
@@ -145,7 +145,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB), {} put off for the budget, {} image reads as zeros\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images\n",
         c(0),
         c(1),
         c(5),
@@ -161,7 +161,8 @@ pub fn status() -> String {
         TEX_COUNTS[0].load(Relaxed),
         TEX_COUNTS[1].load(Relaxed) >> 20,
         TEX_COUNTS[2].load(Relaxed),
-        TEX_COUNTS[3].load(Relaxed)
+        TEX_COUNTS[3].load(Relaxed),
+        GPU_VIEWS.load(Relaxed)
     )
 }
 
@@ -193,12 +194,12 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     };
     crate::info!("half: frame builder on ({name}): a frame of the kept commands drawn every {} s beside the current renderer", every().as_secs());
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, drawing: false, stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), targets: HashMap::new(), used: Vec::new(), views: HashMap::new(), uploaded: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, drawing: false, stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
         use rdna::translate::{ImageDim, NumClass};
-        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None };
+        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None, imgs: None };
         let _ = reg.sampler(&[0; 4], false);
         for storage in [false, true] {
             for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
@@ -260,7 +261,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             g.clear();
         }
         b.pictures();
-        b.used.clear();
+        b.imgs.used.clear();
         b.uploaded.clear();
         b.tex.bytes = 0;
         b.build_later();
@@ -284,9 +285,8 @@ struct Builder {
     queues: HashMap<u32, (Regs, DrawState)>,
     progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
     pipes: HashMap<(u64, u64, u64), Option<GfxPipe>>,
-    targets: HashMap<(u64, i32, u32, u32, u32, u32), (NImage, vk::Format, Vec<vk::ImageView>)>,
-    /// The targets this frame drew into, in order.
-    used: Vec<(u64, i32, u32, u32, u32, u32)>,
+    /// The images the GPU writes (targets and storage images), one per address.
+    imgs: Imgs,
     /// Their attachment views by level and layer.
     views: HashMap<((u64, i32, u32, u32, u32, u32), u32, u32), vk::ImageView>,
     /// The 64 KiB pieces of the game's memory copied to the card this frame.
@@ -304,6 +304,20 @@ struct Reg<'a> {
     ex: &'a mut Exec,
     zero: &'a mut Zeros,
     tex: Option<&'a mut Texes>,
+    imgs: Option<&'a mut Imgs>,
+}
+
+type TKey = (u64, i32, u32, u32, u32, u32);
+
+/// The images the GPU writes, one per memory address: the targets draws write and the storage
+/// images dispatches write, by key and by base address, their views as storage or sampled
+/// images in the heap, and the ones this frame used (for its pictures).
+#[derive(Default)]
+struct Imgs {
+    targets: HashMap<TKey, (NImage, vk::Format, Vec<vk::ImageView>)>,
+    by_base: HashMap<u64, TKey>,
+    views: HashMap<(u64, i32, bool, u32, u32, u8, bool, bool), u32>,
+    used: Vec<TKey>,
 }
 
 /// The textures the builder made (plain 2D ones, from the game's memory as a frame was taken):
@@ -318,6 +332,8 @@ struct Texes {
 /// Texture bytes made in one frame at most (the rest the next frames', zeros meanwhile).
 const TEX_BUDGET: u64 = 768 << 20;
 static TEX_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Views of the images the GPU writes (targets and storage images) put in the heap.
+static GPU_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 /// The views of zeros by kind (dimension, class, storage) and the heap's next free indices.
 #[derive(Default)]
@@ -476,8 +492,92 @@ impl Reg<'_> {
     }
 }
 
+impl Reg<'_> {
+    /// The image the GPU writes at the T#'s address (a target, or a storage image), viewed as the
+    /// T# asks: one image per address. A storage view of an address nothing wrote yet makes the
+    /// image there. None for a sampled view of memory the GPU does not write (a texture).
+    fn gpu_image(&mut self, t: &[u32; 8], view: View) -> Option<u32> {
+        use rdna::translate::{ImageDim, NumClass};
+        let Reg { ex, zero, imgs, .. } = self;
+        let imgs = imgs.as_deref_mut()?;
+        let ts = crate::gpu::desc::Tsharp::decode(t);
+        let array = matches!(view.dim, ImageDim::D2Array);
+        if ts.base == 0 || view.depth || !(matches!(view.dim, ImageDim::D2) || array) {
+            return None;
+        }
+        let mut fmt = crate::gpu::images::vk_format(ts.format)?;
+        let name = format!("{fmt:?}");
+        if (name.contains("_UINT") || name.contains("_SINT")) != matches!(view.class, NumClass::Uint | NumClass::Sint) || crate::gpu::images::is_depth(fmt) || name.contains("BLOCK") {
+            return None;
+        }
+        if view.storage && name.contains("_SRGB") {
+            fmt = vk::Format::from_raw(fmt.as_raw() - 6);
+        }
+        let key = match imgs.by_base.get(&ts.base) {
+            Some(&k) if k.2 == ts.width && k.3 == ts.height => k,
+            _ if !view.storage => return None,
+            _ => {
+                let levels = (ts.max_mip + 1).clamp(1, 16);
+                let layers = if array { ts.depth.max(1) } else { 1 };
+                let img = ex.make_image(&ImageDesc { format: fmt, width: ts.width, height: ts.height, layers, levels, ty3d: false, cube: false }).ok()?;
+                let k = (ts.base, fmt.as_raw(), ts.width, ts.height, layers, levels);
+                imgs.targets.insert(k, (img, fmt, Vec::new()));
+                imgs.by_base.insert(ts.base, k);
+                k
+            }
+        };
+        if !imgs.used.contains(&key) {
+            imgs.used.push(key);
+        }
+        let vkey = (ts.base, fmt.as_raw(), view.storage, ts.base_level, ts.last_level, view.class as u8, array, view.mips);
+        if let Some(&i) = imgs.views.get(&vkey) {
+            return Some(i);
+        }
+        let (img, _, _) = imgs.targets.get(&key)?;
+        let have = img.desc.levels.max(1);
+        let base = ts.base_level.min(have - 1);
+        let count = if view.storage { 1 } else { (ts.last_level.max(ts.base_level) - ts.base_level + 1).min(have - base) };
+        let (vt, layers) = if array { (vk::ImageViewType::TYPE_2D_ARRAY, img.desc.layers.max(1)) } else { (vk::ImageViewType::TYPE_2D, 1) };
+        let sel = |s: u16| match s & 7 {
+            0 => vk::ComponentSwizzle::ZERO,
+            1 => vk::ComponentSwizzle::ONE,
+            4 => vk::ComponentSwizzle::R,
+            5 => vk::ComponentSwizzle::G,
+            6 => vk::ComponentSwizzle::B,
+            _ => vk::ComponentSwizzle::A,
+        };
+        let comps = if view.storage { vk::ComponentMapping::default() } else { vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) } };
+        let n = if view.storage && view.mips { rdna::translate::MIP_VIEWS } else { 1 };
+        let binding = if view.storage { rdna::translate::native::HEAP_STORAGE } else { rdna::translate::native::HEAP_SAMPLED };
+        let mut made = Vec::new();
+        for k in 0..n {
+            let level = (base + k).min(have - 1);
+            match ex.image_view(img, vt, fmt, comps, if view.storage { level } else { base }, count, 0, layers, view.storage) {
+                Ok(v) => made.push(v),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no {} view of the image at {:#x} as {fmt:?}: {e}", if view.storage { "storage" } else { "sampled" }, ts.base);
+                    }
+                    return None;
+                }
+            }
+        }
+        let i = zero.take(view.storage, view.class, n)?;
+        for (k, v) in made.into_iter().enumerate() {
+            ex.heap_put_ordered(binding, i + k as u32, v, vk::Sampler::null());
+        }
+        imgs.views.insert(vkey, i);
+        GPU_VIEWS.fetch_add(1, Relaxed);
+        Some(i)
+    }
+}
+
 impl Registry for Reg<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        if let Some(i) = self.gpu_image(t, view) {
+            return Ok(i);
+        }
         match self.texture(t, view) {
             Ok(i) => Ok(i),
             Err(_) => {
@@ -533,6 +633,9 @@ impl Builder {
                         self.dispatch(&regs, Groups::Indirect(addr), initiator);
                     }
                     Some(Command::ClearState) => shadow::clear_context(&mut regs),
+                    // (The game's flushes, cache operations, label writes and waits: what was
+                    // recorded before comes first, as the current renderer orders them.)
+                    Some(Command::Effect { .. }) if self.drawing => self.ex.order(),
                     // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared
                     // registers come back when it pops them.)
                     Some(Command::Private { op: 12, args }) => {
@@ -650,7 +753,7 @@ impl Builder {
     fn record(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32]) -> Option<Vec<u32>> {
         let mut rec = vec![0u32; w.dwords()];
         let r = {
-            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex) };
+            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs) };
             w.write(user, code, &mut Guest, &mut reg, &mut rec)
         };
         if r.is_err() {
@@ -677,12 +780,23 @@ impl Builder {
     }
 
     fn target(&mut self, key: &crate::gpu::images::ImageKey, mip: u32, slice: u32) -> Option<vk::ImageView> {
-        let id = (key.base, key.format.as_raw(), key.width, key.height, key.layers, key.levels);
-        if !self.targets.contains_key(&id) {
+        let mut id = (key.base, key.format.as_raw(), key.width, key.height, key.layers, key.levels);
+        // (The image already at this address, a storage image a dispatch wrote, when it has this
+        // size and texel size: one image per address.)
+        if !self.imgs.targets.contains_key(&id) {
+            if let Some(&k) = self.imgs.by_base.get(&key.base) {
+                let same = k.2 == key.width && k.3 == key.height && k.4 == key.layers.max(1) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == crate::gpu::images::texel_bytes(key.format);
+                if same && !crate::gpu::images::is_depth(key.format) {
+                    id = k;
+                }
+            }
+        }
+        if !self.imgs.targets.contains_key(&id) {
             let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers: key.layers.max(1), levels: key.levels.max(1), ty3d: key.ty3d, cube: key.cube };
             match self.ex.make_image(&d) {
                 Ok(img) => {
-                    self.targets.insert(id, (img, key.format, Vec::new()));
+                    self.imgs.targets.insert(id, (img, key.format, Vec::new()));
+                    self.imgs.by_base.insert(key.base, id);
                 }
                 Err(e) => {
                     static N: AtomicU64 = AtomicU64::new(0);
@@ -693,14 +807,14 @@ impl Builder {
                 }
             }
         }
-        if !self.used.contains(&id) {
-            self.used.push(id);
+        if !self.imgs.used.contains(&id) {
+            self.imgs.used.push(id);
         }
         if let Some(&v) = self.views.get(&(id, mip, slice)) {
             return Some(v);
         }
-        let (img, fmt, _) = self.targets.get(&id)?;
-        let v = self.ex.attachment_view(img, *fmt, mip, slice).ok()?;
+        let (img, _, _) = self.imgs.targets.get(&id)?;
+        let v = self.ex.attachment_view(img, key.format, mip, slice).ok()?;
         self.views.insert((id, mip, slice), v);
         Some(v)
     }
@@ -1021,10 +1135,11 @@ impl Builder {
 
     /// The frame's targets as pictures in the run folder: depth as grey, 8-bit colour as it is.
     fn pictures(&mut self) {
-        let Some(dir) = crate::run_dir() else { return };
-        let used = self.used.clone();
-        for (k, id) in used.iter().enumerate().take(24) {
-            let Some((img, fmt, _)) = self.targets.get(id) else { continue };
+        let Some(dir) = crate::run_dir().map(|d| d.join("half-frames")) else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let used = self.imgs.used.clone();
+        for (k, id) in used.iter().enumerate().take(40) {
+            let Some((img, fmt, _)) = self.imgs.targets.get(id) else { continue };
             let (w, h) = (id.2, id.3);
             let bpp: u64 = match *fmt {
                 vk::Format::D32_SFLOAT_S8_UINT => 4,
