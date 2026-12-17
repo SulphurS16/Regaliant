@@ -299,5 +299,143 @@ pub fn status() -> String {
     if d(3) > 0 {
         s += &format!("    half: tape: {} submissions drawn from the kept commands, {} lists, {} commands applied, {} ranges the copy lacked (read from the buffer instead), {} dwords no kept command covered\n", d(3), d(1), d(0), d(2), c(6));
     }
-    s
+    s + &inherit_status()
+}
+
+/// `DS_TAPE_INHERIT=1` (diagnosis, step 1's question for building commands where the engine records
+/// them): which registers a draw or dispatch reads that its own command buffer had not set since
+/// it began (state left by the buffers before it), counted on the records' pre-walk of the kept
+/// commands. A buffer that sets all it reads can be made into the card's commands as soon as it is
+/// recorded; one that leans on another needs that one first.
+pub fn inherit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TAPE_INHERIT").ok().as_deref() == Some("1"))
+}
+
+#[derive(Default)]
+struct Inherit {
+    /// Per queue, the registers set since its range began: SH, context, uconfig (bit per register).
+    written: std::collections::HashMap<u32, [Vec<u64>; 3]>,
+    /// Draws and dispatches; those that read an unset register; ranges; ranges with such a read.
+    counts: [u64; 4],
+    range_had: bool,
+    /// The registers read unset, by (space, register): how many draws or dispatches.
+    regs: std::collections::HashMap<(u8, u32), u64>,
+    /// The same, for the ranges' first draw or dispatch only.
+    first: std::collections::HashMap<(u8, u32), u64>,
+    first_seen: bool,
+}
+
+thread_local! {
+    static INHERIT: std::cell::RefCell<Inherit> = std::cell::RefCell::new(Inherit::default());
+}
+
+static INHERIT_LINE: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+fn space_index(s: Space) -> usize {
+    match s {
+        Space::Sh => 0,
+        Space::Context => 1,
+        Space::Uconfig | Space::Config => 2,
+    }
+}
+
+fn bits() -> [Vec<u64>; 3] {
+    [vec![0; 0x400 / 64], vec![0; 0x400 / 64], vec![0; 0x1000 / 64]]
+}
+
+/// A range of the submission begins on `queue`: nothing of it set yet.
+pub fn inherit_range(queue: u32) {
+    INHERIT.with(|i| {
+        let mut i = i.borrow_mut();
+        let i = &mut *i;
+        i.counts[2] += 1;
+        if i.range_had {
+            i.counts[3] += 1;
+        }
+        i.range_had = false;
+        i.first_seen = false;
+        let w = i.written.entry(queue).or_insert_with(bits);
+        for v in w.iter_mut() {
+            v.iter_mut().for_each(|x| *x = 0);
+        }
+    });
+}
+
+/// The kept command `e` sets these registers on `queue`.
+pub fn inherit_wrote(queue: u32, e: &Entry, l: &List) {
+    INHERIT.with(|i| {
+        let mut i = i.borrow_mut();
+        let w = i.written.entry(queue).or_insert_with(bits);
+        let mut mark = |s: Space, r: u32| {
+            let v = &mut w[space_index(s)];
+            if let Some(x) = v.get_mut((r / 64) as usize) {
+                *x |= 1 << (r % 64);
+            }
+        };
+        match e.op {
+            Op::Set { space: s, reg, .. } => {
+                for k in 0..l.words(e).len() as u32 {
+                    mark(space(s), reg + k);
+                }
+            }
+            Op::Pairs { space: s, n, .. } => {
+                for p in l.words(e).chunks_exact(2).take(n as usize) {
+                    mark(space(s), p[0] & 0xFFFF);
+                }
+            }
+            // (A clear sets every context register; a context put back from its stack too.)
+            Op::ClearState => w[1].iter_mut().for_each(|x| *x = !0),
+            Op::Private { op: 12, .. } if matches!(l.words(e).first(), Some(0 | 2 | 3)) => w[1].iter_mut().for_each(|x| *x = !0),
+            _ => {}
+        }
+    });
+}
+
+/// A draw or dispatch on `queue` read these registers (`pm4::take_reads`).
+pub fn inherit_reads(queue: u32, reads: &[(Space, u32)]) {
+    INHERIT.with(|i| {
+        let mut i = i.borrow_mut();
+        let i = &mut *i;
+        let w = i.written.entry(queue).or_insert_with(bits);
+        let mut unset: Vec<(u8, u32)> = reads
+            .iter()
+            .filter(|&&(s, r)| w[space_index(s)].get((r / 64) as usize).is_some_and(|x| x & (1 << (r % 64)) == 0))
+            .map(|&(s, r)| (space_index(s) as u8, r))
+            .collect();
+        unset.sort_unstable();
+        unset.dedup();
+        i.counts[0] += 1;
+        if !unset.is_empty() {
+            i.counts[1] += 1;
+            i.range_had = true;
+        }
+        for &k in &unset {
+            *i.regs.entry(k).or_insert(0) += 1;
+            if !i.first_seen {
+                *i.first.entry(k).or_insert(0) += 1;
+            }
+        }
+        i.first_seen = true;
+        if i.counts[0] % 200_000 == 0 {
+            let top = |m: &std::collections::HashMap<(u8, u32), u64>| {
+                let mut v: Vec<_> = m.iter().map(|(&(s, r), &n)| (n, s, r)).collect();
+                v.sort_unstable_by(|a, b| b.cmp(a));
+                v.iter().take(24).map(|(n, s, r)| format!("{}{r:#x}:{n}", ["sh", "cx", "uc"][*s as usize])).collect::<Vec<_>>().join(" ")
+            };
+            *INHERIT_LINE.lock() = format!(
+                "    half: tape inherit: {} draws and dispatches, {} of them read registers their buffer had not set; {} ranges, {} with such a read; read unset most: {}; at a range's first draw or dispatch: {}\n",
+                i.counts[0],
+                i.counts[1],
+                i.counts[2],
+                i.counts[3],
+                top(&i.regs),
+                top(&i.first)
+            );
+        }
+    });
+}
+
+pub fn inherit_status() -> String {
+    INHERIT_LINE.lock().clone()
 }

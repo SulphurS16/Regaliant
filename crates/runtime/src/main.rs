@@ -31,6 +31,7 @@ mod memhooks;
 mod sections;
 mod spatial;
 mod half;
+mod sample;
 mod own;
 mod patch;
 mod pcsettings;
@@ -3045,6 +3046,8 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     // The new half's direct path of commands, before the game's code writes its first one.
     half::init();
+    // (`DS_SAMPLE_THREADS`: a flat profile of named native threads, diagnosis.)
+    sample::start();
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

@@ -195,6 +195,13 @@ pub fn enter(t: &'static GuestThread) {
 /// memory and records they hand each other stay in one cache: on this Ryzen 9 5900X the level load
 /// +3.8% and the turn +3.5%, the chain ~1 ms shorter (NATIVE-FINDINGS.md 2026-12-04 morning).
 /// `DS_NATIVE_AFFINITY=<hex mask>` another mask, `0` none.
+/// The native threads placed so far (`pin_native`) and alive: (OS thread id, name), for the
+/// sampler (`crate::sample`).
+pub fn native_threads() -> Vec<(u32, String)> {
+    use windows_sys::Win32::System::Threading::GetThreadId;
+    NATIVE_PINNED.lock().iter().map(|(h, n)| (unsafe { GetThreadId(*h as _) }, n.clone())).filter(|(t, _)| *t != 0).collect()
+}
+
 pub fn pin_native() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetExitCodeThread, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};

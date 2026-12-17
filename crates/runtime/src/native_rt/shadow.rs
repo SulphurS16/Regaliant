@@ -4129,6 +4129,11 @@ fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc
     });
     let mut cur = l;
     let mut chains = 0u32;
+    // (`DS_TAPE_INHERIT`: what its draws read that the range had not set.)
+    let inherit = ps.list_on && super::tape::inherit_on();
+    if inherit && depth == 0 {
+        super::tape::inherit_range(queue);
+    }
     loop {
         if depth > 4 {
             break;
@@ -4142,8 +4147,21 @@ fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc
                 ps.list.push(PreCmd::Cond(None));
             }
             super::tape::DRIVE[0].fetch_add(1, Relaxed);
+            let work = inherit && matches!(e.op, agc::tape::Op::Draw { .. } | agc::tape::Op::DrawIndirect { .. } | agc::tape::Op::Dispatch { .. } | agc::tape::Op::DispatchIndirect { .. });
+            if inherit {
+                super::tape::inherit_wrote(queue, e, cur);
+            }
+            if work {
+                pm4::log_reads(true);
+            }
             let cmd = super::tape::apply(e, cur, &mut regs, &mut ds);
-            match pre_command(ps, queue, &mut regs, &mut ds, cmd, e.at, e.dwords, &mut cond_end, sub, (0, false, cur.words(e))) {
+            let flow = pre_command(ps, queue, &mut regs, &mut ds, cmd, e.at, e.dwords, &mut cond_end, sub, (0, false, cur.words(e)));
+            if work {
+                let reads = pm4::take_reads();
+                pm4::log_reads(false);
+                super::tape::inherit_reads(queue, &reads);
+            }
+            match flow {
                 Next::Go => {}
                 Next::Chain(a, n) => {
                     next = Some((a, n));
