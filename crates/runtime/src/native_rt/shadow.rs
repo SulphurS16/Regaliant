@@ -451,7 +451,7 @@ impl Registry for IdRegistry {
 
 /// A buffer's device address and the bytes from it the GPU's view of guest memory holds
 /// (`Registry::address`).
-fn reg_address(addr: u64, _size: u64) -> Option<(u64, u64)> {
+pub(super) fn reg_address(addr: u64, _size: u64) -> Option<(u64, u64)> {
     // (The executor's span, `exec::SPAN_BASE`..`SPAN_END`: placing only main's span (up to
     // 0x18_0000_0000) left out a program whose buffers lay above it at the gate, and its taint
     // spread to ~280 programs every frame drawn: the scene unlit, run -163209.)
@@ -731,7 +731,7 @@ fn pre_records() -> u8 {
 }
 
 /// A dispatch's group size (COMPUTE_NUM_THREAD_X/Y/Z) from the registers.
-fn dispatch_local(regs: &Regs) -> [u32; 3] {
+pub(super) fn dispatch_local(regs: &Regs) -> [u32; 3] {
     [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1))
 }
 
@@ -1579,7 +1579,7 @@ fn pre_check(p: &PreRec, rec: &[u32], srcs: &::native::record::Sources, r: &Resu
 }
 
 /// Stage kinds: 0 compute, 1 pixel, 2 NGG vertex.
-fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
+pub(super) fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
     match kind {
         0 => (0x20C, 0x213, 0x240, 16),
         1 => (0x008, 0x00B, 0x00C, 32),
@@ -1587,7 +1587,7 @@ fn stage_regs(kind: u8) -> (u32, u32, u32, usize) {
     }
 }
 
-fn user_count(kind: u8, rsrc2: u32) -> u16 {
+pub(super) fn user_count(kind: u8, rsrc2: u32) -> u16 {
     if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
 }
 
@@ -1881,7 +1881,7 @@ fn gpu_chain_sets(plan: &rdna::analysis::Plan) -> (u64, u64) {
 
 /// The program at `addr` for a stage read and made (`make_prog`), and the words its instructions
 /// cover.
-fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), String> {
+pub(super) fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), String> {
     let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("no shader object names this address")?;
     if !crate::gpu::cp::guest_readable(addr, size as u64) {
         return Err(format!("code of {size} bytes not readable"));
@@ -1924,7 +1924,7 @@ fn note_guarded(hash: u64, n: u32) {
 }
 
 /// A program kept for the run with its writer.
-fn keep(p: Box<Prog>) -> (&'static Prog, &'static Writer<'static>) {
+pub(super) fn keep(p: Box<Prog>) -> (&'static Prog, &'static Writer<'static>) {
     let p: &'static Prog = Box::leak(p);
     let mut w = Writer::new(&p.plan, &p.spec, &p.layout);
     // (The images it reads only under a flag of its data, left out where the flag is off: the
@@ -2773,7 +2773,7 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
 
 /// The context registers to their clear-state values: zero, and the driver's
 /// non-zero defaults (main's `context_defaults`, as its `clear_context`).
-fn clear_context(regs: &mut Regs) {
+pub(super) fn clear_context(regs: &mut Regs) {
     regs.ctx_changed();
     regs.ctx.fill(0);
     for &(i, v) in crate::gpu::cp::context_defaults() {
@@ -2834,7 +2834,7 @@ fn branch_targets(a: &[u32]) -> [(u64, u32); 2] {
 }
 
 /// `DS_NATIVE_BRANCH=walk`: the buffer to walk for the branch with these arguments.
-fn branch_pick(a: &[u32]) -> Option<(u64, u32)> {
+pub(super) fn branch_pick(a: &[u32]) -> Option<(u64, u32)> {
     if !branch_walk() || a.len() < 13 {
         return None;
     }
@@ -4997,6 +4997,10 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                 super::tape::gaps(&s);
                 std::sync::Arc::new(s)
             });
+            // (The new renderer's frame builder, `DS_HALF_DRAW=1`: a frame of them now and then.)
+            if let Some(s) = &snap {
+                super::frame::submit(queue, s);
+            }
             let ptx = PRE_TX.get_or_init(|| {
                 let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>();
                 let split = prewalk_split();

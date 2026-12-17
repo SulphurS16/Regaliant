@@ -25,6 +25,7 @@ pub mod imports;
 pub mod livecheck;
 pub mod present;
 pub mod ww;
+pub mod frame;
 pub mod shadow;
 pub mod tape;
 pub mod tex;

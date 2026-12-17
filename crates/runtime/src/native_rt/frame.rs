@@ -1,0 +1,1119 @@
+//! The new renderer's frame builder (step 1, the first native frame the fast way: the owner's
+//! direction of 2026-12-17 evening, draw first, then make it right and fast). A whole frame of the
+//! engine's commands as it recorded them (`agc::tape`: the submissions from one flip to the next)
+//! is made into GPU work on a device of its own, on a thread of its own, beside the current
+//! renderer while it learns to draw (`DS_HALF_DRAW=1`, docs/rebuild/TESTING.md).
+//!
+//! Every submission's registers are followed (calls, chains, the Agc branch, the context stack);
+//! every `DS_HALF_DRAW_EVERY` seconds one frame is drawn: the engine's submitting thread is held
+//! while the builder takes each of its submissions' memory as it stands (a frame capture), the
+//! draws go into targets of its own (made from the colour and depth surfaces the registers name),
+//! the programs translated and their records written as the current renderer does, plain 2D
+//! textures made from the game's memory (other images read as zeros), the memory each record,
+//! index buffer and indirect argument names copied to the card, the engine's GPU copies laid from
+//! the copy hook. At the frame's flip its targets are written as pictures into the run folder
+//! (`half-frame-<frame>-<n>-<address>-<format>.png`). The frame's dispatches run too
+//! (`DS_HALF_DRAW_COMPUTE`). Not yet: one image per memory address for targets, storage images and
+//! textures (the engine shades in compute through storage views of its targets), the GPU's memory
+//! writes and labels, presenting, every frame.
+
+use super::shadow::{self, Guest, Prog};
+use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
+use ::native::pm4::{Command, DrawState, Regs, Space};
+use ::native::record::{Registry, View, Writer};
+use agc::tape::{List, Op, Snapshot};
+use ash::vk;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+
+/// `DS_HALF_DRAW=1`: the frame builder draws a frame every `DS_HALF_DRAW_EVERY` seconds (default 10).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW").ok().as_deref() == Some("1"))
+}
+
+fn every() -> std::time::Duration {
+    static S: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_secs(*S.get_or_init(|| std::env::var("DS_HALF_DRAW_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10)))
+}
+
+/// The capture: 0 waiting for a flip to begin a frame after, 1 taking the frame's submissions, 2
+/// the builder busy with one (or waiting for its time).
+static CAPTURE: AtomicU8 = AtomicU8::new(2);
+
+/// The engine's GPU copies from staging memory (`half::copies`), their sources' bytes as the
+/// copies were recorded, while a frame is to be taken: given to the next submission taken, whose
+/// memory they are laid over (when the builder runs no compute, `DS_HALF_DRAW_COMPUTE=0`).
+static COPIES: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+static COPIED: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_HALF_DRAW_EQUAL_GE=1` (a diagnosis): the material pass's EQUAL depth test made
+/// greater-or-equal.
+fn equal_ge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_EQUAL_GE").ok().as_deref() == Some("1"))
+}
+
+/// `DS_HALF_DRAW_COMPUTE=<n>`: the frames' dispatches from frame n on (1, the default; 0 none, the
+/// engine's GPU copies then laid from the copy hook instead).
+fn compute_from() -> Option<u64> {
+    static ON: OnceLock<Option<u64>> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_HALF_DRAW_COMPUTE").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(1),
+    })
+}
+
+/// A GPU copy the engine records (`half::copies`, in its thread): `dst` gets the `bytes` at `src`.
+pub fn note_copy(dst: u64, src: u64, bytes: u64) {
+    if !on() || CAPTURE.load(Relaxed) == 2 || bytes == 0 || bytes > (64 << 20) || !crate::gpu::cp::guest_readable(src, bytes) {
+        return;
+    }
+    let mut q = COPIES.lock();
+    if q.iter().map(|c| c.1.len() as u64).sum::<u64>() + bytes > (256 << 20) {
+        return;
+    }
+    q.push((dst, unsafe { std::slice::from_raw_parts(src as *const u8, bytes as usize) }.to_vec()));
+}
+static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Item>>> = OnceLock::new();
+
+enum Item {
+    /// A submission: its registers followed; drawn while a frame is taken, the engine's thread
+    /// held until its memory has been taken (the third).
+    Submission(u32, Arc<Snapshot>, Option<(std::sync::mpsc::SyncSender<()>, Vec<(u64, Vec<u8>)>)>),
+    /// The frame's last submission went over.
+    End,
+}
+
+/// Counts: frames drawn, draws drawn, draws left out (no program, no plan, no pipeline, no record),
+/// dispatches left out, bytes copied to the card, submissions taken.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn has_flip(s: &Snapshot) -> bool {
+    s.lists.iter().any(|l| l.entries.iter().any(|e| matches!(e.op, Op::Private { op: 1, .. })))
+}
+
+/// A submission's kept commands (`shadow::submit`, in the engine's thread): taken while a frame is
+/// captured, from the flip before it to its own flip.
+pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
+    if !on() {
+        return;
+    }
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("half-frame".into()).spawn(move || run(rx));
+        Mutex::new(tx)
+    });
+    match CAPTURE.load(Relaxed) {
+        1 => {
+            // (A frame capture: the engine waits while the builder takes this submission's
+            // memory, as it stands now, before the current renderer sees it and lets the engine
+            // reuse it.)
+            COUNTS[6].fetch_add(1, Relaxed);
+            let flip = has_flip(snap);
+            let (atx, arx) = std::sync::mpsc::sync_channel(1);
+            let copies = std::mem::take(&mut *COPIES.lock());
+            {
+                let g = tx.lock();
+                let _ = g.send(Item::Submission(queue, snap.clone(), Some((atx, copies))));
+                if flip {
+                    CAPTURE.store(2, Relaxed);
+                    let _ = g.send(Item::End);
+                }
+            }
+            let _ = arx.recv_timeout(std::time::Duration::from_secs(60));
+        }
+        c => {
+            if c == 2 {
+                COPIES.lock().clear();
+            }
+            let _ = tx.lock().send(Item::Submission(queue, snap.clone(), None));
+            if c == 0 && has_flip(snap) {
+                CAPTURE.store(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// For the status report.
+pub fn status() -> String {
+    if !on() {
+        return String::new();
+    }
+    let c = |i: usize| COUNTS[i].load(Relaxed);
+    format!(
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB), {} put off for the budget, {} image reads as zeros\n",
+        c(0),
+        c(1),
+        c(5),
+        c(2),
+        LEFT[0].load(Relaxed),
+        LEFT[1].load(Relaxed),
+        LEFT[2].load(Relaxed),
+        LEFT[3].load(Relaxed),
+        c(3),
+        LATER.load(Relaxed),
+        c(4) >> 20,
+        COPIED.load(Relaxed) >> 20,
+        TEX_COUNTS[0].load(Relaxed),
+        TEX_COUNTS[1].load(Relaxed) >> 20,
+        TEX_COUNTS[2].load(Relaxed),
+        TEX_COUNTS[3].load(Relaxed)
+    )
+}
+
+static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Diagnosis: a frame's draws into colour targets by (first colour target, its format, depth
+/// target, its format, depth test, write, compare, first write mask, a depth clear).
+static COLOUR_DRAWS: Mutex<std::collections::BTreeMap<(u64, i32, u64, i32, bool, bool, i32, u8, bool), u32>> = Mutex::new(std::collections::BTreeMap::new());
+/// Draws and dispatches left for a later frame, their pipeline built after this one.
+static LATER: AtomicU64 = AtomicU64::new(0);
+
+fn run(rx: std::sync::mpsc::Receiver<Item>) {
+    // (Its device only after the current renderer's: an instance made before it found no driver,
+    // the live check's experience.)
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    let gpu = match ::native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            crate::error!("half: frame builder: no device: {e}");
+            return;
+        }
+    };
+    let name = gpu.name.clone();
+    let ex = match Exec::new(gpu, super::exec::SPAN_BASE, super::exec::SPAN_END - super::exec::SPAN_BASE) {
+        Ok(x) => x,
+        Err(e) => {
+            crate::error!("half: frame builder: no executor: {e}");
+            return;
+        }
+    };
+    crate::info!("half: frame builder on ({name}): a frame of the kept commands drawn every {} s beside the current renderer", every().as_secs());
+    let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
+    let mut b = Builder { ex, drawing: false, stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), targets: HashMap::new(), used: Vec::new(), views: HashMap::new(), uploaded: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
+    // never read.)
+    {
+        use rdna::translate::{ImageDim, NumClass};
+        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None };
+        let _ = reg.sampler(&[0; 4], false);
+        for storage in [false, true] {
+            for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+                let _ = reg.zero_view(View { dim: ImageDim::D2, class, depth: false, storage, mips: false });
+            }
+        }
+    }
+    let mut last = std::time::Instant::now();
+    CAPTURE.store(2, Relaxed);
+    loop {
+        // Every submission's registers followed; the next frame taken at its time.
+        let mut n = 0;
+        let mut t0 = std::time::Instant::now();
+        loop {
+            if CAPTURE.load(Relaxed) == 2 && n == 0 && last.elapsed() >= every() {
+                CAPTURE.store(0, Relaxed);
+                crate::info!("half: frame builder: frame {} taken from the next flip on", b.frame + 1);
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(Item::Submission(q, s, ack)) => {
+                    b.drawing = ack.is_some();
+                    if b.drawing && n == 0 {
+                        t0 = std::time::Instant::now();
+                    }
+                    n += b.drawing as usize;
+                    let ack = ack.map(|(a, copies)| {
+                        b.lay_copies(&copies);
+                        a
+                    });
+                    for &i in &s.top {
+                        b.walk(q, &s, &s.lists[i], 0);
+                    }
+                    b.drawing = false;
+                    if let Some(a) = ack {
+                        let _ = a.send(());
+                    }
+                }
+                Ok(Item::End) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
+        }
+        last = std::time::Instant::now();
+        let items = vec![(); n];
+        if let Err(e) = b.ex.flush() {
+            crate::warn!("half: frame builder: the frame's work not submitted: {e}");
+        }
+        let _ = b.ex.wait_idle();
+        b.frame += 1;
+        COUNTS[0].fetch_add(1, Relaxed);
+        crate::info!("half: frame builder: frame {} drawn from {} submissions in {:.0} ms: {} draws so far, {} left out", b.frame, items.len(), t0.elapsed().as_secs_f64() * 1e3, COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed));
+        {
+            let mut g = COLOUR_DRAWS.lock();
+            if b.frame >= 4 && b.frame <= 5 {
+                for (k, n) in g.iter() {
+                    crate::info!("half: frame builder: frame {}: {n} draws into colour {:x} ({}) with depth {:x} ({}), test {} write {} compare {} mask {:x} clear {}", b.frame, k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8);
+                }
+            }
+            g.clear();
+        }
+        b.pictures();
+        b.used.clear();
+        b.uploaded.clear();
+        b.tex.bytes = 0;
+        b.build_later();
+    }
+}
+
+struct Builder {
+    ex: Exec,
+    /// Drawing the submission walked (or only following its registers).
+    drawing: bool,
+    cpipes: HashMap<(u64, u64, u32), Option<Pipe>>,
+    /// Each queue's context stack (the port's private op 12).
+    stacks: HashMap<u32, Vec<Vec<u32>>>,
+    /// Pipelines a frame lacked, built after it (not while the engine is held).
+    todo_g: Vec<((u64, u64, u64), &'static Prog, Option<&'static Prog>, rdna::translate::Spec, Option<rdna::translate::Spec>, ::native::exec::GfxDesc)>,
+    todo_c: Vec<((u64, u64, u32), &'static Prog, rdna::translate::Spec)>,
+    /// `DS_HALF_DRAW_SYNC=1`: each command waited for, the first the device was lost at named.
+    sync: bool,
+    lost: bool,
+    nth: u64,
+    queues: HashMap<u32, (Regs, DrawState)>,
+    progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
+    pipes: HashMap<(u64, u64, u64), Option<GfxPipe>>,
+    targets: HashMap<(u64, i32, u32, u32, u32, u32), (NImage, vk::Format, Vec<vk::ImageView>)>,
+    /// The targets this frame drew into, in order.
+    used: Vec<(u64, i32, u32, u32, u32, u32)>,
+    /// Their attachment views by level and layer.
+    views: HashMap<((u64, i32, u32, u32, u32, u32), u32, u32), vk::ImageView>,
+    /// The 64 KiB pieces of the game's memory copied to the card this frame.
+    uploaded: HashSet<u64>,
+    /// Views of zeros for images, by kind of view, and the sampler.
+    zero: Zeros,
+    /// The textures made.
+    tex: Texes,
+    frame: u64,
+}
+
+/// The builder's registry: images read as zeros for now (a 1x1 image of each kind of view), every
+/// sampler one linear one, buffers in its own window of the game's memory.
+struct Reg<'a> {
+    ex: &'a mut Exec,
+    zero: &'a mut Zeros,
+    tex: Option<&'a mut Texes>,
+}
+
+/// The textures the builder made (plain 2D ones, from the game's memory as a frame was taken):
+/// their heap indices by T#, the images kept, and this frame's bytes made (`TEX_BUDGET`).
+#[derive(Default)]
+struct Texes {
+    index: HashMap<[u32; 8], u32>,
+    images: Vec<NImage>,
+    bytes: u64,
+}
+
+/// Texture bytes made in one frame at most (the rest the next frames', zeros meanwhile).
+const TEX_BUDGET: u64 = 768 << 20;
+static TEX_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The views of zeros by kind (dimension, class, storage) and the heap's next free indices.
+#[derive(Default)]
+struct Zeros {
+    views: HashMap<(u8, u8, bool, bool), u32>,
+    /// The views themselves (for each part's first index).
+    made: HashMap<(u8, u8, bool, bool), vk::ImageView>,
+    /// The next free index of each part of the heaps (storage, class): each view in its class's
+    /// part, as the pre-walk's registry gives them (`class_part`: a program's dynamic form types
+    /// an image by its view's index), the part's first one a view of zeros.
+    next: HashMap<(bool, u8), u32>,
+    sampler: u32,
+}
+
+impl Zeros {
+    fn take(&mut self, storage: bool, class: rdna::translate::NumClass, n: u32) -> Option<u32> {
+        let ((start, end), _) = ::native::gpu::heap_parts(storage, class);
+        let e = self.next.entry((storage, class as u8)).or_insert(start + 1);
+        let i = *e;
+        if i + n > end {
+            return None;
+        }
+        *e += n;
+        Some(i)
+    }
+}
+
+impl Reg<'_> {
+    fn zero_view(&mut self, view: View) -> u32 {
+        use rdna::translate::{ImageDim, NumClass};
+        let dim = match view.dim {
+            ImageDim::D1 | ImageDim::D2 => 0u8,
+            ImageDim::D3 => 1,
+            ImageDim::Cube => 2,
+            ImageDim::D1Array | ImageDim::D2Array => 3,
+            ImageDim::CubeArray => 4,
+            _ => return 0,
+        };
+        let class = match view.class {
+            NumClass::Float => 0u8,
+            NumClass::Sint => 1,
+            NumClass::Uint => 2,
+        };
+        let key = (dim, class, view.storage, view.mips);
+        if let Some(&i) = self.zero.views.get(&key) {
+            return i;
+        }
+        let format = match class {
+            0 if view.storage => vk::Format::R32_SFLOAT,
+            0 => vk::Format::R8G8B8A8_UNORM,
+            1 => vk::Format::R32_SINT,
+            _ => vk::Format::R32_UINT,
+        };
+        let (ty, layers, ty3d, cube) = match dim {
+            0 => (vk::ImageViewType::TYPE_2D, 1, false, false),
+            1 => (vk::ImageViewType::TYPE_3D, 1, true, false),
+            2 => (vk::ImageViewType::CUBE, 6, false, true),
+            3 => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false, false),
+            _ => (vk::ImageViewType::CUBE_ARRAY, 6, false, true),
+        };
+        let made = self.ex.make_image(&ImageDesc { format, width: 1, height: 1, layers, levels: 1, ty3d, cube }).and_then(|img| {
+            let v = self.ex.image_view(&img, ty, format, vk::ComponentMapping::default(), 0, 1, 0, layers, view.storage)?;
+            std::mem::forget(img);
+            Ok(v)
+        });
+        let v = match made {
+            Ok(v) => v,
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: no view of zeros for {key:?}: {e}");
+                }
+                return 0;
+            }
+        };
+        self.zero.made.insert(key, v);
+        let binding = if view.storage { rdna::translate::native::HEAP_STORAGE } else { rdna::translate::native::HEAP_SAMPLED };
+        // (A storage view of `mips` asks for consecutive views, one per level: the same view each.)
+        let n = if view.storage && view.mips { rdna::translate::MIP_VIEWS } else { 1 };
+        let Some(i) = self.zero.take(view.storage, view.class, n) else { return 0 };
+        for k in 0..n {
+            self.ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
+        }
+        // (The part's first index too, once.)
+        let ((start, _), _) = ::native::gpu::heap_parts(view.storage, view.class);
+        if dim == 0 && !view.mips && !self.zero.made.contains_key(&(dim, class, view.storage, true)) {
+            self.ex.heap_put_ordered(binding, start, v, vk::Sampler::null());
+            self.zero.made.insert((dim, class, view.storage, true), v);
+        }
+        self.zero.views.insert(key, i);
+        i
+    }
+}
+
+impl Reg<'_> {
+    /// A plain 2D texture from the game's memory: de-tiled here, every level uploaded, a view
+    /// of the T#'s levels with its channel selects.
+    fn texture(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        use rdna::translate::{ImageDim, NumClass};
+        let Some(tex) = self.tex.as_deref_mut() else { return Err("no textures".into()) };
+        if let Some(&i) = tex.index.get(t) {
+            return Ok(i);
+        }
+        if view.storage || view.depth || !matches!(view.dim, ImageDim::D2) {
+            return Err("not a plain 2D texture".into());
+        }
+        let ts = crate::gpu::desc::Tsharp::decode(t);
+        if ts.ty != 9 || ts.base == 0 {
+            return Err("not a 2D T#".into());
+        }
+        let format = crate::gpu::images::vk_format(ts.format).ok_or("its format")?;
+        let name = format!("{format:?}");
+        let int = name.contains("_UINT") || name.contains("_SINT");
+        if crate::gpu::images::is_depth(format) || int != matches!(view.class, NumClass::Uint | NumClass::Sint) {
+            return Err("a depth format, or not the program's class".into());
+        }
+        let el = crate::gpu::images::elem_log2(ts.format).ok_or("its texel size")?;
+        let block = (169..=182).contains(&ts.format);
+        let levels = (ts.max_mip + 1).clamp(1, 16);
+        let lay = crate::gpu::tiling::layout(ts.sw_mode, el, ts.width, ts.height, levels, block).ok_or("its layout")?;
+        let size = lay.size(1);
+        if size == 0 || size > (256 << 20) || !crate::gpu::cp::guest_readable(ts.base, size) {
+            return Err("its memory".into());
+        }
+        if tex.bytes + size > TEX_BUDGET {
+            TEX_COUNTS[2].fetch_add(1, Relaxed);
+            return Err("this frame's budget".into());
+        }
+        tex.bytes += size;
+        let src = unsafe { std::slice::from_raw_parts(ts.base as *const u8, size as usize) };
+        let img = self.ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: 1, levels, ty3d: false, cube: false })?;
+        let mut buf = Vec::new();
+        for mip in 0..levels {
+            lay.detile(src, mip as usize, 0, &mut buf);
+            self.ex.upload_level(&img, mip, 0, 1, &buf)?;
+        }
+        let sel = |s: u16| match s & 7 {
+            0 => vk::ComponentSwizzle::ZERO,
+            1 => vk::ComponentSwizzle::ONE,
+            4 => vk::ComponentSwizzle::R,
+            5 => vk::ComponentSwizzle::G,
+            6 => vk::ComponentSwizzle::B,
+            _ => vk::ComponentSwizzle::A,
+        };
+        let comps = vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) };
+        let base = ts.base_level.min(levels - 1);
+        let count = (ts.last_level.max(ts.base_level) - ts.base_level + 1).min(levels - base);
+        let v = self.ex.image_view(&img, vk::ImageViewType::TYPE_2D, format, comps, base, count, 0, 1, false)?;
+        let i = self.zero.take(false, view.class, 1).ok_or("the sampled heap's part is full")?;
+        self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLED, i, v, vk::Sampler::null());
+        tex.images.push(img);
+        tex.index.insert(*t, i);
+        TEX_COUNTS[0].fetch_add(1, Relaxed);
+        TEX_COUNTS[1].fetch_add(size, Relaxed);
+        Ok(i)
+    }
+}
+
+impl Registry for Reg<'_> {
+    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        match self.texture(t, view) {
+            Ok(i) => Ok(i),
+            Err(_) => {
+                TEX_COUNTS[3].fetch_add(1, Relaxed);
+                Ok(self.zero_view(view))
+            }
+        }
+    }
+    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+        if self.zero.sampler == 0 {
+            let info = vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).mipmap_mode(vk::SamplerMipmapMode::LINEAR).max_lod(16.0);
+            if let Ok(sm) = unsafe { self.ex.gpu.device.create_sampler(&info, None) } {
+                self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLERS, 1, vk::ImageView::null(), sm);
+                self.zero.sampler = 1;
+            }
+        }
+        Ok(self.zero.sampler)
+    }
+    fn none(&mut self, view: View) -> u32 {
+        self.zero_view(view)
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        // (Guest addresses, as the pre-walk gives them: `Exec::place` makes them the mirror's
+        // device addresses and claims their pages. A device address given here was outside the
+        // span to `place`, which sent every such buffer to the executor's small zero buffer: the
+        // lost device of a 32768-group dispatch writing through it, runs -193913 to -200921.)
+        shadow::reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+impl Builder {
+    fn walk(&mut self, queue: u32, s: &Snapshot, l: &List, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
+        let mut cur = l;
+        let mut chains = 0;
+        'lists: loop {
+            for e in &cur.entries {
+                let cmd = super::tape::apply(e, cur, &mut regs, &mut ds);
+                match cmd {
+                    Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => self.draw(&regs, &ds, &c),
+                    Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) if self.drawing && !self.compute_now() => {
+                        COUNTS[3].fetch_add(1, Relaxed);
+                    }
+                    Some(Command::Dispatch { groups, initiator }) if self.drawing => self.dispatch(&regs, Groups::Direct(groups), initiator),
+                    Some(Command::DispatchIndirect { addr, initiator }) if self.drawing => {
+                        self.upload(addr, 12);
+                        self.dispatch(&regs, Groups::Indirect(addr), initiator);
+                    }
+                    Some(Command::ClearState) => shadow::clear_context(&mut regs),
+                    // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared
+                    // registers come back when it pops them.)
+                    Some(Command::Private { op: 12, args }) => {
+                        let stack = self.stacks.entry(queue).or_default();
+                        match args.first().copied() {
+                            Some(0) => shadow::clear_context(&mut regs),
+                            Some(1) => stack.push(regs.ctx.clone()),
+                            Some(2) => {
+                                if let Some(c) = stack.pop() {
+                                    regs.ctx = c;
+                                    regs.ctx_changed();
+                                }
+                            }
+                            Some(3) => {
+                                stack.push(regs.ctx.clone());
+                                shadow::clear_context(&mut regs);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // (The Agc branch, the buffer its compare picks, as the pre-walk takes it.)
+                    Some(Command::Private { op: 8, args }) => {
+                        if let Some((a, n)) = shadow::branch_pick(&args) {
+                            if let Some(x) = s.list(a, n) {
+                                self.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                                self.walk(queue, s, x, depth + 1);
+                                let (r, d) = self.queues.remove(&queue).unwrap_or_default();
+                                regs = r;
+                                ds = d;
+                            }
+                        }
+                    }
+                    Some(Command::Call { addr, dwords, chain }) => match s.list(addr, dwords) {
+                        Some(x) if chain && chains < 65536 => {
+                            chains += 1;
+                            cur = x;
+                            continue 'lists;
+                        }
+                        Some(x) => {
+                            self.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                            self.walk(queue, s, x, depth + 1);
+                            let (r, d) = self.queues.remove(&queue).unwrap_or_default();
+                            regs = r;
+                            ds = d;
+                        }
+                        None => {}
+                    },
+                    _ => {}
+                }
+            }
+            break;
+        }
+        self.queues.insert(queue, (regs, ds));
+    }
+
+    fn stage(&mut self, kind: u8, regs: &Regs) -> Option<(&'static Prog, &'static Writer<'static>, u64, Vec<u32>)> {
+        let (pgm, rsrc2_reg, user_reg, user_max) = shadow::stage_regs(kind);
+        let lo = regs.get(Space::Sh, pgm) as u64;
+        let hi = regs.get(Space::Sh, pgm + 1) as u64;
+        let addr = (lo | ((hi & 0xFF) << 32)) << 8;
+        if addr == 0 {
+            return None;
+        }
+        let nuser = shadow::user_count(kind, regs.get(Space::Sh, rsrc2_reg));
+        let user: Vec<u32> = (0..(nuser as usize).min(user_max).min(32)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+        let e = self.progs.entry((addr, kind, nuser)).or_insert_with(|| match shadow::read_and_make(kind, addr, nuser) {
+            Ok((p, _)) => Some(shadow::keep(Box::new(p))),
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: no program for kind {kind} at {addr:#x}: {e}");
+                }
+                None
+            }
+        });
+        e.map(|(p, w)| (p, w, addr, user))
+    }
+
+    /// Copies guest [addr, addr+n) to the card's window of it, as it stands now: whole 64 KiB
+    /// pieces, each once a frame (a piece not readable whole, only the part asked for).
+    fn upload(&mut self, addr: u64, n: u64) {
+        const CH: u64 = 64 << 10;
+        let n = n.min(256 << 20);
+        if n == 0 {
+            return;
+        }
+        let end = addr + n;
+        let mut c = addr & !(CH - 1);
+        let mut batch: Vec<(u64, &[u8])> = Vec::new();
+        while c < end {
+            if !self.uploaded.contains(&c) {
+                if crate::gpu::cp::guest_readable(c, CH) {
+                    batch.push((c, unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) }));
+                    self.uploaded.insert(c);
+                    COUNTS[4].fetch_add(CH, Relaxed);
+                } else {
+                    let (a, b) = (c.max(addr), (c + CH).min(end));
+                    if crate::gpu::cp::guest_readable(a, b - a) {
+                        batch.push((a, unsafe { std::slice::from_raw_parts(a as *const u8, (b - a) as usize) }));
+                        COUNTS[4].fetch_add(b - a, Relaxed);
+                    }
+                }
+            }
+            if batch.len() >= 64 {
+                let _ = self.ex.upload_many(&batch);
+                batch.clear();
+            }
+            c += CH;
+        }
+        if !batch.is_empty() {
+            let _ = self.ex.upload_many(&batch);
+        }
+    }
+
+    fn record(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32]) -> Option<Vec<u32>> {
+        let mut rec = vec![0u32; w.dwords()];
+        let r = {
+            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex) };
+            w.write(user, code, &mut Guest, &mut reg, &mut rec)
+        };
+        if r.is_err() {
+            return None;
+        }
+        // (What the program reads on the card: its buffers, and the memory its scalar loads read
+        // there, descriptor tables and constants.)
+        for (_, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+            // (Its pages claimed whole, the CPU's readable or not: a write through a device address
+            // into a page never claimed faults, as GPU-only memory, a target's metadata, has none
+            // uploaded.)
+            let (m, g) = (&mut self.ex.mirror, &self.ex.gpu);
+            if size > 0 && m.contains(base, 4) {
+                let n = size.min(256 << 20).min(m.base + m.size - base);
+                let _ = m.claim(g, base, n);
+            }
+            self.upload(base, size);
+        }
+        for (_, addr, dwords) in w.load_sources(user, code, &mut Guest) {
+            self.upload(addr, 4 * dwords as u64);
+        }
+        self.ex.place(w, &p.plan, &mut rec).ok()?;
+        Some(rec)
+    }
+
+    fn target(&mut self, key: &crate::gpu::images::ImageKey, mip: u32, slice: u32) -> Option<vk::ImageView> {
+        let id = (key.base, key.format.as_raw(), key.width, key.height, key.layers, key.levels);
+        if !self.targets.contains_key(&id) {
+            let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers: key.layers.max(1), levels: key.levels.max(1), ty3d: key.ty3d, cube: key.cube };
+            match self.ex.make_image(&d) {
+                Ok(img) => {
+                    self.targets.insert(id, (img, key.format, Vec::new()));
+                }
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no target {key:?}: {e}");
+                    }
+                    return None;
+                }
+            }
+        }
+        if !self.used.contains(&id) {
+            self.used.push(id);
+        }
+        if let Some(&v) = self.views.get(&(id, mip, slice)) {
+            return Some(v);
+        }
+        let (img, fmt, _) = self.targets.get(&id)?;
+        let v = self.ex.attachment_view(img, *fmt, mip, slice).ok()?;
+        self.views.insert((id, mip, slice), v);
+        Some(v)
+    }
+
+    /// The engine's GPU copies recorded before this submission, laid over the memory on the card
+    /// (the pieces they fall in first, so that no later upload of this frame covers them).
+    fn lay_copies(&mut self, copies: &[(u64, Vec<u8>)]) {
+        if self.compute_now() {
+            return;
+        }
+        for (dst, bytes) in copies {
+            self.upload(*dst, bytes.len() as u64);
+            if self.ex.upload_many(&[(*dst, &bytes[..])]).is_ok() {
+                COPIED.fetch_add(bytes.len() as u64, Relaxed);
+            }
+        }
+    }
+
+    fn compute_now(&self) -> bool {
+        compute_from().is_some_and(|n| self.frame + 1 >= n)
+    }
+
+    /// `DS_HALF_DRAW_SYNC=1`: the command just recorded run and waited for.
+    fn check(&mut self, what: impl FnOnce() -> String) {
+        self.nth += 1;
+        if !self.sync || self.lost {
+            return;
+        }
+        let r = self.ex.flush().and_then(|_| self.ex.wait_idle());
+        if let Err(e) = r {
+            self.lost = true;
+            crate::error!("half: frame builder: the device lost at command {} of frame {} ({e}): {}", self.nth, self.frame + 1, what());
+        }
+    }
+
+    /// The pipelines the last frame lacked, made on worker threads (`build_compute`, `build_gfx`).
+    fn build_later(&mut self) {
+        let t0 = std::time::Instant::now();
+        let (ng, nc) = (self.todo_g.len(), self.todo_c.len());
+        if ng + nc == 0 {
+            return;
+        }
+        let f = self.ex.pipe_factory();
+        let todo_c = std::mem::take(&mut self.todo_c);
+        let todo_g = std::mem::take(&mut self.todo_g);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(2, 12);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (built_c, built_g) = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..workers)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let (mut bc, mut bg) = (Vec::new(), Vec::new());
+                        loop {
+                            let i = next.fetch_add(1, Relaxed);
+                            if i < todo_c.len() {
+                                let (key, p, spec) = &todo_c[i];
+                                bc.push((*key, ::native::exec::build_compute(&f, p.hash, &p.insts, &p.plan, spec), p.hash));
+                            } else if i < todo_c.len() + todo_g.len() {
+                                let (key, vs, ps, vspec, pspec, desc) = &todo_g[i - todo_c.len()];
+                                let r = ::native::exec::build_gfx(&f, vs.hash, ps.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, vspec), ps.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), desc);
+                                bg.push((*key, r, vs.hash, ps.map_or(0, |p| p.hash)));
+                            } else {
+                                break;
+                            }
+                        }
+                        (bc, bg)
+                    })
+                })
+                .collect();
+            let (mut c, mut g) = (Vec::new(), Vec::new());
+            for h in hs {
+                if let Ok((bc, bg)) = h.join() {
+                    c.extend(bc);
+                    g.extend(bg);
+                }
+            }
+            (c, g)
+        });
+        for (key, r, hash) in built_c {
+            let made = match r.and_then(|b| self.ex.pipe_from(b)) {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no pipeline for cs {hash:016x}: {e}");
+                    }
+                    None
+                }
+            };
+            self.cpipes.insert(key, made);
+        }
+        for (key, r, vh, ph) in built_g {
+            let made = match r.and_then(|b| self.ex.gfx_from(b)) {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no pipeline for vs {vh:016x} ps {ph:016x}: {e}");
+                    }
+                    None
+                }
+            };
+            self.pipes.insert(key, made);
+        }
+        crate::info!("half: frame builder: {ng} graphics and {nc} compute pipelines built after the frame on {workers} threads in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// (The one-thread form, kept for comparison.)
+    #[allow(dead_code)]
+    fn build_later_one(&mut self) {
+        let t0 = std::time::Instant::now();
+        let (ng, nc) = (self.todo_g.len(), self.todo_c.len());
+        for (key, p, spec) in std::mem::take(&mut self.todo_c) {
+            let made = match self.ex.pipe(p.hash, &p.insts, &p.plan, &spec) {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no pipeline for cs {:016x}: {e}", p.hash);
+                    }
+                    None
+                }
+            };
+            self.cpipes.insert(key, made);
+        }
+        for (key, vs, ps, vspec, pspec, desc) in std::mem::take(&mut self.todo_g) {
+            let made = self.ex.gfx_pipe(vs.hash, ps.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, &vspec), ps.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &desc);
+            let made = match made {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no pipeline for vs {:016x} ps {:016x}: {e}", vs.hash, ps.map_or(0, |p| p.hash));
+                    }
+                    None
+                }
+            };
+            self.pipes.insert(key, made);
+        }
+        if ng + nc > 0 {
+            crate::info!("half: frame builder: {ng} graphics and {nc} compute pipelines built after the frame in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    fn dispatch(&mut self, regs: &Regs, groups: Groups, initiator: u32) {
+        let Some((p, w, code, user)) = self.stage(0, regs) else {
+            LEFT[0].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let wave64 = initiator & (1 << 15) == 0;
+        let local = shadow::dispatch_local(regs);
+        let rsrc2 = regs.get(Space::Sh, 0x213);
+        let key = (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2);
+        if self.lost {
+            return;
+        }
+        if !self.cpipes.contains_key(&key) {
+            if !self.todo_c.iter().any(|t| t.0 == key) {
+                let spec = ::native::exec::unmarked(&super::exec::cs_spec(p, wave64, local, rsrc2, &[], false, self.ex.gpu.partitioned));
+                self.todo_c.push((key, p, spec));
+            }
+            LATER.fetch_add(1, Relaxed);
+            return;
+        }
+        let Some(rec) = self.record(p, w, code, &user) else {
+            LEFT[3].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let Some(Some(pipe)) = self.cpipes.get(&key) else {
+            LEFT[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let pipe: *const Pipe = pipe;
+        // SAFETY: the pipeline stays in `cpipes` while the dispatch is recorded.
+        match self.ex.dispatch(unsafe { &*pipe }, &rec, groups) {
+            Ok(()) => {
+                COUNTS[5].fetch_add(1, Relaxed);
+                self.check(|| format!("cs {:016x} groups {groups:?}", p.hash));
+            }
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: a dispatch not recorded: {e}");
+                }
+                COUNTS[3].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn draw(&mut self, regs: &Regs, ds: &DrawState, cmd: &Command) {
+        let Some((vs, vw, vcode, vuser)) = self.stage(2, regs) else {
+            LEFT[0].fetch_add(1, Relaxed);
+            COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let ps = self.stage(1, regs);
+        let writes = vs.writes || ps.as_ref().is_some_and(|p| p.0.writes);
+        let plan = match super::draws::plan(regs, ds, cmd, ps.as_ref().map(|p| p.0.mrt), writes) {
+            Ok(p) => p,
+            Err(_) => {
+                LEFT[1].fetch_add(1, Relaxed);
+                COUNTS[2].fetch_add(1, Relaxed);
+                return;
+            }
+        };
+        // (Diagnosis: the colour registers of draws with a pixel program and no colour target.)
+        if ps.is_some() && plan.colors.iter().all(|c| c.is_none()) {
+            let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
+            let t = (r(0x28808), r(0x28238), r(0x2823C), r(0x28714), ps.as_ref().map_or(0, |p| p.0.mrt), r(0x28C60 + 0x10));
+            static SEEN: Mutex<Vec<(u32, u32, u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+            let mut g = SEEN.lock();
+            if g.len() < 12 && !g.contains(&t) {
+                g.push(t);
+                crate::info!("half: frame builder: a draw with a pixel program and no colour target: CB_COLOR_CONTROL {:08x} CB_TARGET_MASK {:08x} CB_SHADER_MASK {:08x} SPI_SHADER_COL_FORMAT {:08x} exports {:x} CB_COLOR0_INFO {:08x}", t.0, t.1, t.2, t.3, t.4, t.5);
+            }
+        }
+        // Its targets.
+        let mut colors = [None; 8];
+        for (i, c) in plan.colors.iter().enumerate() {
+            if let Some(s) = c {
+                colors[i] = self.target(&s.key, s.mip, s.slice);
+            }
+        }
+        let depth = plan.depth.as_ref().and_then(|(s, w)| self.target(&s.key, s.mip, s.slice).map(|v| (v, *w)));
+        let ds_clear = plan.ds_clear.map(|(d, st, z, sv)| {
+            let mut a = vk::ImageAspectFlags::empty();
+            if d {
+                a |= vk::ImageAspectFlags::DEPTH;
+            }
+            if st {
+                a |= vk::ImageAspectFlags::STENCIL;
+            }
+            (a, z, sv)
+        });
+        let targets = Targets { colors, depth, extent: plan.extent, ds_clear };
+        // (Diagnosis: the draws into colour targets, by their first target and depth state.)
+        if let Some(c) = plan.colors.iter().flatten().next() {
+            let d = &plan.dynamic;
+            let k = (c.key.base, c.key.format.as_raw(), plan.depth.as_ref().map_or(0, |(s, _)| s.key.base), plan.depth.as_ref().map_or(0, |(s, _)| s.key.format.as_raw()), d.z_test, d.z_write, d.z_op.as_raw(), plan.desc.masks[0], plan.ds_clear.is_some());
+            let mut g = COLOUR_DRAWS.lock();
+            *g.entry(k).or_insert(0) += 1;
+        }
+        // Its pipeline.
+        let (vspec, pspec) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), &[], &[], &plan.ps, plan.vs_wave64, plan.base_instance, false, self.ex.gpu.partitioned);
+        // (No written-bit map on this executor: its stores mark nothing.)
+        let (vspec, pspec) = (::native::exec::unmarked(&vspec), pspec.map(|p| ::native::exec::unmarked(&p)));
+        let dkey = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}{:?}{:?}", plan.desc, vspec, pspec).hash(&mut h);
+            h.finish()
+        };
+        let pkey = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash), dkey);
+        if self.lost {
+            return;
+        }
+        if !self.pipes.contains_key(&pkey) {
+            if !self.todo_g.iter().any(|t| t.0 == pkey) {
+                self.todo_g.push((pkey, vs, ps.as_ref().map(|p| p.0), vspec, pspec, plan.desc));
+            }
+            LATER.fetch_add(1, Relaxed);
+            return;
+        }
+        // Its records, and the memory they name on the card.
+        let Some(vrec) = self.record(vs, vw, vcode, &vuser) else {
+            LEFT[3].fetch_add(1, Relaxed);
+            COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let prec = match &ps {
+            Some((p, w, code, user)) => match self.record(p, w, *code, user) {
+                Some(r) => Some(r),
+                None => {
+                    LEFT[3].fetch_add(1, Relaxed);
+                    COUNTS[2].fetch_add(1, Relaxed);
+                    return;
+                }
+            },
+            None => None,
+        };
+        if let Some((a, n)) = plan.indices {
+            self.upload(a, n);
+        }
+        for &(a, n) in &plan.reads {
+            self.upload(a, n);
+        }
+        let Some(Some(pipe)) = self.pipes.get(&pkey) else {
+            LEFT[2].fetch_add(1, Relaxed);
+            COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let pipe: *const GfxPipe = pipe;
+        // SAFETY: the pipeline stays in `pipes` while the draw is recorded.
+        // (Diagnosis, `DS_HALF_DRAW_EQUAL_GE=1`: the material pass's EQUAL depth test made
+        // greater-or-equal, to tell depths that differ slightly from writes that never happen.)
+        let mut dynamic = plan.dynamic;
+        if equal_ge() && dynamic.z_test && !dynamic.z_write && dynamic.z_op == vk::CompareOp::EQUAL {
+            dynamic.z_op = vk::CompareOp::GREATER_OR_EQUAL;
+        }
+        match self.ex.draw(unsafe { &*pipe }, &vrec, prec.as_deref(), &targets, &dynamic, plan.args) {
+            Ok(()) => {
+                COUNTS[1].fetch_add(1, Relaxed);
+                let ph = ps.as_ref().map_or(0, |p| p.0.hash);
+                self.check(|| format!("vs {:016x} ps {ph:016x} {:?}", vs.hash, plan.args));
+            }
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: a draw not recorded: {e}");
+                }
+                COUNTS[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// The frame's targets as pictures in the run folder: depth as grey, 8-bit colour as it is.
+    fn pictures(&mut self) {
+        let Some(dir) = crate::run_dir() else { return };
+        let used = self.used.clone();
+        for (k, id) in used.iter().enumerate().take(24) {
+            let Some((img, fmt, _)) = self.targets.get(id) else { continue };
+            let (w, h) = (id.2, id.3);
+            let bpp: u64 = match *fmt {
+                vk::Format::D32_SFLOAT_S8_UINT => 4,
+                vk::Format::D32_SFLOAT | vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB | vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16_UNORM => 4,
+                vk::Format::R16G16B16A16_SFLOAT => 8,
+                vk::Format::R16_SFLOAT | vk::Format::R16_UNORM => 2,
+                vk::Format::R8_UNORM => 1,
+                _ => {
+                    crate::info!("half: frame builder: target {k} {:x} {:?} {}x{} not shown", id.0, fmt, w, h);
+                    continue;
+                }
+            };
+            let len = w as u64 * h as u64 * bpp;
+            let raw = if *fmt == vk::Format::D32_SFLOAT_S8_UINT { self.ex.read_level_aspect(img, 0, 0, 1, len, vk::ImageAspectFlags::DEPTH) } else { self.ex.read_level(img, 0, 0, 1, len) };
+            let Ok(raw) = raw else { continue };
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            match *fmt {
+                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => {
+                    // (Depth as grey, its range stretched to the frame's own.)
+                    let d: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let (lo, hi) = d.iter().filter(|v| v.is_finite()).fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+                    let span = (hi - lo).max(1e-6);
+                    crate::info!("half: frame builder: target {k} {:x} depth {}x{} from {lo} to {hi}", id.0, w, h);
+                    for (i, &v) in d.iter().enumerate() {
+                        let g = (((v - lo) / span).clamp(0.0, 1.0) * 255.0) as u8;
+                        rgba[4 * i..4 * i + 4].copy_from_slice(&[g, g, g, 255]);
+                    }
+                }
+                vk::Format::R16G16B16A16_SFLOAT => {
+                    for (i, c) in raw.chunks_exact(8).enumerate() {
+                        for j in 0..3 {
+                            let v = super::exec::f16_to_f32(u16::from_le_bytes([c[2 * j], c[2 * j + 1]]));
+                            rgba[4 * i + j] = ((v / (1.0 + v)).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+                        }
+                        rgba[4 * i + 3] = 255;
+                    }
+                }
+                vk::Format::B10G11R11_UFLOAT_PACK32 => {
+                    let f = |v: u32, m: u32| -> f32 {
+                        let (e, mm) = (v >> m, v & ((1 << m) - 1));
+                        if e == 0 { mm as f32 / (1 << m) as f32 * 2f32.powi(-14) } else { (1.0 + mm as f32 / (1 << m) as f32) * 2f32.powi(e as i32 - 15) }
+                    };
+                    for (i, c) in raw.chunks_exact(4).enumerate() {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let rgb = [f(v & 0x7FF, 6), f((v >> 11) & 0x7FF, 6), f(v >> 22, 5)];
+                        for j in 0..3 {
+                            rgba[4 * i + j] = ((rgb[j] / (1.0 + rgb[j])).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+                        }
+                        rgba[4 * i + 3] = 255;
+                    }
+                }
+                vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8_UNORM | vk::Format::R16G16_SFLOAT | vk::Format::R16G16_UNORM => {
+                    // (One channel as grey, its range stretched to the frame's own.)
+                    let v: Vec<f32> = match *fmt {
+                        vk::Format::R32_SFLOAT => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                        vk::Format::R32_UINT => raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32).collect(),
+                        vk::Format::R16_SFLOAT => raw.chunks_exact(2).map(|c| super::exec::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+                        vk::Format::R16G16_SFLOAT => raw.chunks_exact(4).map(|c| super::exec::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+                        vk::Format::R16_UNORM => raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as f32).collect(),
+                        vk::Format::R16G16_UNORM => raw.chunks_exact(4).map(|c| u16::from_le_bytes([c[0], c[1]]) as f32).collect(),
+                        _ => raw.iter().map(|&b| b as f32).collect(),
+                    };
+                    let (lo, hi) = v.iter().filter(|x| x.is_finite()).fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+                    let span = (hi - lo).max(1e-6);
+                    crate::info!("half: frame builder: target {k} {:x} {:?} {}x{} from {lo} to {hi}", id.0, fmt, w, h);
+                    for (i, &x) in v.iter().enumerate() {
+                        let g = (((x - lo) / span).clamp(0.0, 1.0) * 255.0) as u8;
+                        rgba[4 * i..4 * i + 4].copy_from_slice(&[g, g, g, 255]);
+                    }
+                }
+                vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                    for (i, c) in raw.chunks_exact(4).enumerate() {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        rgba[4 * i..4 * i + 4].copy_from_slice(&[((v & 0x3FF) >> 2) as u8, (((v >> 10) & 0x3FF) >> 2) as u8, (((v >> 20) & 0x3FF) >> 2) as u8, 255]);
+                    }
+                }
+                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+                    for (i, c) in raw.chunks_exact(4).enumerate() {
+                        rgba[4 * i..4 * i + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+                    }
+                }
+                _ => {
+                    for (i, c) in raw.chunks_exact(4).enumerate() {
+                        rgba[4 * i..4 * i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                    }
+                }
+            }
+            let name = format!("half-frame-{}-{k:02}-{:x}-{:?}.png", self.frame, id.0, fmt);
+            let _ = std::fs::write(dir.join(name), crate::gpu::png::encode(w, h, &rgba));
+        }
+    }
+}

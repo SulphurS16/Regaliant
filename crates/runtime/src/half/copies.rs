@@ -28,6 +28,10 @@ pub fn native() -> bool {
 extern "sysv64" fn copy(ctx: u64, dst: u64, dst_dwords: i32, src: u64, src_dwords: u32) {
     let Some(game) = own::copy() else { return };
     let dwords = src_dwords.min(dst_dwords.max(0) as u32);
+    // (The new renderer's frame builder, `DS_HALF_DRAW=1`: the copy's bytes as recorded.)
+    if src != 0 && dst != 0 {
+        crate::native_rt::frame::note_copy(dst, src, 4 * dwords as u64);
+    }
     // (The context is the command buffer object the library writes the copy's dispatch into.)
     if native() && ctx != 0 && src != 0 && dst != 0 && dwords != 0 && dwords <= (1 << 28) {
         crate::hle::libs::agc_cmd::upload(ctx, src, dst, 4 * dwords);

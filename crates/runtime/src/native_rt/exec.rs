@@ -3153,7 +3153,7 @@ fn note_count_spec(hash: u64, spec: &rdna::translate::Spec) {
 /// A draw's stages' specs for its graphics pipeline (`Run::gfx_specs`; the preparation's,
 /// `build_prepared`).
 #[allow(clippy::too_many_arguments)]
-fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, batched: bool, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
+pub(super) fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, batched: bool, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
     let mut v = vs_spec_of(vs, vclasses, vs_wave64, base_instance, partitioned);
     let mut p = ps.map(|x| ps_spec_of(x, pclasses, ps_state, partitioned));
     // (Draws joined with user words of their own, `Front::join_items`: each draw's records by
@@ -3726,7 +3726,7 @@ fn f32_to_f16(x: f32) -> u16 {
     sign | round(((e as u32) << 10) | (man >> 13), man & 0x1FFF, 0x1000) as u16
 }
 
-fn f16_to_f32(h: u16) -> f32 {
+pub(super) fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
     let exp = ((h >> 10) & 0x1F) as u32;
     let man = (h & 0x3FF) as u32;

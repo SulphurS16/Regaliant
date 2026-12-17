@@ -124,6 +124,7 @@ pub fn status() -> String {
     s += &copies::status();
     s += &crate::native_rt::watch::maker_line();
     s += &memcheck::status();
+    s += &crate::native_rt::frame::status();
     s += &allocs::status(&memcheck::hot_mibs(8));
     if agc::tape::on() {
         s += &format!("    half: tape: {}\n", agc::tape::status());
