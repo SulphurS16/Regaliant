@@ -534,6 +534,12 @@ pub struct Spec {
     /// (`native::dynamic_images`' `sampled`): the executable's own programs, whose images include
     /// sampled integer ones (the studio logo's, 2026-12-15).
     pub dyn_sampled: bool,
+    /// With `pt_linear`: the GPU-resolved scalar loads (`gpu_loads`, the pointer chains from the
+    /// user words) read the mirror at the chain's address plus one addition, without the range
+    /// check and the zero page (the pointers come from the game's own descriptions, as the
+    /// Colossus port follows them; only lane-computed addresses keep their checks). The pointer
+    /// form's compute cost with the check: x1.3-1.7 (PLAN.md section 2, 2026-12-17).
+    pub smem_unchecked: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -5094,6 +5100,7 @@ impl Spec {
             exec_counts,
             smem_groups,
             dyn_sampled,
+            smem_unchecked,
         } = self;
         let flags = [
             *wave64,
@@ -5136,6 +5143,7 @@ impl Spec {
             *exec_counts,
             *smem_groups,
             *dyn_sampled,
+            *smem_unchecked,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5405,6 +5413,7 @@ impl Spec {
             exec_counts: f(37),
             smem_groups: f(38),
             dyn_sampled: f(39),
+            smem_unchecked: f(40),
         })
     }
 }
@@ -5487,6 +5496,7 @@ mod tests {
         s.exec_counts = b();
         s.smem_groups = b();
         s.dyn_sampled = b();
+        s.smem_unchecked = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5584,6 +5594,7 @@ mod tests {
             exec_counts: false,
             smem_groups: false,
             dyn_sampled: false,
+            smem_unchecked: false,
         }
     }
 

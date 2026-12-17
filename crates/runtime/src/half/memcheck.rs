@@ -25,31 +25,60 @@ const PAGE: u64 = 4096;
 static BUFFERS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 /// Pages file data landed in since a take found them.
 static FILE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-/// Pages found written: in command buffers, file data, neither; takes classified.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The sources of the engine's GPU copies from staging memory (`half::copies`): start -> end,
+/// the latest per start.
+static STAGING: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// A GPU copy's source [src, src+n) (`half::copies`).
+pub fn staging(src: u64, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let mut g = STAGING.lock();
+    let over: Vec<u64> = g.range(..src + n).filter(|e| *e.0 < src + n && src < *e.1).map(|e| *e.0).collect();
+    for b in over {
+        g.remove(&b);
+    }
+    g.insert(src, src + n);
+}
+/// Pages found written: in command buffers, file data, neither; takes classified; in a GPU copy's
+/// staging source.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The unknown pages by MiB.
 static UNKNOWN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
 thread_local! {
-    static LAST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// This thread's last buffer noted, and the removals' count then.
+    static LAST: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
+
+/// Buffers taken out of the map (a buffer begun over another's memory): a thread's cache of its
+/// last buffer holds only while none was (the 8 MiB blocks come back at the same addresses on
+/// other threads, which took this thread's last one out: the first census missed most of them).
+static REMOVED: AtomicU64 = AtomicU64::new(0);
 
 /// A command buffer's memory [bottom, top) (`hle::libs::agc::alloc_dw`).
 pub fn note_buffer(bottom: u64, top: u64) {
     if bottom == 0 || top <= bottom {
         return;
     }
-    if LAST.with(|l| l.get() == (bottom, top)) {
+    let removed = REMOVED.load(Relaxed);
+    if LAST.with(|l| l.get() == (bottom, top, removed)) {
         return;
     }
-    LAST.with(|l| l.set((bottom, top)));
     let mut g = BUFFERS.lock();
-    // (A buffer begun anew over another's memory replaces the ones it overlaps.)
-    let over: Vec<u64> = g.range(..top).filter(|e| *e.0 < top && bottom < *e.1).map(|e| *e.0).collect();
-    for b in over {
-        g.remove(&b);
+    if g.get(&bottom) != Some(&top) {
+        // (A buffer begun anew over another's memory replaces the ones it overlaps.)
+        let over: Vec<u64> = g.range(..top).filter(|e| *e.0 < top && bottom < *e.1).map(|e| *e.0).collect();
+        if !over.is_empty() {
+            REMOVED.fetch_add(1, Relaxed);
+        }
+        for b in over {
+            g.remove(&b);
+        }
+        g.insert(bottom, top);
     }
-    g.insert(bottom, top);
+    LAST.with(|l| l.set((bottom, top, REMOVED.load(Relaxed))));
 }
 
 /// File data landed in [dest, dest+n) (the engine's stream read).
@@ -71,6 +100,7 @@ pub fn taken(pages: &[u64]) {
     }
     COUNTS[3].fetch_add(1, Relaxed);
     let buffers = BUFFERS.lock();
+    let staging = STAGING.lock();
     let mut file = FILE.lock();
     let file = file.get_or_insert_with(Default::default);
     let mut unknown = UNKNOWN.lock();
@@ -78,13 +108,29 @@ pub fn taken(pages: &[u64]) {
     for &p in pages {
         if buffers.range(..=p).next_back().is_some_and(|(_, &t)| p < t) {
             COUNTS[0].fetch_add(1, Relaxed);
+        } else if staging.range(..=p).next_back().is_some_and(|(_, &t)| p < t) {
+            COUNTS[4].fetch_add(1, Relaxed);
         } else if file.remove(&p) {
             COUNTS[1].fetch_add(1, Relaxed);
         } else {
             COUNTS[2].fetch_add(1, Relaxed);
-            *unknown.entry(p >> 20).or_insert(0) += 1;
+            let n = unknown.entry(p >> 20).or_insert(0);
+            *n += 1;
+            // (`DS_WRITE_PROBE`: a MiB found written this often names its next writer.)
+            if *n == 20_000 {
+                crate::probe::arm(p & !0xF_FFFF, 1 << 20, &format!("the hot MiB {:#x} of the memory check", p & !0xF_FFFF));
+            }
         }
     }
+}
+
+/// The `n` MiBs with the most unknown written pages (their addresses).
+pub fn hot_mibs(n: usize) -> Vec<u64> {
+    let g = UNKNOWN.lock();
+    let Some(m) = g.as_ref() else { return Vec::new() };
+    let mut v: Vec<(u64, u64)> = m.iter().map(|(&mib, &c)| (c, mib)).collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.iter().take(n).map(|&(_, mib)| mib << 20).collect()
 }
 
 /// For the status report.
@@ -98,13 +144,15 @@ pub fn status() -> String {
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.iter().take(16).map(|(n, mib)| format!("{:#x}: {n}", mib << 20)).collect::<Vec<_>>().join(", ")
     });
-    let total = (c(0) + c(1) + c(2)).max(1);
+    let total = (c(0) + c(1) + c(2) + c(4)).max(1);
     format!(
-        "    half: memory check: {} takes of the renderer's looks found {} pages written: in command buffers {} ({:.1}%), file data {} ({:.1}%), neither {} ({:.1}%); {} command buffers known; the unknown pages most by MiB: {}\n",
+        "    half: memory check: {} takes of the renderer's looks found {} pages written: in command buffers {} ({:.1}%), the sources of the engine's GPU copies {} ({:.1}%), file data {} ({:.1}%), neither {} ({:.1}%); {} command buffers known; the unknown pages most by MiB: {}\n",
         c(3),
-        c(0) + c(1) + c(2),
+        c(0) + c(1) + c(2) + c(4),
         c(0),
         100.0 * c(0) as f64 / total as f64,
+        c(4),
+        100.0 * c(4) as f64 / total as f64,
         c(1),
         100.0 * c(1) as f64 / total as f64,
         c(2),

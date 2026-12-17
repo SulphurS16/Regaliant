@@ -523,18 +523,33 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         // zeros. One range check a load instead of the page table's choice between two pages for
         // every dword: each such load had ~8 more instructions a dword, the GPU 1-3 ms a flip
         // busier with the native loads on, run -074235.)
-        let (dev0, ok0) = pt_translate(tr, a, None)?;
-        let ok = if n > 1 {
-            let last = tr.u64c(4 * (n as u64 - 1));
-            let al = e(tr.b.i_add(u64t, None, a, last))?;
-            let end = tr.u64c(super::PT_END);
-            let lt = e(tr.b.u_less_than(b, None, al, end))?;
-            e(tr.b.logical_and(b, None, ok0, lt))?
+        let base = if tr.spec.smem_unchecked {
+            // (`Spec::smem_unchecked`: the chain's address in the mirror by one addition.)
+            let pt = match tr.pt_addr {
+                Some(p) => p,
+                None => {
+                    let lo = tr.addr_header(2)?;
+                    let hi = tr.addr_header(3)?;
+                    u64_of(tr, lo, hi)?
+                }
+            };
+            let lo_c = tr.u64c(super::PT_BASE);
+            let rel = e(tr.b.i_sub(u64t, None, a, lo_c))?;
+            e(tr.b.i_add(u64t, None, pt, rel))?
         } else {
-            ok0
+            let (dev0, ok0) = pt_translate(tr, a, None)?;
+            let ok = if n > 1 {
+                let last = tr.u64c(4 * (n as u64 - 1));
+                let al = e(tr.b.i_add(u64t, None, a, last))?;
+                let end = tr.u64c(super::PT_END);
+                let lt = e(tr.b.u_less_than(b, None, al, end))?;
+                e(tr.b.logical_and(b, None, ok0, lt))?
+            } else {
+                ok0
+            };
+            let z = zero_page(tr)?;
+            e(tr.b.select(u64t, None, ok, dev0, z))?
         };
-        let z = zero_page(tr)?;
-        let base = e(tr.b.select(u64t, None, ok, dev0, z))?;
         let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
         for j in 0..n {
             let dev = if j == 0 {

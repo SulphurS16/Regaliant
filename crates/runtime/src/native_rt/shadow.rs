@@ -1787,6 +1787,9 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32], exe: Option<bo
                 spec.gpu_loads |= lm;
                 spec.gpu_res |= rm;
                 spec.pt_linear = true;
+                // (`DS_NATIVE_SMEM_UNCHECKED=1`, the pointer measurement's second form: the chains'
+                // loads without their range checks.)
+                spec.smem_unchecked = std::env::var("DS_NATIVE_SMEM_UNCHECKED").ok().as_deref() == Some("1");
                 GPU_CHAIN_PROGS.fetch_add(1, Relaxed);
             }
         }

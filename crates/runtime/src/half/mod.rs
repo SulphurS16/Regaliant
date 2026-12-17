@@ -13,6 +13,8 @@
 //! drawn from them); `check` takes them from the buffers and compares the kept ones packet by
 //! packet; `0` takes them from the buffers as before.
 
+pub mod allocs;
+pub mod copies;
 pub mod drain;
 pub mod memcheck;
 pub mod streaming;
@@ -103,6 +105,11 @@ pub fn tables() -> Vec<crate::own::Replace> {
     let mut t = textures::table();
     t.extend(drain::table());
     t.extend(streaming::table());
+    t.extend(copies::table());
+    // (The allocation census only when asked: the allocate is called millions of times.)
+    if allocs::on() {
+        t.extend(allocs::table());
+    }
     t
 }
 
@@ -114,8 +121,10 @@ pub fn status() -> String {
     let mut s = textures::status();
     s += &drain::status();
     s += &streaming::status();
+    s += &copies::status();
     s += &crate::native_rt::watch::maker_line();
     s += &memcheck::status();
+    s += &allocs::status(&memcheck::hot_mibs(8));
     if agc::tape::on() {
         s += &format!("    half: tape: {}\n", agc::tape::status());
         s += &crate::native_rt::tape::status();
