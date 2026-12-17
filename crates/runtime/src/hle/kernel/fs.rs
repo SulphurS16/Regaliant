@@ -544,6 +544,8 @@ fn console_write(fd: i32, data: &[u8]) {
         if let Some(rest) = line.split("dsport-shot:").nth(1) {
             let name: String = rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
             if !name.is_empty() {
+                // (The new renderer's frame builder takes that frame too, `DS_HALF_DRAW=1`.)
+                crate::native_rt::frame::shot(&name);
                 *crate::hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
             }
         }
