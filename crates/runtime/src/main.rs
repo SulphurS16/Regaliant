@@ -683,7 +683,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         // (Native on its own, `native_rt::own`: main's renderer is not started, so its diagnosis
         // commands have nothing to act on, and some would ask for its device.)
-        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) {
+        // (`capture on|off` is the mouse's test capture, not main's frame capture: refused with
+        // the rest since 0.2.0, the scripted mouse look never turned the camera, 2026-12-17.)
+        let input_capture = cmd == "capture" && matches!(parts.clone().next(), Some("on" | "off"));
+        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) && !input_capture {
             warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
             continue;
         }
@@ -1458,7 +1461,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                info!("status at flip {flip}:\n{}{}{}", thread_summary(), hle::libs::agc_cmd::emit_status(), native_rt::cmdcheck::origin_status());
                 Ok(())
             }
             "waits" => {

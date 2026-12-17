@@ -59,6 +59,38 @@ pub fn wrote(addr: u64, dw: &[u32]) {
     }
 }
 
+/// Packets the walk met, by opcode: written by the command functions (`agc_cmd::emit`: the port's
+/// own stand-ins for Sony's library), by the title itself (its inline and linked library code),
+/// and outside the window this check keeps. The rebuild's survey (docs/rebuild/SURVEY.md): how
+/// much of the stream the title writes without the library's imported functions.
+static ORIGIN: [[AtomicU64; 256]; 3] = [const { [const { AtomicU64::new(0) }; 256] }; 3];
+
+/// The walk met a packet of opcode `op` whose header word `header` is at `addr`.
+pub fn origin(addr: u64, header: u32, op: u32) {
+    let k = match slot(addr, false) {
+        None if addr.checked_sub(BASE).is_none_or(|o| o >= SPAN) => 2,
+        Some(s) if s.load(Ordering::Relaxed) as u32 == header && s.load(Ordering::Relaxed) >> 32 != 0 => 0,
+        _ => 1,
+    };
+    ORIGIN[k][(op & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// For the status report: the packets the walk met, by opcode and by who wrote them.
+pub fn origin_status() -> String {
+    if !on() {
+        return String::new();
+    }
+    let n = |k: usize, op: usize| ORIGIN[k][op].load(Ordering::Relaxed);
+    let total: [u64; 3] = [0, 1, 2].map(|k| (0..256).map(|op| n(k, op)).sum());
+    let mut rows: Vec<(usize, u64, u64, u64)> = (0..256).map(|op| (op, n(0, op), n(1, op), n(2, op))).filter(|r| r.1 + r.2 + r.3 > 0).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.2 + r.3));
+    let mut s = format!("    packets walked: {} written by the command functions, {} by the title itself, {} outside the check's window; by opcode (ours/title's/outside):", total[0], total[1], total[2]);
+    for (op, a, b, c) in rows.iter().take(32) {
+        s += &format!(" {op:02x} {a}/{b}/{c}");
+    }
+    s + "\n"
+}
+
 /// The GPU work walked lately: (ms, start, bytes, program, queue).
 static WRITERS: parking_lot::Mutex<Vec<(u32, u64, u64, u64, u32)>> = parking_lot::Mutex::new(Vec::new());
 static WRITERS_AT: AtomicU64 = AtomicU64::new(0);

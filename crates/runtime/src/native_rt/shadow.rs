@@ -2946,6 +2946,9 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 break;
             };
             st.frame.packets += 1;
+            if super::cmdcheck::on() {
+                super::cmdcheck::origin(addr + 4 * p.at as u64, words[p.at], p.op);
+            }
             if cond_end.is_some_and(|e| p.at >= e) {
                 cond_end = None;
                 if let Some(f) = st.exec.as_mut() {
