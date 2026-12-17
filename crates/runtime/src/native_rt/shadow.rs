@@ -4203,6 +4203,10 @@ fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc
     ps.queues.insert(queue, (regs, ds));
 }
 
+/// The new half's uploads the records' pre-walk made CP writes (`pre_command`): uploads, those
+/// whose source could not be read (cut short), bytes.
+pub static UPLOADS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// What the pre-walk of a range does after a command: go on, walk another range and come back (a
 /// call, the branch's pick), or go on in another range for good (a jump).
 enum Next {
@@ -4337,6 +4341,39 @@ fn pre_command(ps: &mut PreState, queue: u32, regs: &mut Regs, ds: &mut DrawStat
         Some(Command::Private { op: 8, args }) => {
             if let Some((a, n)) = branch_pick(&args) {
                 return Next::Call(a, n);
+            }
+        }
+        // (The new half's upload of a copy's source, `half::copies`: written into the destination
+        // as CP writes of at most 64 KiB, the source read now, before the work after it.)
+        Some(Command::Private { op: 13, args }) if args.len() >= 5 && (ps.list_on || ps.ranges) => {
+            let src = args[0] as u64 | (args[1] as u64) << 32;
+            let dst = args[2] as u64 | (args[3] as u64) << 32;
+            let bytes = (args[4] as u64) & !3;
+            const PIECE: u64 = 65536;
+            let mut at = 0u64;
+            while at < bytes {
+                let n = (bytes - at).min(PIECE);
+                if ps.list_on {
+                    let mut payload = vec![0u32; 3 + (n / 4) as usize];
+                    payload[0] = 0x0010_0200;
+                    payload[1] = (dst + at) as u32;
+                    payload[2] = ((dst + at) >> 32) as u32;
+                    if !Guest.read(src + at, &mut payload[3..]) {
+                        UPLOADS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    ps.list.push(PreCmd::Effect { op: pm4::op::WRITE_DATA, payload: pm4::Words::new(&payload) });
+                    if ps.list.len() >= PRE_CHUNK {
+                        pre_send(ps, false);
+                    }
+                } else {
+                    sub.ranges.push((dst + at, dst + at + n));
+                }
+                at += n;
+            }
+            if ps.list_on {
+                UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                UPLOADS[2].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Some(Command::ClearState) => clear_context(regs),

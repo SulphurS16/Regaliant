@@ -93,6 +93,15 @@ pub mod pop {
     pub const LOD_STATS: u32 = 10; // buffer lo, hi, size, flags
     pub const ACB_RESET: u32 = 11; // op
     pub const CONTEXT_STATE: u32 = 12; // operation
+    /// The new half's upload of a copy's source (`half::copies`): src lo, hi, dst lo, hi, bytes.
+    pub const UPLOAD: u32 = 13;
+}
+
+/// The new half's copy from staging memory as an upload (`half::copies`, `DS_HALF_COPIES=1`): a
+/// private command in `cb` (a compute queue's) that the renderer carries out by writing the
+/// source's bytes into the destination in order (the pre-walk's `pre_command`).
+pub fn upload(cb: u64, src: u64, dst: u64, bytes: u32) -> u64 {
+    private(cb, ACB, pop::UPLOAD, &[lo(src), hi(src), lo(dst), hi(dst), bytes])
 }
 
 const ACB: bool = true;

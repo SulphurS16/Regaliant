@@ -9,12 +9,32 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Copies recorded, their sources' bytes.
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Copies recorded, their sources' bytes, those made uploads.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_HALF_COPIES=1`: the copies taken over: no dispatch, an upload of the source into the
+/// destination instead (`agc_cmd::upload`), so the source is never mirrored nor read by the GPU.
+pub fn native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::on() && std::env::var("DS_HALF_COPIES").ok().as_deref() == Some("1");
+        if on {
+            crate::info!("half: the engine's GPU copies from staging memory made uploads (DS_HALF_COPIES=1)");
+        }
+        on
+    })
+}
 
 extern "sysv64" fn copy(ctx: u64, dst: u64, dst_dwords: i32, src: u64, src_dwords: u32) {
     let Some(game) = own::copy() else { return };
-    game(ctx, dst, dst_dwords, src, src_dwords);
+    let dwords = src_dwords.min(dst_dwords.max(0) as u32);
+    // (The context is the command buffer object the library writes the copy's dispatch into.)
+    if native() && ctx != 0 && src != 0 && dst != 0 && dwords != 0 && dwords <= (1 << 28) {
+        crate::hle::libs::agc_cmd::upload(ctx, src, dst, 4 * dwords);
+        COUNTS[2].fetch_add(1, Relaxed);
+    } else {
+        game(ctx, dst, dst_dwords, src, src_dwords);
+    }
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(4 * src_dwords as u64, Relaxed);
     if super::memcheck::on() && src != 0 {
@@ -24,7 +44,9 @@ extern "sysv64" fn copy(ctx: u64, dst: u64, dst_dwords: i32, src: u64, src_dword
 
 /// For the status report.
 pub fn status() -> String {
-    format!("    half: the engine's GPU copies from staging memory: {} ({} MiB of sources)\n", COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed) >> 20)
+    let u = |i: usize| crate::native_rt::shadow::UPLOADS[i].load(Relaxed);
+    let uploads = if native() { format!("; the pre-walk wrote {} uploads ({} MiB, {} cut short) as CP writes", u(0), u(2) >> 20, u(1)) } else { String::new() };
+    format!("    half: the engine's GPU copies from staging memory: {} ({} MiB of sources), {} made uploads{uploads}\n", COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed) >> 20, COUNTS[2].load(Relaxed))
 }
 
 crate::own::own! {
