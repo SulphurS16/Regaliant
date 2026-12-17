@@ -87,6 +87,9 @@ extern "sysv64" fn read(stream: u64, dest: u64, n: u64) {
         crate::native_rt::watch::maker_write(dest, n);
         COUNTS[7].fetch_add(n, Relaxed);
     }
+    if super::memcheck::on() && dest != 0 {
+        super::memcheck::file_data(dest, n);
+    }
 }
 
 extern "sysv64" fn from_file(build: u64, end: u64, x: u64, tag: u64) -> u64 {

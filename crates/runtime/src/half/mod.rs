@@ -14,6 +14,7 @@
 //! packet; `0` takes them from the buffers as before.
 
 pub mod drain;
+pub mod memcheck;
 pub mod streaming;
 pub mod textures;
 
@@ -39,6 +40,27 @@ fn tape_of(v: Option<&str>) -> Tape {
         Some("0") => Tape::Off,
         _ => Tape::Drive,
     }
+}
+
+/// The textures the engine's makers made (texture files, the arrays and textures of
+/// `CTexture::Create` that are only sampled) are out of the write watch: the native textures'
+/// checks re-read what the makers, the host and the memory manager announce, and take no
+/// write-watch marks for them (`DS_HALF_TEXCHECK` found nothing else writing their pixels in play,
+/// and the tour drew them right so, 2026-12-17: STATUS.md). `DS_HALF_TEXWATCH=1` watches them as
+/// before.
+pub fn texwatch_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = on() && std::env::var("DS_HALF_TEXWATCH").ok().as_deref() != Some("1");
+        crate::info!("half: {}", if off { "the makers' textures out of the write watch: their checks re-read what the makers announce (DS_HALF_TEXWATCH=1 watches them)" } else { "the makers' textures watched (DS_HALF_TEXWATCH=1)" });
+        off
+    })
+}
+
+/// Whether the texture whose memory begins at `base` was made by one of the engine's makers the
+/// new half takes over, and only sampled (its pixels come from the makers alone).
+pub fn maker_texture(base: u64) -> bool {
+    streaming::file_at(base).is_some() || textures::sampled_at(base)
 }
 
 /// At start, before the game's code runs: the engine's commands kept from its first one when the
@@ -93,6 +115,7 @@ pub fn status() -> String {
     s += &drain::status();
     s += &streaming::status();
     s += &crate::native_rt::watch::maker_line();
+    s += &memcheck::status();
     if agc::tape::on() {
         s += &format!("    half: tape: {}\n", agc::tape::status());
         s += &crate::native_rt::tape::status();

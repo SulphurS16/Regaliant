@@ -54,6 +54,15 @@ pub fn on() -> bool {
 
 /// Counts since boot (`line`).
 static STATS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
+
+/// Checks and fills of the makers' textures that took no write-watch marks (`announced`).
+pub static ANNOUNCED_ONLY: AtomicU64 = AtomicU64::new(0);
+
+/// `half::texwatch_off`: the texture at `base` is one of the makers', whose writes the makers
+/// announce; its checks take no write-watch marks.
+fn announced(base: u64) -> bool {
+    crate::half::texwatch_off() && crate::half::maker_texture(base)
+}
 const FILLS: usize = 0;
 const FILL_BYTES: usize = 1;
 const FILL_US: usize = 2;
@@ -104,6 +113,10 @@ fn pre_take_on() -> bool {
 /// this take is marked as before, for the first fill's take or a check.
 pub fn pre_take(base: u64, size: u64) {
     if size == 0 || !pre_take_on() || !super::own() || !super::exec::alone() {
+        return;
+    }
+    // (The makers announce a streamed chunk exactly, `half::streaming`: no marks to take.)
+    if crate::half::texwatch_off() {
         return;
     }
     static TX: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
@@ -593,7 +606,11 @@ fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
 pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u32) -> Result<Vec<u32>, String> {
     let t0 = std::time::Instant::now();
     let mut pages = Vec::new();
-    let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
+    if announced(base) {
+        ANNOUNCED_ONLY.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
+    }
     let _ = super::watch::take_dirty(region);
     add(FILL_TAKE_US, t0.elapsed().as_micros() as u64);
     if !pages.is_empty() {
@@ -859,7 +876,7 @@ fn audit(seen: &mut crate::gpu::fx::Map<ImageKey, Seen>, fix: bool, pages: &mut 
             READY.lock().push(r);
         }
         pages.clear();
-        let known = super::watch::take(s.base, s.plan.size, pages, Some(s.region), 4).is_some();
+        let known = announced(s.base) || super::watch::take(s.base, s.plan.size, pages, Some(s.region), 4).is_some();
         if !pages.is_empty() {
             // (Written between the check and this take: left to the next check.)
             super::watch::mark_region(s.region, pages);
@@ -985,7 +1002,12 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         }
     }
     pages.clear();
-    let known = super::watch::take(base, size, pages, Some(j.region), 4).is_some();
+    let known = if announced(base) {
+        ANNOUNCED_ONLY.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        super::watch::take(base, size, pages, Some(j.region), 4).is_some()
+    };
     ranges.extend(pages.iter().map(|&p| (p, 4096u64)));
     // (Where the write watch cannot tell: every part hashed at every eighth check.)
     if !known {

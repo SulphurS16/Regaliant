@@ -344,7 +344,8 @@ pub fn maker_line() -> String {
     } else {
         String::new()
     };
-    format!("    half: the makers told the textures' tracker {} writes ({} MiB) and {} ranges given back{check}\n", m(0), m(1) >> 20, m(2))
+    let only = if crate::half::texwatch_off() { format!("; {} checks and fills of the makers' textures took no write-watch marks", super::tex::ANNOUNCED_ONLY.load(Ordering::Relaxed)) } else { String::new() };
+    format!("    half: the makers told the textures' tracker {} writes ({} MiB) and {} ranges given back{check}{only}\n", m(0), m(1) >> 20, m(2))
 }
 
 /// One line for the window's report.

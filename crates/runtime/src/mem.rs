@@ -2144,6 +2144,10 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     // the take resets what the store's own query would see.)
     if out.len() > first {
         crate::gpu::zk::cpu_written(&out[first..]);
+        // (`DS_HALF_MEMCHECK`: the renderer's looks' pages classified; the textures' own apart.)
+        if who != 4 && crate::half::memcheck::on() {
+            crate::half::memcheck::taken(&out[first..]);
+        }
     }
     r
 }

@@ -87,6 +87,11 @@ crate::own::own! {
 }
 
 /// The texture the engine made at object `t`, if it did.
+/// Whether the engine's maker made a texture that is only sampled (usage 0) at memory `base`.
+pub fn sampled_at(base: u64) -> bool {
+    MADE.lock().as_ref().is_some_and(|m| m.values().any(|e| e.base == base && e.usage == 0))
+}
+
 /// The name of the texture the engine's maker made at memory `base` (the texture check's notes).
 pub fn named(base: u64) -> Option<String> {
     let g = MADE.lock();

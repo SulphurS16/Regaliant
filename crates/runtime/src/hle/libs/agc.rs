@@ -65,6 +65,10 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         }
         let p = rd64(buf + cb::CURSOR_UP);
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
+        // (`DS_HALF_MEMCHECK`: the command buffers' memory, for the mirror's census.)
+        if crate::half::memcheck::on() {
+            crate::half::memcheck::note_buffer(rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP));
+        }
         p
     }
 }
