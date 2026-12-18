@@ -480,7 +480,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
     }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -592,6 +592,19 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let _ = b.ex.wait_idle();
         }
         b.frame += 1;
+        // (`DS_HALF_DRAW_NANFRAMES`: the watched images' values not finite after the frame.)
+        for &base in nan_frames() {
+            let keys: Vec<TKey> = b.imgs.by_base.get(&base).cloned().unwrap_or_default();
+            for k in keys {
+                if let Some((bad, nz)) = b.nan_scan(k) {
+                    let key = (base, k.1 as u32, k.2, k.3);
+                    let before = b.nan_last.insert(key, bad).unwrap_or(0);
+                    if bad != before {
+                        crate::info!("half: frame builder: nan frames: frame {}: {base:#x} {:?} {}x{}: {bad} not finite (was {before}), {nz} finite and not zero", b.frame, vk::Format::from_raw(k.1), k.2, k.3);
+                    }
+                }
+            }
+        }
         // (`DS_HALF_DRAW_SHOW=1`: the frame's picture for the window.)
         if show_on() {
             if let Some(a) = b.display {
@@ -706,6 +719,8 @@ struct Builder {
     pending_copies: std::collections::VecDeque<(u64, Vec<u8>)>,
     /// `DS_HALF_DRAW_WORDPROBE`: the watched words as last read.
     word_vals: Vec<u32>,
+    /// `DS_HALF_DRAW_NANFRAMES`: each watched image's last count of values not finite.
+    nan_last: HashMap<(u64, u32, u32, u32), u64>,
     /// `DS_HALF_DRAW_JOBPROBE`: the job blocks read at the shot's frame and their words then.
     jobs: Vec<(u64, [u32; 6], u64)>,
     /// `DS_HALF_DRAW_ZEROWATCH`: the last zero count and the commands since it changed; the
@@ -939,6 +954,14 @@ fn job_words(j: u64) -> Option<[u32; 6]> {
         *x = unsafe { std::ptr::read_volatile((j + 4 * i as u64) as *const u32) };
     }
     Some(v)
+}
+
+/// `DS_HALF_DRAW_NANFRAMES=<address>[;...]`: after every frame's end (no read in the middle of a
+/// frame), the float images at these addresses counted for values not finite, each change of the
+/// count logged (the first frame that puts NaN into the temporal anti-aliasing's history).
+fn nan_frames() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_HALF_DRAW_NANFRAMES").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
 }
 
 /// `DS_HALF_DRAW_LATER=1`: a pipeline a command lacks built after the frame, the command left out
