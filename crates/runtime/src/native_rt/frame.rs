@@ -172,6 +172,15 @@ fn equal_ge() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_EQUAL_GE").ok().as_deref() == Some("1"))
 }
 
+/// `DS_HALF_DRAW_STENCIL_OFF=1` (diagnosis): no stencil test for draws that write no depth (the
+/// material passes and decals), to tell a stencil test that fails from draws that write nothing
+/// (the dark fog: the packed G-buffer emptied after the material classes change). And at a shot,
+/// the stencil tests of the draws into the packed G-buffer (10cbb00000) counted by kind.
+fn stencil_off() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_STENCIL_OFF").ok().as_deref() == Some("1"))
+}
+
 /// `DS_HALF_DRAW_COMPUTE=<n>`: the frames' dispatches from frame n on (1, the default; 0 none, the
 /// engine's GPU copies then laid from the copy hook instead).
 fn compute_from() -> Option<u64> {
@@ -480,7 +489,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
     }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -592,6 +601,10 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let _ = b.ex.wait_idle();
         }
         b.frame += 1;
+        if !b.gbuf_stencil.is_empty() {
+            let list: Vec<String> = std::mem::take(&mut b.gbuf_stencil).into_iter().map(|((t, op, r, m, z), n)| format!("{n}: test {t} compare {op} ref {r:#x} mask {m:#x} depth compare {z}")).collect();
+            crate::info!("half: frame builder: frame {}: the draws into the packed G-buffer by stencil test: {}", b.frame, list.join("; "));
+        }
         // (`DS_HALF_DRAW_NANFRAMES`: the watched images' values not finite after the frame.)
         for &base in nan_frames() {
             let keys: Vec<TKey> = b.imgs.by_base.get(&base).cloned().unwrap_or_default();
@@ -721,6 +734,9 @@ struct Builder {
     word_vals: Vec<u32>,
     /// `DS_HALF_DRAW_NANFRAMES`: each watched image's last count of values not finite.
     nan_last: HashMap<(u64, u32, u32, u32), u64>,
+    /// At a shot: the draws into the packed G-buffer by (stencil test, compare, reference, compare
+    /// mask, depth compare).
+    gbuf_stencil: std::collections::BTreeMap<(bool, i32, u32, u32, i32), u32>,
     /// `DS_HALF_DRAW_JOBPROBE`: the job blocks read at the shot's frame and their words then.
     jobs: Vec<(u64, [u32; 6], u64)>,
     /// `DS_HALF_DRAW_ZEROWATCH`: the last zero count and the commands since it changed; the
@@ -3375,6 +3391,14 @@ impl Builder {
         // (Diagnosis, `DS_HALF_DRAW_EQUAL_GE=1`: the material pass's EQUAL depth test made
         // greater-or-equal, to tell depths that differ slightly from writes that never happen.)
         let mut dynamic = plan.dynamic;
+        // (At a shot: the draws into the packed G-buffer by their stencil test.)
+        if self.shot.is_some() && plan.colors.iter().flatten().any(|c| c.key.base == 0x10cb_b000_00) {
+            let st = dynamic.stencil[0];
+            *self.gbuf_stencil.entry((dynamic.s_test, st.3.as_raw(), st.4, st.5, dynamic.z_op.as_raw())).or_insert(0) += 1;
+        }
+        if stencil_off() && dynamic.s_test && !dynamic.z_write {
+            dynamic.s_test = false;
+        }
         if equal_ge() && dynamic.z_test && !dynamic.z_write && dynamic.z_op == vk::CompareOp::EQUAL {
             dynamic.z_op = vk::CompareOp::GREATER_OR_EQUAL;
         }
