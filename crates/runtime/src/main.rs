@@ -832,6 +832,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "shot" => {
                 let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                // (The new renderer's frame builder takes that frame too, `DS_HALF_DRAW=1`, as at a
+                // test script's shot.)
+                native_rt::frame::shot(&name);
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
