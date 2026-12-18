@@ -131,6 +131,30 @@ enum Item {
     End,
 }
 
+/// A submission being walked: its snapshot, the lists entered (each with the entry it goes on at),
+/// the top lists still to walk, the chains followed, whether it is drawn, the frame it came in.
+struct Cursor {
+    snap: Arc<Snapshot>,
+    stack: Vec<(*const List, usize)>,
+    tops: std::collections::VecDeque<usize>,
+    chains: u32,
+    drawing: bool,
+    frame: u64,
+}
+
+impl Cursor {
+    fn new(snap: Arc<Snapshot>, drawing: bool, frame: u64) -> Cursor {
+        let tops = snap.top.iter().copied().collect();
+        Cursor { snap, stack: Vec::new(), tops, chains: 0, drawing, frame }
+    }
+
+    /// Where it stands: stopped at the same place twice means no command went by.
+    fn position(&self) -> (usize, usize, usize, usize, u32) {
+        let (l, i) = self.stack.last().map_or((0, 0), |x| (x.0 as usize, x.1));
+        (self.stack.len(), l, i, self.tops.len(), self.chains)
+    }
+}
+
 /// Counts: frames drawn, draws drawn, draws left out (no program, no plan, no pipeline, no record),
 /// dispatches left out, bytes copied to the card, submissions taken.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -191,7 +215,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them); {} depth clears by fills of their HTILE\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times\n",
         c(0),
         c(1),
         c(5),
@@ -219,7 +243,9 @@ pub fn status() -> String {
         WAITS_MET.load(Relaxed),
         WAITS_GIVEN_UP.load(Relaxed),
         RETAKEN.load(Relaxed),
-        DEPTH_CLEARS.load(Relaxed)
+        DEPTH_CLEARS.load(Relaxed),
+        WAITS_HELD.load(Relaxed),
+        WAITS_FORCED.load(Relaxed)
     )
 }
 
@@ -228,6 +254,9 @@ static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RETAKEN: AtomicU64 = AtomicU64::new(0);
 /// Depth targets cleared by a fill of their HTILE.
 static DEPTH_CLEARS: AtomicU64 = AtomicU64::new(0);
+/// Memory waits a queue stopped at (its label not written yet), and walked past at a frame's end.
+static WAITS_HELD: AtomicU64 = AtomicU64::new(0);
+static WAITS_FORCED: AtomicU64 = AtomicU64::new(0);
 /// Image reads given zeros, by reason: the reads and the textures' addresses.
 static ZERO_REASONS: Mutex<std::collections::BTreeMap<String, (u64, HashSet<u64>)>> = Mutex::new(std::collections::BTreeMap::new());
 /// At a shot's frame: each texture given zeros listed (address, view's dimension, its line).
@@ -278,6 +307,23 @@ fn clear_value(f: vk::Format, w: [u32; 2]) -> vk::ClearColorValue {
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// A 64 KiB piece's hash (FNV-1a over its words): whether the CPU changed it.
+/// A piece's hash over its pages the current renderer does not hold (`HELD_BITS`): a read of a
+/// held page would have the current renderer write its GPU's words back into guest memory.
+fn piece_hash_unheld(c: u64, n: u64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut p = c;
+    while p < c + n {
+        let q = (p + 4096).min(c + n);
+        if !::native::exec::held_page(p) {
+            h = (h ^ piece_hash(unsafe { std::slice::from_raw_parts(p as *const u8, (q - p) as usize) })).wrapping_mul(0x0100_0000_01b3);
+        } else {
+            h = (h ^ 0x5a5a).wrapping_mul(0x0100_0000_01b3);
+        }
+        p = q;
+    }
+    h
+}
+
 fn piece_hash(b: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for c in b.chunks_exact(8) {
@@ -323,7 +369,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
     }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, built: (0, 0.0), draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, gpu_written: HashMap::new(), frame_written: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, zero_last: (u64::MAX, 0), zero_hit: false, built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -368,7 +414,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
             match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok(Item::Submission(q, s, ack)) => {
-                    b.drawing = ack.is_some();
+                    let drawing = ack.is_some();
+                    b.drawing = drawing;
                     b.sub_seq += 1;
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
@@ -378,14 +425,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         b.lay_copies(&copies);
                         a
                     });
-                    for &i in &s.top {
-                        b.walk(q, &s, &s.lists[i], 0);
-                    }
+                    let flip = has_flip(&s);
+                    b.submit_cursor(q, Cursor::new(s, drawing, b.frame));
                     b.drawing = false;
                     // (`DS_HALF_DRAW_STALECHECK=1`: at a shot, before the engine goes on from the
                     // frame's last submission, the memory the builder put on its card this frame
                     // compared with the CPU's.)
-                    if ack.is_some() && b.shot.is_some() && has_flip(&s) && std::env::var("DS_HALF_DRAW_STALECHECK").ok().as_deref() == Some("1") {
+                    if ack.is_some() && b.shot.is_some() && flip && std::env::var("DS_HALF_DRAW_STALECHECK").ok().as_deref() == Some("1") {
                         b.stale_check();
                     }
                     if let Some(a) = ack {
@@ -398,6 +444,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
         }
         last = std::time::Instant::now();
+        // (Submissions still waiting on labels from frames before: walked on.)
+        b.unstick();
         let items = vec![(); n];
         if let Err(e) = b.ex.flush() {
             crate::warn!("half: frame builder: the frame's work not submitted: {e}");
@@ -468,6 +516,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
         LIST_ZEROS.store(false, Relaxed);
         b.effects.clear();
+        b.shot_waits = 0;
+        b.shot_writes = 0;
         b.traced_buffers.clear();
         b.wait_budget = 100_000;
         for (h, n) in std::mem::take(&mut b.traced_runs) {
@@ -484,6 +534,21 @@ struct Builder {
     ex: Exec,
     /// The pipelines built during this frame (at the command that lacked them) and their time, ms.
     built: (u32, f64),
+    /// `DS_HALF_DRAW_ZEROWATCH`: the last zero count and the commands since it changed; the
+    /// command being recorded writes the image through a storage view.
+    zero_last: (u64, u32),
+    zero_hit: bool,
+    /// Each queue's submissions not walked to their end (the first stopped at a memory wait).
+    fifo: HashMap<u32, std::collections::VecDeque<Cursor>>,
+    /// The words the builder's commands wrote to labels (RELEASE_MEM, WRITE_DATA), by address,
+    /// with the frame they wrote them in.
+    labels: HashMap<u64, (u32, u64)>,
+    /// Waits walked past without judging (`unstick`).
+    force_wait: bool,
+    /// At a shot: the waits and label writes logged so far, and the queue being walked.
+    shot_waits: u32,
+    shot_writes: u32,
+    cur_queue: u32,
     /// The draws drawn before this frame (`COUNTS[1]` at its start) and in the frame before.
     draws_at_start: u64,
     prev_draws: u64,
@@ -547,6 +612,11 @@ struct Builder {
     gpu_written: HashMap<u64, u64>,
     /// The pieces the builder's GPU wrote in this frame: not taken again from guest memory in it.
     frame_written: HashSet<u64>,
+    /// The pieces the builder's GPU ever wrote: their pages the current renderer holds (the GPU's
+    /// newest words, the CPU's not since: `HELD_BITS`) are the builder's own, not taken from
+    /// guest memory (which would be the current renderer's GPU's words, written back for the
+    /// read). What the GPU carries from frame to frame in buffers, the exposure among it.
+    ever_written: HashSet<u64>,
     /// Views of zeros for images, by kind of view, and the sampler.
     zero: Zeros,
     /// The textures made.
@@ -565,7 +635,7 @@ struct Reg<'a> {
     trace: Option<&'a mut Vec<(u64, bool, String)>>,
     /// The pieces of memory the GPU wrote (`Builder::gpu_written`, `frame_written`) and the frame: a texture in
     /// such memory is built from the builder's GPU window, once a frame.
-    gpu_mem: Option<(&'a HashMap<u64, u64>, &'a HashSet<u64>, u64)>,
+    gpu_mem: Option<(&'a HashMap<u64, u64>, &'a HashSet<u64>, &'a HashSet<u64>, u64)>,
 }
 
 /// `DS_HALF_DRAW_TRACE=<address>[;<address>...]` (hex, `;` `+` or `,` between): the programs whose records name an image
@@ -617,6 +687,14 @@ fn trace_bases() -> &'static [u64] {
 fn nan_watch() -> &'static [u64] {
     static B: OnceLock<Vec<u64>> = OnceLock::new();
     B.get_or_init(|| std::env::var("DS_HALF_DRAW_NANWATCH").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+}
+
+/// `DS_HALF_DRAW_ZEROWATCH=<address>`: at a shot's frame, after each command that writes the 32-bit
+/// image there (a colour target or a storage view), its first layer's zero texels counted and each
+/// change logged with the command's programs (which command leaves texels unwritten or zeroes them).
+fn zero_watch() -> Option<u64> {
+    static B: OnceLock<Option<u64>> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_HALF_DRAW_ZEROWATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
 }
 
 /// `DS_HALF_DRAW_LATER=1`: a pipeline a command lacks built after the frame, the command left out
@@ -855,7 +933,7 @@ impl Reg<'_> {
     fn texture(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         // (A texture refused once in a frame is refused at once for the rest of it: a frame reads
         // some thousands of times what it cannot make.)
-        let frame = self.gpu_mem.map_or(u64::MAX, |g| g.2);
+        let frame = self.gpu_mem.map_or(u64::MAX, |g| g.3);
         let key = (*t, view.dim as u8);
         if let Some(tex) = self.tex.as_deref() {
             if let Some((e, f)) = tex.failed.get(&key) {
@@ -876,7 +954,7 @@ impl Reg<'_> {
         let Some(tex) = self.tex.as_deref_mut() else { return Err("no textures".into()) };
         let dim_code = view.dim as u8;
         if let Some(&i) = tex.index.get(&(*t, dim_code)) {
-            if !tex.per_frame.contains(&(*t, dim_code)) || tex.frame_of.get(&(*t, dim_code)) == self.gpu_mem.map(|g| g.2).as_ref() {
+            if !tex.per_frame.contains(&(*t, dim_code)) || tex.frame_of.get(&(*t, dim_code)) == self.gpu_mem.map(|g| g.3).as_ref() {
                 return Ok(i);
             }
         }
@@ -928,11 +1006,13 @@ impl Reg<'_> {
         // (Memory the GPU wrote, through buffers: the texels in the builder's GPU window, not guest
         // memory's stale ones, the image built again in each frame that reads it.)
         const CH: u64 = 64 << 10;
-        let gpu_frame = self.gpu_mem.and_then(|(g, fw, f)| {
+        let gpu_frame = self.gpu_mem.and_then(|(g, fw, ever, f)| {
             let mut c = ts.base & !(CH - 1);
             let mut any = false;
             while c < ts.base + size {
-                any |= g.contains_key(&c) || fw.contains(&c);
+                // (Written by the builder's GPU in this frame, or earlier and still held by the
+                // current renderer: the GPU's newest words, guest memory's not.)
+                any |= g.contains_key(&c) || fw.contains(&c) || (ever.contains(&c) && ::native::exec::held_any(c, CH));
                 c += CH;
             }
             any.then_some(f)
@@ -1282,92 +1362,222 @@ impl Registry for Reg<'_> {
 }
 
 impl Builder {
-    fn walk(&mut self, queue: u32, s: &Snapshot, l: &List, depth: u32) {
-        if depth > 4 {
-            return;
-        }
+    /// A queue's submission walked from its cursor until its end (true) or a memory wait on a
+    /// label the builder's own commands write and have not written yet (false: the cursor stays
+    /// at the wait). The engine's queues wait on each other's labels (447 waits in a courtyard
+    /// frame): async compute's work comes after the graphics work whose results it reads, as the
+    /// GPU's queues keep it, not in the order the engine submits them.
+    fn run_cursor(&mut self, queue: u32, cur: &mut Cursor) -> bool {
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
-        let mut cur = l;
-        let mut chains = 0;
-        'lists: loop {
-            for e in &cur.entries {
-                let cmd = super::tape::apply(e, cur, &mut regs, &mut ds);
-                match cmd {
-                    Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => self.draw(&regs, &ds, &c),
-                    Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) if self.drawing && !self.compute_now() => {
-                        COUNTS[3].fetch_add(1, Relaxed);
+        let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
+        self.cur_queue = queue;
+        let s = cur.snap.clone();
+        let done = 'run: loop {
+            let Some(&mut (lp, ref mut i)) = cur.stack.last_mut() else {
+                match cur.tops.pop_front() {
+                    Some(t) => {
+                        cur.stack.push((&s.lists[t] as *const List, 0));
+                        continue;
                     }
-                    Some(Command::Dispatch { groups, initiator }) if self.drawing => self.dispatch(&regs, Groups::Direct(groups), initiator),
-                    Some(Command::DispatchIndirect { addr, initiator }) if self.drawing => {
-                        self.upload(addr, 12);
-                        self.dispatch(&regs, Groups::Indirect(addr), initiator);
+                    None => break 'run true,
+                }
+            };
+            // SAFETY: the list is the snapshot's, which the cursor holds.
+            let l = unsafe { &*lp };
+            if *i >= l.entries.len() {
+                cur.stack.pop();
+                continue;
+            }
+            let e = &l.entries[*i];
+            *i += 1;
+            let cmd = super::tape::apply(e, l, &mut regs, &mut ds);
+            match cmd {
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => self.draw(&regs, &ds, &c),
+                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) if self.drawing && !self.compute_now() => {
+                    COUNTS[3].fetch_add(1, Relaxed);
+                }
+                Some(Command::Dispatch { groups, initiator }) if self.drawing => self.dispatch(&regs, Groups::Direct(groups), initiator),
+                Some(Command::DispatchIndirect { addr, initiator }) if self.drawing => {
+                    self.upload(addr, 12);
+                    self.dispatch(&regs, Groups::Indirect(addr), initiator);
+                }
+                Some(Command::ClearState) => shadow::clear_context(&mut regs),
+                // (A wait on a label the builder's commands write: the queue waits here until
+                // another queue's commands write it.)
+                Some(Command::Effect { op, ref payload }) if self.drawing && (op == ::native::pm4::op::WAIT_REG_MEM || op == ::native::pm4::op::WAIT_REG_MEM64) && self.label_wait(op, payload) == Some(false) => {
+                    if let Some(top) = cur.stack.last_mut() {
+                        top.1 -= 1;
                     }
-                    Some(Command::ClearState) => shadow::clear_context(&mut regs),
-                    // (The game's flushes, cache operations, label writes and waits: what was
-                    // recorded before comes first, as the current renderer orders them.)
-                    Some(Command::Effect { op, payload }) if self.drawing => {
-                        self.ex.order();
-                        self.effect(op, &payload);
-                    }
-                    // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared
-                    // registers come back when it pops them.)
-                    Some(Command::Private { op: 12, args }) => {
-                        let stack = self.stacks.entry(queue).or_default();
-                        match args.first().copied() {
-                            Some(0) => shadow::clear_context(&mut regs),
-                            Some(1) => stack.push(regs.ctx.clone()),
-                            Some(2) => {
-                                if let Some(c) = stack.pop() {
-                                    regs.ctx = c;
-                                    regs.ctx_changed();
-                                }
+                    break 'run false;
+                }
+                // (The game's flushes, cache operations, label writes and waits: what was
+                // recorded before comes first, as the current renderer orders them.)
+                Some(Command::Effect { op, payload }) if self.drawing => {
+                    self.ex.order();
+                    self.effect(op, &payload);
+                }
+                // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared
+                // registers come back when it pops them.)
+                Some(Command::Private { op: 12, args }) => {
+                    let stack = self.stacks.entry(queue).or_default();
+                    match args.first().copied() {
+                        Some(0) => shadow::clear_context(&mut regs),
+                        Some(1) => stack.push(regs.ctx.clone()),
+                        Some(2) => {
+                            if let Some(c) = stack.pop() {
+                                regs.ctx = c;
+                                regs.ctx_changed();
                             }
-                            Some(3) => {
-                                stack.push(regs.ctx.clone());
-                                shadow::clear_context(&mut regs);
-                            }
-                            _ => {}
                         }
-                    }
-                    // (The flip: the display buffer it shows, for the pictures.)
-                    Some(Command::Private { op: 1, args }) if self.drawing => {
-                        if let Some((b, _)) = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)) {
-                            self.display = Some(b.addr);
+                        Some(3) => {
+                            stack.push(regs.ctx.clone());
+                            shadow::clear_context(&mut regs);
                         }
+                        _ => {}
                     }
-                    // (The Agc branch, the buffer its compare picks, as the pre-walk takes it.)
-                    Some(Command::Private { op: 8, args }) => {
-                        if let Some((a, n)) = shadow::branch_pick(&args) {
-                            if let Some(x) = s.list(a, n) {
-                                self.queues.insert(queue, (std::mem::take(&mut regs), ds));
-                                self.walk(queue, s, x, depth + 1);
-                                let (r, d) = self.queues.remove(&queue).unwrap_or_default();
-                                regs = r;
-                                ds = d;
+                }
+                // (The flip: the display buffer it shows, for the pictures.)
+                Some(Command::Private { op: 1, args }) if self.drawing => {
+                    if let Some((b, _)) = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)) {
+                        self.display = Some(b.addr);
+                    }
+                }
+                // (The Agc branch, the buffer its compare picks, as the pre-walk takes it.)
+                Some(Command::Private { op: 8, args }) => {
+                    if let Some((a, n)) = shadow::branch_pick(&args) {
+                        if let Some(x) = s.list(a, n) {
+                            if cur.stack.len() <= 4 {
+                                cur.stack.push((x as *const List, 0));
                             }
                         }
                     }
-                    Some(Command::Call { addr, dwords, chain }) => match s.list(addr, dwords) {
-                        Some(x) if chain && chains < 65536 => {
-                            chains += 1;
-                            cur = x;
-                            continue 'lists;
+                }
+                Some(Command::Call { addr, dwords, chain }) => match s.list(addr, dwords) {
+                    // (A chain goes on in the list it names, not back.)
+                    Some(x) if chain && cur.chains < 65536 => {
+                        cur.chains += 1;
+                        if let Some(top) = cur.stack.last_mut() {
+                            *top = (x as *const List, 0);
                         }
-                        Some(x) => {
-                            self.queues.insert(queue, (std::mem::take(&mut regs), ds));
-                            self.walk(queue, s, x, depth + 1);
-                            let (r, d) = self.queues.remove(&queue).unwrap_or_default();
-                            regs = r;
-                            ds = d;
+                    }
+                    Some(x) => {
+                        if cur.stack.len() <= 4 {
+                            cur.stack.push((x as *const List, 0));
                         }
-                        None => {}
-                    },
-                    _ => {}
+                    }
+                    None => {}
+                },
+                _ => {}
+            }
+        };
+        self.drawing = drawing;
+        self.queues.insert(queue, (regs, ds));
+        done
+    }
+
+    /// A submission of `queue` handed over: walked after the queue's earlier ones still waiting,
+    /// then every queue whose wait the builder's labels now meet, until none can go on.
+    fn submit_cursor(&mut self, queue: u32, cur: Cursor) {
+        self.fifo.entry(queue).or_default().push_back(cur);
+        self.pump();
+    }
+
+    /// Every queue's waiting submissions walked as far as the builder's labels let them.
+    fn pump(&mut self) {
+        loop {
+            let mut progress = false;
+            let queues: Vec<u32> = self.fifo.keys().copied().collect();
+            for q in queues {
+                while let Some(mut cur) = self.fifo.get_mut(&q).and_then(|f| f.pop_front()) {
+                    let before = cur.position();
+                    if self.run_cursor(q, &mut cur) {
+                        progress = true;
+                        continue;
+                    }
+                    progress |= cur.position() != before;
+                    self.fifo.entry(q).or_default().push_front(cur);
+                    break;
                 }
             }
-            break;
+            self.fifo.retain(|_, f| !f.is_empty());
+            if !progress {
+                break;
+            }
         }
-        self.queues.insert(queue, (regs, ds));
+    }
+
+    /// At a frame's end: submissions still waiting on labels for more than two frames walked on
+    /// past their waits (a label the builder's commands never wrote), logged.
+    fn unstick(&mut self) {
+        let frame = self.frame;
+        let stuck: Vec<u32> = self.fifo.iter().filter(|(_, f)| f.front().is_some_and(|c| frame > c.frame + 2)).map(|(&q, _)| q).collect();
+        for q in stuck {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("half: frame builder: queue {q:#x}'s submission of frame {} still waits on a label at frame {}: walked on past its wait", self.fifo[&q].front().map_or(0, |c| c.frame), frame + 1);
+            }
+            WAITS_FORCED.fetch_add(1, Relaxed);
+            self.force_wait = true;
+            self.pump();
+            self.force_wait = false;
+        }
+    }
+
+    /// A memory wait's condition by the builder's own labels (`labels`, the words its commands
+    /// wrote): Some(true) met, Some(false) not met yet (a label its commands write), None for a
+    /// wait it does not judge (registers, a label only the CPU writes: walked past as before,
+    /// polled a little with `DS_HALF_DRAW_WAITS=1` in `effect`).
+    fn label_wait(&mut self, op: u32, p: &[u32]) -> Option<bool> {
+        let w = |k: usize| p.get(k).copied().unwrap_or(0);
+        let c = w(0);
+        if (c >> 4) & 3 != 1 || self.force_wait {
+            return None;
+        }
+        let wide = op == ::native::pm4::op::WAIT_REG_MEM64;
+        let addr = ::native::pm4::wait_addr(w(1), w(2), wide);
+        // (At a shot: the frame's first waits logged, with the builder's label and the CPU's word.)
+        if self.shot.is_some() && self.shot_waits < 48 {
+            self.shot_waits += 1;
+            let cpu = if crate::gpu::cp::guest_readable(addr, 4) { Some(unsafe { std::ptr::read_volatile(addr as *const u32) }) } else { None };
+            crate::info!("half: frame builder: shot wait: queue {:#x} at {addr:#x} func {} ref {:#x} mask {:#x}{}: the builder's label {:?} (now frame {}), the CPU's word {cpu:x?}", self.cur_queue, c & 7, w(3), w(4), if wide { " (64-bit)" } else { "" }, self.labels.get(&addr), self.frame);
+        }
+        // (A label the builder's commands wrote in this frame: its word. One they wrote in an
+        // earlier frame: the CPU's word, as the engine's queue semaphores are words of a ring the
+        // CPU clears before it gives one out again (the builder's 1 of a slot's last use met every
+        // wait at once, run 20261218-075150). Never written by them: not judged.)
+        self.labels.get(&addr)?;
+        let frame = self.frame;
+        let word = |labels: &HashMap<u64, (u32, u64)>, a: u64| -> u32 {
+            match labels.get(&a) {
+                Some(&(v, f)) if f == frame => v,
+                other => {
+                    if crate::gpu::cp::guest_readable(a, 4) {
+                        unsafe { std::ptr::read_volatile(a as *const u32) }
+                    } else {
+                        other.map_or(0, |x| x.0)
+                    }
+                }
+            }
+        };
+        let lo = word(&self.labels, addr);
+        let v = if wide { lo as u64 | (word(&self.labels, addr + 4) as u64) << 32 } else { lo as u64 };
+        let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+        let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+        let (v, r) = (v & mask, reference & mask);
+        let met = match c & 7 {
+            0 => true,
+            1 => v < r,
+            2 => v <= r,
+            3 => v == r,
+            4 => v != r,
+            5 => v >= r,
+            6 => v > r,
+            _ => true,
+        };
+        if !met {
+            WAITS_HELD.fetch_add(1, Relaxed);
+        }
+        Some(met)
     }
 
     fn stage(&mut self, kind: u8, regs: &Regs) -> Option<(&'static Prog, &'static Writer<'static>, u64, Vec<u32>)> {
@@ -1403,28 +1613,30 @@ impl Builder {
         }
         let end = addr + n;
         let mut c = addr & !(CH - 1);
+        // (Two batches: pieces the builder's GPU ever wrote, their held pages passed over
+        // (`ever_written`); the others whole, held pages read through the current renderer's
+        // write-back, as the builder has no other source for them.)
         let mut batch: Vec<(u64, &[u8])> = Vec::new();
+        let mut own: Vec<(u64, &[u8])> = Vec::new();
         while c < end {
+            let mine = self.ever_written.contains(&c);
             // (A piece an earlier submission of this frame took: taken again when the CPU changed
             // it since, as the engine writes some of a frame's data between its submissions (run
             // 20261218-063442's stale check: the courtyard drawn with another camera's data).
             // Not a piece the GPU wrote: the builder's GPU holds its newest words.)
             if let Some(&(seq, h)) = self.uploaded.get(&c) {
                 if seq != self.sub_seq && !self.gpu_written.contains_key(&c) && !self.frame_written.contains(&c) && crate::gpu::cp::guest_readable(c, CH) {
-                    let cpu = unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) };
-                    let now = piece_hash(cpu);
+                    let now = if mine { piece_hash_unheld(c, CH) } else { piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) }) };
                     if now != h {
-                        batch.push((c, cpu));
+                        let cpu = unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) };
+                        if mine { own.push((c, cpu)) } else { batch.push((c, cpu)) }
                         COUNTS[4].fetch_add(CH, Relaxed);
                         RETAKEN.fetch_add(1, Relaxed);
                     }
                     self.uploaded.insert(c, (self.sub_seq, now));
                 }
                 c += CH;
-                if batch.len() >= 64 {
-                    let _ = self.ex.upload_many(&batch);
-                    batch.clear();
-                }
+                self.flush_uploads(&mut batch, &mut own, 64);
                 continue;
             }
             // (A piece the GPU wrote, the CPU's content unchanged since: the GPU's kept.)
@@ -1439,25 +1651,37 @@ impl Builder {
             if !self.uploaded.contains_key(&c) {
                 if crate::gpu::cp::guest_readable(c, CH) {
                     let cpu = unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) };
-                    batch.push((c, cpu));
-                    self.uploaded.insert(c, (self.sub_seq, piece_hash(cpu)));
+                    let h = if mine { piece_hash_unheld(c, CH) } else { piece_hash(cpu) };
+                    if mine { own.push((c, cpu)) } else { batch.push((c, cpu)) }
+                    self.uploaded.insert(c, (self.sub_seq, h));
                     COUNTS[4].fetch_add(CH, Relaxed);
                 } else {
                     let (a, b) = (c.max(addr), (c + CH).min(end));
                     if crate::gpu::cp::guest_readable(a, b - a) {
-                        batch.push((a, unsafe { std::slice::from_raw_parts(a as *const u8, (b - a) as usize) }));
+                        let part = unsafe { std::slice::from_raw_parts(a as *const u8, (b - a) as usize) };
+                        if mine { own.push((a, part)) } else { batch.push((a, part)) }
                         COUNTS[4].fetch_add(b - a, Relaxed);
                     }
                 }
             }
-            if batch.len() >= 64 {
-                let _ = self.ex.upload_many(&batch);
-                batch.clear();
-            }
+            self.flush_uploads(&mut batch, &mut own, 64);
             c += CH;
         }
-        if !batch.is_empty() {
-            let _ = self.ex.upload_many(&batch);
+        self.flush_uploads(&mut batch, &mut own, 1);
+    }
+
+    /// `upload`'s batches sent once one holds `at` pieces: the builder's own pieces without the
+    /// current renderer's held pages (`Exec::upload_held` off for them).
+    fn flush_uploads(&mut self, batch: &mut Vec<(u64, &[u8])>, own: &mut Vec<(u64, &[u8])>, at: usize) {
+        if batch.len() >= at {
+            let _ = self.ex.upload_many(batch);
+            batch.clear();
+        }
+        if own.len() >= at {
+            self.ex.upload_held = false;
+            let _ = self.ex.upload_many(own);
+            self.ex.upload_held = true;
+            own.clear();
         }
     }
 
@@ -1470,12 +1694,17 @@ impl Builder {
         let whole = trace_now && (trace_progs().contains(&p.hash) || std::mem::take(&mut self.force_trace)) && !self.traced.contains(&p.hash);
         let nan_on = !nan_bases().is_empty() && self.frame + 1 == nan_frame();
         let watch_on = self.watching();
-        let tracing = (trace_now && (!trace_bases().is_empty() || whole) && !self.traced.contains(&p.hash)) || nan_on || watch_on;
+        let zw = zero_watch().filter(|_| self.shot.is_some());
+        let tracing = (trace_now && (!trace_bases().is_empty() || whole) && !self.traced.contains(&p.hash)) || nan_on || watch_on || zw.is_some();
         let mut trace = Vec::new();
         let r = {
-            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.gpu_written, &self.frame_written, self.frame)) };
+            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.gpu_written, &self.frame_written, &self.ever_written, self.frame)) };
             w.write(user, code, &mut Guest, &mut reg, &mut rec)
         };
+        // (`DS_HALF_DRAW_ZEROWATCH`: this program writes the watched image through a storage view.)
+        if let Some(zb) = zw {
+            self.zero_hit |= trace.iter().any(|(b, st, _)| *st && *b == zb);
+        }
         // (`DS_HALF_DRAW_NANWATCH`: a watched address this program writes through a storage view,
         // checked after its command; a draw's records gathered for its colour targets' check.)
         if watch_on {
@@ -1564,6 +1793,7 @@ impl Builder {
             let mut c = base & !(CH - 1);
             while c < end {
                 self.frame_written.insert(c);
+                self.ever_written.insert(c);
                 if keep_gpu() && !self.gpu_written.contains_key(&c) && crate::gpu::cp::guest_readable(c, CH) {
                     let h = piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) });
                     self.gpu_written.insert(c, h);
@@ -1655,6 +1885,10 @@ impl Builder {
         match op {
             o::RELEASE_MEM => {
                 let data_sel = (w(1) >> 29) & 7;
+                if self.shot.is_some() && self.shot_writes < 48 && !matches!(data_sel, 1 | 2) {
+                    self.shot_writes += 1;
+                    crate::info!("half: frame builder: shot label: queue {:#x} RELEASE_MEM data_sel {data_sel} at {:#x} (payload {:x?})", self.cur_queue, a64(w(2) & !3, w(3)), p);
+                }
                 let a = a64(w(2) & !3, w(3));
                 let data = a64(w(4), w(5));
                 let vals: Vec<u32> = match data_sel {
@@ -1666,6 +1900,13 @@ impl Builder {
                     self.upload(a & !0xFFFF, 4);
                     if self.ex.write(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
+                    }
+                    for (k, &v) in vals.iter().enumerate() {
+                        self.labels.insert(a + 4 * k as u64, (v, self.frame));
+                    }
+                    if self.shot.is_some() && self.shot_writes < 48 {
+                        self.shot_writes += 1;
+                        crate::info!("half: frame builder: shot label: queue {:#x} RELEASE_MEM {a:#x} <- {vals:x?} (control {:#x})", self.cur_queue, w(1));
                     }
                 }
             }
@@ -1679,6 +1920,13 @@ impl Builder {
                     self.upload(a, 4 * vals.len() as u64);
                     if self.ex.write(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
+                    }
+                    for (k, &v) in vals.iter().enumerate() {
+                        self.labels.insert((a & !3) + 4 * k as u64, (v, self.frame));
+                    }
+                    if self.shot.is_some() && self.shot_writes < 48 {
+                        self.shot_writes += 1;
+                        crate::info!("half: frame builder: shot label: queue {:#x} WRITE_DATA {a:#x} <- {vals:x?} (control {c:#x})", self.cur_queue);
                     }
                 }
             }
@@ -1759,6 +2007,7 @@ impl Builder {
             let mut c = a & !(CH - 1);
             while c < a + n.min(256 << 20) {
                 self.frame_written.insert(c);
+                self.ever_written.insert(c);
                 if keep_gpu() && !self.gpu_written.contains_key(&c) && crate::gpu::cp::guest_readable(c, CH) {
                     let h = piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) });
                     self.gpu_written.insert(c, h);
@@ -1817,6 +2066,13 @@ impl Builder {
                 }
             }
         }
+        if let (Some(zb), true) = (zero_watch(), self.shot.is_some()) {
+            for (k, _, why) in &clears {
+                if k.0 == zb {
+                    crate::info!("half: frame builder: zero watch: frame {}: a fill of [{b:#x}, {e:#x}) clears {zb:#x} {}x{}x{} ({why})", self.frame + 1, k.2, k.3, k.4);
+                }
+            }
+        }
         let clears: Vec<(TKey, vk::ClearColorValue)> = clears.into_iter().map(|(k, v, _)| (k, v)).collect();
         for (k, v) in clears {
             if let Some((img, _, _)) = self.imgs.targets.get(&k) {
@@ -1856,6 +2112,27 @@ impl Builder {
                         DEPTH_CLEARS.fetch_add(1, Relaxed);
                     }
                 }
+            }
+        }
+    }
+
+    /// `DS_HALF_DRAW_ZEROWATCH`: the watched image's first layer's zero texels after a command of
+    /// the shot's frame that wrote it (`what`, its programs), logged when the count changed.
+    fn zero_check(&mut self, what: &str) {
+        let Some(base) = zero_watch() else { return };
+        let keys: Vec<TKey> = self.imgs.by_base.get(&base).cloned().unwrap_or_default();
+        for k in keys {
+            if crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) != 4 {
+                continue;
+            }
+            let Some((img, _, _)) = self.imgs.targets.get(&k) else { continue };
+            let len = k.2 as u64 * k.3 as u64 * 4;
+            let Ok(raw) = self.ex.read_level(img, 0, 0, 1, len) else { continue };
+            let zeros = raw.chunks_exact(4).filter(|c| c == &[0, 0, 0, 0]).count() as u64;
+            self.zero_last.1 += 1;
+            if zeros != self.zero_last.0 {
+                crate::info!("half: frame builder: zero watch: frame {}: {base:#x} layer 0 has {zeros} zero texels (was {}) after {what} ({} commands writing it since the last change)", self.frame + 1, self.zero_last.0 as i64, self.zero_last.1);
+                self.zero_last = (zeros, 0);
             }
         }
     }
@@ -2147,6 +2424,7 @@ impl Builder {
         // (Its record first: the classes of the images it binds choose the pipeline's variant.)
         self.watch_due.clear();
         self.watch_trace.clear();
+        self.zero_hit = false;
         let Some((rec, classes)) = self.record(p, w, code, &user) else {
             LEFT[3].fetch_add(1, Relaxed);
             COUNTS[3].fetch_add(1, Relaxed);
@@ -2230,6 +2508,9 @@ impl Builder {
                 }
                 if !self.watch_due.is_empty() {
                     self.watch_check(&format!("cs {groups:?}"));
+                }
+                if zero_watch().is_some() && self.shot.is_some() && self.zero_hit {
+                    self.zero_check(&format!("cs {:016x} {groups:?}", p.hash));
                 }
             }
             Err(e) => {
@@ -2337,6 +2618,7 @@ impl Builder {
         // they bind choose the pipeline's variant).
         self.watch_due.clear();
         self.watch_trace.clear();
+        self.zero_hit = false;
         let Some((vrec, vclasses)) = self.record(vs, vw, vcode, &vuser) else {
             LEFT[3].fetch_add(1, Relaxed);
             COUNTS[2].fetch_add(1, Relaxed);
@@ -2422,6 +2704,13 @@ impl Builder {
                     let hit: Vec<u64> = plan.colors.iter().flatten().map(|c| c.key.base).filter(|b| nan_bases().contains(b)).collect();
                     for b in hit {
                         self.nan_check(ph, b, "draw ps");
+                    }
+                }
+                // (`DS_HALF_DRAW_ZEROWATCH`: at a shot, a draw writing the watched image counted.)
+                if let (Some(zb), true) = (zero_watch(), self.shot.is_some()) {
+                    let writes = plan.colors.iter().flatten().any(|c| c.key.base == zb) || self.watch_trace.iter().any(|(b, st, _)| *st && *b == zb) || self.zero_hit;
+                    if writes {
+                        self.zero_check(&format!("draw vs {:016x} ps {ph:016x}", vs.hash));
                     }
                 }
                 // (`DS_HALF_DRAW_NANWATCH`: its colour targets at watched addresses checked too.)
