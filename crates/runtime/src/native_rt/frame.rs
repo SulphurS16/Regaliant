@@ -48,6 +48,99 @@ fn every() -> std::time::Duration {
     std::time::Duration::from_secs(*S.get_or_init(|| std::env::var("DS_HALF_DRAW_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10)))
 }
 
+/// A switch of the builder's that can change while the game runs: the environment's value until the
+/// control channel's `half <switch> [<value>]` (`set_switch`), so that one run answers several
+/// questions.
+struct Knob<T: 'static> {
+    env: &'static str,
+    parse: fn(&str) -> T,
+    now: std::sync::atomic::AtomicPtr<T>,
+}
+
+impl<T: 'static> Knob<T> {
+    const fn new(env: &'static str, parse: fn(&str) -> T) -> Knob<T> {
+        Knob { env, parse, now: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }
+    }
+
+    fn get(&self) -> &'static T {
+        let p = self.now.load(std::sync::atomic::Ordering::Acquire);
+        if p.is_null() {
+            return self.set(&std::env::var(self.env).unwrap_or_default());
+        }
+        // SAFETY: only ever a leaked box of `set`.
+        unsafe { &*p }
+    }
+
+    /// The value from now on. (The one before is left as it is, a few bytes: a reader may hold it.)
+    fn set(&self, v: &str) -> &'static T {
+        let p: *mut T = Box::into_raw(Box::new((self.parse)(v)));
+        self.now.store(p, std::sync::atomic::Ordering::Release);
+        // SAFETY: leaked just now.
+        unsafe { &*p }
+    }
+}
+
+/// Hexadecimal numbers with `;`, `,` or `+` between.
+fn hexes(v: &str) -> Vec<u64> {
+    v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
+}
+
+/// Texels as `x,y;x,y`.
+fn texels(v: &str) -> Vec<(u32, u32)> {
+    v.split(';')
+        .filter_map(|p| {
+            let (x, y) = p.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// `<address>[;<bytes>]`: whole words, 20 bytes unless given, 64 at most.
+fn words(v: &str) -> Option<(u64, u64)> {
+    let mut it = v.split([',', ';']);
+    let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    let n = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(20).clamp(4, 64);
+    Some((a & !3, n & !3))
+}
+
+static K_TRACE: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_TRACE", hexes);
+static K_TRACE_PROG: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_TRACE_PROG", hexes);
+static K_ZERO: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_ZERO", hexes);
+static K_NANCHECK: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_NANCHECK", hexes);
+static K_NANCHECK_FRAME: Knob<Option<u64>> = Knob::new("DS_HALF_DRAW_NANCHECK_FRAME", |v| v.trim().parse().ok());
+static K_PRECHECK: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_PRECHECK", hexes);
+static K_NANWATCH: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_NANWATCH", hexes);
+static K_NANFRAMES: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_NANFRAMES", hexes);
+static K_ZEROWATCH: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_ZEROWATCH", hexes);
+static K_JOBPROBE: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_JOBPROBE", hexes);
+static K_PROBES: Knob<Vec<(u32, u32)>> = Knob::new("DS_HALF_DRAW_PROBES", texels);
+static K_DEPTHPROBE: Knob<Vec<(u32, u32)>> = Knob::new("DS_HALF_DRAW_DEPTHPROBE", texels);
+static K_WORDPROBE: Knob<Option<(u64, u64)>> = Knob::new("DS_HALF_DRAW_WORDPROBE", words);
+static K_SKIP: Knob<bool> = Knob::new("DS_HALF_DRAW_SKIP", |v| v.trim() == "1");
+
+/// The control channel's `half <switch> [<value>]`: a switch of the builder's by its environment
+/// name without `DS_HALF_DRAW_`, in either case; no value clears it.
+pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
+    match name.to_ascii_uppercase().as_str() {
+        "TRACE" => _ = K_TRACE.set(value),
+        "TRACE_PROG" => _ = K_TRACE_PROG.set(value),
+        "ZERO" => _ = K_ZERO.set(value),
+        "NANCHECK" => _ = K_NANCHECK.set(value),
+        "NANCHECK_FRAME" => _ = K_NANCHECK_FRAME.set(value),
+        "PRECHECK" => _ = K_PRECHECK.set(value),
+        "NANWATCH" => _ = K_NANWATCH.set(value),
+        "NANFRAMES" => _ = K_NANFRAMES.set(value),
+        "ZEROWATCH" => _ = K_ZEROWATCH.set(value),
+        "JOBPROBE" => _ = K_JOBPROBE.set(value),
+        "PROBES" => _ = K_PROBES.set(value),
+        "DEPTHPROBE" => _ = K_DEPTHPROBE.set(value),
+        "WORDPROBE" => _ = K_WORDPROBE.set(value),
+        "SKIP" => _ = K_SKIP.set(value),
+        _ => return Err(format!("no switch '{name}' of the frame builder to set while it runs")),
+    }
+    Ok(())
+}
+
 /// The capture: 0 waiting for a flip to begin a frame after, 1 taking the frame's submissions, 2
 /// the builder busy with one (or waiting for its time).
 static CAPTURE: AtomicU8 = AtomicU8::new(2);
@@ -61,6 +154,15 @@ static SHOT: Mutex<Option<String>> = Mutex::new(None);
 /// (histories, exposure, the fog's accumulation) is the builder's own from the game's reset of it
 /// on: the engine waits for the builder at every submission then.
 static CONTINUOUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The builder's device and executor are there.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Continuous and not started yet: the engine's submission is handed to the builder after the
+/// current renderer has it, whose start the builder's waits for.
+pub fn starting() -> bool {
+    on() && continuous_on() && !STARTED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn continuous_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -248,10 +350,18 @@ fn has_flip(s: &Snapshot) -> bool {
 /// A submission's kept commands (`shadow::submit`, in the engine's thread): taken while a frame is
 /// captured, from the flip before it to its own flip.
 pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
+    // (The engine's first submission has the look-up tables it computes once on the GPU: joined 20 s
+    // later, the builder read the occlusion volumes' table as zeros and the ground around the player
+    // was in full shadow, run 20261218-170901.)
     if !on() {
         return;
     }
     let tx = TX.get_or_init(|| {
+        // (Continuous: every frame taken from this first submission on.)
+        if continuous_on() {
+            CONTINUOUS.store(true, Relaxed);
+            CAPTURE.store(1, Relaxed);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new().name("half-frame".into()).spawn(move || run(rx));
         Mutex::new(tx)
@@ -456,9 +566,15 @@ fn piece_hash(b: &[u8]) -> u64 {
 static LATER: AtomicU64 = AtomicU64::new(0);
 
 fn run(rx: std::sync::mpsc::Receiver<Item>) {
-    // (Its device only after the current renderer's: an instance made before it found no driver,
-    // the live check's experience.)
-    std::thread::sleep(std::time::Duration::from_secs(20));
+    // (Its device only after the current renderer's. Continuous, the engine waits meanwhile with its
+    // first submission; else the builder joins the game 20 s later.)
+    let t0 = std::time::Instant::now();
+    while !super::exec::ready() && t0.elapsed() < std::time::Duration::from_secs(120) && !crate::gpu::shutting_down() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if !continuous_on() {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
     let mut gpu = match ::native::gpu::Gpu::new() {
         Ok(g) => g,
         Err(e) => {
@@ -485,9 +601,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     crate::info!("half: frame builder on ({name}): a frame of the kept commands drawn every {} s beside the current renderer", every().as_secs());
     // (Continuous: every frame from here on, the title's and the level load's too.)
     if continuous_on() {
-        CONTINUOUS.store(true, Relaxed);
-        crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
+        crate::info!("half: frame builder: every frame taken from the engine's first submission on, which waited {:.1} s for the builder's start (DS_HALF_DRAW_CONTINUOUS=1)", t0.elapsed().as_secs_f64());
     }
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
     let mut b = Builder { ex, gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
@@ -503,7 +619,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
     }
     let mut last = std::time::Instant::now();
-    CAPTURE.store(2, Relaxed);
+    if !continuous_on() {
+        CAPTURE.store(2, Relaxed);
+    }
     loop {
         // Every submission's registers followed; the next frame taken at its time.
         let mut n = 0;
@@ -695,6 +813,10 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         // (`DS_HALF_DRAW_TRACE`: the first traced address's 64 bytes as the builder's GPU holds
         // them after the frame, beside the CPU's.)
         for &t in trace_bases() {
+            // (Continuous: at the shots, as the traces.)
+            if CONTINUOUS.load(Relaxed) && !was_shot {
+                break;
+            }
             let a = t & !3;
             if let Ok(g) = b.ex.read_mirror(a, 64) {
                 let gw: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -889,40 +1011,34 @@ struct Reg<'a> {
 /// `DS_HALF_DRAW_TRACE_PROG=<hash>[;...]`: these programs' records traced whole (every buffer and
 /// image), their written buffers read back after the frame beside the CPU's.
 fn trace_progs() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_TRACE_PROG").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_TRACE_PROG.get()
 }
 
 /// `DS_HALF_DRAW_ZERO=<address>[;...]` (hex, a diagnosis): images at these addresses read as
 /// zeros, to find which input carries a fault.
 fn zero_bases() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_ZERO").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_ZERO.get()
 }
 
 /// `DS_HALF_DRAW_NANCHECK=<address>[;...]` (hex, a diagnosis): after each dispatch or draw that
 /// writes an image at one of these addresses (a storage view or a colour target) in frame
 /// `DS_HALF_DRAW_NANCHECK_FRAME` (5), its non-finite count read back.
 fn nan_bases() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_NANCHECK").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_NANCHECK.get()
 }
 
 /// `DS_HALF_DRAW_PRECHECK=<hash>[;...]` (a diagnosis): before each dispatch of these programs in
 /// `nan_frame`, the `DS_HALF_DRAW_NANCHECK` images read back.
 fn precheck_progs() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_PRECHECK").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_PRECHECK.get()
 }
 
 fn nan_frame() -> u64 {
-    static F: OnceLock<u64> = OnceLock::new();
-    *F.get_or_init(|| std::env::var("DS_HALF_DRAW_NANCHECK_FRAME").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5))
+    (*K_NANCHECK_FRAME.get()).unwrap_or(5)
 }
 
 fn trace_bases() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_TRACE").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_TRACE.get()
 }
 
 /// `DS_HALF_DRAW_NANWATCH=<address>[;...]` (hex, a diagnosis): in every frame, after each command
@@ -930,30 +1046,26 @@ fn trace_bases() -> &'static [u64] {
 /// time it is not zero, the command, its program and the non-finite counts of every image its
 /// record names are logged (once a run for each address).
 fn nan_watch() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_NANWATCH").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_NANWATCH.get()
 }
 
 /// `DS_HALF_DRAW_ZEROWATCH=<address>`: at a shot's frame, after each command that writes the 32-bit
 /// image there (a colour target or a storage view), its first layer's zero texels counted and each
 /// change logged with the command's programs (which command leaves texels unwritten or zeroes them).
 fn zero_watch() -> Option<u64> {
-    static B: OnceLock<Option<u64>> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS_HALF_DRAW_ZEROWATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+    K_ZEROWATCH.get().first().copied()
 }
 
 /// `DS_HALF_DRAW_PROBES=x,y[;x,y...]`: texels `DS_HALF_DRAW_ZEROWATCH` follows by value.
 fn probes() -> &'static [(u32, u32)] {
-    static B: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_PROBES").ok().map(|v| v.split(';').filter_map(|p| { let mut it = p.split(','); Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?)) }).collect()).unwrap_or_default())
+    K_PROBES.get()
 }
 
 /// `DS_HALF_DRAW_DEPTHPROBE=x,y[;x,y...]`: at a shot's frame, the depth target's value at these
 /// texels after each draw into it, each change logged with the draw (which draw puts something
 /// there: the builder's cliff).
 fn depth_probes() -> &'static [(u32, u32)] {
-    static B: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_DEPTHPROBE").ok().map(|v| v.split(';').filter_map(|p| { let mut it = p.split(','); Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?)) }).collect()).unwrap_or_default())
+    K_DEPTHPROBE.get()
 }
 
 /// `DS_HALF_DRAW_WORDPROBE=<address>[,<bytes>]`: at a shot's frame, the builder's GPU words there
@@ -961,14 +1073,7 @@ fn depth_probes() -> &'static [(u32, u32)] {
 /// change logged with the command and the CPU's words beside them (which command writes a GPU-built
 /// draw list's arguments: the builder's cliff).
 fn word_probe() -> Option<(u64, u64)> {
-    static B: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *B.get_or_init(|| {
-        let v = std::env::var("DS_HALF_DRAW_WORDPROBE").ok()?;
-        let mut it = v.split([',', ';']);
-        let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
-        let n = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(20).clamp(4, 64);
-        Some((a & !3, n & !3))
-    })
+    *K_WORDPROBE.get()
 }
 
 /// `DS_HALF_DRAW_JOBPROBE=<program>`: at a shot's frame, each dispatch of the program's job
@@ -977,8 +1082,7 @@ fn word_probe() -> Option<(u64, u64)> {
 /// logged again at each later submission where the CPU's words changed (read before the engine
 /// wrote them: the builder's cliff).
 fn job_probe() -> Option<u64> {
-    static B: OnceLock<Option<u64>> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS_HALF_DRAW_JOBPROBE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+    K_JOBPROBE.get().first().copied()
 }
 
 /// The six words at a job block, if readable.
@@ -997,8 +1101,7 @@ fn job_words(j: u64) -> Option<[u32; 6]> {
 /// frame), the float images at these addresses counted for values not finite, each change of the
 /// count logged (the first frame that puts NaN into the temporal anti-aliasing's history).
 fn nan_frames() -> &'static [u64] {
-    static B: OnceLock<Vec<u64>> = OnceLock::new();
-    B.get_or_init(|| std::env::var("DS_HALF_DRAW_NANFRAMES").ok().map(|v| v.split([',', ';', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+    K_NANFRAMES.get()
 }
 
 /// `DS_HALF_DRAW_LATER=1`: a pipeline a command lacks built after the frame, the command left out
@@ -1042,8 +1145,7 @@ fn ww_keep() -> bool {
 /// renderer did not draw at that moment (run 20261218-110531), though no piece the check found
 /// differed on the card unmarked (run -111425): not yet known why.
 fn no_skip() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_SKIP").ok().as_deref() != Some("1"))
+    !*K_SKIP.get()
 }
 
 /// `DS_HALF_DRAW_NOWAITQ=1` (a diagnosis): the queues do not stop at memory waits; each
@@ -1098,6 +1200,9 @@ struct Imgs {
     epoch: u64,
     /// The images this frame used, each once, in their order.
     used: Vec<TKey>,
+    /// The images something drew, stored or cleared, and the ones read before anything did.
+    filled: HashSet<TKey>,
+    unfilled: HashSet<TKey>,
 }
 
 impl Imgs {
@@ -1121,6 +1226,24 @@ impl Imgs {
     /// Its images' memory, bytes.
     fn bytes(&self) -> u64 {
         self.targets.values().map(|x| x.0.bytes).sum()
+    }
+
+    /// An image about to be read: named in the log when nothing has filled it yet (what the GPU made
+    /// before the builder joined, or the CPU wrote: zeros here).
+    fn read(&mut self, k: TKey) {
+        if !self.filled.contains(&k) && self.unfilled.insert(k) && self.unfilled.len() <= 200 {
+            crate::warn!("half: frame builder: the image at {:#x} {:?} {}x{}x{} (levels {:#x}) read before anything filled it: {}", k.0, vk::Format::from_raw(k.1), k.2, k.3, k.4, k.5, crate::half::textures::named(k.0).unwrap_or_else(|| "no name".into()));
+        }
+    }
+
+    /// An image about to be drawn to, stored to or cleared.
+    fn fill(&mut self, k: TKey) {
+        if !self.filled.contains(&k) {
+            self.filled.insert(k);
+            if self.unfilled.remove(&k) {
+                crate::info!("half: frame builder: the image at {:#x} {:?} {}x{}x{} read before is filled now", k.0, vk::Format::from_raw(k.1), k.2, k.3, k.4);
+            }
+        }
     }
 
     /// An image used in `frame`.
@@ -1847,6 +1970,21 @@ impl Reg<'_> {
             }
         };
         imgs.touch(key, frame);
+        if view.storage {
+            imgs.fill(key);
+        } else {
+            imgs.read(key);
+        }
+        // (Fewer levels in the image than the T# names: the ones past them are read and written in
+        // its last.)
+        if ts.max_mip + 1 > key.5 & (VOLUME - 1) && !vol {
+            static N: Mutex<Option<HashSet<(TKey, u32)>>> = Mutex::new(None);
+            let mut g = N.lock();
+            let s = g.get_or_insert_with(HashSet::new);
+            if s.len() < 64 && s.insert((key, ts.max_mip)) {
+                crate::warn!("half: frame builder: the image at {:#x} {fmt:?} {}x{} has {} levels, a T# names {} (its levels {}..{})", ts.base, ts.width, ts.height, key.5 & (VOLUME - 1), ts.max_mip + 1, ts.base_level, ts.last_level);
+            }
+        }
         // (Draws wrote the depth here last: its texels into the colour image before compute
         // reads or writes them. The colour image the last written from now on, for storage.)
         if let Some(&w) = imgs.written.get(&ts.base) {
@@ -1943,7 +2081,7 @@ impl Registry for Reg<'_> {
         };
         if let Some(tr) = self.trace.as_deref_mut() {
             let ts = crate::gpu::desc::Tsharp::decode(t);
-            tr.push((ts.base, view.storage, format!("{:#x} {}x{}x{} fmt {} type {} levels {} {:?}{}{}{} -> {i}: {what}", ts.base, ts.width, ts.height, ts.depth, ts.format, ts.ty, ts.max_mip + 1, view.dim, if view.storage { " storage" } else { "" }, if view.depth { " depth" } else { "" }, if view.mips { " mips" } else { "" })));
+            tr.push((ts.base, view.storage, format!("{:#x} {}x{}x{} fmt {} type {} level {}..{} of {} slice {} {:?}{}{}{} -> {i}: {what}", ts.base, ts.width, ts.height, ts.depth, ts.format, ts.ty, ts.base_level, ts.last_level, ts.max_mip + 1, ts.base_array, view.dim, if view.storage { " storage" } else { "" }, if view.depth { " depth" } else { "" }, if view.mips { " mips" } else { "" })));
         }
         Ok(i)
     }
@@ -2620,6 +2758,7 @@ impl Builder {
             }
         };
         self.imgs.touch(id, self.frame);
+        self.imgs.fill(id);
         // (A depth target compute wrote last as colour, through an R32 storage view: those
         // texels into its depth plane before the draw.)
         if depth {
@@ -2913,6 +3052,7 @@ impl Builder {
         for (k, v) in clears {
             if let Some((img, _, _)) = self.imgs.targets.get(&k) {
                 if self.ex.clear_image(img, None, Some(v), 0, vk::REMAINING_ARRAY_LAYERS).is_ok() {
+                    self.imgs.fill(k);
                     FILL_CLEARS.fetch_add(1, Relaxed);
                 }
             }
@@ -4014,6 +4154,24 @@ mod tests {
             };
             assert_eq!(native_class(f), want, "{name} ({raw})");
         }
+    }
+
+    /// The switches' values as they are written, and a switch set again.
+    #[test]
+    fn switches() {
+        assert_eq!(hexes("0x10cbb00000; 1427e00000"), [0x10_cbb0_0000, 0x14_27e0_0000]);
+        assert_eq!(hexes(""), [0u64; 0]);
+        assert_eq!(texels("1280,250;640, 300"), [(1280, 250), (640, 300)]);
+        assert_eq!(words("0x1009074022"), Some((0x10_0907_4020, 20)));
+        assert_eq!(words("1009074020;7"), Some((0x10_0907_4020, 4)));
+        assert_eq!(words(""), None);
+        static K: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_NO_SUCH_SWITCH", hexes);
+        assert!(K.get().is_empty());
+        K.set("ff");
+        assert_eq!(K.get()[..], [0xff]);
+        K.set("");
+        assert!(K.get().is_empty());
+        assert!(set_switch("no_such", "1").is_err());
     }
 
     /// The sRGB formats `gpu_image` gives a storage view as plain ones are six after those.

@@ -1791,6 +1791,11 @@ static COHERENT: AtomicBool = AtomicBool::new(false);
 /// in two right runs), and a value made from them at the boot stays.
 static EXEC_READY: AtomicBool = AtomicBool::new(false);
 
+/// Whether the executor has started (the new renderer's frame builder makes its device after it).
+pub fn ready() -> bool {
+    EXEC_READY.load(Ordering::Acquire)
+}
+
 /// `EXEC_READY` waited for (at most two minutes; the executor's own wait for the translated
 /// renderer's device is as long), the wait logged once.
 fn exec_ready_wait() {

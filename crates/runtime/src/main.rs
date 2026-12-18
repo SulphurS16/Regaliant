@@ -838,6 +838,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            // `half <switch> [<value>]`: the new renderer's frame builder's switches while it runs
+            // (`native_rt::frame::set_switch`).
+            "half" => {
+                let name = parts.next().unwrap_or("");
+                let value: Vec<&str> = parts.collect();
+                native_rt::frame::set_switch(name, &value.join(" "))
+            }
             "framewatch" => {
                 // `framewatch 1|0`: the presenter's one-frame flash watch (`gpu::vk::framewatch`).
                 let on = parts.next() != Some("0");

@@ -4989,6 +4989,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         let order = SUBMIT_ORDER.lock();
         let h = super::exec::look_clock();
         let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let mut builder_late = None;
         if prewalk_mode() != 0 {
             // (The new half's direct path: the submission's commands as the engine recorded them,
             // copied here in the engine's thread, before it may write the buffers again.)
@@ -4998,9 +4999,13 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                 std::sync::Arc::new(s)
             });
             // (The new renderer's frame builder, `DS_HALF_DRAW=1`: a frame of them now and then.)
-            if let Some(s) = &snap {
+            // (Its first submission, which it starts for, after the walk has it: the executor starts
+            // with the walk's first, and the builder after the executor.)
+            let late = snap.clone().filter(|_| super::frame::starting());
+            if let (Some(s), None) = (&snap, &late) {
                 super::frame::submit(queue, s);
             }
+            builder_late = late;
             let ptx = PRE_TX.get_or_init(|| {
                 let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64, Option<std::sync::Arc<agc::tape::Snapshot>>)>();
                 let split = prewalk_split();
@@ -5021,6 +5026,9 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         let t = Instant::now();
         let hand_ns = hand_clock_ns();
         let _ = tx.send((queue, buffers.to_vec(), h, hand_ns));
+        if let Some(s) = builder_late {
+            super::frame::submit(queue, &s);
+        }
         drop(order);
         let blocked = t.elapsed();
         SEND_BLOCKED_NS.fetch_add(blocked.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
