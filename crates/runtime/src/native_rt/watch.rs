@@ -184,6 +184,8 @@ pub fn maker_write(base: u64, len: u64) {
     }
     MAKER[0].fetch_add(1, Ordering::Relaxed);
     MAKER[1].fetch_add(len, Ordering::Relaxed);
+    // (The new renderer's frame builder reads its textures of that memory again.)
+    super::frame::texture_arrived(base, len);
     announce(base, len, 0);
     mark(base, len, None, 7);
 }

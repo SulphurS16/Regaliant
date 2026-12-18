@@ -86,6 +86,20 @@ pub fn shot(name: &str) {
     }
 }
 
+/// Texture data arriving in memory (`native_rt::watch::maker_write`: the texture makers and the
+/// streaming's reads), for the builder's textures made from memory before it: read again.
+static ARRIVALS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Texture data the makers or the streaming wrote to [base, base+len).
+pub fn texture_arrived(base: u64, len: u64) {
+    if on() && len > 0 {
+        let mut g = ARRIVALS.lock();
+        if g.len() < 1 << 16 {
+            g.push((base, len));
+        }
+    }
+}
+
 /// The engine's GPU copies from staging memory (`half::copies`), their sources' bytes as the
 /// copies were recorded, while a frame is to be taken: given to the next submission taken, whose
 /// memory they are laid over (when the builder runs no compute, `DS_HALF_DRAW_COMPUTE=0`).
@@ -215,7 +229,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them\n",
         c(0),
         c(1),
         c(5),
@@ -245,7 +259,9 @@ pub fn status() -> String {
         RETAKEN.load(Relaxed),
         DEPTH_CLEARS.load(Relaxed),
         WAITS_HELD.load(Relaxed),
-        WAITS_FORCED.load(Relaxed)
+        WAITS_FORCED.load(Relaxed),
+        TEX_REFRESHED.load(Relaxed),
+        TEX_ARRIVED.load(Relaxed)
     )
 }
 
@@ -254,6 +270,10 @@ static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RETAKEN: AtomicU64 = AtomicU64::new(0);
 /// Depth targets cleared by a fill of their HTILE.
 static DEPTH_CLEARS: AtomicU64 = AtomicU64::new(0);
+/// Textures whose levels streamed in after they were made, read again; and whose memory texture
+/// data arrived in (`ARRIVALS`), read again.
+static TEX_REFRESHED: AtomicU64 = AtomicU64::new(0);
+static TEX_ARRIVED: AtomicU64 = AtomicU64::new(0);
 /// Memory waits a queue stopped at (its label not written yet), and walked past at a frame's end.
 static WAITS_HELD: AtomicU64 = AtomicU64::new(0);
 static WAITS_FORCED: AtomicU64 = AtomicU64::new(0);
@@ -265,6 +285,9 @@ static ZERO_LIST: Mutex<Vec<(u64, u8, String)>> = Mutex::new(Vec::new());
 /// Diagnosis: a frame's draws into colour targets by (first colour target, its format, depth
 /// target, its format, depth test, write, compare, first write mask, a depth clear).
 static COLOUR_DRAWS: Mutex<std::collections::BTreeMap<(u64, i32, u64, i32, bool, bool, i32, u8, bool), (u32, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+/// At a shot: the draws by their first colour target, depth compare and stencil state (test,
+/// front face's fail, pass and depth-fail operations, compare, reference, compare and write masks).
+static STENCIL_DRAWS: Mutex<std::collections::BTreeMap<(u64, i32, bool, [i32; 4], [u32; 3]), (u32, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 /// Draws the plan refused, by its reason.
 static PLAN_REFUSALS: Mutex<std::collections::BTreeMap<&'static str, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
@@ -369,7 +392,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
     }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, zero_last: (u64::MAX, 0), zero_hit: false, built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -426,6 +449,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         a
                     });
                     let flip = has_flip(&s);
+                    b.texture_arrivals();
                     b.submit_cursor(q, Cursor::new(s, drawing, b.frame));
                     b.drawing = false;
                     // (`DS_HALF_DRAW_STALECHECK=1`: at a shot, before the engine goes on from the
@@ -508,6 +532,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         if b.frame == 5 || was_shot {
             crate::info!("half: frame builder: frame {}'s command-processor effects by opcode (0x1xxxx: left out): {:x?}", b.frame, b.effects);
             crate::info!("half: frame builder: draws the plan refused so far, by reason: {:?}", PLAN_REFUSALS.lock());
+            for ((col, zop, st, ops, rm), (n, vh, ph)) in std::mem::take(&mut *STENCIL_DRAWS.lock()) {
+                crate::info!("half: frame builder: frame {}: {n} draws into {col:x} depth compare {zop} stencil test {st} ops (fail {}, pass {}, depth fail {}) compare {} ref {:#x} masks {:#x}/{:#x}; the first vs {vh:016x} ps {ph:016x}", b.frame, ops[0], ops[1], ops[2], ops[3], rm[0], rm[1], rm[2]);
+            }
             let reasons: Vec<String> = ZERO_REASONS.lock().iter().map(|(r, (n, bases))| format!("{r}: {n} reads of {} textures", bases.len())).collect();
             crate::info!("half: frame builder: image reads given zeros so far, by reason: {reasons:?}");
             for (_, _, l) in ZERO_LIST.lock().drain(..) {
@@ -518,6 +545,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.effects.clear();
         b.shot_waits = 0;
         b.shot_writes = 0;
+        b.shot_args = 0;
         b.traced_buffers.clear();
         b.wait_budget = 100_000;
         for (h, n) in std::mem::take(&mut b.traced_runs) {
@@ -538,6 +566,7 @@ struct Builder {
     /// command being recorded writes the image through a storage view.
     zero_last: (u64, u32),
     zero_hit: bool,
+    probe_vals: Vec<u32>,
     /// Each queue's submissions not walked to their end (the first stopped at a memory wait).
     fifo: HashMap<u32, std::collections::VecDeque<Cursor>>,
     /// The words the builder's commands wrote to labels (RELEASE_MEM, WRITE_DATA), by address,
@@ -548,6 +577,7 @@ struct Builder {
     /// At a shot: the waits and label writes logged so far, and the queue being walked.
     shot_waits: u32,
     shot_writes: u32,
+    shot_args: u32,
     cur_queue: u32,
     /// The draws drawn before this frame (`COUNTS[1]` at its start) and in the frame before.
     draws_at_start: u64,
@@ -697,6 +727,12 @@ fn zero_watch() -> Option<u64> {
     *B.get_or_init(|| std::env::var("DS_HALF_DRAW_ZEROWATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
 }
 
+/// `DS_HALF_DRAW_PROBES=x,y[;x,y...]`: texels `DS_HALF_DRAW_ZEROWATCH` follows by value.
+fn probes() -> &'static [(u32, u32)] {
+    static B: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_HALF_DRAW_PROBES").ok().map(|v| v.split(';').filter_map(|p| { let mut it = p.split(','); Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?)) }).collect()).unwrap_or_default())
+}
+
 /// `DS_HALF_DRAW_LATER=1`: a pipeline a command lacks built after the frame, the command left out
 /// until then (the frames come sooner, but a frame without some of its passes leaves wrong values
 /// in what the GPU carries to the next frames: the fog's histories turned non-finite at the
@@ -764,6 +800,14 @@ struct Texes {
     /// The T#s (and views' dimensions) refused, with why and in which frame.
     failed: HashMap<([u32; 8], u8), (String, u64)>,
     images: Vec<NImage>,
+    /// Each image's finest level read from memory with texels in it (the T#'s LOD clamp then).
+    fresh: Vec<u32>,
+    /// Each image's memory (address, bytes) and whether texture data arrived there since it was
+    /// read (`ARRIVALS`).
+    ranges: Vec<(u64, u64)>,
+    stale: Vec<bool>,
+    /// The image behind each view (by T# and dimension).
+    view_img: HashMap<([u32; 8], u8), usize>,
     bytes: u64,
 }
 
@@ -954,7 +998,8 @@ impl Reg<'_> {
         let Some(tex) = self.tex.as_deref_mut() else { return Err("no textures".into()) };
         let dim_code = view.dim as u8;
         if let Some(&i) = tex.index.get(&(*t, dim_code)) {
-            if !tex.per_frame.contains(&(*t, dim_code)) || tex.frame_of.get(&(*t, dim_code)) == self.gpu_mem.map(|g| g.3).as_ref() {
+            let stale = tex.view_img.get(&(*t, dim_code)).is_some_and(|&im| tex.stale[im]);
+            if !stale && (!tex.per_frame.contains(&(*t, dim_code)) || tex.frame_of.get(&(*t, dim_code)) == self.gpu_mem.map(|g| g.3).as_ref()) {
                 return Ok(i);
             }
         }
@@ -1054,6 +1099,9 @@ impl Reg<'_> {
         // (A texture of the GPU's memory: one image a frame.)
         let ident = (ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels | (gpu_frame.map_or(0, |f| f as u32 + 1) << 8));
         let have = tex.by_id.get(&ident).copied();
+        // (The T#'s LOD clamp (MIN_LOD, 4.8 fixed point): the streamed texture's finest level in
+        // memory now; the levels finer than it hold no texels yet.)
+        let resident = if ty3d { 0 } else { (ts.min_lod >> 8).min(levels - 1) };
         if have.is_none() {
             tex.bytes += size;
             let img = self.ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
@@ -1073,11 +1121,57 @@ impl Reg<'_> {
                 }
             }
             tex.images.push(img);
+            tex.fresh.push(resident);
+            tex.ranges.push((ts.base, size));
+            tex.stale.push(false);
             tex.by_id.insert(ident, tex.images.len() - 1);
             TEX_COUNTS[0].fetch_add(1, Relaxed);
             TEX_COUNTS[1].fetch_add(size, Relaxed);
+        } else if let (Some(i), true) = (have, have.is_some_and(|i| tex.stale[i])) {
+            // (Texture data arrived in its memory since it was read: all of it read again.)
+            let mut buf = Vec::new();
+            match &lay {
+                Lay::Flat(l) => {
+                    for mip in 0..levels {
+                        for layer in 0..image_layers {
+                            l.detile(src, mip as usize, layer, &mut buf);
+                            self.ex.upload_level(&tex.images[i], mip, layer, 1, &buf)?;
+                        }
+                    }
+                }
+                Lay::Vol(l) => {
+                    l.detile(src, &mut buf);
+                    self.ex.upload_level(&tex.images[i], 0, 0, 1, &buf)?;
+                }
+            }
+            tex.stale[i] = false;
+            tex.fresh[i] = resident;
+            TEX_ARRIVED.fetch_add(1, Relaxed);
+        } else if let (Some(i), Lay::Flat(l)) = (have, &lay) {
+            // (Levels streamed in since the image was made (the clamp lower now): read again from
+            // memory. Made once from memory as it stood, a texture whose finer levels came later
+            // was sampled black there: the courtyard's trees, ground and player, run
+            // 20261218-092419.)
+            if resident < tex.fresh[i] {
+                let mut buf = Vec::new();
+                for mip in resident..tex.fresh[i] {
+                    for layer in 0..image_layers {
+                        l.detile(src, mip as usize, layer, &mut buf);
+                        self.ex.upload_level(&tex.images[i], mip, layer, 1, &buf)?;
+                    }
+                }
+                tex.fresh[i] = resident;
+                TEX_REFRESHED.fetch_add(1, Relaxed);
+            }
         }
-        let img = &tex.images[tex.by_id[&ident]];
+        let img_i = tex.by_id[&ident];
+        tex.view_img.insert((*t, dim_code), img_i);
+        if let Some(&i) = tex.index.get(&(*t, dim_code)) {
+            if !tex.per_frame.contains(&(*t, dim_code)) {
+                return Ok(i);
+            }
+        }
+        let img = &tex.images[img_i];
         let sel = |s: u16| match s & 7 {
             0 => vk::ComponentSwizzle::ZERO,
             1 => vk::ComponentSwizzle::ONE,
@@ -1738,13 +1832,29 @@ impl Builder {
             for (_, _, l) in trace.iter().take(48) {
                 crate::info!("half: frame builder: trace:   image {l}");
             }
+            let _ = self.ex.flush().and_then(|_| self.ex.wait_idle());
             for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
                 let res = p.plan.resources.get(r);
                 let written = res.is_some_and(|x| x.written);
-                crate::info!("half: frame builder: trace:   resource {r} {:?} at {base:#x}+{size:#x}{}", res.map(|x| x.kind), if written { " written" } else { "" });
+                // (Its first words on the builder's GPU before this command, beside the CPU's.)
+                let n = size.min(64) & !3;
+                let g: Option<Vec<u32>> = (n > 0).then(|| self.ex.read_mirror(base & !3, n).ok()).flatten().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+                let c: Option<Vec<u32>> = (n > 0 && crate::gpu::cp::guest_readable(base & !3, n)).then(|| unsafe { std::slice::from_raw_parts((base & !3) as *const u32, (n / 4) as usize) }.to_vec());
+                crate::info!("half: frame builder: trace:   resource {r} {:?} at {base:#x}+{size:#x}{}: the builder's GPU {g:x?}, the CPU's {c:x?}", res.map(|x| x.kind), if written { " written" } else { "" });
                 if written {
                     self.readback.push((p.hash, r, base));
                 }
+            }
+            // (The memory its scalar loads read, descriptor tables and constants: the builder's
+            // GPU words before this command takes them beside the CPU's.)
+            let srcs = w.load_sources(user, code, &mut Guest);
+            let _ = self.ex.flush().and_then(|_| self.ex.wait_idle());
+            for (k, (_, addr, dwords)) in srcs.iter().enumerate().take(12) {
+                let n = (4 * (*dwords as u64)).min(64);
+                let g: Option<Vec<u32>> = self.ex.read_mirror(addr & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+                let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(addr & !3, n).then(|| unsafe { std::slice::from_raw_parts((addr & !3) as *const u32, (n / 4) as usize) }.to_vec());
+                let piece = addr & !0xFFFF;
+                crate::info!("half: frame builder: trace:   load {k} at {addr:#x} ({dwords} dwords): the builder's GPU {g:x?}, the CPU's {c:x?}; the builder's GPU wrote it this frame {} ever {}, held {}", self.frame_written.contains(&piece), self.ever_written.contains(&piece), ::native::exec::held_any(*addr, 4));
             }
         } else if trace_now && tracing && !trace_bases().is_empty() && !self.traced.contains(&p.hash) && trace.iter().any(|(b, _, _)| trace_bases().contains(b)) {
             self.traced.insert(p.hash);
@@ -2116,10 +2226,25 @@ impl Builder {
         }
     }
 
+    /// Texture data that arrived since (`ARRIVALS`): the textures made from that memory marked to
+    /// be read again at their next use.
+    fn texture_arrivals(&mut self) {
+        let arrived = std::mem::take(&mut *ARRIVALS.lock());
+        if arrived.is_empty() || self.tex.ranges.is_empty() {
+            return;
+        }
+        for (i, &(b, n)) in self.tex.ranges.iter().enumerate() {
+            if arrived.iter().any(|&(a, m)| a < b + n && b < a + m) {
+                self.tex.stale[i] = true;
+            }
+        }
+    }
+
     /// `DS_HALF_DRAW_ZEROWATCH`: the watched image's first layer's zero texels after a command of
     /// the shot's frame that wrote it (`what`, its programs), logged when the count changed.
-    fn zero_check(&mut self, what: &str) {
-        let Some(base) = zero_watch() else { return };
+    fn zero_check(&mut self, what: &str) -> i64 {
+        let mut delta = 0i64;
+        let Some(base) = zero_watch() else { return 0 };
         let keys: Vec<TKey> = self.imgs.by_base.get(&base).cloned().unwrap_or_default();
         for k in keys {
             if crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) != 4 {
@@ -2129,12 +2254,32 @@ impl Builder {
             let len = k.2 as u64 * k.3 as u64 * 4;
             let Ok(raw) = self.ex.read_level(img, 0, 0, 1, len) else { continue };
             let zeros = raw.chunks_exact(4).filter(|c| c == &[0, 0, 0, 0]).count() as u64;
+            // (Probe texels in the builder's unwritten regions, `DS_HALF_DRAW_PROBES=x,y;x,y`: each
+            // change of their value logged with the command.)
+            for (i, &(x, y)) in probes().iter().enumerate() {
+                let at = ((y as u64 * k.2 as u64 + x as u64) * 4) as usize;
+                if at + 4 <= raw.len() {
+                    let v = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+                    let old = self.probe_vals.get(i).copied().unwrap_or(u32::MAX);
+                    if v != old {
+                        crate::info!("half: frame builder: zero watch: frame {}: probe ({x}, {y}) {old:#x} -> {v:#x} after {what}", self.frame + 1);
+                        if self.probe_vals.len() <= i {
+                            self.probe_vals.resize(i + 1, u32::MAX);
+                        }
+                        self.probe_vals[i] = v;
+                    }
+                }
+            }
             self.zero_last.1 += 1;
             if zeros != self.zero_last.0 {
                 crate::info!("half: frame builder: zero watch: frame {}: {base:#x} layer 0 has {zeros} zero texels (was {}) after {what} ({} commands writing it since the last change)", self.frame + 1, self.zero_last.0 as i64, self.zero_last.1);
+                if self.zero_last.0 != u64::MAX {
+                    delta = zeros as i64 - self.zero_last.0 as i64;
+                }
                 self.zero_last = (zeros, 0);
             }
         }
+        delta
     }
 
     /// `DS_HALF_DRAW_STALECHECK=1`: each 64 KiB piece put on the card this frame (or kept as the
@@ -2610,6 +2755,11 @@ impl Builder {
             let k = (c.map_or(0, |c| c.key.base), c.map_or(0, |c| c.key.format.as_raw()), plan.depth.as_ref().map_or(0, |(s, _)| s.key.base), plan.depth.as_ref().map_or(0, |(s, _)| s.key.format.as_raw()), d.z_test, d.z_write, d.z_op.as_raw(), plan.desc.masks[0], plan.ds_clear.is_some());
             let mut g = COLOUR_DRAWS.lock();
             g.entry(k).or_insert((0, vs.hash, ps.as_ref().map_or(0, |p| p.0.hash))).0 += 1;
+            if self.shot.is_some() && plan.depth.is_some() {
+                let f = d.stencil[0];
+                let sk = (c.map_or(0, |c| c.key.base), d.z_op.as_raw(), d.s_test, [f.0.as_raw(), f.1.as_raw(), f.2.as_raw(), f.3.as_raw()], [f.4, f.5, f.6]);
+                STENCIL_DRAWS.lock().entry(sk).or_insert((0, vs.hash, ps.as_ref().map_or(0, |p| p.0.hash))).0 += 1;
+            }
         }
         if self.lost {
             return;
@@ -2678,6 +2828,18 @@ impl Builder {
         if let Some((a, n)) = plan.indices {
             self.upload(a, n);
         }
+        // (At a shot: an indirect draw's arguments as the builder's GPU holds them before this
+        // draw takes its reads, beside the CPU's, and whether the builder's GPU wrote them.)
+        if let (true, ::native::exec::DrawArgs::Indirect { args, max, stride, .. }) = (self.shot.is_some() && self.shot_args < 24, plan.args) {
+            self.shot_args += 1;
+            let n = (max as u64 * stride as u64).min(64);
+            let _ = self.ex.flush().and_then(|_| self.ex.wait_idle());
+            let g = self.ex.read_mirror(args & !3, n).ok();
+            let cpu: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
+            let gw: Option<Vec<u32>> = g.map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+            let piece = args & !0xFFFF;
+            crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; written by the builder's GPU this frame {}, taken this frame {}", vs.hash, self.frame_written.contains(&piece), self.uploaded.contains_key(&piece));
+        }
         for &(a, n) in &plan.reads {
             self.upload(a, n);
         }
@@ -2709,8 +2871,10 @@ impl Builder {
                 // (`DS_HALF_DRAW_ZEROWATCH`: at a shot, a draw writing the watched image counted.)
                 if let (Some(zb), true) = (zero_watch(), self.shot.is_some()) {
                     let writes = plan.colors.iter().flatten().any(|c| c.key.base == zb) || self.watch_trace.iter().any(|(b, st, _)| *st && *b == zb) || self.zero_hit;
-                    if writes {
-                        self.zero_check(&format!("draw vs {:016x} ps {ph:016x}", vs.hash));
+                    if writes && self.zero_check(&format!("draw vs {:016x} ps {ph:016x}", vs.hash)) > 0 {
+                        // (A draw that left more texels zero: its targets and pixel state.)
+                        let list: Vec<String> = plan.colors.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| format!("MRT{i} {:#x} {:?} {}x{}x{} slice {} mask {:x}", c.key.base, c.key.format, c.key.width, c.key.height, c.key.layers, c.slice, plan.desc.masks[i]))).collect();
+                        crate::info!("half: frame builder: zero watch:   its exports {:x}, {list:?}, ps state {:?}, args {:?}", ps.as_ref().map_or(0, |p| p.0.mrt), plan.ps, plan.args);
                     }
                 }
                 // (`DS_HALF_DRAW_NANWATCH`: its colour targets at watched addresses checked too.)
