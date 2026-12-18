@@ -87,6 +87,13 @@ crate::own::own! {
 }
 
 /// The texture the engine made at object `t`, if it did.
+/// Whether the engine's maker made a texture the GPU writes (a target or a storage image: usage
+/// other than 0) at memory `base`: the new renderer's frame builder never reads its texels from
+/// guest memory (stale there), its own image of it given instead.
+pub fn target_at(base: u64) -> bool {
+    MADE.lock().as_ref().is_some_and(|m| m.values().any(|e| e.base == base && e.usage != 0))
+}
+
 /// Whether the engine's maker made a texture that is only sampled (usage 0) at memory `base`.
 pub fn sampled_at(base: u64) -> bool {
     MADE.lock().as_ref().is_some_and(|m| m.values().any(|e| e.base == base && e.usage == 0))
