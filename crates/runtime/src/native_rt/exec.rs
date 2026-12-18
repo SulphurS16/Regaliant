@@ -6510,6 +6510,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 if COMMIT_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
                                     crate::info!("native exec: alone mode: flip ticket {t} committed (the GPU passed {v})");
                                 }
+                                super::pages::commit();
                                 crate::hle::libs::videoout::commit_flip(t)
                             }
                             // (Main's stand-in for the hardware counters: every bank reported as

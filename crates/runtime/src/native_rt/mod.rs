@@ -27,6 +27,7 @@ pub mod present;
 pub mod ww;
 pub mod frame;
 pub mod pages;
+pub mod readcheck;
 pub mod shadow;
 pub mod tape;
 pub mod tex;
