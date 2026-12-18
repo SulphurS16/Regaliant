@@ -170,7 +170,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets)\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way\n",
         c(0),
         c(1),
         c(5),
@@ -190,7 +190,9 @@ pub fn status() -> String {
         TEX_COUNTS[2].load(Relaxed),
         TEX_COUNTS[3].load(Relaxed),
         GPU_VIEWS.load(Relaxed),
-        DEPTH_VIEWS.load(Relaxed)
+        DEPTH_VIEWS.load(Relaxed),
+        ALIAS_COPIES[0].load(Relaxed),
+        ALIAS_COPIES[1].load(Relaxed)
     )
 }
 
@@ -226,7 +228,11 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     };
     let name = gpu.name.clone();
     let ex = match Exec::new(gpu, super::exec::SPAN_BASE, super::exec::SPAN_END - super::exec::SPAN_BASE) {
-        Ok(x) => x,
+        Ok(mut x) => {
+            // (The current renderer's held pages read too: no other source for them here.)
+            x.upload_held = true;
+            x
+        }
         Err(e) => {
             crate::error!("half: frame builder: no executor: {e}");
             return;
@@ -319,7 +325,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.traced.clear();
         // (`DS_HALF_DRAW_TRACE`: the first traced address's 64 bytes as the builder's GPU holds
         // them after the frame, beside the CPU's.)
-        if let Some(&t) = trace_bases().first() {
+        for &t in trace_bases() {
             let a = t & !3;
             if let Ok(g) = b.ex.read_mirror(a, 64) {
                 let gw: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -439,6 +445,9 @@ struct Imgs {
     by_base: HashMap<u64, Vec<TKey>>,
     /// Each depth target's stencil plane (its own address: DB_STENCIL_READ_BASE).
     stencil_of: HashMap<u64, TKey>,
+    /// The image written last at each address: a depth target and a colour image of its texels
+    /// (compute writes a depth buffer through an R32 storage view) are kept in step by copies.
+    written: HashMap<u64, TKey>,
     views: HashMap<(u64, i32, bool, u32, u32, u8, bool, bool), u32>,
     used: Vec<TKey>,
 }
@@ -514,6 +523,9 @@ static TEX_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static GPU_VIEWS: AtomicU64 = AtomicU64::new(0);
 /// Of them, depth targets sampled (their depth or stencil aspect).
 static DEPTH_VIEWS: AtomicU64 = AtomicU64::new(0);
+/// Copies between a depth target and the colour image of its texels: colour into depth, depth
+/// into colour.
+static ALIAS_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The views of zeros by kind (dimension, class, storage) and the heap's next free indices.
 #[derive(Default)]
@@ -764,10 +776,12 @@ impl Reg<'_> {
         // plane's own address, as an unsigned one.)
         let stencil_key = imgs.stencil_of.get(&ts.base).copied();
         let depth_key = stencil_key.or_else(|| imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && crate::gpu::images::is_depth(vk::Format::from_raw(k.1))).max_by_key(|k| k.4)));
+        // (A depth target's address read as a texture after compute wrote it as colour: the
+        // colour image's texels; written through a storage view: the colour image, given the
+        // depth's texels first when draws wrote it last.)
+        let colour_last = imgs.written.get(&ts.base).is_some_and(|k| !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)) && k.2 == ts.width && k.3 == ts.height);
+        let depth_key = depth_key.filter(|_| !view.storage && (stencil_key.is_some() || !colour_last));
         if let Some(k) = depth_key {
-            if view.storage {
-                return None;
-            }
             let stencil = stencil_key.is_some();
             let class = if stencil { NumClass::Uint } else { NumClass::Float };
             let vkey = (ts.base, k.1, false, ts.dst_sel as u32 | 0x8000_0000, stencil as u32, class as u8, array, false);
@@ -822,7 +836,11 @@ impl Reg<'_> {
         if view.storage && name.contains("_SRGB") {
             fmt = vk::Format::from_raw(fmt.as_raw() - 6);
         }
-        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1))).max_by_key(|k| k.4)) {
+        // (An address the engine reuses for passes' short-lived images holds several: the one of
+        // this size and texel size, written last where several fit.)
+        let tb = crate::gpu::images::texel_bytes(fmt);
+        let last = imgs.written.get(&ts.base).copied();
+        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == tb).max_by_key(|k| (Some(*k) == last, k.4))) {
             Some(k) => k,
             _ if !view.storage => return None,
             _ => {
@@ -837,6 +855,21 @@ impl Reg<'_> {
         };
         if !imgs.used.contains(&key) {
             imgs.used.push(key);
+        }
+        // (Draws wrote the depth here last: its texels into the colour image before compute
+        // reads or writes them. The colour image the last written from now on, for storage.)
+        if let Some(&w) = imgs.written.get(&ts.base) {
+            if w != key && crate::gpu::images::is_depth(vk::Format::from_raw(w.1)) && w.2 == key.2 && w.3 == key.3 && crate::gpu::images::texel_bytes(fmt) == 4 {
+                if let (Some(d), Some(c)) = (imgs.targets.get(&w), imgs.targets.get(&key)) {
+                    if ex.copy_through(&d.0, &c.0, 1, 4).is_ok() {
+                        ALIAS_COPIES[1].fetch_add(1, Relaxed);
+                    }
+                }
+                imgs.written.insert(ts.base, key);
+            }
+        }
+        if view.storage {
+            imgs.written.insert(ts.base, key);
         }
         let vkey = (ts.base, fmt.as_raw(), view.storage, ts.base_level, ts.last_level, class as u8, array, view.mips);
         if let Some(&i) = imgs.views.get(&vkey) {
@@ -1240,6 +1273,20 @@ impl Builder {
         if !self.imgs.used.contains(&id) {
             self.imgs.used.push(id);
         }
+        // (A depth target compute wrote last as colour, through an R32 storage view: those
+        // texels into its depth plane before the draw.)
+        if depth {
+            if let Some(&w) = self.imgs.written.get(&key.base) {
+                if w != id && !crate::gpu::images::is_depth(vk::Format::from_raw(w.1)) && w.2 == id.2 && w.3 == id.3 && crate::gpu::images::texel_bytes(vk::Format::from_raw(w.1)) == 4 {
+                    if let (Some(c), Some(d)) = (self.imgs.targets.get(&w), self.imgs.targets.get(&id)) {
+                        if self.ex.copy_through(&c.0, &d.0, 1, 4).is_ok() {
+                            ALIAS_COPIES[0].fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        self.imgs.written.insert(key.base, id);
         let vk_ = (id, key.format.as_raw(), mip, slice);
         if let Some(&v) = self.views.get(&vk_) {
             return Some(v);
