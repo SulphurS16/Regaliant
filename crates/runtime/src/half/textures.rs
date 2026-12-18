@@ -34,6 +34,11 @@ pub struct Made {
 const TEXTURE_DESC: u64 = 0xbc;
 
 static MADE: Mutex<Option<HashMap<u64, Made>>> = Mutex::new(None);
+/// How many of them name each memory address, the sampled ones and the ones the GPU writes
+/// (`sampled_at`, `target_at`: asked for every image a program reads).
+static AT: Mutex<Option<HashMap<u64, [u32; 2]>>> = Mutex::new(None);
+/// The textures made so far that the GPU writes (`targets_made`).
+static TARGETS: AtomicU64 = AtomicU64::new(0);
 /// Calls of the maker, the ones that returned nothing.
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -78,7 +83,26 @@ extern "sysv64" fn create(w: i32, h: i32, d: i32, a4: i32, a5: i32, format: u32,
     if serial < LOGGED {
         crate::info!("half: texture {:#x} '{}' sizes {:?} format {} usage {:#x} aa {} at {:#x} (descriptor {:08x?})", t, made.name, made.sizes, made.format, made.usage, made.aa, made.base, made.desc);
     }
-    MADE.lock().get_or_insert_with(HashMap::new).insert(t, made);
+    let kind = (usage != 0) as usize;
+    let before = MADE.lock().get_or_insert_with(HashMap::new).insert(t, made);
+    {
+        let mut g = AT.lock();
+        let at = g.get_or_insert_with(HashMap::new);
+        // (An object made again at the address of one the engine gave up.)
+        if let Some(b) = before {
+            if let Some(n) = at.get_mut(&b.base) {
+                let k = (b.usage != 0) as usize;
+                n[k] = n[k].saturating_sub(1);
+                if *n == [0, 0] {
+                    at.remove(&b.base);
+                }
+            }
+        }
+        at.entry(base).or_insert([0, 0])[kind] += 1;
+    }
+    if kind == 1 {
+        TARGETS.fetch_add(1, Ordering::Release);
+    }
     t
 }
 
@@ -91,12 +115,18 @@ crate::own::own! {
 /// other than 0) at memory `base`: the new renderer's frame builder never reads its texels from
 /// guest memory (stale there), its own image of it given instead.
 pub fn target_at(base: u64) -> bool {
-    MADE.lock().as_ref().is_some_and(|m| m.values().any(|e| e.base == base && e.usage != 0))
+    AT.lock().as_ref().is_some_and(|m| m.get(&base).is_some_and(|n| n[1] > 0))
+}
+
+/// The targets and storage images the engine's maker made so far: an answer of `target_at` holds
+/// while it stays the same.
+pub fn targets_made() -> u64 {
+    TARGETS.load(Ordering::Acquire)
 }
 
 /// Whether the engine's maker made a texture that is only sampled (usage 0) at memory `base`.
 pub fn sampled_at(base: u64) -> bool {
-    MADE.lock().as_ref().is_some_and(|m| m.values().any(|e| e.base == base && e.usage == 0))
+    AT.lock().as_ref().is_some_and(|m| m.get(&base).is_some_and(|n| n[0] > 0))
 }
 
 /// The name of the texture the engine's maker made at memory `base` (the texture check's notes).

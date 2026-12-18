@@ -297,7 +297,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; {} of the engine's copies laid as recorded; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views put in the heap ({} given back unused); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; {} of the engine's copies laid as recorded; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
         c(0),
         c(1),
         c(5),
@@ -317,8 +317,8 @@ pub fn status() -> String {
         TEX_COUNTS[5].load(Relaxed),
         TEX_COUNTS[2].load(Relaxed),
         TEX_COUNTS[3].load(Relaxed),
-        GPU_VIEWS.load(Relaxed),
-        DEPTH_VIEWS.load(Relaxed),
+        VIEWS_MADE.load(Relaxed),
+        VIEWS_BACK.load(Relaxed),
         ALIAS_COPIES[0].load(Relaxed),
         ALIAS_COPIES[1].load(Relaxed),
         FILL_CLEARS.load(Relaxed),
@@ -639,6 +639,24 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         if b.frame % 30 == 0 {
             let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 / 30.0 / 1e6)).collect();
             crate::info!("half: frame builder: a frame's time in the last 30 frames, ms: {}", parts.join(", "));
+            crate::info!(
+                "half: frame builder: frame {}: {} views in the heap ({} made, {} given back so far), {} T#s named; {} textures held ({} MiB; {} made, {} given up), read from its GPU's memory {} times so far, again after data arrived {}, levels streamed in {}; {} images the GPU writes ({} MiB); {} image reads as zeros so far",
+                b.frame,
+                b.zero.by.len(),
+                VIEWS_MADE.load(Relaxed),
+                VIEWS_BACK.load(Relaxed),
+                b.tex.index.len(),
+                b.tex.by_id.len(),
+                b.tex.images.iter().flatten().map(|m| m.img.bytes).sum::<u64>() >> 20,
+                TEX_COUNTS[0].load(Relaxed),
+                TEX_GONE.load(Relaxed),
+                TEX_COUNTS[5].load(Relaxed),
+                TEX_ARRIVED.load(Relaxed),
+                TEX_REFRESHED.load(Relaxed),
+                b.imgs.targets.len(),
+                b.imgs.bytes() >> 20,
+                TEX_COUNTS[3].load(Relaxed)
+            );
         }
         COUNTS[0].fetch_add(1, Relaxed);
         let built = std::mem::take(&mut b.built);
@@ -719,6 +737,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.uploaded.clear();
         b.frame_written.clear();
         b.tex.bytes = 0;
+        if b.frame % 32 == 0 || b.zero.tight() {
+            b.sweep();
+        }
         b.build_later();
     }
 }
@@ -1048,14 +1069,18 @@ fn pcache_file() -> Option<std::path::PathBuf> {
     std::env::var_os("DS_HALF_DRAW_PCACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
+/// An image the GPU writes: address, format, width, height, slices (a volume's depth), levels
+/// (`VOLUME` with them for a 3D image: an array of the same numbers is another one).
 type TKey = (u64, i32, u32, u32, u32, u32);
+const VOLUME: u32 = 1 << 8;
 
 /// The images the GPU writes, one per memory address: the targets draws write and the storage
 /// images dispatches write, by key and by base address, their views as storage or sampled
 /// images in the heap, and the ones this frame used (for its pictures).
 #[derive(Default)]
 struct Imgs {
-    targets: HashMap<TKey, (NImage, vk::Format, Vec<vk::ImageView>)>,
+    /// Each image, its format and the last frame that used it (plus one; 0: none yet).
+    targets: HashMap<TKey, (NImage, vk::Format, u64)>,
     by_base: HashMap<u64, Vec<TKey>>,
     /// Each depth target's stencil plane (its own address: DB_STENCIL_READ_BASE).
     stencil_of: HashMap<u64, TKey>,
@@ -1068,44 +1093,101 @@ struct Imgs {
     /// The image written last at each address: a depth target and a colour image of its texels
     /// (compute writes a depth buffer through an R32 storage view) are kept in step by copies.
     written: HashMap<u64, TKey>,
-    views: HashMap<(u64, i32, bool, u32, u32, u8, bool, bool), u32>,
+    /// Images made and stencil planes learnt so far: a T# found to name none of them still names
+    /// none while this stays the same.
+    epoch: u64,
+    /// The images this frame used, each once, in their order.
     used: Vec<TKey>,
 }
 
-/// The textures the builder made (plain 2D ones, from the game's memory as a frame was taken):
-/// their heap indices by T#, the images kept, and this frame's bytes made (`TEX_BUDGET`).
+impl Imgs {
+    /// A new image at its address.
+    fn add(&mut self, ex: &mut Exec, k: TKey, img: NImage, fmt: vk::Format) {
+        // (One of the same key there already was found by nothing: given up, never left behind. Two
+        // kinds of image of one key, each made anew at every use, took ~100 MB a frame until the
+        // game fell for want of memory, run 20261218-165318.)
+        if let Some((old, _, _)) = self.targets.insert(k, (img, fmt, 0)) {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 16 {
+                crate::warn!("half: frame builder: the image at {:#x} {fmt:?} {}x{}x{} (levels {:#x}) made again over itself", k.0, k.2, k.3, k.4, k.5);
+            }
+            ex.retire_image(old, Vec::new());
+        } else {
+            self.by_base.entry(k.0).or_default().push(k);
+        }
+        self.epoch += 1;
+    }
+
+    /// Its images' memory, bytes.
+    fn bytes(&self) -> u64 {
+        self.targets.values().map(|x| x.0.bytes).sum()
+    }
+
+    /// An image used in `frame`.
+    fn touch(&mut self, k: TKey, frame: u64) {
+        if let Some(x) = self.targets.get_mut(&k) {
+            if x.2 != frame + 1 {
+                x.2 = frame + 1;
+                self.used.push(k);
+            }
+        }
+    }
+}
+
+/// A texture's identity: address, format, width, height, layers, type, layout, levels. One image
+/// for every T# of it, whatever levels, channel selects or LOD clamp each views.
+type TexId = (u64, u16, u32, u32, u32, u32, u32, u32);
+
+/// A texture made from the game's memory.
+struct TexImage {
+    img: NImage,
+    ident: TexId,
+    /// Its finest level read from memory with texels in it (the T#'s LOD clamp then).
+    fresh: u32,
+    /// Its memory (address, bytes), and whether texture data arrived there since it was read
+    /// (`ARRIVALS`).
+    range: (u64, u64),
+    stale: bool,
+    /// Read from the builder's GPU window, its memory written by the GPU: the frame it was read in.
+    gpu_frame: Option<u64>,
+    /// The last frame `gpu_frame` was worked out in, and the last one a record named it in.
+    asked: u64,
+    last: u64,
+}
+
+/// What a T# (and a view's dimension) was given: the texture's image, the view's slot and heap
+/// index, the last frame a record named it, and the images known then (`Imgs::epoch`,
+/// `half::textures::targets_made`): an image of the GPU's at its address since is found first.
+struct Named {
+    img: usize,
+    slot: usize,
+    i: u32,
+    last: u64,
+    epoch: (u64, u64),
+}
+
+/// The textures the builder made from the game's memory as a frame was taken, the T#s that name
+/// them, and this frame's bytes read (`TEX_BUDGET`).
 #[derive(Default)]
 struct Texes {
-    index: HashMap<([u32; 8], u8), u32>,
-    /// The images by identity (address, format, size, layers, type, layout, levels): one image
-    /// for every T# of it, whatever levels, channel selects or LOD clamp each views.
-    by_id: HashMap<(u64, u16, u32, u32, u32, u32, u32, u32), usize>,
-    /// Views of textures of the GPU's memory, made again each frame, and their frame.
-    per_frame: HashSet<([u32; 8], u8)>,
-    frame_of: HashMap<([u32; 8], u8), u64>,
+    index: HashMap<([u32; 8], u8), Named>,
+    by_id: HashMap<TexId, usize>,
     /// The T#s (and views' dimensions) refused, with why and in which frame.
     failed: HashMap<([u32; 8], u8), (String, u64)>,
-    images: Vec<NImage>,
-    /// Each image's finest level read from memory with texels in it (the T#'s LOD clamp then).
-    fresh: Vec<u32>,
-    /// Each image's memory (address, bytes) and whether texture data arrived there since it was
-    /// read (`ARRIVALS`).
-    ranges: Vec<(u64, u64)>,
-    stale: Vec<bool>,
-    /// The image behind each view (by T# and dimension).
-    view_img: HashMap<([u32; 8], u8), usize>,
+    images: Vec<Option<TexImage>>,
+    /// The places in `images` of textures given up.
+    spare: Vec<usize>,
     bytes: u64,
 }
 
 /// A format's own class: its view's numeric type, the heap part its index goes in.
 fn native_class(f: vk::Format) -> rdna::translate::NumClass {
-    let name = format!("{f:?}");
-    if name.contains("_UINT") {
-        rdna::translate::NumClass::Uint
-    } else if name.contains("_SINT") {
-        rdna::translate::NumClass::Sint
-    } else {
-        rdna::translate::NumClass::Float
+    // (Vulkan's numbers: the 8-bit families' fifth and sixth of seven, the 10-bit and 16-bit ones'
+    // and the 32- and 64-bit ones' first two of three, and stencil. Asked for every image read.)
+    match f.as_raw() {
+        13 | 20 | 27 | 34 | 41 | 48 | 55 | 62 | 68 | 74 | 81 | 88 | 95 | 98 | 101 | 104 | 107 | 110 | 113 | 116 | 119 | 127..=130 => rdna::translate::NumClass::Uint,
+        14 | 21 | 28 | 35 | 42 | 49 | 56 | 63 | 69 | 75 | 82 | 89 | 96 | 99 | 102 | 105 | 108 | 111 | 114 | 117 | 120 => rdna::translate::NumClass::Sint,
+        _ => rdna::translate::NumClass::Float,
     }
 }
 
@@ -1152,15 +1234,12 @@ const TEX_BUDGET: u64 = 768 << 20;
 /// Textures made, their bytes, put off for the budget, image reads as zeros, made from memory
 /// only partly mapped, made from the GPU's memory.
 static TEX_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// Views of the images the GPU writes (targets and storage images) put in the heap.
-static GPU_VIEWS: AtomicU64 = AtomicU64::new(0);
-/// Of them, depth targets sampled (their depth or stencil aspect).
-static DEPTH_VIEWS: AtomicU64 = AtomicU64::new(0);
 /// Copies between a depth target and the colour image of its texels: colour into depth, depth
 /// into colour.
 static ALIAS_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The views of zeros by kind (dimension, class, storage) and the heap's next free indices.
+/// The heap's indices: the views of zeros by kind (dimension, class, storage), the views made by
+/// what they show, the next free index of each part and the ones given back.
 #[derive(Default)]
 struct Zeros {
     views: HashMap<(u8, u8, bool, bool), u32>,
@@ -1170,14 +1249,67 @@ struct Zeros {
     /// part, as the pre-walk's registry gives them (`class_part`: a program's dynamic form types
     /// an image by its view's index), the part's first one a view of zeros.
     next: HashMap<(bool, u8), u32>,
+    /// The indices given back, by part and by how many stand together (`MIP_VIEWS` or one).
+    back: HashMap<(bool, u8, u32), Vec<u32>>,
+    /// The views in the heap by what they show, their slots, and the slots given back.
+    by: HashMap<Shown, usize>,
+    slots: Vec<Option<Slot>>,
+    spare: Vec<usize>,
     sampler: u32,
     /// The samplers made by S# (and depth comparison), their heap indices.
     samplers: HashMap<([u32; 4], bool), u32>,
     next_sampler: u32,
 }
 
+/// What a heap index shows: the image, as which type and format, its channels, levels and slices.
+/// One index each, however many T#s name it: a streamed texture's T# moves its LOD clamp's
+/// fraction from frame to frame and the view made from it stays the same. (An index a T# and never
+/// given back used the float part's 57,344 up ~360 frames into the courtyard; from then on ~900
+/// textures read as zeros, the materials' alpha tests left the castle out of the G-buffer and the
+/// picture was dark fog: run 20261218-153747.)
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Shown {
+    image: vk::Image,
+    format: vk::Format,
+    ty: vk::ImageViewType,
+    /// Colour, or a depth target's depth or stencil plane.
+    aspect: vk::ImageAspectFlags,
+    storage: bool,
+    /// Consecutive views, one a level (`MIP_VIEWS`).
+    mips: bool,
+    /// The T#'s channel selects (DST_SEL, three bits each; 0 for storage views).
+    sel: u16,
+    base_level: u32,
+    levels: u32,
+    base_layer: u32,
+    layers: u32,
+}
+
+/// A view in the heap: its first index, its class's part, and the last frame a record named it.
+struct Slot {
+    shown: Shown,
+    class: u8,
+    i: u32,
+    views: Vec<vk::ImageView>,
+    last: u64,
+}
+
+/// Frames a view (and a T# that names one) stays with no record naming it, then given back.
+const VIEW_FRAMES: u64 = 240;
+/// Frames a texture's image stays with no record naming it.
+const TEX_FRAMES: u64 = 4096;
+const HEAP_FULL: &str = "the heap's part is full";
+/// Views put in the heap and given back (`Zeros::show`, `Builder::sweep`).
+static VIEWS_MADE: AtomicU64 = AtomicU64::new(0);
+static VIEWS_BACK: AtomicU64 = AtomicU64::new(0);
+/// Textures' images given up unused.
+static TEX_GONE: AtomicU64 = AtomicU64::new(0);
+
 impl Zeros {
     fn take(&mut self, storage: bool, class: rdna::translate::NumClass, n: u32) -> Option<u32> {
+        if let Some(i) = self.back.get_mut(&(storage, class as u8, n)).and_then(Vec::pop) {
+            return Some(i);
+        }
         let ((start, end), _) = ::native::gpu::heap_parts(storage, class);
         let e = self.next.entry((storage, class as u8)).or_insert(start + 1);
         let i = *e;
@@ -1186,6 +1318,107 @@ impl Zeros {
         }
         *e += n;
         Some(i)
+    }
+
+    /// Whether a part of the heap has under an eighth of its indices left.
+    fn tight(&self) -> bool {
+        use rdna::translate::NumClass as C;
+        [false, true].iter().any(|&st| {
+            [C::Float, C::Sint, C::Uint].iter().any(|&c| {
+                let ((start, end), _) = ::native::gpu::heap_parts(st, c);
+                let next = self.next.get(&(st, c as u8)).copied().unwrap_or(start);
+                let back: u32 = self.back.iter().filter(|(k, _)| k.0 == st && k.1 == c as u8).map(|(k, v)| k.2 * v.len() as u32).sum();
+                end.saturating_sub(next) + back < (end - start) / 8
+            })
+        })
+    }
+
+    /// The heap index of `img`'s view as `want` says, and its slot: made when nothing shows it yet.
+    fn show(&mut self, ex: &mut Exec, img: &NImage, want: Shown, class: rdna::translate::NumClass, frame: u64) -> Result<(u32, usize), String> {
+        if let Some(&s) = self.by.get(&want) {
+            if let Some(slot) = self.slots[s].as_mut() {
+                slot.last = frame;
+                return Ok((slot.i, s));
+            }
+        }
+        let n = if want.storage && want.mips { rdna::translate::MIP_VIEWS } else { 1 };
+        let Some(i) = self.take(want.storage, class, n) else {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("half: frame builder: no index left in the {} heap's {class:?} part: an image of the frame reads as zeros", if want.storage { "storage" } else { "sampled" });
+            }
+            return Err(HEAP_FULL.into());
+        };
+        let sel = |s: u16| match s & 7 {
+            0 => vk::ComponentSwizzle::ZERO,
+            1 => vk::ComponentSwizzle::ONE,
+            4 => vk::ComponentSwizzle::R,
+            5 => vk::ComponentSwizzle::G,
+            6 => vk::ComponentSwizzle::B,
+            _ => vk::ComponentSwizzle::A,
+        };
+        let comps = if want.storage { vk::ComponentMapping::default() } else { vk::ComponentMapping { r: sel(want.sel), g: sel(want.sel >> 3), b: sel(want.sel >> 6), a: sel(want.sel >> 9) } };
+        let have = img.desc.levels.max(1);
+        let mut views = Vec::with_capacity(n as usize);
+        for k in 0..n {
+            let made = if want.aspect == vk::ImageAspectFlags::DEPTH {
+                ex.depth_view(img, want.ty, comps, want.base_layer, want.layers)
+            } else if want.aspect == vk::ImageAspectFlags::STENCIL {
+                ex.stencil_view(img, want.ty, comps, want.base_layer, want.layers)
+            } else {
+                ex.image_view(img, want.ty, want.format, comps, (want.base_level + k).min(have - 1), want.levels, want.base_layer, want.layers, want.storage)
+            };
+            match made {
+                Ok(v) => views.push(v),
+                Err(e) => {
+                    ex.retire_views(views);
+                    self.back.entry((want.storage, class as u8, n)).or_default().push(i);
+                    return Err(e);
+                }
+            }
+        }
+        let binding = if want.storage { rdna::translate::native::HEAP_STORAGE } else { rdna::translate::native::HEAP_SAMPLED };
+        for (k, &v) in views.iter().enumerate() {
+            ex.heap_put_ordered(binding, i + k as u32, v, vk::Sampler::null());
+        }
+        let slot = Some(Slot { shown: want, class: class as u8, i, views, last: frame });
+        let s = match self.spare.pop() {
+            Some(s) => {
+                self.slots[s] = slot;
+                s
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        self.by.insert(want, s);
+        VIEWS_MADE.fetch_add(1, Relaxed);
+        Ok((i, s))
+    }
+
+    fn touch(&mut self, s: usize, frame: u64) {
+        if let Some(slot) = self.slots[s].as_mut() {
+            slot.last = frame;
+        }
+    }
+
+    /// The views `gone` says given back, their indices free again (the GPU done with them: after
+    /// the frame's work, `run`).
+    fn give_back(&mut self, ex: &mut Exec, gone: impl Fn(&Slot) -> bool) {
+        let mut old = Vec::new();
+        for s in 0..self.slots.len() {
+            if !self.slots[s].as_ref().is_some_and(&gone) {
+                continue;
+            }
+            let Some(slot) = self.slots[s].take() else { continue };
+            self.by.remove(&slot.shown);
+            self.back.entry((slot.shown.storage, slot.class, slot.views.len() as u32)).or_default().push(slot.i);
+            self.spare.push(s);
+            VIEWS_BACK.fetch_add(1, Relaxed);
+            old.extend(slot.views);
+        }
+        ex.retire_views(old);
     }
 }
 
@@ -1257,13 +1490,38 @@ impl Reg<'_> {
 }
 
 impl Reg<'_> {
+    /// The frame being drawn.
+    fn frame(&self) -> u64 {
+        self.gpu_mem.map_or(0, |g| g.3)
+    }
+
+    /// What `texture` answered for this T# before, while it holds: no texture data arrived in its
+    /// memory since, no image of the GPU's came to its address.
+    fn known_texture(&mut self, t: &[u32; 8], view: View) -> Option<u32> {
+        if view.storage || view.depth {
+            return None;
+        }
+        let frame = self.frame();
+        let epoch = (self.imgs.as_deref()?.epoch, crate::half::textures::targets_made());
+        let tex = self.tex.as_deref_mut()?;
+        let n = tex.index.get_mut(&(*t, view.dim as u8)).filter(|n| n.epoch == epoch)?;
+        let im = tex.images[n.img].as_mut()?;
+        if im.stale || im.gpu_frame.is_some_and(|f| f != frame) {
+            return None;
+        }
+        n.last = frame;
+        im.last = frame;
+        self.zero.touch(n.slot, frame);
+        Some(n.i)
+    }
+
     /// A texture from the game's memory: 2D, 2D arrays, cubes and cube arrays (every level and
     /// layer de-tiled here), 3D (its first level), viewed as the T# and the program's view ask,
     /// with the T#'s channel selects, in its format's own class (`native_class`).
     fn texture(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         // (A texture refused once in a frame is refused at once for the rest of it: a frame reads
         // some thousands of times what it cannot make.)
-        let frame = self.gpu_mem.map_or(u64::MAX, |g| g.3);
+        let frame = self.frame();
         let key = (*t, view.dim as u8);
         if let Some(tex) = self.tex.as_deref() {
             if let Some((e, f)) = tex.failed.get(&key) {
@@ -1282,17 +1540,13 @@ impl Reg<'_> {
     fn texture_made(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         let _p = Prof::new(3);
         use rdna::translate::ImageDim as D;
-        let Some(tex) = self.tex.as_deref_mut() else { return Err("no textures".into()) };
-        let dim_code = view.dim as u8;
-        if let Some(&i) = tex.index.get(&(*t, dim_code)) {
-            let stale = tex.view_img.get(&(*t, dim_code)).is_some_and(|&im| tex.stale[im]);
-            if !stale && (!tex.per_frame.contains(&(*t, dim_code)) || tex.frame_of.get(&(*t, dim_code)) == self.gpu_mem.map(|g| g.3).as_ref()) {
-                return Ok(i);
-            }
-        }
         if view.storage || view.depth {
             return Err("a storage or depth view".into());
         }
+        let frame = self.frame();
+        let epoch = (self.imgs.as_deref().map_or(0, |m| m.epoch), crate::half::textures::targets_made());
+        let Reg { ex, zero, tex, gpu_mem, .. } = self;
+        let Some(tex) = tex.as_deref_mut() else { return Err("no textures".into()) };
         let ts = crate::gpu::desc::Tsharp::decode(t);
         if ts.base == 0 {
             return Err("a null T#".into());
@@ -1302,7 +1556,7 @@ impl Reg<'_> {
         let (vt, first, count_layers, ty3d, cube) = match (ts.ty, view.dim) {
             (9, D::D2) => (vk::ImageViewType::TYPE_2D, 0, 1, false, false),
             (9, D::D2Array) => (vk::ImageViewType::TYPE_2D_ARRAY, 0, 1, false, false),
-            (13, D::D2Array) => (vk::ImageViewType::TYPE_2D_ARRAY, 0, layers, false, false),
+            (13, D::D2Array) => (vk::ImageViewType::TYPE_2D_ARRAY, ts.base_array.min(layers - 1), layers - ts.base_array.min(layers - 1), false, false),
             (13, D::D2) => (vk::ImageViewType::TYPE_2D, ts.base_array.min(layers - 1), 1, false, false),
             (11, D::CubeArray) if layers % 6 == 0 => (vk::ImageViewType::CUBE_ARRAY, 0, layers, false, true),
             (11, D::Cube) if layers >= 6 => (vk::ImageViewType::CUBE, (ts.base_array / 6 * 6).min(layers - 6), 6, false, true),
@@ -1335,153 +1589,139 @@ impl Reg<'_> {
         if size == 0 || size > (1 << 30) {
             return Err("its size".into());
         }
+        let ident = (ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels);
+        let have = tex.by_id.get(&ident).copied().filter(|&i| tex.images[i].is_some());
         // (Memory the GPU wrote, through buffers: the texels in the builder's GPU window, not guest
-        // memory's stale ones, the image built again in each frame that reads it.)
+        // memory's stale ones, read again in each frame that reads the texture. Asked once a frame.)
         const CH: u64 = 64 << 10;
-        let gpu_frame = self.gpu_mem.and_then(|(g, fw, ever, f)| {
-            let mut c = ts.base & !(CH - 1);
-            let mut any = false;
-            while c < ts.base + size {
-                // (Written by the builder's GPU in this frame, or earlier and still held by the
-                // current renderer: the GPU's newest words, guest memory's not.)
-                any |= g.contains_key(&c) || fw.contains(&c) || (ever.contains(&c) && ::native::exec::held_any(c, CH));
-                c += CH;
-            }
-            any.then_some(f)
-        });
-        let made = tex.by_id.contains_key(&(ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels | (gpu_frame.map_or(0, |f| f as u32 + 1) << 8)));
-        // (One larger than the budget made in a frame that made nothing before it.)
-        if !made && tex.bytes > 0 && tex.bytes + size > TEX_BUDGET {
-            TEX_COUNTS[2].fetch_add(1, Relaxed);
-            return Err("this frame's budget".into());
-        }
-        let copy;
-        let whole = gpu_frame.is_none() && crate::gpu::cp::guest_readable(ts.base, size);
-        let src: &[u8] = if gpu_frame.is_some() {
-            copy = self.ex.read_mirror(ts.base, size)?;
-            TEX_COUNTS[2 + 3].fetch_add(1, Relaxed);
-            &copy
-        } else if whole {
-            unsafe { std::slice::from_raw_parts(ts.base as *const u8, size as usize) }
-        } else {
-            const PIECE: u64 = 64 << 10;
-            let mut v = vec![0u8; size as usize];
-            let mut any = false;
-            let mut at = 0u64;
-            while at < size {
-                let n = (size - at).min(PIECE - ((ts.base + at) & (PIECE - 1)));
-                if crate::gpu::cp::guest_readable(ts.base + at, n) {
-                    v[at as usize..(at + n) as usize].copy_from_slice(unsafe { std::slice::from_raw_parts((ts.base + at) as *const u8, n as usize) });
-                    any = true;
+        let asked = have.and_then(|i| tex.images[i].as_ref()).filter(|m| m.asked == frame).map(|m| m.gpu_frame);
+        let gpu_frame = asked.unwrap_or_else(|| {
+            gpu_mem.and_then(|(g, fw, ever, f)| {
+                let mut c = ts.base & !(CH - 1);
+                let mut any = false;
+                while c < ts.base + size && !any {
+                    // (Written by the builder's GPU in this frame, or earlier and still held by the
+                    // current renderer: the GPU's newest words, guest memory's not.)
+                    any = g.contains_key(&c) || fw.contains(&c) || (ever.contains(&c) && ::native::exec::held_any(c, CH));
+                    c += CH;
                 }
-                at += n;
-            }
-            if !any {
-                return Err("its memory".into());
-            }
-            TEX_COUNTS[2 + 2].fetch_add(1, Relaxed);
-            copy = v;
-            &copy
-        };
-        // (A texture of the GPU's memory: one image a frame.)
-        let ident = (ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels | (gpu_frame.map_or(0, |f| f as u32 + 1) << 8));
-        let have = tex.by_id.get(&ident).copied();
+                any.then_some(f)
+            })
+        });
         // (The T#'s LOD clamp (MIN_LOD, 4.8 fixed point): the streamed texture's finest level in
         // memory now; the levels finer than it hold no texels yet.)
         let resident = if ty3d { 0 } else { (ts.min_lod >> 8).min(levels - 1) };
-        if have.is_none() {
-            tex.bytes += size;
-            let img = self.ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
-            let mut buf = Vec::new();
-            match &lay {
-                Lay::Flat(l) => {
-                    for mip in 0..levels {
-                        for layer in 0..image_layers {
-                            l.detile(src, mip as usize, layer, &mut buf);
-                            self.ex.upload_level(&img, mip, layer, 1, &buf)?;
-                        }
-                    }
-                }
-                Lay::Vol(l) => {
-                    l.detile(src, &mut buf);
-                    self.ex.upload_level(&img, 0, 0, 1, &buf)?;
-                }
-            }
-            tex.images.push(img);
-            tex.fresh.push(resident);
-            tex.ranges.push((ts.base, size));
-            tex.stale.push(false);
-            tex.by_id.insert(ident, tex.images.len() - 1);
-            TEX_COUNTS[0].fetch_add(1, Relaxed);
-            TEX_COUNTS[1].fetch_add(size, Relaxed);
-        } else if let (Some(i), true) = (have, have.is_some_and(|i| tex.stale[i])) {
-            // (Texture data arrived in its memory since it was read: all of it read again.)
-            let mut buf = Vec::new();
-            match &lay {
-                Lay::Flat(l) => {
-                    for mip in 0..levels {
-                        for layer in 0..image_layers {
-                            l.detile(src, mip as usize, layer, &mut buf);
-                            self.ex.upload_level(&tex.images[i], mip, layer, 1, &buf)?;
-                        }
-                    }
-                }
-                Lay::Vol(l) => {
-                    l.detile(src, &mut buf);
-                    self.ex.upload_level(&tex.images[i], 0, 0, 1, &buf)?;
-                }
-            }
-            tex.stale[i] = false;
-            tex.fresh[i] = resident;
-            TEX_ARRIVED.fetch_add(1, Relaxed);
-        } else if let (Some(i), Lay::Flat(l)) = (have, &lay) {
-            // (Levels streamed in since the image was made (the clamp lower now): read again from
-            // memory. Made once from memory as it stood, a texture whose finer levels came later
-            // was sampled black there: the courtyard's trees, ground and player, run
-            // 20261218-092419.)
-            if resident < tex.fresh[i] {
-                let mut buf = Vec::new();
-                for mip in resident..tex.fresh[i] {
-                    for layer in 0..image_layers {
-                        l.detile(src, mip as usize, layer, &mut buf);
-                        self.ex.upload_level(&tex.images[i], mip, layer, 1, &buf)?;
-                    }
-                }
-                tex.fresh[i] = resident;
-                TEX_REFRESHED.fetch_add(1, Relaxed);
-            }
-        }
-        let img_i = tex.by_id[&ident];
-        tex.view_img.insert((*t, dim_code), img_i);
-        if let Some(&i) = tex.index.get(&(*t, dim_code)) {
-            if !tex.per_frame.contains(&(*t, dim_code)) {
-                return Ok(i);
-            }
-        }
-        let img = &tex.images[img_i];
-        let sel = |s: u16| match s & 7 {
-            0 => vk::ComponentSwizzle::ZERO,
-            1 => vk::ComponentSwizzle::ONE,
-            4 => vk::ComponentSwizzle::R,
-            5 => vk::ComponentSwizzle::G,
-            6 => vk::ComponentSwizzle::B,
-            _ => vk::ComponentSwizzle::A,
+        // What of it to read now: all of it (new to the builder, texture data arrived in its memory
+        // since, or the GPU's in a new frame), the levels streamed in since, or nothing. (Made once
+        // from memory as it stood, a texture whose finer levels came later was sampled black there:
+        // the courtyard's trees, ground and player, run 20261218-092419.)
+        let (all, was) = match have.and_then(|i| tex.images[i].as_ref()) {
+            Some(m) => (m.stale || m.gpu_frame != gpu_frame, m.fresh),
+            None => (true, levels),
         };
-        let comps = vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) };
+        // (One larger than the budget read in a frame that read nothing before it; past the budget
+        // a texture made already keeps its texels for this frame.)
+        let over = all && tex.bytes > 0 && tex.bytes + size > TEX_BUDGET;
+        if over {
+            TEX_COUNTS[2].fetch_add(1, Relaxed);
+            if have.is_none() {
+                return Err("this frame's budget".into());
+            }
+        }
+        let mut at = have;
+        if !over && (all || resident < was) {
+            let copy;
+            let mut none = false;
+            let whole = gpu_frame.is_none() && crate::gpu::cp::guest_readable(ts.base, size);
+            let src: &[u8] = if gpu_frame.is_some() {
+                copy = ex.read_mirror(ts.base, size)?;
+                TEX_COUNTS[2 + 3].fetch_add(1, Relaxed);
+                &copy
+            } else if whole {
+                unsafe { std::slice::from_raw_parts(ts.base as *const u8, size as usize) }
+            } else {
+                const PIECE: u64 = 64 << 10;
+                let mut v = vec![0u8; size as usize];
+                let mut any = false;
+                let mut at = 0u64;
+                while at < size {
+                    let n = (size - at).min(PIECE - ((ts.base + at) & (PIECE - 1)));
+                    if crate::gpu::cp::guest_readable(ts.base + at, n) {
+                        v[at as usize..(at + n) as usize].copy_from_slice(unsafe { std::slice::from_raw_parts((ts.base + at) as *const u8, n as usize) });
+                        any = true;
+                    }
+                    at += n;
+                }
+                none = !any;
+                TEX_COUNTS[2 + 2].fetch_add(any as u64, Relaxed);
+                copy = v;
+                &copy
+            };
+            if none && have.is_none() {
+                return Err("its memory".into());
+            }
+            if !none {
+                let i = match have {
+                    Some(i) => i,
+                    None => {
+                        let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
+                        let m = Some(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame, asked: frame, last: frame });
+                        TEX_COUNTS[0].fetch_add(1, Relaxed);
+                        TEX_COUNTS[1].fetch_add(size, Relaxed);
+                        let i = match tex.spare.pop() {
+                            Some(i) => {
+                                tex.images[i] = m;
+                                i
+                            }
+                            None => {
+                                tex.images.push(m);
+                                tex.images.len() - 1
+                            }
+                        };
+                        tex.by_id.insert(ident, i);
+                        at = Some(i);
+                        i
+                    }
+                };
+                let Some(m) = tex.images[i].as_mut() else { return Err("its image".into()) };
+                let (from, to) = if all { (0, levels) } else { (resident, was) };
+                let mut buf = Vec::new();
+                match &lay {
+                    Lay::Flat(l) => {
+                        for mip in from..to {
+                            for layer in 0..image_layers {
+                                l.detile(src, mip as usize, layer, &mut buf);
+                                ex.upload_level(&m.img, mip, layer, 1, &buf)?;
+                            }
+                        }
+                    }
+                    Lay::Vol(l) => {
+                        l.detile(src, &mut buf);
+                        ex.upload_level(&m.img, 0, 0, 1, &buf)?;
+                    }
+                }
+                if all {
+                    tex.bytes += size;
+                    TEX_ARRIVED.fetch_add((have.is_some() && gpu_frame.is_none()) as u64, Relaxed);
+                } else {
+                    TEX_REFRESHED.fetch_add(1, Relaxed);
+                }
+                m.stale = false;
+                m.fresh = resident;
+                m.gpu_frame = gpu_frame;
+            }
+        }
+        let Some((img_i, m)) = at.and_then(|i| tex.images[i].as_mut().map(|m| (i, m))) else { return Err("its image".into()) };
+        m.asked = frame;
+        m.last = frame;
         // (Its first level the T#'s LOD clamp's whole part (MIN_LOD, 4.8 fixed point) at least: a
         // streamed texture's levels not yet in memory are past it, as the GPU's sampling keeps.)
         let clamp = (ts.min_lod >> 8).min(levels - 1);
         let base = ts.base_level.max(clamp).min(levels - 1);
         let count = (ts.last_level.max(base) - base + 1).min(levels - base);
-        let v = self.ex.image_view(img, vt, format, comps, base, count, first, count_layers, false)?;
-        let class = native_class(format);
-        let i = self.zero.take(false, class, 1).ok_or("the sampled heap's part is full")?;
-        self.ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLED, i, v, vk::Sampler::null());
-        tex.index.insert((*t, dim_code), i);
-        if let Some(f) = gpu_frame {
-            tex.per_frame.insert((*t, dim_code));
-            tex.frame_of.insert((*t, dim_code), f);
-        }
+        let want = Shown { image: m.img.image, format, ty: vt, aspect: vk::ImageAspectFlags::COLOR, storage: false, mips: false, sel: ts.dst_sel, base_level: base, levels: count, base_layer: first, layers: count_layers };
+        let (i, slot) = zero.show(ex, &m.img, want, native_class(format), frame)?;
+        tex.index.insert((*t, view.dim as u8), Named { img: img_i, slot, i, last: frame, epoch });
         Ok(i)
     }
 }
@@ -1494,18 +1734,36 @@ impl Reg<'_> {
     /// does not write (a texture).
     fn gpu_image(&mut self, t: &[u32; 8], view: View) -> Option<u32> {
         use rdna::translate::{ImageDim, NumClass};
+        let frame = self.frame();
         let Reg { ex, zero, imgs, .. } = self;
         let imgs = imgs.as_deref_mut()?;
         let ts = crate::gpu::desc::Tsharp::decode(t);
         let array = matches!(view.dim, ImageDim::D2Array);
         // (A 3D image the GPU writes, the froxel fog's volume: one 3D image at its address.)
         let vol = matches!(view.dim, ImageDim::D3);
-        if vol && ts.ty != 10 {
+        // (And a view of one as anything but a volume is the one its program does not read: an
+        // address given by either kind of T# has a variable of each, `ImageAlt`.)
+        if vol != (ts.ty == 10) {
             return None;
         }
         if ts.base == 0 || !(matches!(view.dim, ImageDim::D2) || array || vol) {
             return None;
         }
+        // (A sampled view of memory nothing drew or wrote yet: a texture, unless the engine made it
+        // as a target or storage image (`half::textures::target_at`), whose texels in guest memory
+        // are stale: then the image made here, zeroed, as the GPU's.)
+        if !view.storage && !imgs.by_base.contains_key(&ts.base) && !imgs.stencil_of.contains_key(&ts.base) && !crate::half::textures::target_at(ts.base) {
+            return None;
+        }
+        // (The T#'s slices: the resource's, and the first one it names (BASE_ARRAY), which a 2D view
+        // reads or writes alone and an array view starts at, as the current renderer's views.)
+        let t_layers = if matches!(ts.ty, 10 | 11 | 12 | 13 | 15) { ts.depth.max(1) } else { 1 };
+        let first = if vol { 0 } else { ts.base_array.min(t_layers - 1) };
+        let slices = |have: u32| {
+            let have = have.max(1);
+            let first = first.min(have - 1);
+            (first, if array { t_layers.min(have).max(first + 1) - first } else { 1 })
+        };
         // (A depth target sampled: its depth aspect as a float texture; its stencil plane, at the
         // plane's own address, as an unsigned one.)
         let stencil_key = imgs.stencil_of.get(&ts.base).copied();
@@ -1518,82 +1776,77 @@ impl Reg<'_> {
         if let Some(k) = depth_key {
             let stencil = stencil_key.is_some();
             let class = if stencil { NumClass::Uint } else { NumClass::Float };
-            let vkey = (ts.base, k.1, false, ts.dst_sel as u32 | 0x8000_0000, stencil as u32, class as u8, array, false);
-            if !imgs.used.contains(&k) {
-                imgs.used.push(k);
-            }
-            if let Some(&i) = imgs.views.get(&vkey) {
-                return Some(i);
-            }
+            imgs.touch(k, frame);
             let (img, _, _) = imgs.targets.get(&k)?;
             if stencil && !matches!(img.desc.format, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT) {
                 return None;
             }
-            let (vt, layers) = if array { (vk::ImageViewType::TYPE_2D_ARRAY, img.desc.layers.max(1)) } else { (vk::ImageViewType::TYPE_2D, 1) };
+            let (base_layer, layers) = slices(img.desc.layers);
             // (The T#'s channel selects, as the current renderer's stencil views take them: the
             // tiles' classification reads the stencil in G, `image_load ... dmask:0x2`.)
-            let sel = |s: u16| match s & 7 {
-                0 => vk::ComponentSwizzle::ZERO,
-                1 => vk::ComponentSwizzle::ONE,
-                4 => vk::ComponentSwizzle::R,
-                5 => vk::ComponentSwizzle::G,
-                6 => vk::ComponentSwizzle::B,
-                _ => vk::ComponentSwizzle::A,
+            let want = Shown {
+                image: img.image,
+                format: img.desc.format,
+                ty: if array { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
+                aspect: if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH },
+                storage: false,
+                mips: false,
+                sel: ts.dst_sel,
+                base_level: 0,
+                levels: 1,
+                base_layer,
+                layers,
             };
-            let comps = vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) };
-            let made = if stencil { ex.stencil_view(img, vt, comps, 0, layers) } else { ex.depth_view(img, vt, comps, 0, layers) };
-            let v = match made {
-                Ok(v) => v,
+            return match zero.show(ex, img, want, class, frame) {
+                Ok((i, _)) => Some(i),
                 Err(e) => {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Relaxed) < 8 {
                         crate::warn!("half: frame builder: no {} view of the depth target at {:#x}: {e}", if stencil { "stencil" } else { "depth" }, ts.base);
                     }
-                    return None;
+                    None
                 }
             };
-            let i = zero.take(false, class, 1)?;
-            ex.heap_put_ordered(rdna::translate::native::HEAP_SAMPLED, i, v, vk::Sampler::null());
-            imgs.views.insert(vkey, i);
-            DEPTH_VIEWS.fetch_add(1, Relaxed);
-            return Some(i);
         }
         if view.depth {
             return None;
         }
         let mut fmt = crate::gpu::images::vk_format(ts.format)?;
-        let name = format!("{fmt:?}");
-        if crate::gpu::images::is_depth(fmt) || name.contains("BLOCK") {
+        // (Block-compressed formats: BC1 to BC7, 131 to 146.)
+        if crate::gpu::images::is_depth(fmt) || (131..=146).contains(&fmt.as_raw()) {
             return None;
         }
         let class = native_class(fmt);
-        if view.storage && name.contains("_SRGB") {
+        // (Storage views of sRGB formats as their plain ones, six before them.)
+        if view.storage && matches!(fmt.as_raw(), 15 | 22 | 29 | 36 | 43 | 50 | 57) {
             fmt = vk::Format::from_raw(fmt.as_raw() - 6);
         }
         // (An address the engine reuses for passes' short-lived images holds several: the one of
-        // this size and texel size, written last where several fit.)
+        // this size and texel size with the slices the T# names, written last where several fit.)
         let tb = crate::gpu::images::texel_bytes(fmt);
         let last = imgs.written.get(&ts.base).copied();
         let is_vol = |k: &TKey| imgs.targets.get(k).is_some_and(|x| x.0.desc.ty3d);
-        let key = match imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == tb && is_vol(k) == vol && (!vol || k.4 == ts.depth.max(1))).max_by_key(|k| (Some(*k) == last, k.4))) {
+        let like = |k: &TKey| k.2 == ts.width && k.3 == ts.height && !crate::gpu::images::is_depth(vk::Format::from_raw(k.1)) && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == tb && is_vol(k) == vol;
+        let found = imgs.by_base.get(&ts.base).and_then(|ks| ks.iter().copied().filter(|k| like(k) && if vol { k.4 == t_layers } else { k.4 > first }).max_by_key(|k| (Some(*k) == last, k.4)));
+        let key = match found {
             Some(k) => k,
-            // (A sampled view of memory nothing drew or wrote yet: a texture, unless the engine
-            // made it as a target or storage image (`half::textures::target_at`), whose texels in
-            // guest memory are stale: then the image made here, zeroed, as the GPU's.)
-            _ if !view.storage && !crate::half::textures::target_at(ts.base) => return None,
-            _ => {
+            None => {
                 let levels = (ts.max_mip + 1).clamp(1, 16);
-                let layers = if array || vol { ts.depth.max(1) } else { 1 };
-                let img = ex.make_image(&ImageDesc { format: fmt, width: ts.width, height: ts.height, layers, levels, ty3d: vol, cube: false }).ok()?;
-                let k = (ts.base, fmt.as_raw(), ts.width, ts.height, layers, levels);
-                imgs.targets.insert(k, (img, fmt, Vec::new()));
-                imgs.by_base.entry(ts.base).or_default().push(k);
+                // (Fewer slices at this address so far than this T# names: what they hold stays in
+                // that image.)
+                if imgs.by_base.get(&ts.base).is_some_and(|ks| ks.iter().any(like)) {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 16 {
+                        crate::warn!("half: frame builder: the image at {:#x} {}x{} {fmt:?} made again with {t_layers} slices: a T# names slice {first}", ts.base, ts.width, ts.height);
+                    }
+                }
+                let img = ex.make_image(&ImageDesc { format: fmt, width: ts.width, height: ts.height, layers: t_layers, levels, ty3d: vol, cube: false }).ok()?;
+                let k = (ts.base, fmt.as_raw(), ts.width, ts.height, t_layers, levels | if vol { VOLUME } else { 0 });
+                imgs.add(ex, k, img, fmt);
                 k
             }
         };
-        if !imgs.used.contains(&key) {
-            imgs.used.push(key);
-        }
+        imgs.touch(key, frame);
         // (Draws wrote the depth here last: its texels into the colour image before compute
         // reads or writes them. The colour image the last written from now on, for storage.)
         if let Some(&w) = imgs.written.get(&ts.base) {
@@ -1609,73 +1862,69 @@ impl Reg<'_> {
         if view.storage {
             imgs.written.insert(ts.base, key);
         }
-        let vkey = (ts.base, fmt.as_raw(), view.storage, ts.base_level | (vol as u32) << 16, ts.last_level, class as u8, array, view.mips);
-        if let Some(&i) = imgs.views.get(&vkey) {
-            return Some(i);
-        }
         let (img, _, _) = imgs.targets.get(&key)?;
         let have = img.desc.levels.max(1);
         let base = ts.base_level.min(have - 1);
         let count = if view.storage { 1 } else { (ts.last_level.max(ts.base_level) - ts.base_level + 1).min(have - base) };
-        let (vt, layers) = if vol {
-            (vk::ImageViewType::TYPE_3D, 1)
-        } else if array {
-            (vk::ImageViewType::TYPE_2D_ARRAY, img.desc.layers.max(1))
-        } else {
-            (vk::ImageViewType::TYPE_2D, 1)
+        let (base_layer, layers) = if vol { (0, 1) } else { slices(img.desc.layers) };
+        let want = Shown {
+            image: img.image,
+            format: fmt,
+            ty: if vol {
+                vk::ImageViewType::TYPE_3D
+            } else if array {
+                vk::ImageViewType::TYPE_2D_ARRAY
+            } else {
+                vk::ImageViewType::TYPE_2D
+            },
+            aspect: vk::ImageAspectFlags::COLOR,
+            storage: view.storage,
+            mips: view.mips,
+            sel: if view.storage { 0 } else { ts.dst_sel },
+            base_level: base,
+            levels: count,
+            base_layer,
+            layers,
         };
-        let sel = |s: u16| match s & 7 {
-            0 => vk::ComponentSwizzle::ZERO,
-            1 => vk::ComponentSwizzle::ONE,
-            4 => vk::ComponentSwizzle::R,
-            5 => vk::ComponentSwizzle::G,
-            6 => vk::ComponentSwizzle::B,
-            _ => vk::ComponentSwizzle::A,
-        };
-        let comps = if view.storage { vk::ComponentMapping::default() } else { vk::ComponentMapping { r: sel(ts.dst_sel), g: sel(ts.dst_sel >> 3), b: sel(ts.dst_sel >> 6), a: sel(ts.dst_sel >> 9) } };
-        let n = if view.storage && view.mips { rdna::translate::MIP_VIEWS } else { 1 };
-        let binding = if view.storage { rdna::translate::native::HEAP_STORAGE } else { rdna::translate::native::HEAP_SAMPLED };
-        let mut made = Vec::new();
-        for k in 0..n {
-            let level = (base + k).min(have - 1);
-            match ex.image_view(img, vt, fmt, comps, if view.storage { level } else { base }, count, 0, layers, view.storage) {
-                Ok(v) => made.push(v),
-                Err(e) => {
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    if N.fetch_add(1, Relaxed) < 8 {
-                        crate::warn!("half: frame builder: no {} view of the image at {:#x} as {fmt:?}: {e}", if view.storage { "storage" } else { "sampled" }, ts.base);
-                    }
-                    return None;
+        match zero.show(ex, img, want, class, frame) {
+            Ok((i, _)) => Some(i),
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: no {} view of the image at {:#x} as {fmt:?}: {e}", if view.storage { "storage" } else { "sampled" }, ts.base);
                 }
+                None
             }
         }
-        let i = zero.take(view.storage, class, n)?;
-        for (k, v) in made.into_iter().enumerate() {
-            ex.heap_put_ordered(binding, i + k as u32, v, vk::Sampler::null());
-        }
-        imgs.views.insert(vkey, i);
-        GPU_VIEWS.fetch_add(1, Relaxed);
-        Some(i)
     }
 }
 
 impl Registry for Reg<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        use std::borrow::Cow;
         let zeroed = !zero_bases().is_empty() && !view.storage && zero_bases().contains(&crate::gpu::desc::Tsharp::decode(t).base);
-        let (i, what) = if zeroed {
-            (self.zero_view(view), "zeros (DS_HALF_DRAW_ZERO)".to_string())
+        let (i, what): (u32, Cow<'static, str>) = if zeroed {
+            (self.zero_view(view), "zeros (DS_HALF_DRAW_ZERO)".into())
+        } else if let Some(i) = self.known_texture(t, view) {
+            (i, "a texture".into())
         } else if let Some(i) = self.gpu_image(t, view) {
-            (i, "the GPU's image".to_string())
+            (i, "the GPU's image".into())
         } else {
             match self.texture(t, view) {
-                Ok(i) => (i, "a texture".to_string()),
+                Ok(i) => (i, "a texture".into()),
                 Err(e) => {
                     TEX_COUNTS[3].fetch_add(1, Relaxed);
-                    // (By reason, the textures' addresses too; at a shot each one listed.)
+                    // (By reason, the textures' addresses too; at a shot each one listed. A reason
+                    // met first is logged at once: zeros in an image's place are a fault until
+                    // shown otherwise.)
                     let ts = crate::gpu::desc::Tsharp::decode(t);
                     let reason = if e.starts_with("type ") { "a type the view does not take".to_string() } else { e.clone() };
+                    let line = || format!("{:#x} {}x{}x{} fmt {} type {} sw {} levels {} min_lod {} viewed {:?}{}: {e}", ts.base, ts.width, ts.height, ts.depth, ts.format, ts.ty, ts.sw_mode, ts.max_mip + 1, ts.min_lod, view.dim, if view.storage { " storage" } else { "" });
                     {
                         let mut g = ZERO_REASONS.lock();
+                        if !g.contains_key(&reason) {
+                            crate::warn!("half: frame builder: an image read given zeros: {} (the first for this reason)", line());
+                        }
                         let r = g.entry(reason).or_insert((0, HashSet::new()));
                         r.0 += 1;
                         if r.1.len() < 100_000 {
@@ -1685,10 +1934,10 @@ impl Registry for Reg<'_> {
                     if LIST_ZEROS.load(Relaxed) {
                         let mut g = ZERO_LIST.lock();
                         if g.len() < 400 && !g.iter().any(|x| x.0 == ts.base && x.1 == view.dim as u8) {
-                            g.push((ts.base, view.dim as u8, format!("{:#x} {}x{}x{} fmt {} type {} sw {} levels {} min_lod {} viewed {:?}{}: {e}", ts.base, ts.width, ts.height, ts.depth, ts.format, ts.ty, ts.sw_mode, ts.max_mip + 1, ts.min_lod, view.dim, if view.storage { " storage" } else { "" })));
+                            g.push((ts.base, view.dim as u8, line()));
                         }
                     }
-                    (self.zero_view(view), format!("zeros ({e})"))
+                    (self.zero_view(view), format!("zeros ({e})").into())
                 }
             }
         };
@@ -2356,9 +2605,8 @@ impl Builder {
                 let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers, levels, ty3d: key.ty3d, cube: key.cube };
                 match self.ex.make_image(&d) {
                     Ok(img) => {
-                        let id = (key.base, key.format.as_raw(), key.width, key.height, layers, levels);
-                        self.imgs.targets.insert(id, (img, key.format, Vec::new()));
-                        self.imgs.by_base.entry(key.base).or_default().push(id);
+                        let id = (key.base, key.format.as_raw(), key.width, key.height, layers, levels | if key.ty3d { VOLUME } else { 0 });
+                        self.imgs.add(&mut self.ex, id, img, key.format);
                         id
                     }
                     Err(e) => {
@@ -2371,9 +2619,7 @@ impl Builder {
                 }
             }
         };
-        if !self.imgs.used.contains(&id) {
-            self.imgs.used.push(id);
-        }
+        self.imgs.touch(id, self.frame);
         // (A depth target compute wrote last as colour, through an R32 storage view: those
         // texels into its depth plane before the draw.)
         if depth {
@@ -2719,12 +2965,42 @@ impl Builder {
             }
         }
         let arrived = std::mem::take(&mut *ARRIVALS.lock());
-        if arrived.is_empty() || self.tex.ranges.is_empty() {
+        if arrived.is_empty() {
             return;
         }
-        for (i, &(b, n)) in self.tex.ranges.iter().enumerate() {
+        for x in self.tex.images.iter_mut().flatten() {
+            let (b, n) = x.range;
             if arrived.iter().any(|&(a, m)| a < b + n && b < a + m) {
-                self.tex.stale[i] = true;
+                x.stale = true;
+            }
+        }
+    }
+
+    /// The views, T#s and textures nothing named for a while given back (the frame's work done):
+    /// sooner when a part of the heap is nearly used up.
+    fn sweep(&mut self) {
+        let tight = self.zero.tight();
+        if tight {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("half: frame builder: a part of the heap has under an eighth of its indices left at frame {}: views unused for 8 frames given back", self.frame);
+            }
+        }
+        let before = self.frame.saturating_sub(if tight { 8 } else { VIEW_FRAMES });
+        self.tex.index.retain(|_, n| n.last >= before);
+        self.tex.failed.retain(|_, f| f.1 >= before);
+        self.zero.give_back(&mut self.ex, |s| s.last < before);
+        // (A texture's views went before it: each names it, and none did for longer.)
+        let before = self.frame.saturating_sub(TEX_FRAMES);
+        for i in 0..self.tex.images.len() {
+            if !self.tex.images[i].as_ref().is_some_and(|m| m.last < before) {
+                continue;
+            }
+            if let Some(m) = self.tex.images[i].take() {
+                self.tex.by_id.remove(&m.ident);
+                self.tex.spare.push(i);
+                self.ex.retire_image(m.img, Vec::new());
+                TEX_GONE.fetch_add(1, Relaxed);
             }
         }
     }
@@ -3251,7 +3527,9 @@ impl Builder {
         if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.stencil != 0) {
             let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
             if let Some(id) = id {
-                self.imgs.stencil_of.insert(s.stencil, id);
+                if self.imgs.stencil_of.insert(s.stencil, id) != Some(id) {
+                    self.imgs.epoch += 1;
+                }
             }
         }
         // (Its HTILE: a fill of zeros there clears it to its clear values, as the current renderer's
@@ -3712,6 +3990,43 @@ impl Builder {
                 None => format!("half-frame-{}-{k:02}-{:x}-{:?}.png", self.frame, id.0, fmt),
             };
             let _ = std::fs::write(dir.join(name), crate::gpu::png::encode(w, h, &rgba));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `native_class` by Vulkan's numbers says what the formats' names say.
+    #[test]
+    fn classes_as_the_names() {
+        use rdna::translate::NumClass as C;
+        for raw in 0..=146 {
+            let f = vk::Format::from_raw(raw);
+            let name = format!("{f:?}");
+            let want = if name.contains("_UINT") {
+                C::Uint
+            } else if name.contains("_SINT") {
+                C::Sint
+            } else {
+                C::Float
+            };
+            assert_eq!(native_class(f), want, "{name} ({raw})");
+        }
+    }
+
+    /// The sRGB formats `gpu_image` gives a storage view as plain ones are six after those.
+    #[test]
+    fn plain_formats_six_before() {
+        for raw in 1..=146 {
+            let name = format!("{:?}", vk::Format::from_raw(raw));
+            let named = name.contains("_SRGB") && !name.contains("BLOCK");
+            assert_eq!(named, matches!(raw, 15 | 22 | 29 | 36 | 43 | 50 | 57), "{name}");
+            if named {
+                assert_eq!(format!("{:?}", vk::Format::from_raw(raw - 6)), name.replace("_SRGB", "_UNORM"));
+            }
+            assert_eq!(name.contains("BLOCK"), (131..=146).contains(&raw), "{name}");
         }
     }
 }
