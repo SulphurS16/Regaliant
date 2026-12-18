@@ -536,6 +536,8 @@ fn console_write(fd: i32, data: &[u8]) {
         // The title loads a world (its own line at every level load): `maskwait subload`'s window.
         if let Some(rest) = line.split("Loading world ").nth(1) {
             crate::cullread::note_level_load();
+            // (The new renderer's frame builder, `DS_HALF_DRAW_CONTINUOUS=1`: every frame from here.)
+            crate::native_rt::frame::level_load();
             // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
             crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
         }

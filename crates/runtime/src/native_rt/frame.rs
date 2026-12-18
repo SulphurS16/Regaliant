@@ -56,6 +56,24 @@ static CAPTURE: AtomicU8 = AtomicU8::new(2);
 /// flip): the builder takes that frame too, its pictures named after it.
 static SHOT: Mutex<Option<String>> = Mutex::new(None);
 
+/// `DS_HALF_DRAW_CONTINUOUS=1`: from the builder's start on, every frame taken, one after
+/// the other with no flip between left out, so that what the GPU carries from frame to frame
+/// (histories, exposure, the fog's accumulation) is the builder's own from the game's reset of it
+/// on: the engine waits for the builder at every submission then.
+static CONTINUOUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn continuous_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_CONTINUOUS").ok().as_deref() == Some("1"))
+}
+
+/// The title loads a world (`hle::kernel::fs`, its "Loading world" line).
+pub fn level_load() {
+    if on() && continuous_on() && !CONTINUOUS.swap(true, Relaxed) {
+        crate::info!("half: frame builder: every frame taken from the level load on (DS_HALF_DRAW_CONTINUOUS=1)");
+    }
+}
+
 /// The test script's shot (`hle::kernel::fs`): the builder takes the frame from the next flip on.
 pub fn shot(name: &str) {
     if on() {
@@ -145,7 +163,10 @@ pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
                 let g = tx.lock();
                 let _ = g.send(Item::Submission(queue, snap.clone(), Some((atx, copies))));
                 if flip {
-                    CAPTURE.store(2, Relaxed);
+                    // (Continuous: the next frame taken from this flip on, none left out.)
+                    if !CONTINUOUS.load(Relaxed) {
+                        CAPTURE.store(2, Relaxed);
+                    }
                     let _ = g.send(Item::End);
                 }
             }
@@ -156,7 +177,7 @@ pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
                 COPIES.lock().clear();
             }
             let _ = tx.lock().send(Item::Submission(queue, snap.clone(), None));
-            if c == 0 && has_flip(snap) {
+            if (c == 0 || CONTINUOUS.load(Relaxed)) && has_flip(snap) {
                 CAPTURE.store(1, Relaxed);
             }
         }
@@ -170,7 +191,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}\n",
         c(0),
         c(1),
         c(5),
@@ -194,7 +215,9 @@ pub fn status() -> String {
         DEPTH_VIEWS.load(Relaxed),
         ALIAS_COPIES[0].load(Relaxed),
         ALIAS_COPIES[1].load(Relaxed),
-        FILL_CLEARS.load(Relaxed)
+        FILL_CLEARS.load(Relaxed),
+        WAITS_MET.load(Relaxed),
+        WAITS_GIVEN_UP.load(Relaxed)
     )
 }
 
@@ -204,6 +227,18 @@ static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COLOUR_DRAWS: Mutex<std::collections::BTreeMap<(u64, i32, u64, i32, bool, bool, i32, u8, bool), u32>> = Mutex::new(std::collections::BTreeMap::new());
 /// Draws the plan refused, by its reason.
 static PLAN_REFUSALS: Mutex<std::collections::BTreeMap<&'static str, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// `DS_HALF_DRAW_WAITS=1`: memory waits polled (`effect`). Off by default: with them polled in
+/// continuous mode the title came too slowly for the test script's continue step, which failed,
+/// and the game stayed at the title (run 20261218-040149).
+fn waits_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_WAITS").ok().as_deref() == Some("1"))
+}
+
+/// Memory waits met while the builder polled them (the CPU released them), and given up.
+static WAITS_MET: AtomicU64 = AtomicU64::new(0);
+static WAITS_GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 
 /// The engine's fill kernel (the current renderer's `FILL_KERNEL`).
 const FILL_KERNEL: u64 = 0xd5c6_4cac_c06f_6307;
@@ -267,8 +302,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
     };
     crate::info!("half: frame builder on ({name}): a frame of the kept commands drawn every {} s beside the current renderer", every().as_secs());
+    // (Continuous: every frame from here on, the title's and the level load's too.)
+    if continuous_on() {
+        CONTINUOUS.store(true, Relaxed);
+        crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
+    }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashSet::new(), gpu_written: HashMap::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashSet::new(), gpu_written: HashMap::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -353,7 +393,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.burst_left -= 1;
             b.hdr_stats();
         }
-        if b.burst_left == 0 {
+        if b.burst_left == 0 && (!CONTINUOUS.load(Relaxed) || b.shot.is_some() || b.frame % 30 == 0) {
             b.pictures();
         }
         b.imgs.used.clear();
@@ -365,8 +405,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let a = t & !3;
             if let Ok(g) = b.ex.read_mirror(a, 64) {
                 let gw: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                let cw: Vec<u32> = if crate::gpu::cp::guest_readable(a, 64) { unsafe { std::slice::from_raw_parts(a as *const u32, 16) }.to_vec() } else { Vec::new() };
-                crate::info!("half: frame builder: trace: frame {}: {a:#x} on the builder's GPU {gw:x?}, the CPU's {cw:x?}", b.frame);
+                let host = crate::mem::host_readable(a, 64);
+                let cw: Vec<u32> = if crate::gpu::cp::guest_readable(a, 64) || host { unsafe { std::slice::from_raw_parts(a as *const u32, 16) }.to_vec() } else { Vec::new() };
+                crate::info!("half: frame builder: trace: frame {}: {a:#x} on the builder's GPU {gw:x?}, the CPU's {cw:x?} (mapped {}, host-readable {host}, guest-readable {})", b.frame, crate::mem::mapped(a, 64), crate::gpu::cp::guest_readable(a, 64));
             }
         }
         for (h, r, base) in std::mem::take(&mut b.readback) {
@@ -383,6 +424,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
         b.effects.clear();
         b.traced_buffers.clear();
+        b.wait_budget = 100_000;
         for (h, n) in std::mem::take(&mut b.traced_runs) {
             crate::info!("half: frame builder: trace: frame {}: program {h:016x}: {} recorded, {} waiting for their pipeline, {} left out", b.frame, n[0], n[1], n[2]);
         }
@@ -413,6 +455,8 @@ struct Builder {
     nan_due: Vec<(u64, u64)>,
     /// `DS_HALF_DRAW_TRACE_PROG`'s written buffers to read back after the frame.
     readback: Vec<(u64, usize, u64)>,
+    /// Microseconds left this frame for polling memory waits.
+    wait_budget: u64,
     /// `DS_HALF_DRAW_TRACE`'s buffers named this frame (program, resource).
     traced_buffers: HashSet<(u64, usize)>,
     /// The frame's command-processor effects by opcode (0x1_0000 | op: left out).
@@ -1458,6 +1502,50 @@ impl Builder {
                     }
                 }
             }
+            // (A wait on memory the CPU releases after the submission, such as data it writes
+            // late: polled in guest memory a little (5 ms a wait, 100 ms a frame), the frame's
+            // uploads taken again after it when the CPU met it meanwhile. Waits on what the
+            // current renderer's GPU writes are not met here: given up at once after the budget.)
+            o::WAIT_REG_MEM | o::WAIT_REG_MEM64 => {
+                let c = w(0);
+                if waits_on() && (c >> 4) & 3 == 1 && self.wait_budget > 0 {
+                    let wide = op == o::WAIT_REG_MEM64;
+                    let addr = ::native::pm4::wait_addr(w(1), w(2), wide);
+                    let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+                    let met = |a: u64| -> Option<bool> {
+                        let n = if wide { 8 } else { 4 };
+                        if !crate::gpu::cp::guest_readable(a, n) {
+                            return None;
+                        }
+                        let v = if wide { unsafe { std::ptr::read_volatile(a as *const u64) } } else { (unsafe { std::ptr::read_volatile(a as *const u32) }) as u64 };
+                        let (v, r) = (v & mask, reference & mask);
+                        Some(match c & 7 {
+                            0 => true,
+                            1 => v < r,
+                            2 => v <= r,
+                            3 => v == r,
+                            4 => v != r,
+                            5 => v >= r,
+                            6 => v > r,
+                            _ => false,
+                        })
+                    };
+                    if met(addr) == Some(false) {
+                        let t0 = std::time::Instant::now();
+                        let most = std::time::Duration::from_millis(5).min(std::time::Duration::from_micros(self.wait_budget));
+                        while t0.elapsed() < most && met(addr) == Some(false) {
+                            std::thread::yield_now();
+                        }
+                        self.wait_budget = self.wait_budget.saturating_sub(t0.elapsed().as_micros() as u64);
+                        if met(addr) == Some(true) {
+                            WAITS_MET.fetch_add(1, Relaxed);
+                            self.uploaded.clear();
+                        } else {
+                            WAITS_GIVEN_UP.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            }
             o::DMA_DATA => {
                 let (c1, c6) = (w(0), w(5));
                 let src_sel = (c1 >> 29) & 3;
@@ -1571,7 +1659,9 @@ impl Builder {
                 _ => continue,
             };
             let Some((img, _, _)) = self.imgs.targets.get(&k) else { continue };
-            let len = k.2 as u64 * k.3 as u64 * bpp;
+            // (A 3D image's whole volume.)
+            let depth = if img.desc.ty3d { img.desc.layers.max(1) as u64 } else { 1 };
+            let len = k.2 as u64 * k.3 as u64 * bpp * depth;
             let Ok(raw) = self.ex.read_level(img, 0, 0, 1, len) else { continue };
             let (mut bad, mut nz) = (0u64, 0u64);
             let mut see = |v: f32| {
@@ -2023,6 +2113,34 @@ impl Builder {
         let most = if self.shot.is_some() { 200 } else { 64 };
         for (k, id) in used.iter().enumerate().take(most) {
             let Some((img, fmt, _)) = self.imgs.targets.get(id) else { continue };
+            // (A 3D image, at a shot: the whole volume raw and its channels' ranges.)
+            if img.desc.ty3d {
+                if *fmt == vk::Format::R16G16B16A16_SFLOAT {
+                    let sh = self.shot.clone().unwrap_or_else(|| format!("frame{}", self.frame));
+                    let len = id.2 as u64 * id.3 as u64 * img.desc.layers.max(1) as u64 * 8;
+                    if let Ok(raw) = self.ex.read_level(img, 0, 0, 1, len) {
+                        let mut lo = [f32::MAX; 4];
+                        let mut hi = [f32::MIN; 4];
+                        let mut bad = 0u64;
+                        for c in raw.chunks_exact(8) {
+                            for j in 0..4 {
+                                let v = super::exec::f16_to_f32(u16::from_le_bytes([c[2 * j], c[2 * j + 1]]));
+                                if v.is_finite() {
+                                    lo[j] = lo[j].min(v);
+                                    hi[j] = hi[j].max(v);
+                                } else {
+                                    bad += 1;
+                                }
+                            }
+                        }
+                        crate::info!("half: frame builder: frame {}: volume {:x} {}x{}x{}: channels from {lo:?} to {hi:?}, {bad} not finite", self.frame, id.0, id.2, id.3, img.desc.layers);
+                        if self.shot.is_some() {
+                            let _ = std::fs::write(dir.join(format!("shot-{sh}-{k:02}-{:x}-{:?}-{}x{}x{}-3d.bin", id.0, fmt, id.2, id.3, img.desc.layers)), &raw);
+                        }
+                    }
+                }
+                continue;
+            }
             let (w, h) = (id.2, id.3);
             let bpp: u64 = match *fmt {
                 vk::Format::D32_SFLOAT_S8_UINT => 4,
