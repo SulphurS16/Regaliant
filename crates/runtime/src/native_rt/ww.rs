@@ -416,13 +416,89 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
 
 fn mark(pages: impl Iterator<Item = u64>) {
     let Some(bits) = BITS.get() else { return };
+    let half = HALF.get();
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
     for p in pages {
         if p >= b && p < e {
             let i = (p - b) as usize;
             bits[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst);
+            if let Some(h) = half {
+                h[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst);
+            }
         }
     }
+}
+
+/// The new renderer's frame builder's own record (`native_rt::pages`): the pages marked here since
+/// the builder last looked at them, whoever took the OS's marks meanwhile. Not there while it is off.
+static HALF: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+/// Looks of the builder's that waited over 20 ms for another take to end, and went on.
+pub static HALF_GAVE_UP: AtomicU64 = AtomicU64::new(0);
+
+/// The builder starts: its record begins (what was written before it, it takes whole).
+pub fn half_start() {
+    if let Some(bits) = BITS.get() {
+        let _ = HALF.set((0..bits.len()).map(|_| AtomicU64::new(0)).collect());
+    }
+}
+
+/// Whether page `p` (a page number) is in the builder's record now.
+pub fn half_marked(p: u64) -> bool {
+    let Some(h) = HALF.get() else { return false };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    if p < b || p >= e {
+        return false;
+    }
+    let i = (p - b) as usize;
+    h[i / 64].load(Ordering::SeqCst) >> (i % 64) & 1 != 0
+}
+
+/// The pages of [p0, p1) (page numbers) the CPU wrote since the builder's last look at them, each
+/// told once, into `out` in order; false when nothing can tell. A take like any other caller's
+/// (`watch::take`: the current renderer's record and its textures' regions told), so that a write the
+/// builder has seen is not told again when that renderer takes it: the builder would copy the CPU's
+/// old words over what its own GPU wrote there since.
+pub fn half_take(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
+    let Some(h) = HALF.get() else { return false };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    if p0 < b || p1 > e || p1 <= p0 {
+        return false;
+    }
+    let mut os: Vec<u64> = Vec::new();
+    if super::watch::take(p0 << 12, (p1 - p0) << 12, &mut os, None, crate::mem::WW_WHO_HALF).is_none() {
+        return false;
+    }
+    // (Another take that began before this one may have reset marks of pages here that it tells
+    // only at its end.)
+    let t0 = Instant::now();
+    while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        if t0.elapsed() > Duration::from_millis(20) {
+            HALF_GAVE_UP.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    // (The pages this take found are in the record too, `take_end`.)
+    let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
+    for (w, word) in h.iter().enumerate().take(w1 + 1).skip(w0) {
+        let lo = b + 64 * w as u64;
+        let mut m = !0u64;
+        if lo < p0 {
+            m &= !0u64 << (p0 - lo);
+        }
+        if lo + 64 > p1 {
+            m &= !0u64 >> (lo + 64 - p1);
+        }
+        if word.load(Ordering::SeqCst) & m == 0 {
+            continue;
+        }
+        let mut got = word.fetch_and(!m, Ordering::SeqCst) & m;
+        while got != 0 {
+            out.push(lo + got.trailing_zeros() as u64);
+            got &= got - 1;
+        }
+    }
+    true
 }
 
 /// The pages of [p0, p1) (page numbers) written since the walk last looked at them, into `out`

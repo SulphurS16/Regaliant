@@ -1139,9 +1139,12 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     // read uncached, NATIVE-FINDINGS.md 2026-12-04 morning.)
     {
         let _gate = crate::native_rt::importgate::store();
+        // (The new renderer's frame builder tells these stores from the CPU's.)
+        let mut land = crate::native_rt::pages::landing();
         for (k, &v) in data.iter().enumerate() {
             unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
         }
+        land.note(a, data.iter().copied());
     }
     // (Native running on its own: main's caches are not made; its own write tracking sees the
     // stores through the write watch's marks, NATIVE-DESIGN.md 7o.)
@@ -1185,7 +1188,11 @@ pub fn native_timestamp(a: u64) {
         if native_writable(a, 8) {
             crate::native_rt::exec::own_store(a, 8);
             let _gate = crate::native_rt::importgate::store();
-            unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
+            let mut land = crate::native_rt::pages::landing();
+            let t = gpu_clock();
+            unsafe { std::ptr::write_volatile(a as *mut u64, t) };
+            land.note(a, [t as u32, (t >> 32) as u32].into_iter());
+            drop(land);
             TS_CPU.fetch_add(1, Ordering::Relaxed);
         }
         return;

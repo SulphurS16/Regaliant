@@ -18,6 +18,7 @@
 //! aspect. Not yet: texture arrays, cubes and 3D textures from memory, the GPU's memory writes and
 //! labels, presenting, every frame.
 
+use super::pages::{self, Pages};
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
 use ::native::pm4::{Command, DrawState, Regs, Space};
@@ -95,6 +96,12 @@ fn texels(v: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Spans of memory as `address:bytes;address:bytes` (hex).
+fn spans(v: &str) -> Vec<(u64, u64)> {
+    let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+    v.split([';', ',']).filter_map(|p| p.split_once([':', '+']).and_then(|(a, n)| Some((hex(a)?, hex(n)?)))).collect()
+}
+
 /// `<address>[;<bytes>]`: whole words, 20 bytes unless given, 64 at most.
 fn words(v: &str) -> Option<(u64, u64)> {
     let mut it = v.split([',', ';']);
@@ -116,7 +123,11 @@ static K_JOBPROBE: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_JOBPROBE", hexes);
 static K_PROBES: Knob<Vec<(u32, u32)>> = Knob::new("DS_HALF_DRAW_PROBES", texels);
 static K_DEPTHPROBE: Knob<Vec<(u32, u32)>> = Knob::new("DS_HALF_DRAW_DEPTHPROBE", texels);
 static K_WORDPROBE: Knob<Option<(u64, u64)>> = Knob::new("DS_HALF_DRAW_WORDPROBE", words);
-static K_SKIP: Knob<bool> = Knob::new("DS_HALF_DRAW_SKIP", |v| v.trim() == "1");
+static K_STALECHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_STALECHECK", |v| v.trim() == "1");
+static K_OWNCHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_OWNCHECK", |v| v.trim() == "1");
+static K_DUMPMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_DUMPMEM", spans);
+static K_WATCHMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_WATCHMEM", spans);
+static K_WATCHJUMP: Knob<Option<f32>> = Knob::new("DS_HALF_DRAW_WATCHJUMP", |v| v.trim().parse().ok());
 
 /// The control channel's `half <switch> [<value>]`: a switch of the builder's by its environment
 /// name without `DS_HALF_DRAW_`, in either case; no value clears it.
@@ -135,7 +146,11 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "PROBES" => _ = K_PROBES.set(value),
         "DEPTHPROBE" => _ = K_DEPTHPROBE.set(value),
         "WORDPROBE" => _ = K_WORDPROBE.set(value),
-        "SKIP" => _ = K_SKIP.set(value),
+        "STALECHECK" => _ = K_STALECHECK.set(value),
+        "OWNCHECK" => _ = K_OWNCHECK.set(value),
+        "DUMPMEM" => _ = K_DUMPMEM.set(value),
+        "WATCHMEM" => _ = K_WATCHMEM.set(value),
+        "WATCHJUMP" => _ = K_WATCHJUMP.set(value),
         _ => return Err(format!("no switch '{name}' of the frame builder to set while it runs")),
     }
     Ok(())
@@ -157,6 +172,11 @@ static CONTINUOUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// The builder's device and executor are there.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The builder draws every frame beside the current renderer (`pages`).
+pub fn beside() -> bool {
+    on() && continuous_on()
+}
 
 /// Continuous and not started yet: the engine's submission is handed to the builder after the
 /// current renderer has it, whose start the builder's waits for.
@@ -192,8 +212,8 @@ pub fn shot(name: &str) {
 /// memory taken (uploads), textures made, draws and dispatches recorded on the executor, the
 /// command processor's effects, draw plans, the frame's end (submit and wait for its GPU), and the
 /// time waiting for the engine's next submission. Logged every 30th frame.
-static PROF: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
-const PROF_NAMES: [&str; 20] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "retake hashes", "first hashes", "claims", "pieces visited (count)"];
+static PROF: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+const PROF_NAMES: [&str; 18] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "looks", "claims"];
 struct Prof(usize, std::time::Instant);
 impl Prof {
     fn new(i: usize) -> Prof {
@@ -236,20 +256,6 @@ pub fn take_picture(width: u32, height: u32, format: i32) -> Option<(u64, Vec<u8
 /// Texture data arriving in memory (`native_rt::watch::maker_write`: the texture makers and the
 /// streaming's reads), for the builder's textures made from memory before it: read again.
 static ARRIVALS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
-/// The current renderer's write-backs into guest memory (`watch::landed`): its GPU's words there,
-/// which the builder takes only where its own GPU does not write.
-static LANDED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
-/// The current renderer wrote its GPU's words back to [base, base+len).
-pub fn written_back(base: u64, len: u64) {
-    if on() && len > 0 {
-        let mut g = LANDED.lock();
-        if g.len() < 1 << 18 {
-            g.push((base, len));
-        }
-    }
-}
 
 /// Texture data the makers or the streaming wrote to [base, base+len).
 pub fn texture_arrived(base: u64, len: u64) {
@@ -407,7 +413,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views put in the heap ({} given back unused); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; {} of the engine's copies laid as recorded; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views put in the heap ({} given back unused); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; its pictures for the window {} made, {} shown\n",
         c(0),
         c(1),
         c(5),
@@ -420,7 +426,6 @@ pub fn status() -> String {
         LATER.load(Relaxed),
         c(4) >> 20,
         COPIED.load(Relaxed) >> 20,
-        KEPT.load(Relaxed) >> 4,
         TEX_COUNTS[0].load(Relaxed),
         TEX_COUNTS[1].load(Relaxed) >> 20,
         TEX_COUNTS[4].load(Relaxed),
@@ -434,36 +439,19 @@ pub fn status() -> String {
         FILL_CLEARS.load(Relaxed),
         WAITS_MET.load(Relaxed),
         WAITS_GIVEN_UP.load(Relaxed),
-        RETAKEN.load(Relaxed),
-        UNCHANGED.load(Relaxed),
         DEPTH_CLEARS.load(Relaxed),
-        COPIES_LAID.load(Relaxed),
         WAITS_HELD.load(Relaxed),
         WAITS_FORCED.load(Relaxed),
         TEX_REFRESHED.load(Relaxed),
         TEX_ARRIVED.load(Relaxed),
-        WW_KEPT.load(Relaxed),
-        WW_PAGES.load(Relaxed),
-        WW_UNTOLD.load(Relaxed),
         PICTURES[0].load(Relaxed),
         PICTURES[1].load(Relaxed)
     )
 }
 
 static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Pieces taken again in a frame: the CPU changed them after an earlier submission took them.
-static RETAKEN: AtomicU64 = AtomicU64::new(0);
-/// Pieces not copied at their first use in a frame: unchanged since the last copy.
-static UNCHANGED: AtomicU64 = AtomicU64::new(0);
-/// The engine's copies laid as recorded over the builder's copy dispatches.
-static COPIES_LAID: AtomicU64 = AtomicU64::new(0);
 /// Depth targets cleared by a fill of their HTILE.
 static DEPTH_CLEARS: AtomicU64 = AtomicU64::new(0);
-/// The builder's own pieces kept from frame to frame by the guest write watch (pieces, the CPU's
-/// pages taken again in them, and the times the watch could not tell).
-static WW_KEPT: AtomicU64 = AtomicU64::new(0);
-static WW_PAGES: AtomicU64 = AtomicU64::new(0);
-static WW_UNTOLD: AtomicU64 = AtomicU64::new(0);
 /// Textures whose levels streamed in after they were made, read again; and whose memory texture
 /// data arrived in (`ARRIVALS`), read again.
 static TEX_REFRESHED: AtomicU64 = AtomicU64::new(0);
@@ -520,28 +508,8 @@ fn clear_value(f: vk::Format, w: [u32; 2]) -> vk::ClearColorValue {
     }
 }
 
-/// Pieces the GPU wrote kept from an earlier frame (`gpu_written`).
-static KEPT: AtomicU64 = AtomicU64::new(0);
-
-/// A 64 KiB piece's hash (FNV-1a over its words): whether the CPU changed it.
-/// A piece's hash over its pages the current renderer does not hold (`HELD_BITS`): a read of a
-/// held page would have the current renderer write its GPU's words back into guest memory.
-fn piece_hash_unheld(c: u64, n: u64) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut p = c;
-    while p < c + n {
-        let q = (p + 4096).min(c + n);
-        if !::native::exec::held_page(p) {
-            h = (h ^ piece_hash(unsafe { std::slice::from_raw_parts(p as *const u8, (q - p) as usize) })).wrapping_mul(0x0100_0000_01b3);
-        } else {
-            h = (h ^ 0x5a5a).wrapping_mul(0x0100_0000_01b3);
-        }
-        p = q;
-    }
-    h
-}
-
-fn piece_hash(b: &[u8]) -> u64 {
+/// A hash of some of the game's memory (FNV-1a over its words), to tell whether it changed.
+pub(super) fn piece_hash(b: &[u8]) -> u64 {
     // (Four lanes, each its own chain, joined at the end: a quarter of one chain's time.)
     const P: u64 = 0x0100_0000_01b3;
     let mut h = [0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
@@ -604,8 +572,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from the engine's first submission on, which waited {:.1} s for the builder's start (DS_HALF_DRAW_CONTINUOUS=1)", t0.elapsed().as_secs_f64());
     }
     STARTED.store(true, std::sync::atomic::Ordering::Release);
+    pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: Vec::new(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -660,8 +629,10 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     let drawing = ack.is_some();
                     b.drawing = drawing;
                     b.sub_seq += 1;
+                    b.pages.submission();
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
+                        b.frame_from = b.pages.at();
                     }
                     n += b.drawing as usize;
                     let ack = ack.map(|(a, copies)| {
@@ -690,13 +661,21 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     {
                         let _p = Prof::new(0);
                         b.submit_cursor(q, Cursor::new(s, drawing, b.frame));
+                        // (Nothing found left for after the engine goes on.)
+                        b.flush_uploads();
                     }
                     b.drawing = false;
                     // (`DS_HALF_DRAW_STALECHECK=1`: at a shot, before the engine goes on from the
                     // frame's last submission, the memory the builder put on its card this frame
                     // compared with the CPU's.)
-                    if ack.is_some() && b.shot.is_some() && flip && std::env::var("DS_HALF_DRAW_STALECHECK").ok().as_deref() == Some("1") {
+                    if ack.is_some() && b.shot.is_some() && flip && *K_STALECHECK.get() {
                         b.stale_check();
+                    }
+                    if ack.is_some() && b.shot.is_some() && flip && *K_OWNCHECK.get() {
+                        b.own_check();
+                    }
+                    if ack.is_some() && b.shot.is_some() && flip && !K_DUMPMEM.get().is_empty() {
+                        b.dump_memory();
                     }
                     if let Some(a) = ack {
                         let _ = a.send(());
@@ -723,6 +702,16 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let list: Vec<String> = std::mem::take(&mut b.gbuf_stencil).into_iter().map(|((t, op, r, m, z), n)| format!("{n}: test {t} compare {op} ref {r:#x} mask {m:#x} depth compare {z}")).collect();
             crate::info!("half: frame builder: frame {}: the draws into the packed G-buffer by stencil test: {}", b.frame, list.join("; "));
         }
+        // (`DS_HALF_DRAW_WATCHMEM`: the watched memory after the frame; at a jump the frame as a shot.)
+        if !K_WATCHMEM.get().is_empty() && b.watch_memory() && b.jumps < 4 {
+            b.jumps += 1;
+            let shot = b.shot.replace(format!("jump{}", b.jumps));
+            b.own_check();
+            b.pictures();
+            b.shot = shot;
+        }
+        b.own_list.clear();
+        b.own_seen.clear();
         // (`DS_HALF_DRAW_NANFRAMES`: the watched images' values not finite after the frame.)
         for &base in nan_frames() {
             let keys: Vec<TKey> = b.imgs.by_base.get(&base).cloned().unwrap_or_default();
@@ -757,8 +746,26 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         if b.frame % 30 == 0 {
             let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 / 30.0 / 1e6)).collect();
             crate::info!("half: frame builder: a frame's time in the last 30 frames, ms: {}", parts.join(", "));
+            let (m, o) = (b.pages.stats, b.said);
+            b.said = m;
+            let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
             crate::info!(
-                "half: frame builder: frame {}: {} views in the heap ({} made, {} given back so far), {} T#s named; {} textures held ({} MiB; {} made, {} given up), read from its GPU's memory {} times so far, again after data arrived {}, levels streamed in {}; {} images the GPU writes ({} MiB); {} image reads as zeros so far",
+                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}",
+                d(m.bytes, o.bytes) / 1048576.0,
+                d(m.looks, o.looks),
+                d(m.windows, o.windows),
+                d(m.written, o.written),
+                d(m.own, o.own),
+                d(m.own_same, o.own_same),
+                d(m.own_runs, o.own_runs),
+                d(m.untold, o.untold),
+                d(m.through, o.through),
+                pages::KEPT_PAGES.load(Relaxed),
+                pages::LANDED_WORDS.load(Relaxed),
+                super::ww::HALF_GAVE_UP.load(Relaxed)
+            );
+            crate::info!(
+                "half: frame builder: frame {}: {} views in the heap ({} made, {} given back so far), {} T#s named; {} textures held ({} MiB; {} made, {} given up), read from its GPU's memory {} times so far, again after data arrived {}, levels streamed in {}; {} images the GPU writes ({} MiB); {} image reads as zeros so far; {} dispatches drawn and {} left out, draws left out: no program {}, no plan {}, no pipeline {}, no record {} (dispatches' too)",
                 b.frame,
                 b.zero.by.len(),
                 VIEWS_MADE.load(Relaxed),
@@ -773,7 +780,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 TEX_REFRESHED.load(Relaxed),
                 b.imgs.targets.len(),
                 b.imgs.bytes() >> 20,
-                TEX_COUNTS[3].load(Relaxed)
+                TEX_COUNTS[3].load(Relaxed),
+                COUNTS[5].load(Relaxed),
+                COUNTS[3].load(Relaxed),
+                LEFT[0].load(Relaxed),
+                LEFT[1].load(Relaxed),
+                LEFT[2].load(Relaxed),
+                LEFT[3].load(Relaxed)
             );
         }
         COUNTS[0].fetch_add(1, Relaxed);
@@ -856,8 +869,11 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         for (h, n) in std::mem::take(&mut b.traced_runs) {
             crate::info!("half: frame builder: trace: frame {}: program {h:016x}: {} recorded, {} waiting for their pipeline, {} left out", b.frame, n[0], n[1], n[2]);
         }
-        b.uploaded.clear();
-        b.frame_written.clear();
+        b.pages.end_frame();
+        // (Not continuous: the frames till the next one drawn pass the card by.)
+        if !CONTINUOUS.load(Relaxed) {
+            b.pages.forget();
+        }
         b.tex.bytes = 0;
         if b.frame % 32 == 0 || b.zero.tight() {
             b.sweep();
@@ -870,9 +886,6 @@ struct Builder {
     ex: Exec,
     /// The pipelines built during this frame (at the command that lacked them) and their time, ms.
     built: (u32, f64),
-    /// The engine's copies from staging memory as recorded, waiting for the dispatch that makes
-    /// each (`copy_done`).
-    pending_copies: std::collections::VecDeque<(u64, Vec<u8>)>,
     /// `DS_HALF_DRAW_WORDPROBE`: the watched words as last read.
     word_vals: Vec<u32>,
     /// `DS_HALF_DRAW_NANFRAMES`: each watched image's last count of values not finite.
@@ -952,38 +965,21 @@ struct Builder {
     imgs: Imgs,
     /// Their attachment views by image, format, level and layer.
     views: HashMap<((u64, i32, u32, u32, u32, u32), i32, u32, u32), vk::ImageView>,
-    /// The 64 KiB pieces of the game's memory copied to the card this frame: the submission that
-    /// last took or checked each (`sub_seq`) and the hash of the CPU's content then.
-    uploaded: HashMap<u64, (u64, u64)>,
+    /// The game's memory on the card: what it lacks of the CPU's words, what the builder's GPU wrote.
+    pages: Pages,
+    /// The runs of guest memory to copy to the card before the next command (`upload`).
+    batch: Vec<(u64, u64)>,
+    /// `DS_HALF_DRAW_OWNCHECK`: the buffers the shot's frame's programs wrote, in their order.
+    own_list: Vec<(u64, usize, u64, u64)>,
+    /// `DS_HALF_DRAW_WATCHMEM`: the watched words as floats after the last frame, and the jumps met.
+    watch_vals: Vec<Vec<f32>>,
+    jumps: u32,
+    own_seen: HashSet<(u64, u64, u64)>,
+    /// The frame's first submission (`Pages::at`), and the memory counts at the last log line.
+    frame_from: u32,
+    said: pages::Stats,
     /// The submissions drawn so far (each held submission one more).
     sub_seq: u64,
-    /// Each piece's hash at the builder's last copy of it from guest memory (kept from frame to
-    /// frame), and the pieces its GPU wrote since that copy: a piece neither changed in guest
-    /// memory nor written by the GPU since is not copied again at its first use in a frame.
-    last_take: HashMap<u64, u64>,
-    gpu_since_take: HashSet<u64>,
-    /// The ranges `upload` went through in this submission (`seen_seq`), not gone through again.
-    seen_ranges: HashSet<(u64, u64)>,
-    marked_ranges: HashSet<(u64, u64)>,
-    seen_seq: u64,
-    /// The pieces the GPU wrote (a program's written buffers), with a hash of what the CPU held
-    /// there when they were copied: copied again in a later frame only once the CPU's content
-    /// changed, so what the GPU wrote in one frame (an exposure, a history) is there in the next
-    /// (`DS_HALF_DRAW_KEEP=1` only: `keep_gpu`).
-    gpu_written: HashMap<u64, u64>,
-    /// The pieces the builder's GPU wrote in this frame: not taken again from guest memory in it.
-    frame_written: HashSet<u64>,
-    /// Each piece's last take from guest memory: the write watch's epoch then (`ww::epoch`).
-    take_epoch: HashMap<u64, u64>,
-    /// The 4 KiB pages (numbers) the builder's GPU ever wrote, and the pages the current renderer
-    /// wrote back since the builder last took them (`LANDED`).
-    ever_pages: HashSet<u64>,
-    landed_pages: HashSet<u64>,
-    /// The pieces the builder's GPU ever wrote: their pages the current renderer holds (the GPU's
-    /// newest words, the CPU's not since: `HELD_BITS`) are the builder's own, not taken from
-    /// guest memory (which would be the current renderer's GPU's words, written back for the
-    /// read). What the GPU carries from frame to frame in buffers, the exposure among it.
-    ever_written: HashSet<u64>,
     /// Views of zeros for images, by kind of view, and the sampler.
     zero: Zeros,
     /// The textures made.
@@ -1000,9 +996,9 @@ struct Reg<'a> {
     imgs: Option<&'a mut Imgs>,
     /// `DS_HALF_DRAW_TRACE`: each image the record names, what it was given.
     trace: Option<&'a mut Vec<(u64, bool, String)>>,
-    /// The pieces of memory the GPU wrote (`Builder::gpu_written`, `frame_written`) and the frame: a texture in
-    /// such memory is built from the builder's GPU window, once a frame.
-    gpu_mem: Option<(&'a HashMap<u64, u64>, &'a HashSet<u64>, &'a HashSet<u64>, u64)>,
+    /// What the builder's GPU wrote of the game's memory, and the frame: a texture in such memory
+    /// is built from the builder's GPU window, once a frame.
+    gpu_mem: Option<(&'a Pages, u64)>,
 }
 
 /// `DS_HALF_DRAW_TRACE=<address>[;<address>...]` (hex, `;` `+` or `,` between): the programs whose records name an image
@@ -1114,54 +1110,11 @@ fn later() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_LATER").ok().as_deref() == Some("1"))
 }
 
-/// `DS_HALF_DRAW_KEEP=1`: the pieces the builder's GPU wrote kept from frame to frame while the
-/// CPU's content of them hashes as when the GPU wrote them. Off: every piece is taken from guest
-/// memory in each frame, what the builder's GPU wrote earlier in the frame kept for the rest of
-/// it. A hash cannot tell an unchanged piece from one the CPU wrote again with the same words: the
-/// engine's fill kernel cleared the HUD's vertices at a frame's end, the CPU wrote the same ones
-/// again and the builder kept its cleared copy (the HUD missing, runs 20261218-061859 to -065422;
-/// the courtyard drawn with stale camera data too). Keeping needs the CPU's writes tracked.
-fn keep_gpu() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_KEEP").ok().as_deref() == Some("1"))
-}
-
-/// `DS_HALF_DRAW_WWKEEP=1`: the pieces the builder's GPU wrote kept from frame to frame, the pages
-/// the guest CPU wrote since (the guest write watch, `ww::peek_since`) and the current renderer's
-/// write-backs of pages the builder never writes taken again (`take_cpu_pages`). The global
-/// illumination's probe update then picks as the current renderer does (run 20261218-101749),
-/// but distant buildings went missing and the G-buffer half differed (run 20261218-102752):
-/// something the builder keeps there is stale. Off by default: each piece taken whole at its first
-/// use in a frame. Beside the current renderer the GPU's carried state exists twice; alone, the
-/// write-backs are the builder's own.
-fn ww_keep() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_WWKEEP").ok().as_deref() == Some("1"))
-}
-
-/// `DS_HALF_DRAW_SKIP=1`: a piece unchanged in guest memory since the builder's last copy and not
-/// written by its GPU since is not copied again at its first use in a frame (~100 ms a courtyard
-/// frame less). Off by default: with it the courtyard showed a cliff and a bush the current
-/// renderer did not draw at that moment (run 20261218-110531), though no piece the check found
-/// differed on the card unmarked (run -111425): not yet known why.
-fn no_skip() -> bool {
-    !*K_SKIP.get()
-}
-
 /// `DS_HALF_DRAW_NOWAITQ=1` (a diagnosis): the queues do not stop at memory waits; each
 /// submission walked whole as it comes, as before the queues waited on each other's labels.
 fn no_waitq() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_NOWAITQ").ok().as_deref() == Some("1"))
-}
-
-/// `DS_HALF_DRAW_SNAPCOPIES=1`: the engine's copies from staging memory laid as they were recorded
-/// over the builder's copy dispatches (`copy_done`). Off by default: tried for the courtyard's cliff,
-/// which had another cause (the loads programs read on the GPU, `record`), and no difference it
-/// makes was found.
-fn snap_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_SNAPCOPIES").ok().as_deref() == Some("1"))
 }
 
 /// `DS_HALF_DRAW_PCACHE=<file>`: the builder's own pipeline cache, read at its start and written
@@ -1615,7 +1568,7 @@ impl Reg<'_> {
 impl Reg<'_> {
     /// The frame being drawn.
     fn frame(&self) -> u64 {
-        self.gpu_mem.map_or(0, |g| g.3)
+        self.gpu_mem.map_or(0, |g| g.1)
     }
 
     /// What `texture` answered for this T# before, while it holds: no texture data arrived in its
@@ -1716,21 +1669,10 @@ impl Reg<'_> {
         let have = tex.by_id.get(&ident).copied().filter(|&i| tex.images[i].is_some());
         // (Memory the GPU wrote, through buffers: the texels in the builder's GPU window, not guest
         // memory's stale ones, read again in each frame that reads the texture. Asked once a frame.)
-        const CH: u64 = 64 << 10;
+        // (Written by the builder's GPU in this frame, or earlier and still held by the current
+        // renderer: the GPU's newest words, guest memory's not.)
         let asked = have.and_then(|i| tex.images[i].as_ref()).filter(|m| m.asked == frame).map(|m| m.gpu_frame);
-        let gpu_frame = asked.unwrap_or_else(|| {
-            gpu_mem.and_then(|(g, fw, ever, f)| {
-                let mut c = ts.base & !(CH - 1);
-                let mut any = false;
-                while c < ts.base + size && !any {
-                    // (Written by the builder's GPU in this frame, or earlier and still held by the
-                    // current renderer: the GPU's newest words, guest memory's not.)
-                    any = g.contains_key(&c) || fw.contains(&c) || (ever.contains(&c) && ::native::exec::held_any(c, CH));
-                    c += CH;
-                }
-                any.then_some(f)
-            })
-        });
+        let gpu_frame = asked.unwrap_or_else(|| gpu_mem.and_then(|(pages, f)| pages.gpu_wrote(ts.base, size, ::native::exec::held_any).then_some(f)));
         // (The T#'s LOD clamp (MIN_LOD, 4.8 fixed point): the streamed texture's finest level in
         // memory now; the levels finer than it hold no texels yet.)
         let resident = if ty3d { 0 } else { (ts.min_lod >> 8).min(levels - 1) };
@@ -2373,180 +2315,39 @@ impl Builder {
 
     /// Copies guest [addr, addr+n) to the card's window of it, as it stands now: whole 64 KiB
     /// pieces, each once a frame (a piece not readable whole, only the part asked for).
+    /// A command reads (or writes a part of) guest [addr, addr + n): what the card lacks of the CPU's
+    /// words there goes to it before the command (`flush_uploads`).
     fn upload(&mut self, addr: u64, n: u64) {
         let _p = Prof::new(2);
-        const CH: u64 = 64 << 10;
-        let n = n.min(256 << 20);
-        if n == 0 {
-            return;
-        }
-        // (A range this submission's commands took already: nothing new in it.)
-        if self.seen_seq != self.sub_seq {
-            self.seen_ranges.clear();
-            self.marked_ranges.clear();
-            self.seen_seq = self.sub_seq;
-        }
-        if !self.seen_ranges.insert((addr, n)) {
-            return;
-        }
-        let end = addr + n;
-        let mut c = addr & !(CH - 1);
-        // (Two batches: pieces the builder's GPU ever wrote, their held pages passed over
-        // (`ever_written`); the others whole, held pages read through the current renderer's
-        // write-back, as the builder has no other source for them.)
-        let mut batch: Vec<(u64, &[u8])> = Vec::new();
-        let mut own: Vec<(u64, &[u8])> = Vec::new();
-        while c < end {
-            PROF[19].fetch_add(1_000_000, Relaxed);
-            let mine = self.ever_written.contains(&c);
-            // (A piece an earlier submission of this frame took: taken again when the CPU changed
-            // it since, as the engine writes some of a frame's data between its submissions (run
-            // 20261218-063442's stale check: the courtyard drawn with another camera's data).
-            // Not a piece the GPU wrote: the builder's GPU holds its newest words.)
-            if let Some(&(seq, h)) = self.uploaded.get(&c) {
-                // (A piece the builder's GPU wrote before: the pages the CPU wrote since it was
-                // taken, by the guest write watch, taken again; the builder's own words kept.)
-                if seq != self.sub_seq && mine && ww_keep() && !self.frame_written.contains(&c) && self.take_cpu_pages(c, &mut own) {
-                    self.uploaded.insert(c, (self.sub_seq, h));
-                    c += CH;
-                    self.flush_uploads(&mut batch, &mut own, 64);
-                    continue;
-                }
-                if seq != self.sub_seq && !self.gpu_written.contains_key(&c) && !self.frame_written.contains(&c) && crate::gpu::cp::guest_readable(c, CH) {
-                    let ph = Prof::new(16);
-                    let now = if mine { piece_hash_unheld(c, CH) } else { piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) }) };
-                    drop(ph);
-                    if now != h {
-                        let cpu = unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) };
-                        if mine { own.push((c, cpu)) } else { batch.push((c, cpu)) }
-                        COUNTS[4].fetch_add(CH, Relaxed);
-                        RETAKEN.fetch_add(1, Relaxed);
-                        self.last_take.insert(c, now);
-                        self.gpu_since_take.remove(&c);
-                    }
-                    self.uploaded.insert(c, (self.sub_seq, now));
-                }
-                c += CH;
-                self.flush_uploads(&mut batch, &mut own, 64);
-                continue;
-            }
-            // (A piece the GPU wrote, the CPU's content unchanged since: the GPU's kept.)
-            if let Some(&h) = self.gpu_written.get(&c) {
-                if crate::gpu::cp::guest_readable(c, CH) && piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) }) == h {
-                    self.uploaded.insert(c, (self.sub_seq, h));
-                    KEPT.fetch_add(1, Relaxed);
-                } else {
-                    self.gpu_written.remove(&c);
-                }
-            }
-            // (A piece the builder's GPU wrote in an earlier frame: what the GPU carries from frame
-            // to frame in buffers (the probes' ages for the global illumination's update lists, an
-            // exposure) is the builder's own, not the current renderer's written back into guest
-            // memory; the pages the CPU wrote since the piece was last taken are taken again.)
-            if mine && ww_keep() && !self.uploaded.contains_key(&c) && self.take_cpu_pages(c, &mut own) {
-                self.uploaded.insert(c, (self.sub_seq, piece_hash_unheld(c, CH)));
-                c += CH;
-                self.flush_uploads(&mut batch, &mut own, 64);
-                continue;
-            }
-            if !self.uploaded.contains_key(&c) {
-                if crate::gpu::cp::guest_readable(c, CH) {
-                    self.take_epoch.insert(c, crate::native_rt::ww::epoch());
-                    for pg in (c >> 12)..((c + CH) >> 12) {
-                        self.landed_pages.remove(&pg);
-                    }
-                    let cpu = unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) };
-                    let ph = Prof::new(17);
-                    let h = if mine { piece_hash_unheld(c, CH) } else { piece_hash(cpu) };
-                    drop(ph);
-                    // (Unchanged in guest memory since the builder last copied it, and its GPU has
-                    // not written it since: the card holds these words already.)
-                    if !no_skip() && !self.gpu_since_take.contains(&c) && self.last_take.get(&c) == Some(&h) {
-                        self.uploaded.insert(c, (self.sub_seq, h));
-                        UNCHANGED.fetch_add(1, Relaxed);
-                        c += CH;
-                        self.flush_uploads(&mut batch, &mut own, 64);
-                        continue;
-                    }
-                    if mine { own.push((c, cpu)) } else { batch.push((c, cpu)) }
-                    self.uploaded.insert(c, (self.sub_seq, h));
-                    self.last_take.insert(c, h);
-                    self.gpu_since_take.remove(&c);
-                    COUNTS[4].fetch_add(CH, Relaxed);
-                } else {
-                    let (a, b) = (c.max(addr), (c + CH).min(end));
-                    if crate::gpu::cp::guest_readable(a, b - a) {
-                        let part = unsafe { std::slice::from_raw_parts(a as *const u8, (b - a) as usize) };
-                        if mine { own.push((a, part)) } else { batch.push((a, part)) }
-                        COUNTS[4].fetch_add(b - a, Relaxed);
-                    }
-                }
-            }
-            self.flush_uploads(&mut batch, &mut own, 64);
-            c += CH;
-        }
-        self.flush_uploads(&mut batch, &mut own, 1);
-        if let Some((a, _)) = word_probe() {
-            if self.shot.is_some() && a >= addr && a < end {
-                let piece = a & !(CH - 1);
-                let (fw, ew) = (self.frame_written.contains(&piece), self.ever_written.contains(&piece));
-                self.word_check(&|| format!("a take of {addr:#x}+{n:#x} (its piece's GPU writes: this frame {fw}, ever {ew})"));
-            }
-        }
+        let _l = Prof::new(16);
+        self.pages.want(&mut pages::Game, addr, n.min(256 << 20), &mut self.batch);
     }
 
-    /// A piece the builder's GPU wrote: the pages of it the guest CPU wrote since it was last taken
-    /// (`ww::peek_since`, the guest write watch's record, the current renderer's write-backs not
-    /// among them) put in `own`; false where the record cannot tell (taken whole then).
-    fn take_cpu_pages<'a>(&mut self, c: u64, own: &mut Vec<(u64, &'a [u8])>) -> bool {
-        const CH: u64 = 64 << 10;
-        let Some(&e0) = self.take_epoch.get(&c) else { return false };
-        if !crate::native_rt::ww::on() {
-            return false;
+    /// What `upload` found copied to the card, before the next command.
+    fn flush_uploads(&mut self) {
+        if self.batch.is_empty() {
+            return;
         }
-        let now = crate::native_rt::ww::epoch();
-        let mut pages = Vec::new();
-        if !crate::native_rt::ww::peek_since(c >> 12, (c + CH) >> 12, e0, &mut pages) {
-            WW_UNTOLD.fetch_add(1, Relaxed);
-            return false;
-        }
-        // (And the pages the current renderer wrote back since that the builder's GPU never
-        // writes: GPU work it leaves out or did before it began, which only that renderer's
-        // words carry. Those it writes stay its own.)
-        for pg in (c >> 12)..((c + CH) >> 12) {
-            if self.landed_pages.remove(&pg) && !self.ever_pages.contains(&pg) {
-                pages.push(pg);
+        {
+            let _p = Prof::new(2);
+            let _c = Prof::new(15);
+            // SAFETY: readable memory of the game's (`Pages::take`), the engine's submitting thread
+            // held meanwhile.
+            let items: Vec<(u64, &[u8])> = self.batch.iter().map(|&(a, n)| (a, unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) })).collect();
+            COUNTS[4].fetch_add(items.iter().map(|x| x.1.len() as u64).sum(), Relaxed);
+            if let Err(e) = self.ex.upload_many(&items) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 16 {
+                    crate::warn!("half: frame builder: {} runs of the game's memory not copied to the card: {e}", items.len());
+                }
             }
         }
-        pages.sort_unstable();
-        pages.dedup();
-        for p in pages {
-            let a = p << 12;
-            if crate::gpu::cp::guest_readable(a, 4096) {
-                own.push((a, unsafe { std::slice::from_raw_parts(a as *const u8, 4096) }));
-                COUNTS[4].fetch_add(4096, Relaxed);
-                WW_PAGES.fetch_add(1, Relaxed);
+        if let (Some((a, _)), true) = (word_probe(), self.shot.is_some()) {
+            if let Some(&(r, n)) = self.batch.iter().find(|&&(r, n)| a >= r && a < r + n) {
+                self.word_check(&|| format!("a copy of {r:#x}+{n:#x}"));
             }
         }
-        self.take_epoch.insert(c, now);
-        WW_KEPT.fetch_add(1, Relaxed);
-        true
-    }
-
-    /// `upload`'s batches sent once one holds `at` pieces: the builder's own pieces without the
-    /// current renderer's held pages (`Exec::upload_held` off for them).
-    fn flush_uploads(&mut self, batch: &mut Vec<(u64, &[u8])>, own: &mut Vec<(u64, &[u8])>, at: usize) {
-        let _p = Prof::new(15);
-        if batch.len() >= at {
-            let _ = self.ex.upload_many(batch);
-            batch.clear();
-        }
-        if own.len() >= at {
-            self.ex.upload_held = false;
-            let _ = self.ex.upload_many(own);
-            self.ex.upload_held = true;
-            own.clear();
-        }
+        self.batch.clear();
     }
 
     /// The program's record written (its images given heap indices, its buffers' memory on the
@@ -2564,7 +2365,7 @@ impl Builder {
         let mut trace = Vec::new();
         let r = {
             let _p = Prof::new(10);
-            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.gpu_written, &self.frame_written, &self.ever_written, self.frame)) };
+            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)) };
             w.write(user, code, &mut Guest, &mut reg, &mut rec)
         };
         // (`DS_HALF_DRAW_ZEROWATCH`: this program writes the watched image through a storage view.)
@@ -2625,8 +2426,7 @@ impl Builder {
                 let n = (4 * (*dwords as u64)).min(64);
                 let g: Option<Vec<u32>> = self.ex.read_mirror(addr & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                 let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(addr & !3, n).then(|| unsafe { std::slice::from_raw_parts((addr & !3) as *const u32, (n / 4) as usize) }.to_vec());
-                let piece = addr & !0xFFFF;
-                crate::info!("half: frame builder: trace:   load {k} at {addr:#x} ({dwords} dwords): the builder's GPU {g:x?}, the CPU's {c:x?}; the builder's GPU wrote it this frame {} ever {}, held {}", self.frame_written.contains(&piece), self.ever_written.contains(&piece), ::native::exec::held_any(*addr, 4));
+                crate::info!("half: frame builder: trace:   load {k} at {addr:#x} ({dwords} dwords): the builder's GPU {g:x?}, the CPU's {c:x?}; {}, held {}", self.pages.said(*addr), ::native::exec::held_any(*addr, 4));
             }
         } else if trace_now && tracing && !trace_bases().is_empty() && !self.traced.contains(&p.hash) && trace.iter().any(|(b, _, _)| trace_bases().contains(b)) {
             self.traced.insert(p.hash);
@@ -2648,7 +2448,7 @@ impl Builder {
             // uploaded.)
             let (m, g) = (&mut self.ex.mirror, &self.ex.gpu);
             if size > 0 && m.contains(base, 4) {
-                let _pc = Prof::new(18);
+                let _pc = Prof::new(17);
                 let n = size.min(256 << 20).min(m.base + m.size - base);
                 let _ = m.claim(g, base, n);
             }
@@ -2666,6 +2466,7 @@ impl Builder {
         for (addr, dwords) in w.gpu_sources(user, code, &mut Guest) {
             self.upload(addr, 4 * dwords as u64);
         }
+        self.flush_uploads();
         drop(ps);
         // (`DS_HALF_DRAW_TRACE`: a buffer of its covering a traced address, named once a frame.)
         if !trace_bases().is_empty() {
@@ -2677,38 +2478,14 @@ impl Builder {
                 }
             }
         }
-        // (The pieces its written buffers cover: the GPU's from now on, `gpu_written`.)
+        // (Its written buffers' memory the GPU's from now on.)
         let pm = Prof::new(13);
-        if self.seen_seq != self.sub_seq {
-            self.seen_ranges.clear();
-            self.marked_ranges.clear();
-            self.seen_seq = self.sub_seq;
-        }
         for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
-            if size == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
-                continue;
-            }
-            // (A range this submission's commands marked already.)
-            if !self.marked_ranges.insert((base, size)) {
-                continue;
-            }
-            const CH: u64 = 64 << 10;
-            let end = base + size.min(256 << 20);
-            if ww_keep() {
-                for pg in (base >> 12)..((end + 4095) >> 12) {
-                    self.ever_pages.insert(pg);
+            if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
+                self.pages.wrote(&mut pages::Game, base, size.min(256 << 20));
+                if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
+                    self.own_list.push((p.hash, r, base, size));
                 }
-            }
-            let mut c = base & !(CH - 1);
-            while c < end {
-                self.frame_written.insert(c);
-                self.ever_written.insert(c);
-                self.gpu_since_take.insert(c);
-                if keep_gpu() && !self.gpu_written.contains_key(&c) && crate::gpu::cp::guest_readable(c, CH) {
-                    let h = piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) });
-                    self.gpu_written.insert(c, h);
-                }
-                c += CH;
             }
         }
         drop(pm);
@@ -2808,7 +2585,8 @@ impl Builder {
                     _ => Vec::new(),
                 };
                 if !vals.is_empty() {
-                    self.upload(a & !0xFFFF, 4);
+                    self.upload(a, 4 * vals.len() as u64);
+                    self.flush_uploads();
                     if self.ex.write(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
@@ -2829,6 +2607,7 @@ impl Builder {
                     let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
                     let a = a64(w(1), w(2));
                     self.upload(a, 4 * vals.len() as u64);
+                    self.flush_uploads();
                     if self.ex.write(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
@@ -2878,7 +2657,7 @@ impl Builder {
                         self.wait_budget = self.wait_budget.saturating_sub(t0.elapsed().as_micros() as u64);
                         if met(addr) == Some(true) {
                             WAITS_MET.fetch_add(1, Relaxed);
-                            self.uploaded.clear();
+                            self.pages.submission();
                         } else {
                             WAITS_GIVEN_UP.fetch_add(1, Relaxed);
                         }
@@ -2896,6 +2675,7 @@ impl Builder {
                     *self.effects.entry(0x1_0000 | op).or_insert(0) += 1;
                 } else if src_sel == 2 {
                     self.upload(dst, bytes);
+                    self.flush_uploads();
                     if self.ex.fill(dst, bytes, src as u32).is_ok() {
                         wrote = Some((dst, bytes));
                     }
@@ -2903,6 +2683,7 @@ impl Builder {
                 } else if matches!(src_sel, 0 | 3) && !sas && self.ex.mirror.contains(src, bytes) && bytes <= 32 << 20 {
                     self.upload(src, bytes);
                     self.upload(dst, bytes);
+                    self.flush_uploads();
                     if self.ex.copy(src, dst, bytes).is_ok() {
                         wrote = Some((dst, bytes));
                     }
@@ -2916,24 +2697,8 @@ impl Builder {
             self.word_check(&|| format!("effect {op:#x} writing {wrote:x?}"));
         }
         if let Some((a, n)) = wrote {
-            // (The GPU's from now on, `gpu_written`; and named when it covers a traced range.)
-            const CH: u64 = 64 << 10;
-            if ww_keep() {
-                for pg in (a >> 12)..((a + n.min(256 << 20) + 4095) >> 12) {
-                    self.ever_pages.insert(pg);
-                }
-            }
-            let mut c = a & !(CH - 1);
-            while c < a + n.min(256 << 20) {
-                self.frame_written.insert(c);
-                self.ever_written.insert(c);
-                self.gpu_since_take.insert(c);
-                if keep_gpu() && !self.gpu_written.contains_key(&c) && crate::gpu::cp::guest_readable(c, CH) {
-                    let h = piece_hash(unsafe { std::slice::from_raw_parts(c as *const u8, CH as usize) });
-                    self.gpu_written.insert(c, h);
-                }
-                c += CH;
-            }
+            // (The GPU's from now on; and named when it covers a traced range.)
+            self.pages.wrote(&mut pages::Game, a, n);
             if trace_bases().iter().any(|&b| b <= a + n && a < b + (64 << 10)) {
                 crate::info!("half: frame builder: trace: frame {}: effect {op:#x} wrote {a:#x}+{n:#x}", self.frame + 1);
             }
@@ -2943,52 +2708,15 @@ impl Builder {
     /// The engine's GPU copies recorded before this submission, laid over the memory on the card
     /// (the pieces they fall in first, so that no later upload of this frame covers them).
     fn lay_copies(&mut self, copies: &[(u64, Vec<u8>)]) {
-        // (With compute: the copies wait for the dispatch that makes each one, `copy_done`, so
-        // they land in order with the work around them.)
+        // (With compute the copies' own dispatches make them.)
         if self.compute_now() {
-            if snap_copies() {
-                self.pending_copies.extend(copies.iter().cloned());
-                // (At most 512 MiB waiting: the oldest let go.)
-                let mut total: u64 = self.pending_copies.iter().map(|c| c.1.len() as u64).sum();
-                while total > (512 << 20) {
-                    if let Some(c) = self.pending_copies.pop_front() {
-                        total -= c.1.len() as u64;
-                    } else {
-                        break;
-                    }
-                }
-            }
             return;
         }
         for (dst, bytes) in copies {
             self.upload(*dst, bytes.len() as u64);
+            self.flush_uploads();
             if self.ex.upload_many(&[(*dst, &bytes[..])]).is_ok() {
                 COPIED.fetch_add(bytes.len() as u64, Relaxed);
-            }
-        }
-    }
-
-    /// A dispatch that writes exactly a waiting copy's destination (`pending_copies`, the engine's
-    /// copy from staging memory as it recorded it): that copy laid over its destination after it
-    /// (`DS_HALF_DRAW_SNAPCOPIES=1`), for staging memory the engine would have reused before the
-    /// builder walked the copy.
-    fn copy_done(&mut self, ranges: &[(u64, u64)]) {
-        if self.pending_copies.is_empty() {
-            return;
-        }
-        for &(base, size) in ranges {
-            // (The copy's destination where the dispatch's written buffer begins, its V# at least as
-            // long as the copy.)
-            if let Some(i) = self.pending_copies.iter().position(|c| c.0 == base && c.1.len() as u64 <= size) {
-                let (dst, bytes) = self.pending_copies.remove(i).unwrap();
-                if self.ex.upload_many(&[(dst, &bytes[..])]).is_ok() {
-                    COPIED.fetch_add(bytes.len() as u64, Relaxed);
-                    COPIES_LAID.fetch_add(1, Relaxed);
-                }
-                if word_probe().is_some() && self.shot.is_some() {
-                    let len = bytes.len();
-                    self.word_check(&|| format!("the engine's copy laid at {dst:#x}+{len:#x}"));
-                }
             }
         }
     }
@@ -3095,15 +2823,6 @@ impl Builder {
     /// Texture data that arrived since (`ARRIVALS`): the textures made from that memory marked to
     /// be read again at their next use.
     fn texture_arrivals(&mut self) {
-        // (The current renderer's write-backs since: their pages, for `take_cpu_pages`.)
-        let landed = std::mem::take(&mut *LANDED.lock());
-        if ww_keep() {
-            for (b, n) in landed {
-                for pg in (b >> 12)..((b + n + 4095) >> 12) {
-                    self.landed_pages.insert(pg);
-                }
-            }
-        }
         let arrived = std::mem::take(&mut *ARRIVALS.lock());
         if arrived.is_empty() {
             return;
@@ -3189,72 +2908,186 @@ impl Builder {
         delta
     }
 
-    /// `DS_HALF_DRAW_STALECHECK=1`: each 64 KiB piece put on the card this frame (or kept as the
-    /// GPU's) compared with the CPU's memory as the frame's last submission leaves it. A piece
-    /// that differs and that the GPU did not write is a copy the CPU changed after the builder took
-    /// it (each piece is taken once a frame).
+    /// `DS_HALF_DRAW_STALECHECK=1`: at a shot, the frame's last submission walked and the engine still
+    /// held, every page of the memory the frame's commands named that the card should hold as the
+    /// CPU has it compared with the CPU's. One that differs was written where the write watch does
+    /// not see (and not while the check ran: each is asked for again).
     fn stale_check(&mut self) {
-        const CH: u64 = 64 << 10;
+        const PAGE: u64 = 4096;
+        let t0 = std::time::Instant::now();
+        self.flush_uploads();
+        if self.ex.flush().and_then(|_| self.ex.wait_idle()).is_err() {
+            return;
+        }
+        let list = self.pages.settled(&mut pages::Game, self.frame_from);
+        let (mut same, mut unread, mut since) = (0u64, 0u64, 0u64);
+        let mut differ: Vec<(u64, usize, usize)> = Vec::new();
+        for (mut a, mut n) in list {
+            while n > 0 {
+                let m = n.min(16 << 20);
+                match self.ex.read_mirror(a, m) {
+                    Ok(g) => {
+                        // SAFETY: readable memory of the game's, checked just now (`settled`).
+                        let cpu = unsafe { std::slice::from_raw_parts(a as *const u8, m as usize) };
+                        for (k, (x, y)) in g.chunks_exact(PAGE as usize).zip(cpu.chunks_exact(PAGE as usize)).enumerate() {
+                            if x == y {
+                                same += 1;
+                            } else {
+                                let first = x.iter().zip(y).position(|(x, y)| x != y).unwrap_or(0);
+                                differ.push((a + k as u64 * PAGE, first, x.chunks_exact(4).zip(y.chunks_exact(4)).filter(|(x, y)| x != y).count()));
+                            }
+                        }
+                    }
+                    Err(_) => unread += m / PAGE,
+                }
+                a += m;
+                n -= m;
+            }
+        }
+        let mut bad: Vec<String> = Vec::new();
+        let mut stale = 0u64;
+        for (a, first, dwords) in differ {
+            if !self.pages.still(&mut pages::Game, a) {
+                since += 1;
+                continue;
+            }
+            stale += 1;
+            if bad.len() < 60 {
+                bad.push(format!("{a:#x}+{first:#x} ({dwords} dwords)"));
+            }
+        }
+        crate::info!("half: frame builder: stale check: frame {}: {same} pages as the CPU has them, {stale} not, {since} the CPU wrote while it ran, {unread} not read back ({:.0} ms): {bad:?}", self.frame + 1, t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// `DS_HALF_DRAW_OWNCHECK=1`: at a shot, each buffer the frame's programs wrote compared with the
+    /// current renderer's words of it (what it holds released first; its GPU up to a few frames
+    /// behind), by program in the order they first ran: where the GPU's own state parts ways.
+    fn own_check(&mut self) {
+        let list = std::mem::take(&mut self.own_list);
+        self.own_seen.clear();
         let t0 = std::time::Instant::now();
         if self.ex.flush().and_then(|_| self.ex.wait_idle()).is_err() {
             return;
         }
-        let mut pieces: Vec<u64> = self.uploaded.keys().copied().filter(|&c| crate::gpu::cp::guest_readable(c, CH)).collect();
-        pieces.sort_unstable();
-        let (mut same, mut gpu_diff, mut stale, mut unread, mut gpu_cpu, mut unmarked) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-        let (mut list, mut both, mut um) = (Vec::new(), Vec::new(), Vec::new());
-        let mut i = 0;
-        while i < pieces.len() {
-            // (Runs of adjacent pieces read back together, at most 16 MiB.)
-            let mut j = i + 1;
-            while j < pieces.len() && pieces[j] == pieces[j - 1] + CH && (j - i) < 256 {
-                j += 1;
+        /// A program's written ranges: how many, their dwords, the equal ones, and the worst range.
+        #[derive(Default)]
+        struct By {
+            ranges: u32,
+            dwords: u64,
+            equal: u64,
+            worst: (u64, String),
+        }
+        let mut order: Vec<u64> = Vec::new();
+        let mut by: HashMap<u64, By> = HashMap::new();
+        // (Finite values as floats: the least, the most, their mean; those not finite.)
+        let floats = |v: &[u8]| {
+            let (mut lo, mut hi, mut sum, mut n, mut bad) = (f32::MAX, f32::MIN, 0f64, 0u64, 0u64);
+            for c in v.chunks_exact(4) {
+                let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if x.is_finite() {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    sum += x as f64;
+                    n += 1;
+                } else {
+                    bad += 1;
+                }
             }
-            let (a, n) = (pieces[i], (j - i) as u64 * CH);
+            format!("{:.4e}..{:.4e} mean {:.4e}, {bad} not finite", if n > 0 { lo } else { 0.0 }, if n > 0 { hi } else { 0.0 }, sum / n.max(1) as f64)
+        };
+        let (mut bytes, mut unread) = (0u64, 0u32);
+        for (h, r, base, size) in list {
+            let a = (base + 3) & !3;
+            let n = size.min(32 << 20) & !3;
+            if n == 0 || !self.ex.mirror.contains(a, n) || !crate::gpu::cp::guest_readable(a, n) {
+                unread += 1;
+                continue;
+            }
+            super::hold::release_sync(a, n);
+            let Ok(g) = self.ex.read_mirror(a, n) else {
+                unread += 1;
+                continue;
+            };
+            bytes += n;
+            // SAFETY: readable memory of the game's (checked above).
+            let cpu = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+            let equal = g.chunks_exact(4).zip(cpu.chunks_exact(4)).filter(|(x, y)| x == y).count() as u64;
+            let e = by.entry(h).or_insert_with(|| {
+                order.push(h);
+                By::default()
+            });
+            e.ranges += 1;
+            e.dwords += n / 4;
+            e.equal += equal;
+            let off = n / 4 - equal;
+            if off > e.worst.0 {
+                let at = g.chunks_exact(4).zip(cpu.chunks_exact(4)).position(|(x, y)| x != y).unwrap_or(0);
+                let some = |v: &[u8]| v[4 * at..].chunks_exact(4).take(8).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>();
+                e.worst = (off, format!("resource {r} {base:#x}+{size:#x}: {off} of {} dwords differ, the first at +{:#x} (the builder's {:x?}, the current renderer's {:x?}); as floats the builder's {}, the current renderer's {}", n / 4, 4 * at, some(&g), some(cpu), floats(&g), floats(cpu)));
+            }
+        }
+        crate::info!("half: frame builder: own check: frame {}: {} programs' written buffers, {} MiB, {unread} ranges not read ({:.0} ms)", self.frame + 1, order.len(), bytes >> 20, t0.elapsed().as_secs_f64() * 1e3);
+        for h in order {
+            let e = &by[&h];
+            if e.equal < e.dwords {
+                crate::info!("half: frame builder: own check: {h:016x}: {} ranges, {:.2}% of {} dwords equal; the worst: {}", e.ranges, e.equal as f64 / e.dwords as f64 * 100.0, e.dwords, e.worst.1);
+            }
+        }
+    }
+
+    /// `DS_HALF_DRAW_WATCHMEM=<address>:<bytes>[;...]` (64 bytes of each at most): after every frame
+    /// those words as floats, the builder's and the current renderer's, in the log. Whether one of
+    /// the builder's moved by more than `DS_HALF_DRAW_WATCHJUMP` percent since the frame before.
+    fn watch_memory(&mut self) -> bool {
+        let mut now = Vec::new();
+        let mut jump = false;
+        for (k, &(a, n)) in K_WATCHMEM.get().iter().enumerate() {
+            let (a, n) = (a & !3, n.clamp(4, 64) & !3);
+            let floats = |v: &[u8]| v.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+            let Ok(g) = self.ex.read_mirror(a, n) else { continue };
+            let g = floats(&g);
+            // SAFETY: readable memory of the game's (checked first).
+            let c = if crate::gpu::cp::guest_readable(a, n) && !::native::exec::held_any(a, n) { floats(unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }) } else { Vec::new() };
+            crate::info!("half: frame builder: watch: frame {}: {a:#x}: {g:?} | {c:?}", self.frame);
+            if let (Some(most), Some(was)) = (*K_WATCHJUMP.get(), self.watch_vals.get(k).filter(|w| w.len() == g.len())) {
+                jump |= was.iter().zip(&g).any(|(x, y)| (x - y).abs() > most / 100.0 * x.abs().max(1e-4));
+            }
+            now.push(g);
+        }
+        self.watch_vals = now;
+        if jump {
+            crate::info!("half: frame builder: watch: frame {}: a jump", self.frame);
+        }
+        jump
+    }
+
+    /// `DS_HALF_DRAW_DUMPMEM=<address>:<bytes>[;...]`: at a shot, those spans of the game's memory as
+    /// the builder's card and as guest memory hold them (what the current renderer holds released
+    /// first), `half-frames/shot-<name>-mem-<address>-builder.bin` and `-today.bin`.
+    fn dump_memory(&mut self) {
+        let (Some(dir), Some(shot)) = (crate::run_dir().map(|d| d.join("half-frames")), self.shot.clone()) else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        if self.ex.flush().and_then(|_| self.ex.wait_idle()).is_err() {
+            return;
+        }
+        for &(a, n) in K_DUMPMEM.get() {
+            let (a, n) = (a & !3, n.min(64 << 20) & !3);
+            if n == 0 || !self.ex.mirror.contains(a, n) || !crate::gpu::cp::guest_readable(a, n) {
+                crate::warn!("half: frame builder: memory {a:#x}+{n:#x} not dumped: not mapped");
+                continue;
+            }
+            super::hold::release_sync(a, n);
             match self.ex.read_mirror(a, n) {
                 Ok(g) => {
+                    // SAFETY: readable memory of the game's (checked above).
                     let cpu = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
-                    for k in 0..(j - i) {
-                        let c = pieces[i + k];
-                        let (gs, cs) = (&g[k * CH as usize..(k + 1) * CH as usize], &cpu[k * CH as usize..(k + 1) * CH as usize]);
-                        if gs == cs {
-                            same += 1;
-                        } else if !self.gpu_since_take.contains(&c) && self.last_take.get(&c) == Some(&piece_hash(cs)) {
-                            // (Unchanged in guest memory since the last copy and not marked written
-                            // by the builder's GPU, yet different on the card: an unmarked write.)
-                            unmarked += 1;
-                            if um.len() < 40 {
-                                let first = gs.iter().zip(cs).position(|(x, y)| x != y).unwrap_or(0);
-                                let nd = gs.chunks_exact(4).zip(cs.chunks_exact(4)).filter(|(x, y)| x != y).count();
-                                um.push(format!("{c:#x}+{first:#x} ({nd} dwords)"));
-                            }
-                        } else if self.frame_written.contains(&c) && !self.gpu_written.contains_key(&c) {
-                            gpu_diff += 1;
-                        } else if let Some(&h) = self.gpu_written.get(&c) {
-                            gpu_diff += 1;
-                            // (The CPU's content changed since the GPU wrote the piece: both wrote.)
-                            if piece_hash(cs) != h {
-                                gpu_cpu += 1;
-                                if both.len() < 40 {
-                                    let first = gs.iter().zip(cs).position(|(x, y)| x != y).unwrap_or(0);
-                                    both.push(format!("{c:#x}+{first:#x}"));
-                                }
-                            }
-                        } else {
-                            stale += 1;
-                            if list.len() < 80 {
-                                let first = gs.iter().zip(cs).position(|(x, y)| x != y).unwrap_or(0);
-                                let nd = gs.chunks_exact(4).zip(cs.chunks_exact(4)).filter(|(x, y)| x != y).count();
-                                list.push(format!("{c:#x}+{first:#x} ({nd} dwords)"));
-                            }
-                        }
-                    }
+                    let _ = std::fs::write(dir.join(format!("shot-{shot}-mem-{a:x}-builder.bin")), &g);
+                    let _ = std::fs::write(dir.join(format!("shot-{shot}-mem-{a:x}-today.bin")), cpu);
+                    crate::info!("half: frame builder: memory {a:#x}+{n:#x} dumped at the shot {shot}");
                 }
-                Err(_) => unread += (j - i) as u64,
+                Err(e) => crate::warn!("half: frame builder: memory {a:#x}+{n:#x} not dumped: {e}"),
             }
-            i = j;
         }
-        crate::info!("half: frame builder: stale check: frame {}: {same} pieces as the CPU holds them, {gpu_diff} the GPU wrote differ ({gpu_cpu} of them changed by the CPU too since: {both:?}), {stale} stale (the CPU changed them after they were taken), {unmarked} unchanged since their copy and not marked written but different on the card {um:?}, {unread} not read back ({:.0} ms): {list:?}", self.frame + 1, t0.elapsed().as_secs_f64() * 1e3);
     }
 
     /// `DS_HALF_DRAW_NANWATCH` on now: an address not yet found non-finite, in a frame of the
@@ -3578,18 +3411,13 @@ impl Builder {
         match dispatched {
             Ok(()) => {
                 COUNTS[5].fetch_add(1, Relaxed);
-                if !self.pending_copies.is_empty() {
-                    let ranges: Vec<(u64, u64)> = w.buffer_ranges(&user, code, &mut Guest).into_iter().filter(|(r, _, _)| p.plan.resources.get(*r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
-                    self.copy_done(&ranges);
-                }
                 // (`DS_HALF_DRAW_JOBPROBE`: the job block on the card as the dispatch read it, beside
                 // the CPU's, and its piece's state.)
                 if job_at != 0 {
                     let g: Option<Vec<u32>> = self.ex.read_mirror(job_at, 24).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                     let c = job_words(job_at);
                     if g.as_deref() != c.as_ref().map(|c| &c[..]) {
-                        let piece = job_at & !0xFFFF;
-                        crate::info!("half: frame builder: job probe:   on the card {g:x?}, the CPU's {c:x?}: its piece taken {:?} (now submission {}), the builder's GPU wrote it this frame {} ever {}, kept {}, held {}", self.uploaded.get(&piece), self.sub_seq, self.frame_written.contains(&piece), self.ever_written.contains(&piece), self.gpu_written.contains_key(&piece), ::native::exec::held_any(job_at, 24));
+                        crate::info!("half: frame builder: job probe:   on the card {g:x?}, the CPU's {c:x?}: {}, held {}", self.pages.said(job_at), ::native::exec::held_any(job_at, 24));
                     }
                 }
                 if word_probe().is_some() && self.shot.is_some() {
@@ -3793,12 +3621,12 @@ impl Builder {
             let g = self.ex.read_mirror(args & !3, n).ok();
             let cpu: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
             let gw: Option<Vec<u32>> = g.map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
-            let piece = args & !0xFFFF;
-            crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; written by the builder's GPU this frame {}, taken this frame {}", vs.hash, self.frame_written.contains(&piece), self.uploaded.contains_key(&piece));
+            crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; {}", vs.hash, self.pages.said(args));
         }
         for &(a, n) in &plan.reads {
             self.upload(a, n);
         }
+        self.flush_uploads();
         let Some(Some(pipe)) = self.pipes.get(&pkey) else {
             LEFT[2].fetch_add(1, Relaxed);
             COUNTS[2].fetch_add(1, Relaxed);
@@ -3862,8 +3690,7 @@ impl Builder {
                                                 let n = (max as u64 * stride as u64).min(64);
                                                 let g: Option<Vec<u32>> = self.ex.read_mirror(args & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                                                 let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
-                                                let piece = args & !0xFFFF;
-                                                crate::info!("half: frame builder: depth probe:   its arguments on the builder's GPU {g:x?}, the CPU's {c:x?}; the builder's GPU wrote them this frame {} ever {}", self.frame_written.contains(&piece), self.ever_written.contains(&piece));
+                                                crate::info!("half: frame builder: depth probe:   its arguments on the builder's GPU {g:x?}, the CPU's {c:x?}; {}", self.pages.said(args));
                                             }
                                         }
                                     }
@@ -4165,6 +3992,7 @@ mod tests {
         assert_eq!(words("0x1009074022"), Some((0x10_0907_4020, 20)));
         assert_eq!(words("1009074020;7"), Some((0x10_0907_4020, 4)));
         assert_eq!(words(""), None);
+        assert_eq!(spans("0x12a0200000:168000;1392b00000+5a0000;nonsense"), [(0x12_a020_0000, 0x16_8000), (0x13_92b0_0000, 0x5a_0000)]);
         static K: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_NO_SUCH_SWITCH", hexes);
         assert!(K.get().is_empty());
         K.set("ff");

@@ -722,6 +722,13 @@ thread_local! {
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
+    let (s, e, ok) = span_at(a);
+    ok.then_some((s, e))
+}
+
+/// The run of adjacent mappings like the one at `a` (accessible, or else that mapping or the gap
+/// between two alone) as [start, end), and whether it is accessible (`readable_span`).
+pub fn span_at(a: u64) -> (u64, u64, bool) {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
         if k == SPAN_CALLS_BATCH {
@@ -744,8 +751,8 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
         let i = c.1.partition_point(|r| r.0 <= a);
         i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1)
     });
-    if let Some((s, e, ok)) = hit {
-        return ok.then_some((s, e));
+    if let Some(run) = hit {
+        return run;
     }
     SPAN_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let found = shared_run(a, generation);
@@ -802,7 +809,7 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
         }
         c.1.insert(i, (start, end, ok));
     });
-    ok.then_some((start, end))
+    (start, end, ok)
 }
 
 /// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
@@ -1606,7 +1613,7 @@ static MIXED_LOCK: Mutex<()> = Mutex::new(());
 /// boundary, takes split].
 static MIXED_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// Takes split at window boundaries by caller (`WW_WHO_NAMES`).
-static MIXED_SPLIT_WHO: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static MIXED_SPLIT_WHO: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const _: () = assert!(GUEST_BASE % (1 << 30) == 0 && GUEST_END % (1 << 30) == 0);
 
 /// The windows' size as a power of two (`MIXED_SHIFT`).
@@ -2035,9 +2042,11 @@ static WW_RESET_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::a
 /// `take_written` by caller (`WW_WHO_NAMES`) and by size (log2 of the 4 KiB
 /// pages, the last bucket 2^20 and more): [calls, ns, found clean by the
 /// probe] (profile windows).
-pub static WW_BY_WHO: [[std::sync::atomic::AtomicU64; 3]; 10] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 10];
+pub static WW_BY_WHO: [[std::sync::atomic::AtomicU64; 3]; 11] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 11];
 pub static WW_BY_SIZE: [[std::sync::atomic::AtomicU64; 3]; 21] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 21];
-pub const WW_WHO_NAMES: [&str; 10] = ["copy-cache checks", "copy-cache inserts", "homes watch", "texture scrubbing", "texture re-uploads", "homes candidates", "shadow windows", "other", "resident data", "front end 2"];
+pub const WW_WHO_NAMES: [&str; 11] = ["copy-cache checks", "copy-cache inserts", "homes watch", "texture scrubbing", "texture re-uploads", "homes candidates", "shadow windows", "other", "resident data", "front end 2", "frame builder"];
+/// `take_written` for the new renderer's frame builder (`native_rt::ww::half_take`).
+pub const WW_WHO_HALF: usize = 10;
 /// `take_written` for front end 2's placements (`gpu::fe2`).
 pub const WW_WHO_FE2: usize = 9;
 
@@ -2067,12 +2076,12 @@ impl Drop for InFlight {
 /// The slow ones by caller: [of 1 ms or more, of 5 ms or more, their ns,
 /// the longest's ns] (stutters' takes of a few pages took 12-16 ms at
 /// Castlewall's arrival, FINDINGS.md 2026-10-31).
-pub static WW_TAIL: [[std::sync::atomic::AtomicU64; 4]; 10] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 10];
+pub static WW_TAIL: [[std::sync::atomic::AtomicU64; 4]; 11] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 11];
 
 fn ww_note(who: usize, pages: u64, ns: u64, clean: bool, others: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if ns >= 1_000_000 {
-        let t = &WW_TAIL[who.min(9)];
+        let t = &WW_TAIL[who.min(10)];
         t[0].fetch_add(1, Relaxed);
         if ns >= 5_000_000 {
             t[1].fetch_add(1, Relaxed);
@@ -2081,7 +2090,7 @@ fn ww_note(who: usize, pages: u64, ns: u64, clean: bool, others: u64) {
         t[3].fetch_max(ns, Relaxed);
     }
     let b = (64 - pages.max(1).leading_zeros() as usize - 1).min(20);
-    for s in [&WW_BY_WHO[who.min(9)], &WW_BY_SIZE[b], &WW_BY_CONC[(others as usize).min(8)]] {
+    for s in [&WW_BY_WHO[who.min(10)], &WW_BY_SIZE[b], &WW_BY_CONC[(others as usize).min(8)]] {
         s[0].fetch_add(1, Relaxed);
         s[1].fetch_add(ns, Relaxed);
         s[2].fetch_add(clean as u64, Relaxed);
@@ -2329,7 +2338,7 @@ fn take_written_inner(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         let split = lo >> mixed_shift() != (hi - 1) >> mixed_shift();
         if split {
             MIXED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            MIXED_SPLIT_WHO[who.min(9)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MIXED_SPLIT_WHO[who.min(10)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if split || views_on() {
             for (a, e) in window_pieces(lo, hi) {

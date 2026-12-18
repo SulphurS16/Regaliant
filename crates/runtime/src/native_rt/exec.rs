@@ -5880,6 +5880,8 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         }
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         let _gate = super::importgate::store();
+        // (The new renderer's frame builder tells these stores from the CPU's.)
+        let mut land = super::pages::landing();
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
@@ -5894,6 +5896,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
                     for k in d0..d0 + run as usize {
                         unsafe { std::ptr::write_volatile((base + 4 * k as u64) as *mut u32, std::ptr::read_volatile(rec.add(33 + k))) };
                     }
+                    land.note(base + 4 * d0 as u64, (d0..d0 + run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + k)) }));
                     lo = lo.min(d0);
                     hi = hi.max(d0 + run as usize);
                 }
@@ -5901,6 +5904,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
                 m = if b + run >= 32 { 0 } else { m & !(((1u32 << run) - 1) << b) };
             }
         }
+        drop(land);
         if hi > lo {
             crate::gpu::cp::native_guest_invalidate(base + 4 * lo as u64, 4 * (hi - lo) as u64);
         }
@@ -6563,7 +6567,10 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         let _gate = super::importgate::store();
+                                        let mut land = super::pages::landing();
                                         let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
+                                        land.note_span(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        drop(land);
                                         static LOD_LOG: AtomicU64 = AtomicU64::new(0);
                                         let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
                                         if k < 4 || k.is_power_of_two() || k % 300 == 0 {
@@ -6580,7 +6587,9 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         let _gate = super::importgate::store();
+                                        let mut land = super::pages::landing();
                                         unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
+                                        land.note_span(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                     }
                                 }
                             },
@@ -10449,6 +10458,12 @@ impl Front {
     }
 
     pub fn new() -> Front {
+        // (Beside the new renderer's frame builder this renderer's results reach guest memory through
+        // the host alone, where the builder sees each store: `pages`.)
+        if super::frame::beside() {
+            ::native::gpu::REFUSE_IMPORTS.store(true, Ordering::Release);
+            crate::info!("native exec: every import of guest memory refused, beside the frame builder (DS_HALF_DRAW_CONTINUOUS=1)");
+        }
         let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
         let _ = ::native::gpu::LOG.set(native_log);
         if global_records() {
