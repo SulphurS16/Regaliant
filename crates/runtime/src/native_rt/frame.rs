@@ -631,7 +631,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     let drawing = ack.is_some();
                     b.drawing = drawing;
                     b.sub_seq += 1;
-                    b.pages.submission();
+                    b.pages.submission(&mut pages::Game);
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
                         b.frame_from = b.pages.at();
@@ -731,14 +731,21 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 }
             }
         }
-        // (`DS_HALF_DRAW_SHOW=1`: the frame's picture for the window.)
-        if show_on() {
+        // (`DS_HALF_DRAW_SHOW=1`: the frame's picture for the window; `DS_HALF_DRAW_FLIPS=1`: beside
+        // the current renderer's of the same flip.)
+        if show_on() || super::flipcheck::on() {
             if let Some(a) = b.display {
                 let at = b.imgs.by_base.get(&a).cloned().unwrap_or_default();
                 if let Some(&k) = at.iter().max_by_key(|k| k.2 as u64 * k.3 as u64) {
                     if let Some((img, fmt, _)) = b.imgs.targets.get(&k) {
                         let bytes = k.2 as u64 * k.3 as u64 * crate::gpu::images::texel_bytes(*fmt) as u64;
-                        if let Ok(raw) = b.ex.read_level(img, 0, 0, 1, bytes) {
+                        let raw = b.ex.read_level(img, 0, 0, 1, bytes);
+                        if let (Ok(raw), true) = (&raw, super::flipcheck::on()) {
+                            if let Some(bgra) = super::images::shown_bgra(*fmt, raw) {
+                                super::flipcheck::picture(super::flipcheck::Who::Builder, b.frame, k.2, k.3, &bgra);
+                            }
+                        }
+                        if let (Ok(raw), true) = (raw, show_on()) {
                             *PICTURE.lock() = Some((b.frame, a, k.2, k.3, fmt.as_raw(), raw));
                             if PICTURES[0].fetch_add(1, Relaxed) == 0 {
                                 crate::info!("half: frame builder: its first picture for the window (frame {}, {}x{} {:?}): from now the window shows its pictures (DS_HALF_DRAW_SHOW=1)", b.frame, k.2, k.3, fmt);
@@ -756,7 +763,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.said = m;
             let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
             crate::info!(
-                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}",
+                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} blocks given out again over {:.0} pages of its GPU's; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}",
                 d(m.bytes, o.bytes) / 1048576.0,
                 d(m.looks, o.looks),
                 d(m.windows, o.windows),
@@ -767,6 +774,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 d(m.unsettled, o.unsettled),
                 pages::COMMITTED.load(Relaxed),
                 b.frame,
+                d(m.blocks, o.blocks),
+                d(m.afresh, o.afresh),
                 d(m.untold, o.untold),
                 d(m.through, o.through),
                 pages::KEPT_PAGES.load(Relaxed),
@@ -797,6 +806,12 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 LEFT[2].load(Relaxed),
                 LEFT[3].load(Relaxed)
             );
+        }
+        // (`DS_HALF_ALLOCS=1`: whose memory it copied, over the last 120 frames.)
+        if crate::half::allocs::on() && b.frame % 120 == 0 {
+            for l in crate::half::allocs::copied_status(120) {
+                crate::info!("half: frame builder: frame {}: memory copied: {l}", b.frame);
+            }
         }
         COUNTS[0].fetch_add(1, Relaxed);
         let built = std::mem::take(&mut b.built);
@@ -2356,6 +2371,9 @@ impl Builder {
             let mut items: Vec<(u64, &[u8])> = self.batch.runs.iter().map(|&(a, n)| (a, unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) })).collect();
             items.extend(self.batch.kept.iter().map(|&(a, k, n)| (a, unsafe { std::slice::from_raw_parts(self.batch.words[k as usize..].as_ptr() as *const u8, 4 * n as usize) })));
             COUNTS[4].fetch_add(items.iter().map(|x| x.1.len() as u64).sum(), Relaxed);
+            if crate::half::allocs::on() {
+                items.iter().for_each(|x| crate::half::allocs::copied(x.0, x.1.len() as u64));
+            }
             if let Err(e) = self.ex.upload_many(&items) {
                 static N: AtomicU64 = AtomicU64::new(0);
                 if N.fetch_add(1, Relaxed) < 16 {
@@ -2691,7 +2709,7 @@ impl Builder {
                         self.wait_budget = self.wait_budget.saturating_sub(t0.elapsed().as_micros() as u64);
                         if met(addr) == Some(true) {
                             WAITS_MET.fetch_add(1, Relaxed);
-                            self.pages.submission();
+                            self.pages.submission(&mut pages::Game);
                         } else {
                             WAITS_GIVEN_UP.fetch_add(1, Relaxed);
                         }
@@ -3604,20 +3622,26 @@ impl Builder {
             None => (None, Vec::new()),
         };
         self.force_trace = false;
-        // Its pipeline.
-        let (vspec, pspec) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), &vclasses, &pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, self.ex.gpu.partitioned);
-        // (No written-bit map on this executor: its stores mark nothing.)
-        let (vspec, pspec) = (::native::exec::unmarked(&vspec), pspec.map(|p| ::native::exec::unmarked(&p)));
+        // Its pipeline, by what its specs and its description are made of. (The specs worked out for
+        // a pipeline it lacks alone: formatted as text for the key, they were ~50 of a frame's ~140
+        // ms.)
         let dkey = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}{:?}{:?}", plan.desc, vspec, pspec).hash(&mut h);
+            (classes_hash(&vclasses), classes_hash(&pclasses), &plan.ps, plan.vs_wave64, plan.base_instance, &plan.desc).hash(&mut h);
             h.finish()
         };
         let pkey = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash), dkey);
+        let partitioned = self.ex.gpu.partitioned;
+        let specs = || {
+            let (v, p) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), &vclasses, &pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, partitioned);
+            // (No written-bit map on this executor: its stores mark nothing.)
+            (::native::exec::unmarked(&v), p.map(|p| ::native::exec::unmarked(&p)))
+        };
         // (A pipeline it lacks built now, as a dispatch's.)
         if !later() && !self.pipes.contains_key(&pkey) {
             let t = std::time::Instant::now();
+            let (vspec, pspec) = specs();
             let psrc = ps.as_ref().map(|p| p.0);
             let made = match self.ex.gfx_pipe(vs.hash, psrc.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, &vspec), psrc.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &plan.desc) {
                 Ok(x) => Some(x),
@@ -3635,6 +3659,7 @@ impl Builder {
         }
         if !self.pipes.contains_key(&pkey) {
             if !self.todo_g.iter().any(|t| t.0 == pkey) {
+                let (vspec, pspec) = specs();
                 self.todo_g.push((pkey, vs, ps.as_ref().map(|p| p.0), vspec, pspec, plan.desc));
             }
             LATER.fetch_add(1, Relaxed);

@@ -24,6 +24,13 @@
 //! kept (`landing`), and with the builder that renderer stores them all through the host (its GPU's
 //! own stores through imported memory, which nothing here sees, refused: `gpu::REFUSE_IMPORTS`).
 //!
+//! Memory the engine gives out again (`given`, from its allocate, `half::allocs`) begins anew:
+//! whatever a GPU left in it is dead, its pages the CPU's. Each job that records commands and each
+//! frame's data get a fresh block, so this is what becomes of nearly all the memory both write. No
+//! comparison sees a word there where the current renderer's GPU had left the very value the CPU
+//! writes next (0, 1, 2, 0x10: ~3 wrong constants a frame, the exposure's sort reading another pass
+//! among them, run 20261218-202909).
+//!
 //! What was tried before this (2026-12-18): every 64 KiB piece a frame named hashed at its first use
 //! and in each submission after, and what the builder's GPU had written taken again from guest
 //! memory in the next frame (~200 of a frame's ~300 ms; the other renderer's words, another
@@ -37,6 +44,7 @@ use super::exec::{SPAN_BASE, SPAN_END};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const PAGE: u64 = 4096;
 /// The pages looked at together: 1 MiB.
@@ -58,10 +66,19 @@ pub trait Memory {
     fn keep(&mut self, p0: u64, p1: u64, f: &mut dyn FnMut(u64, &[u32]));
     /// The frames the current renderer is through: every result of theirs is in guest memory.
     fn committed(&self) -> u32;
+    /// The blocks of guest memory the engine's allocate gave out since they were last asked for
+    /// (address and bytes), of those with pages of the builder's GPU's in them.
+    fn given(&mut self, out: &mut Vec<(u64, u64)>);
+    /// Pages [p0, p1) are kept no more.
+    fn drop_kept(&mut self, p0: u64, p1: u64);
+    /// Words [k0, k1) of page `p`, kept, are the CPU's from now on, whatever stands there: they go
+    /// with the next look.
+    fn afresh(&mut self, p: u64, k0: usize, k1: usize);
     /// The runs of words of page `p` the CPU wrote since the last look, each to `f` (the first one's
     /// number in the page), those that do not show it among them when `settled` (the current renderer
-    /// is through what the GPU wrote there); then kept as they are now. False for a page never kept.
-    fn changed(&mut self, p: u64, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool;
+    /// is through what the GPU wrote there) and the write watch `told` of a write in the page; then
+    /// kept as they are now. False for a page never kept.
+    fn changed(&mut self, p: u64, told: bool, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool;
 }
 
 /// What is to go to the card before the next command.
@@ -122,14 +139,17 @@ pub struct Stats {
     pub unsettled: u64,
     /// Pages needed while the current renderer holds them, read through it.
     pub through: u64,
+    /// Blocks the engine gave out again over pages of the builder's GPU's, and those pages.
+    pub blocks: u64,
+    pub afresh: u64,
 }
 
 pub struct Pages {
     /// A bit a page: the card lacks the CPU's words of it (every page at first).
     need: Vec<u64>,
     /// A bit a page: the builder's GPU wrote in it (or may have: a written buffer covers it), its
-    /// words kept.
-    own: Vec<u64>,
+    /// words kept. Read by the engine's threads (`given`), changed here alone.
+    own: Arc<Vec<AtomicU64>>,
     /// The submission each window was last looked at in.
     looked: Vec<u32>,
     /// The frame the builder's GPU last wrote in each piece in, plus one; and in each page.
@@ -140,6 +160,9 @@ pub struct Pages {
     /// The ranges `wrote` marked in this frame.
     marked: HashSet<(u64, u64)>,
     found: Vec<u64>,
+    blocks: Vec<(u64, u64)>,
+    /// The pages needed for words given out again alone: the write watch told of no write there.
+    untold: HashSet<u64>,
     pub stats: Stats,
     /// With `readcheck` on: each of the GPU's pages' last take.
     pub trail: Option<HashMap<u64, Took>>,
@@ -205,16 +228,25 @@ fn runs(v: impl Fn(usize) -> u64, p0: u64, p1: u64, mut f: impl FnMut(u64, u64))
     }
 }
 
+/// Whether one of pages [p0, p1) is the builder's GPU's.
+fn any_own(own: &[AtomicU64], p0: u64, p1: u64) -> bool {
+    let mut any = false;
+    words(p0, p1, |w, m| any |= own[w].load(Ordering::Relaxed) & m != 0);
+    any
+}
+
 impl Pages {
     pub fn new() -> Pages {
-        Pages::of(((SPAN_END - SPAN_BASE) / PAGE) as usize)
+        let p = Pages::of(((SPAN_END - SPAN_BASE) / PAGE) as usize);
+        let _ = OWN.set(p.own.clone());
+        p
     }
 
     fn of(pages: usize) -> Pages {
         let w = pages.div_ceil(64);
         Pages {
             need: vec![u64::MAX; w],
-            own: vec![0; w],
+            own: Arc::new((0..w).map(|_| AtomicU64::new(0)).collect()),
             looked: vec![0; pages.div_ceil(WINDOW)],
             gpu: vec![0; pages.div_ceil(PIECE)],
             last: vec![0; pages],
@@ -222,15 +254,79 @@ impl Pages {
             frame: 0,
             marked: HashSet::new(),
             found: Vec::new(),
+            blocks: Vec::new(),
+            untold: HashSet::new(),
             stats: Stats::default(),
             trail: None,
         }
     }
 
     /// A submission begins (or the CPU went on within one, a wait on it met): each window is looked
-    /// at again at its next use.
-    pub fn submission(&mut self) {
+    /// at again at its next use, and what the engine gave out since begins anew. (Its commands were
+    /// recorded after that: a block it gives out while the builder is at a submission is no business
+    /// of that one's.)
+    pub fn submission(&mut self, mem: &mut impl Memory) {
         self.sub = self.sub.wrapping_add(1).max(1);
+        let mut list = std::mem::take(&mut self.blocks);
+        mem.given(&mut list);
+        for (a, n) in list.drain(..) {
+            self.anew(mem, a, n);
+        }
+        self.blocks = list;
+    }
+
+    fn own(&self, w: usize) -> u64 {
+        self.own[w].load(Ordering::Relaxed)
+    }
+
+    fn is_own(&self, p: u64) -> bool {
+        self.own((p / 64) as usize) >> (p % 64) & 1 != 0
+    }
+
+    /// The engine gave out guest [a, a + n): the pages in it the CPU's again, as if no GPU had
+    /// written there, and of one it has a part of, that part's words. All of it goes to the card at
+    /// its next use.
+    fn anew(&mut self, mem: &mut impl Memory, a: u64, n: u64) {
+        let Some((a, b)) = self.clip(a, n) else { return };
+        if !any_own(&self.own, a / PAGE, b.div_ceil(PAGE)) {
+            return;
+        }
+        self.stats.blocks += 1;
+        // (A command that writes there later in this frame marks its range again.)
+        self.marked.retain(|&(x, m)| x + m <= SPAN_BASE + a || x >= SPAN_BASE + b);
+        let (p0, p1) = (a.div_ceil(PAGE), b / PAGE);
+        if p1 > p0 {
+            let own = self.own.clone();
+            runs(|w| own[w].load(Ordering::Relaxed), p0, p1, |x, y| {
+                self.stats.afresh += y - x;
+                mem.drop_kept(x, y);
+                self.untold.retain(|&p| p < x || p >= y);
+                words(x, y, |w, m| self.need[w] |= m);
+                self.last[x as usize..y as usize].fill(0);
+            });
+            words(p0, p1, |w, m| {
+                self.own[w].fetch_and(!m, Ordering::Relaxed);
+            });
+            let size = PIECE as u64;
+            if p1 / size > p0.div_ceil(size) {
+                self.gpu[p0.div_ceil(size) as usize..(p1 / size) as usize].fill(0);
+            }
+        }
+        // (The pages at its ends, the whole ones done.)
+        let (first, last) = (a / PAGE, (b - 1) / PAGE);
+        for p in [first, last] {
+            let (k0, k1) = (a.max(p * PAGE) - p * PAGE, b.min((p + 1) * PAGE) - p * PAGE);
+            if k1 - k0 < PAGE && self.is_own(p) {
+                mem.afresh(p, (k0 / 4) as usize, k1.div_ceil(4) as usize);
+                if !bit(&self.need, p) {
+                    self.need[(p / 64) as usize] |= 1 << (p % 64);
+                    self.untold.insert(p);
+                }
+            }
+            if first == last {
+                break;
+            }
+        }
     }
 
     /// The frame's commands are done.
@@ -242,9 +338,12 @@ impl Pages {
     /// Nothing on the card counts any more (the builder missed frames): all taken again.
     pub fn forget(&mut self) {
         self.need.fill(u64::MAX);
-        self.own.fill(0);
+        for w in self.own.iter() {
+            w.store(0, Ordering::Relaxed);
+        }
         self.gpu.fill(0);
         self.last.fill(0);
+        self.untold.clear();
     }
 
     /// The bytes of the span guest [a, a + n) has, from its start.
@@ -291,10 +390,14 @@ impl Pages {
             for &p in found.iter().filter(|&&p| p >= p0 && p < p1) {
                 self.stats.written += 1;
                 self.need[(p / 64) as usize] |= 1 << (p % 64);
+                if !self.untold.is_empty() {
+                    self.untold.remove(&p);
+                }
             }
         } else {
             self.stats.untold += (w1 - w0) as u64;
             words(p0, p1, |w, m| self.need[w] |= m);
+            self.untold.retain(|&p| p < p0 || p >= p1);
         }
         self.found = found;
     }
@@ -317,7 +420,7 @@ impl Pages {
                 for p in q..e {
                     let at = SPAN_BASE + p * PAGE;
                     self.stats.through += mem.held(p) as u64;
-                    if !bit(&self.own, p) {
+                    if !self.is_own(p) {
                         self.stats.bytes += PAGE;
                         out.run(at, PAGE);
                         continue;
@@ -327,7 +430,8 @@ impl Pages {
                     let mut bytes = 0;
                     let settled = self.last.get(p as usize).is_none_or(|&f| f <= mem.committed());
                     self.stats.unsettled += !settled as u64;
-                    let known = mem.changed(p, settled, &mut |k, w| {
+                    let told = !self.untold.remove(&p);
+                    let known = mem.changed(p, told, settled, &mut |k, w| {
                         n += 1;
                         bytes += 4 * w.len() as u64;
                         out.keep(at + 4 * k as u64, w);
@@ -359,13 +463,15 @@ impl Pages {
         let Some((a, b)) = self.clip(a, n) else { return };
         let (p0, p1) = (a / PAGE, b.div_ceil(PAGE));
         let bytes = &mut self.stats.bytes;
-        runs(|w| !self.own[w], p0, p1, |x, y| {
+        runs(|w| !self.own[w].load(Ordering::Relaxed), p0, p1, |x, y| {
             mem.keep(x, y, &mut |p, w| {
                 *bytes += PAGE;
                 out.keep(SPAN_BASE + p * PAGE, w)
             })
         });
-        words(p0, p1, |w, m| self.own[w] |= m);
+        words(p0, p1, |w, m| {
+            self.own[w].fetch_or(m, Ordering::Relaxed);
+        });
         for g in &mut self.gpu[p0 as usize / PIECE..=(p1 as usize - 1) / PIECE] {
             *g = self.frame + 1;
         }
@@ -394,7 +500,7 @@ impl Pages {
         format!(
             "{}{}, the builder's GPU {} in its 64 KiB",
             if bit(&self.need, p) { "its page needed from the CPU" } else { "its page on the card" },
-            if bit(&self.own, p) { " and written by the builder's GPU" } else { "" },
+            if self.is_own(p) { " and written by the builder's GPU" } else { "" },
             if g == 0 {
                 "never wrote".to_string()
             } else if g == self.frame + 1 {
@@ -408,9 +514,7 @@ impl Pages {
     /// Whether the builder's GPU wrote in a page of guest [a, a + n).
     pub fn shared(&self, a: u64, n: u64) -> bool {
         let Some((a, b)) = self.clip(a, n) else { return false };
-        let mut any = false;
-        words(a / PAGE, b.div_ceil(PAGE), |w, m| any |= self.own[w] & m != 0);
-        any
+        any_own(&self.own, a / PAGE, b.div_ceil(PAGE))
     }
 
     /// Whether a command of this frame's wrote (or may have written) guest word `a`.
@@ -451,7 +555,7 @@ impl Pages {
                 let (e, readable) = mem.run(SPAN_BASE + p * PAGE);
                 let e = (e.max(SPAN_BASE) - SPAN_BASE).div_ceil(PAGE).clamp(p + 1, p1);
                 for q in p..e {
-                    if readable && !bit(&self.need, q) && !bit(&self.own, q) && !mem.held(q) {
+                    if readable && !bit(&self.need, q) && !self.is_own(q) && !mem.held(q) {
                         match out.last_mut() {
                             Some((a, n)) if *a + *n == SPAN_BASE + q * PAGE => *n += PAGE,
                             _ => out.push((SPAN_BASE + q * PAGE, PAGE)),
@@ -485,13 +589,15 @@ struct Kept {
     words: [u32; 1024],
     /// A bit a word: the current renderer's GPU wrote it since the CPU did.
     gpu: [u64; 16],
+    /// A bit a word: given out again since the last look (`Memory::afresh`).
+    fresh: [u64; 16],
     /// The host stored results in it since the last look.
     landed: bool,
 }
 
 impl Kept {
     fn of(word: impl Fn(usize) -> u32) -> Box<Kept> {
-        let mut k = Box::new(Kept { words: [0; 1024], gpu: [0; 16], landed: false });
+        let mut k = Box::new(Kept { words: [0; 1024], gpu: [0; 16], fresh: [0; 16], landed: false });
         for (i, w) in k.words.iter_mut().enumerate() {
             *w = word(i);
         }
@@ -505,11 +611,31 @@ impl Kept {
         self.landed = true;
     }
 
-    /// The page looked at, its words `now`, the write watch having told of a write there. A word not
-    /// as kept is the CPU's doing, and so is a write where no result landed. The runs of words that
-    /// changed go to `f`; when `settled`, every word the GPU has not written since the CPU did.
-    fn look(&mut self, settled: bool, now: impl Fn(usize) -> u32, f: &mut dyn FnMut(usize, &[u32])) {
-        let mut cpu = !std::mem::take(&mut self.landed);
+    /// A result about to be stored at word `k`, where guest memory has `now`. One that stands there
+    /// already though it is not the word kept: the CPU wrote it since the last look, and it is left
+    /// for that to find (marked as the GPU's, no look would).
+    fn lands(&mut self, k: usize, x: u32, now: u32) {
+        if x == now && self.words[k] != x {
+            self.landed = true;
+            return;
+        }
+        self.land(k, x);
+    }
+
+    /// Words [k0, k1) given out again: the CPU's, whatever stands there.
+    fn afresh(&mut self, k0: usize, k1: usize) {
+        words(k0 as u64, k1 as u64, |w, m| {
+            self.fresh[w] |= m;
+            self.gpu[w] &= !m;
+        });
+    }
+
+    /// The page looked at, its words `now`, the write watch having `told` of a write there or not. A
+    /// word not as kept is the CPU's doing, and so is a write told of where no result landed. The
+    /// runs of words that changed go to `f`, and those given out again; when `settled`, every word
+    /// the GPU has not written since the CPU did.
+    fn look(&mut self, told: bool, settled: bool, now: impl Fn(usize) -> u32, f: &mut dyn FnMut(usize, &[u32])) {
+        let mut cpu = told && !std::mem::take(&mut self.landed);
         let mut new = [0u64; 16];
         for (k, w) in self.words.iter_mut().enumerate() {
             let x = now(k);
@@ -519,14 +645,15 @@ impl Kept {
                 cpu = true;
             }
         }
-        if !cpu {
+        let fresh = std::mem::take(&mut self.fresh);
+        if !cpu && fresh == [0; 16] {
             return;
         }
         for (g, n) in self.gpu.iter_mut().zip(new) {
             *g &= !n;
         }
         let gpu = self.gpu;
-        runs(|w| if settled { !gpu[w] } else { new[w] }, 0, 1024, |s, e| f(s as usize, &self.words[s as usize..e as usize]));
+        runs(|w| fresh[w] | if cpu && settled { !gpu[w] } else { new[w] }, 0, 1024, |s, e| f(s as usize, &self.words[s as usize..e as usize]));
     }
 }
 
@@ -565,21 +692,26 @@ pub fn landing() -> Landing {
 }
 
 impl Landing {
-    /// These words were stored at guest address `a`.
+    /// These words are about to be stored at guest address `a`, memory that may be read and written.
     pub fn note(&mut self, a: u64, words: impl Iterator<Item = u32>) {
         if let Some(m) = self.0.as_mut().and_then(|g| g.as_mut()) {
-            note(m, a, words);
+            // SAFETY: readable memory (the caller's, checked before it stores there).
+            note(m, a, words, |a| Some(unsafe { std::ptr::read_volatile(a as *const u32) }));
         }
     }
 
     /// Guest [a, a + n) was stored to: its words as they are now.
     pub fn note_span(&mut self, a: u64, n: u64) {
-        // SAFETY: memory the host has just stored to.
-        self.note(a, (0..n / 4).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }));
+        if let Some(m) = self.0.as_mut().and_then(|g| g.as_mut()) {
+            // SAFETY: memory the host has just stored to.
+            note(m, a, (0..n / 4).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }), |_| None);
+        }
     }
 }
 
-fn note(m: &mut Words, a: u64, words: impl Iterator<Item = u32>) {
+/// Results from guest address `a` on, where memory has `now` before they are stored (None: not
+/// known, they are stored already).
+fn note(m: &mut Words, a: u64, words: impl Iterator<Item = u32>, now: impl Fn(u64) -> Option<u32>) {
     let mut at: Option<(u64, &mut Box<Kept>)> = None;
     let mut gone = None;
     let mut n = 0;
@@ -601,7 +733,11 @@ fn note(m: &mut Words, a: u64, words: impl Iterator<Item = u32>) {
             }
         }
         if let Some((_, w)) = at.as_mut() {
-            w.land((a % PAGE / 4) as usize, x);
+            let k = (a % PAGE / 4) as usize;
+            match now(a) {
+                Some(y) => w.lands(k, x, y),
+                None => w.land(k, x),
+            }
             n += 1;
         }
     }
@@ -621,6 +757,21 @@ pub fn theirs(a: u64, out: &mut [bool]) {
         }
         let i = (a % PAGE / 4) as usize;
         *o = page.as_ref().and_then(|x| x.1).is_some_and(|w| w.gpu[i / 64] >> (i % 64) & 1 != 0);
+    }
+}
+
+/// The pages the builder's GPU wrote (`Pages::own`), for the engine's threads.
+static OWN: OnceLock<Arc<Vec<AtomicU64>>> = OnceLock::new();
+/// The blocks the engine gave out over such pages since the builder last asked.
+static GIVEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The engine's allocate gave out guest [a, a + n) (`half::allocs`, in whichever thread asked for it,
+/// before that has it): whatever a GPU left there is dead.
+pub fn given(a: u64, n: u64) {
+    let Some(own) = OWN.get() else { return };
+    let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
+    if y > x && any_own(own, (x - SPAN_BASE) / PAGE, (y - SPAN_BASE).div_ceil(PAGE)) {
+        GIVEN.lock().push((x, y - x));
     }
 }
 
@@ -679,11 +830,31 @@ impl Memory for Game {
         COMMITTED.load(Ordering::Acquire) as u32
     }
 
-    fn changed(&mut self, p: u64, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool {
+    fn given(&mut self, out: &mut Vec<(u64, u64)>) {
+        std::mem::swap(&mut *GIVEN.lock(), out);
+    }
+
+    fn drop_kept(&mut self, p0: u64, p1: u64) {
+        if let Some(m) = KEPT.lock().as_mut() {
+            for p in p0..p1 {
+                if m.remove(&(SPAN_BASE / PAGE + p)).is_some() {
+                    KEPT_PAGES.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn afresh(&mut self, p: u64, k0: usize, k1: usize) {
+        if let Some(w) = KEPT.lock().as_mut().and_then(|m| m.get_mut(&(SPAN_BASE / PAGE + p))) {
+            w.afresh(k0, k1);
+        }
+    }
+
+    fn changed(&mut self, p: u64, told: bool, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool {
         let p = SPAN_BASE / PAGE + p;
         let mut g = KEPT.lock();
         let Some(w) = g.as_mut().and_then(|m| m.get_mut(&p)) else { return false };
-        w.look(settled, |k| word(p, k), f);
+        w.look(told, settled, |k| word(p, k), f);
         true
     }
 }
@@ -703,6 +874,9 @@ mod tests {
         dark: bool,
         looks: Vec<(u64, u64)>,
         committed: u32,
+        given: Vec<(u64, u64)>,
+        /// Blocks given out again are not heard of.
+        deaf: bool,
     }
 
     impl Fake {
@@ -717,8 +891,15 @@ mod tests {
         }
         /// The host stores a result of the other renderer's: the write watch sees it too.
         fn land(&mut self, p: u64, k: usize, x: u32) {
+            let now = self.get(p, k);
+            note(&mut self.kept, (p * PAGE) + 4 * k as u64, [x].into_iter(), |_| Some(now));
             self.set(p, k, x);
-            note(&mut self.kept, (p * PAGE) + 4 * k as u64, [x].into_iter());
+        }
+        /// The engine's allocate gives out a block, as `given` hears of it.
+        fn give(&mut self, v: &Pages, a: u64, n: u64) {
+            if !self.deaf && any_own(&v.own, (a - SPAN_BASE) / PAGE, (a + n - SPAN_BASE).div_ceil(PAGE)) {
+                self.given.push((a, n));
+            }
         }
     }
 
@@ -750,10 +931,23 @@ mod tests {
         fn committed(&self) -> u32 {
             self.committed
         }
-        fn changed(&mut self, p: u64, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool {
+        fn given(&mut self, out: &mut Vec<(u64, u64)>) {
+            std::mem::swap(&mut self.given, out);
+        }
+        fn drop_kept(&mut self, p0: u64, p1: u64) {
+            for p in p0..p1 {
+                self.kept.remove(&p);
+            }
+        }
+        fn afresh(&mut self, p: u64, k0: usize, k1: usize) {
+            if let Some(w) = self.kept.get_mut(&p) {
+                w.afresh(k0, k1);
+            }
+        }
+        fn changed(&mut self, p: u64, told: bool, settled: bool, f: &mut dyn FnMut(usize, &[u32])) -> bool {
             let mem = &self.mem;
             let Some(w) = self.kept.get_mut(&p) else { return false };
-            w.look(settled, |k| mem.get(&p).map_or(0, |w| w[k]), f);
+            w.look(told, settled, |k| mem.get(&p).map_or(0, |w| w[k]), f);
             true
         }
     }
@@ -855,9 +1049,9 @@ mod tests {
         assert_eq!(want(&mut v, &mut m, at(10), 2 * PAGE), []);
         m.set(11, 0, 1);
         assert_eq!(want(&mut v, &mut m, at(10), 2 * PAGE), [], "looked at once a submission");
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(10), 2 * PAGE), [(at(11), PAGE)]);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(10), 2 * PAGE), []);
     }
 
@@ -866,7 +1060,7 @@ mod tests {
     fn a_window_keeps_what_it_found() {
         let (mut v, mut m) = (Pages::of(4096), Fake::default());
         want(&mut v, &mut m, at(0), 256 * PAGE);
-        v.submission();
+        v.submission(&mut m);
         m.set(3, 0, 1);
         m.set(200, 0, 1);
         assert_eq!(want(&mut v, &mut m, at(3), PAGE), [(at(3), PAGE)]);
@@ -883,7 +1077,7 @@ mod tests {
         wrote(&mut v, &mut m, at(20) + 0xe10, 2 * PAGE);
         for _ in 0..3 {
             v.end_frame();
-            v.submission();
+            v.submission(&mut m);
             assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), []);
         }
         for k in 0..1000 {
@@ -891,24 +1085,24 @@ mod tests {
         }
         m.land(20, 900, 12);
         m.set(23, 1, 11);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), [(at(23), PAGE)]);
         assert_eq!((v.stats.own, v.stats.own_same, v.stats.own_runs), (2, 2, 0));
         // (The CPU writes one of the GPU's words: it goes; and those no result landed on, once the
         // other renderer is through the frame the GPU wrote there in.)
         m.set(21, 4, 1);
         m.land(21, 6, 13);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), [(at(21) + 16, 4)]);
         m.committed = 1;
         m.set(21, 5, 1);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), [(at(21) + 16, 8), (at(21) + 4000, 96)]);
         // (It writes there what stood there before: no word differs, but nothing landed.)
         m.set(21, 1001, 0);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), [(at(21) + 16, 8), (at(21) + 4000, 96)]);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(20), 4 * PAGE), []);
     }
 
@@ -925,13 +1119,13 @@ mod tests {
         m.unmapped.clear();
         assert_eq!(want(&mut v, &mut m, at(50), 3 * PAGE), [(at(51), PAGE)]);
         m.set(51, 2, 5);
-        v.submission();
+        v.submission(&mut m);
         assert_eq!(want(&mut v, &mut m, at(50), 3 * PAGE), [(at(51), PAGE)]);
         want(&mut v, &mut m, at(60), PAGE);
         m.held.push(60);
         assert_eq!(want(&mut v, &mut m, at(60), PAGE), []);
         assert_eq!(v.stats.through, 0);
-        v.submission();
+        v.submission(&mut m);
         m.set(60, 0, 1);
         assert_eq!(want(&mut v, &mut m, at(60), PAGE), [(at(60), PAGE)]);
         assert_eq!(v.stats.through, 1);
@@ -944,7 +1138,7 @@ mod tests {
         want(&mut v, &mut m, at(0), 4 * PAGE);
         wrote(&mut v, &mut m, at(1), PAGE);
         v.end_frame();
-        v.submission();
+        v.submission(&mut m);
         m.committed = 1;
         for k in 3..1024 {
             m.land(1, k, 1);
@@ -974,20 +1168,90 @@ mod tests {
         let mut m: Words = HashMap::new();
         m.insert(5, Kept::of(|_| 0));
         m.insert(7, Kept::of(|_| 0));
-        note(&mut m, 4 * PAGE + 4088, (1..=2 * 1024 + 4).map(|x| x as u32));
+        note(&mut m, 4 * PAGE + 4088, (1..=2 * 1024 + 4).map(|x| x as u32), |_| None);
         assert_eq!((m[&5].words[0], m[&5].words[1023]), (3, 1026));
         assert_eq!((m[&7].words[0], m[&7].words[1], m[&7].words[2]), (2051, 2052, 0));
         assert_eq!((m[&5].gpu, m[&7].gpu[0], m[&7].gpu[15]), ([u64::MAX; 16], 3, 0));
+    }
+
+    /// A result that stands in memory already, the CPU's own word carried by it: that goes all the
+    /// same. One that says what was kept is the GPU's.
+    #[test]
+    fn a_result_like_the_cpus_word() {
+        let (mut v, mut m) = (Pages::of(4096), Fake::default());
+        want(&mut v, &mut m, at(30), PAGE);
+        wrote(&mut v, &mut m, at(30), PAGE);
+        v.end_frame();
+        v.submission(&mut m);
+        m.committed = 1;
+        m.set(30, 4, 5);
+        m.land(30, 4, 5);
+        m.land(30, 5, 0);
+        assert_eq!(want(&mut v, &mut m, at(30), PAGE), [(at(30), 20), (at(30) + 24, PAGE - 24)]);
+    }
+
+    /// Memory given out again: whole pages as if no GPU had written there, gone whole; of a page the
+    /// block has a part of, that part's words, whatever stands there. The rest of it stays the GPU's.
+    #[test]
+    fn given_out_again() {
+        let (mut v, mut m) = (Pages::of(4096), Fake::default());
+        want(&mut v, &mut m, at(40), 8 * PAGE);
+        wrote(&mut v, &mut m, at(40), 8 * PAGE);
+        for p in 40..48 {
+            for k in 0..1024 {
+                m.land(p, k, 1);
+            }
+        }
+        v.end_frame();
+        m.committed = 1;
+        v.submission(&mut m);
+        assert_eq!(want(&mut v, &mut m, at(40), 8 * PAGE), []);
+        // (The CPU writes the very values that stand there: nothing shows it.)
+        m.give(&v, at(41) + 64, 3 * PAGE);
+        m.set(41, 20, 1);
+        m.set(42, 20, 1);
+        m.set(44, 2, 1);
+        m.set(46, 2, 1);
+        assert_eq!(want(&mut v, &mut m, at(40), 8 * PAGE), [], "from the next submission on");
+        v.submission(&mut m);
+        assert_eq!(want(&mut v, &mut m, at(40), 8 * PAGE), [(at(41) + 64, 3 * PAGE)]);
+        assert_eq!((v.stats.blocks, v.stats.afresh), (1, 2));
+        v.submission(&mut m);
+        assert_eq!(want(&mut v, &mut m, at(40), 8 * PAGE), []);
+        // (A block no page of the GPU's lies in is not heard of; one within a page of its is.)
+        m.give(&v, at(42), 2 * PAGE);
+        assert!(m.given.is_empty());
+        m.give(&v, at(47) + 8, 16);
+        v.submission(&mut m);
+        assert_eq!(want(&mut v, &mut m, at(40), 8 * PAGE), [(at(47) + 8, 16)]);
+        // (Written by the GPU again in the same frame, by the same command: the GPU's again.)
+        wrote(&mut v, &mut m, at(40), 8 * PAGE);
+        m.give(&v, at(42), PAGE);
+        v.submission(&mut m);
+        wrote(&mut v, &mut m, at(40), 8 * PAGE);
+        assert!(v.shared(at(42), 4));
     }
 
     /// The card against a model of what it must hold, word by word: the last writer's word, the CPU or
     /// the builder's GPU, whatever else lands in guest memory. Random writes of the CPU's (few values
     /// over and over, one word of the page new each time, as a frame's number among its constants;
     /// some while the builder is at work), commands that read and write ranges, results of the other
-    /// renderer's landing on most words the GPU writes and never on some (its lists differ), frames
-    /// and submissions.
+    /// renderer's landing on most words the GPU writes (the CPU's few values among them) and never on
+    /// some (its lists differ), memory given out again in blocks of any size, frames and submissions.
     #[test]
     fn the_card_holds_the_last_writers_words() {
+        model(false);
+    }
+
+    /// Without hearing of the memory given out again, the card keeps a result where the CPU wrote the
+    /// very value another one had left: the model meets it.
+    #[test]
+    #[should_panic(expected = "failed: seed")]
+    fn memory_given_out_unheard() {
+        model(true);
+    }
+
+    fn model(deaf: bool) {
         const N: u64 = 600;
         let words = [0usize, 1, 2, 3, 511, 512, 900, 1023];
         type At = (u64, usize);
@@ -1006,9 +1270,42 @@ mod tests {
             unsure: HashSet<At>,
             /// The frame each page was last written by the GPU in (plus one).
             last: HashMap<u64, u32>,
+            /// The blocks given out since the submission began, in words.
+            given: Vec<(u64, u64)>,
             fresh: u32,
         }
         impl World {
+            fn in_given(&self, at: At) -> bool {
+                let w = at.0 * 1024 + at.1 as u64;
+                self.given.iter().any(|&(a, n)| w >= a && w < a + n)
+            }
+            /// Words [a, a + n) given out again, once the other renderer is through what the GPU wrote
+            /// there: the CPU's, as they stand.
+            fn give(&mut self, v: &Pages, a: u64, n: u64, all: &[usize], late: bool) -> bool {
+                let inside = |at: &At| (a..a + n).contains(&(at.0 * 1024 + at.1 as u64));
+                if self.waiting.iter().any(|(at, &f)| inside(at) && f > self.m.committed) {
+                    return false;
+                }
+                self.m.give(v, SPAN_BASE + 4 * a, 4 * n);
+                self.given.push((a, n));
+                for p in a / 1024..=(a + n - 1) / 1024 {
+                    for at in all.iter().map(|&k| (p, k)).filter(|at| inside(at)) {
+                        self.waiting.remove(&at);
+                        self.gpu.remove(&at);
+                        self.alone.remove(&at);
+                        self.unsure.remove(&at);
+                        let v = self.m.get(at.0, at.1);
+                        self.truth.insert(at, v);
+                        if late {
+                            self.late.insert(at);
+                        }
+                    }
+                    if a <= p * 1024 && a + n >= (p + 1) * 1024 {
+                        self.last.remove(&p);
+                    }
+                }
+                true
+            }
             /// The CPU writes a word of a page, and the page's word that is new each time.
             fn cpu(&mut self, at: At, few: u32, late: bool) {
                 self.fresh += 1;
@@ -1024,12 +1321,21 @@ mod tests {
                         self.alone.insert(at);
                     }
                     // (The value last seen there, over a word only the builder's GPU wrote, in a page
-                    // its GPU wrote in since: nothing shows it.)
-                    let seen = self.m.kept.get(&at.0).map(|k| k.words[at.1]);
-                    let hidden = !settled && self.alone.contains(&at) && seen == Some(v);
+                    // its GPU wrote in since; or the very value a result left there: nothing shows
+                    // it, but in memory given out again.)
+                    let bit = |b: &[u64; 16]| b[at.1 / 64] >> (at.1 % 64) & 1 != 0;
+                    let (seen, landed) = self.m.kept.get(&at.0).map_or((None, false), |k| (Some(k.words[at.1]), bit(&k.gpu) && !bit(&k.fresh)));
+                    let given = self.in_given(at);
+                    let same = landed && seen == Some(v) && !given;
+                    let hidden = same || (!settled && self.alone.contains(&at) && seen == Some(v) && !given);
                     self.m.set(at.0, at.1, v);
                     self.truth.insert(at, v);
-                    self.gpu.remove(&at);
+                    // (Put back so after another value too, no look between.)
+                    if same {
+                        self.gpu.insert(at);
+                    } else {
+                        self.gpu.remove(&at);
+                    }
                     if hidden {
                         self.unsure.insert(at);
                     } else {
@@ -1074,14 +1380,27 @@ mod tests {
                 out.clear();
             }
         }
-        let (mut asked, mut left) = (0u64, 0u64);
+        let (mut asked, mut left, mut given) = (0u64, 0u64, 0u64);
+        let all: Vec<usize> = words.iter().copied().chain([700]).collect();
         for seed in 1..=16u64 {
             let mut x = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut v = Pages::of(N as usize);
-            let mut s = World { m: Fake::default(), card: HashMap::new(), truth: HashMap::new(), late: HashSet::new(), waiting: HashMap::new(), gpu: HashSet::new(), alone: HashSet::new(), unsure: HashSet::new(), last: HashMap::new(), fresh: 1000 };
+            let mut s = World { m: Fake { deaf, ..Default::default() }, card: HashMap::new(), truth: HashMap::new(), late: HashSet::new(), waiting: HashMap::new(), gpu: HashSet::new(), alone: HashSet::new(), unsure: HashSet::new(), last: HashMap::new(), given: Vec::new(), fresh: 1000 };
             for step in 0..400 {
                 for _ in 0..x.below(12) {
                     s.cpu((x.below(N), words[x.below(8) as usize]), x.below(3) as u32, false);
+                }
+                // A block given out again, and the CPU at work in it at once.
+                for _ in 0..x.below(3) {
+                    let a = 4 * x.below(N * 256 - 16);
+                    let most = if x.below(3) == 0 { 8 } else { 4096 };
+                    let n = (4 * (1 + x.below(most))).min(N * 1024 - a);
+                    if s.give(&v, a, n, &all, false) {
+                        given += 1;
+                        for _ in 0..x.below(6) {
+                            s.cpu(((a + x.below(n)) / 1024, words[x.below(8) as usize]), x.below(3) as u32, false);
+                        }
+                    }
                 }
                 // The other renderer comes through a frame, up to two behind: its results land, on
                 // the words the GPU wrote (one in eight never).
@@ -1094,7 +1413,7 @@ mod tests {
                         s.waiting.remove(&at);
                         s.gpu.insert(at);
                         s.fresh += 1;
-                        let v = s.fresh;
+                        let v = if x.below(2) == 0 { x.below(3) as u32 } else { s.fresh };
                         s.m.land(at.0, at.1, v);
                     }
                     s.m.committed = c;
@@ -1102,24 +1421,30 @@ mod tests {
                 if x.below(5) == 0 {
                     v.end_frame();
                 }
-                v.submission();
+                v.submission(&mut s.m);
                 s.late.clear();
+                s.given.clear();
                 for _ in 0..1 + x.below(3) {
                     // A command: a range of words it reads and may write; the game's other threads
                     // write meanwhile, in the range too.
                     let a = x.below(N * 1024 - 64);
                     let most = if x.below(4) == 0 { 40 * 1024 } else { 48 };
                     let n = (1 + x.below(most)).min(N * 1024 - a);
-                    let mut busy = |s: &mut World, x: &mut Rng| {
+                    let mut busy = |s: &mut World, v: &Pages, x: &mut Rng| {
+                        if x.below(4) == 0 {
+                            let g = 4 * ((a + x.below(n)) / 4);
+                            let most = (N * 1024 - g) / 4;
+                            s.give(v, g, 4 * (1 + x.below(2048.min(most))), &all, true);
+                        }
                         for _ in 0..x.below(3) {
                             let w = a + x.below(n);
                             s.cpu((w / 1024, words[x.below(8) as usize]), x.below(3) as u32, true);
                         }
                     };
                     let mut out = Copies::default();
-                    busy(&mut s, &mut x);
+                    busy(&mut s, &v, &mut x);
                     v.want(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
-                    busy(&mut s, &mut x);
+                    busy(&mut s, &v, &mut x);
                     s.copy(&mut out);
                     for w in a..a + n {
                         let at = (w / 1024, (w % 1024) as usize);
@@ -1132,19 +1457,20 @@ mod tests {
                         assert_eq!(s.card.get(&at), Some(t), "seed {seed} step {step}: page {} word {}", at.0, at.1);
                     }
                     if x.below(2) == 0 {
-                        busy(&mut s, &mut x);
+                        busy(&mut s, &v, &mut x);
                         v.wrote(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
-                        busy(&mut s, &mut x);
+                        busy(&mut s, &v, &mut x);
                         s.copy(&mut out);
                         for p in a / 1024..=(a + n - 1) / 1024 {
                             s.last.insert(p, v.frame + 1);
                         }
-                        // (It writes some of what it may, not what the CPU writes just then. In a page
-                        // where the CPU writes just then nobody can tell the order later.)
+                        // (It writes some of what it may, not what the CPU writes just then, nor in
+                        // memory given out since it was submitted. In a page where the CPU writes just
+                        // then nobody can tell the order later.)
                         let busy_pages: HashSet<u64> = s.late.iter().map(|x| x.0).collect();
                         for w in a..a + n {
                             let at = (w / 1024, (w % 1024) as usize);
-                            if words.contains(&at.1) && x.below(3) == 0 && !s.late.contains(&at) {
+                            if words.contains(&at.1) && x.below(3) == 0 && !s.late.contains(&at) && !s.in_given(at) {
                                 s.fresh += 1;
                                 s.card.insert(at, s.fresh);
                                 s.truth.insert(at, s.fresh);
@@ -1161,6 +1487,6 @@ mod tests {
                 }
             }
         }
-        assert!(asked > 100_000 && left < asked / 4, "{asked} words asked, {left} left out");
+        assert!(asked > 100_000 && left < asked / 4 && given > 3000, "{asked} words asked, {left} left out, {given} blocks given out");
     }
 }

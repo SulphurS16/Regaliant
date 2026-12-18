@@ -4730,26 +4730,7 @@ impl Reg {
         if b.len() < 4 * n {
             return None;
         }
-        let mut out = vec![0u8; 4 * n];
-        match key.format {
-            vk::Format::A2B10G10R10_UNORM_PACK32 => {
-                for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
-                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    o[0] = (v >> 22) as u8;
-                    o[1] = (v >> 12) as u8;
-                    o[2] = (v >> 2) as u8;
-                    o[3] = 255;
-                }
-            }
-            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
-                for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
-                    o.copy_from_slice(&[c[2], c[1], c[0], 255]);
-                }
-            }
-            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => out.copy_from_slice(&b[..4 * n]),
-            _ => return None,
-        }
-        Some((key.width, key.height, out))
+        Some((key.width, key.height, shown_bgra(key.format, &b[..4 * n])?))
     }
 
     /// After a traced program ran (`DS_NATIVE_EXEC_TRACE_READ=1`): its storage
@@ -5829,6 +5810,30 @@ fn refill_flip_bytes() -> u64 {
 fn past_alloc_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PAST_ALLOC").ok().as_deref() != Some("0"))
+}
+
+/// A display buffer's texels as linear BGRA8 (A2B10G10R10, RGBA8 or BGRA8; None for another format).
+pub(super) fn shown_bgra(format: vk::Format, b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; b.len() & !3];
+    match format {
+        vk::Format::A2B10G10R10_UNORM_PACK32 => {
+            for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
+                let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                o[0] = (v >> 22) as u8;
+                o[1] = (v >> 12) as u8;
+                o[2] = (v >> 2) as u8;
+                o[3] = 255;
+            }
+        }
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+            for (o, c) in out.chunks_exact_mut(4).zip(b.chunks_exact(4)) {
+                o.copy_from_slice(&[c[2], c[1], c[0], 255]);
+            }
+        }
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => out.copy_from_slice(&b[..b.len() & !3]),
+        _ => return None,
+    }
+    Some(out)
 }
 
 #[cfg(test)]

@@ -5893,10 +5893,10 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
                     wb_turn_count(1, base + 4 * d0 as u64, &vals);
                 }
                 if ok {
+                    land.note(base + 4 * d0 as u64, (d0..d0 + run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + k)) }));
                     for k in d0..d0 + run as usize {
                         unsafe { std::ptr::write_volatile((base + 4 * k as u64) as *mut u32, std::ptr::read_volatile(rec.add(33 + k))) };
                     }
-                    land.note(base + 4 * d0 as u64, (d0..d0 + run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + k)) }));
                     lo = lo.min(d0);
                     hi = hi.max(d0 + run as usize);
                 }
@@ -22465,6 +22465,12 @@ impl Lister {
                         Err(e) => crate::warn!("native present: no shared slots ({e}): pictures through host memory"),
                     }
                 }
+            }
+        }
+        // (`DS_HALF_DRAW_FLIPS=1`: this flip's picture beside the frame builder's of the same one.)
+        if super::flipcheck::on() {
+            if let Some((w, h, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                super::flipcheck::picture(super::flipcheck::Who::Current, flip, w, h, &bgra);
             }
         }
         // (`DS_HALF_DRAW_SHOW=1`: the new renderer's frame builder's newest picture put into this

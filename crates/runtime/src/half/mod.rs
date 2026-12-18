@@ -106,8 +106,9 @@ pub fn tables() -> Vec<crate::own::Replace> {
     t.extend(drain::table());
     t.extend(streaming::table());
     t.extend(copies::table());
-    // (The allocation census only when asked: the allocate is called millions of times.)
-    if allocs::on() {
+    // (The allocate only for the frame builder beside the current renderer, or the allocation
+    // census: it is called millions of times.)
+    if allocs::on() || crate::native_rt::frame::beside() {
         t.extend(allocs::table());
     }
     t

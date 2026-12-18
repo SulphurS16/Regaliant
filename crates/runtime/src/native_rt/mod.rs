@@ -19,6 +19,7 @@ pub mod cmdcheck;
 pub mod compare;
 pub mod draws;
 pub mod exec;
+pub mod flipcheck;
 pub mod images;
 pub mod importgate;
 pub mod imports;
