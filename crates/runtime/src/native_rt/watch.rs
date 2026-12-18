@@ -328,6 +328,8 @@ pub fn remapped(base: u64, len: u64) {
 /// The executor's write-backs of [base, base+len) are in guest memory.
 pub fn landed(base: u64, len: u64) {
     super::ww::zero_clear(base, len, super::ww::ZC_LANDED);
+    // (The new renderer's frame builder takes these words only where its own GPU does not write.)
+    super::frame::written_back(base, len);
     add(6, 1);
     announce(base, len, 1);
     mark(base, len, None, 7);
