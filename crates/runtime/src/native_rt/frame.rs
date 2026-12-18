@@ -288,7 +288,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; {} of the engine's copies laid as recorded; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
         c(0),
         c(1),
         c(5),
@@ -318,6 +318,7 @@ pub fn status() -> String {
         RETAKEN.load(Relaxed),
         UNCHANGED.load(Relaxed),
         DEPTH_CLEARS.load(Relaxed),
+        COPIES_LAID.load(Relaxed),
         WAITS_HELD.load(Relaxed),
         WAITS_FORCED.load(Relaxed),
         TEX_REFRESHED.load(Relaxed),
@@ -335,6 +336,8 @@ static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RETAKEN: AtomicU64 = AtomicU64::new(0);
 /// Pieces not copied at their first use in a frame: unchanged since the last copy.
 static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+/// The engine's copies laid as recorded over the builder's copy dispatches.
+static COPIES_LAID: AtomicU64 = AtomicU64::new(0);
 /// Depth targets cleared by a fill of their HTILE.
 static DEPTH_CLEARS: AtomicU64 = AtomicU64::new(0);
 /// The builder's own pieces kept from frame to frame by the guest write watch (pieces, the CPU's
@@ -477,7 +480,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         crate::info!("half: frame builder: every frame taken from now on (DS_HALF_DRAW_CONTINUOUS=1)");
     }
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, jobs: Vec::new(), word_vals: Vec::new(), pending_copies: std::collections::VecDeque::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), uploaded: HashMap::new(), sub_seq: 0, last_take: HashMap::new(), gpu_since_take: HashSet::new(), seen_ranges: HashSet::new(), marked_ranges: HashSet::new(), seen_seq: u64::MAX, gpu_written: HashMap::new(), frame_written: HashSet::new(), ever_written: HashSet::new(), take_epoch: HashMap::new(), ever_pages: HashSet::new(), landed_pages: HashSet::new(), zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -540,6 +543,23 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     });
                     let flip = has_flip(&s);
                     b.texture_arrivals();
+                    if !b.jobs.is_empty() {
+                        let seq = b.sub_seq;
+                        for (j, v, _) in b.jobs.iter_mut() {
+                            if let Some(now) = job_words(*j) {
+                                if now != *v {
+                                    static N: AtomicU64 = AtomicU64::new(0);
+                                    if N.fetch_add(1, Relaxed) < 400 {
+                                        crate::info!("half: frame builder: job probe: at submission {seq} the job at {j:#x} holds {now:x?}, was {v:x?}");
+                                    }
+                                    *v = now;
+                                }
+                            }
+                        }
+                        if b.shot.is_none() && b.jobs.len() > 0 && b.jobs.iter().all(|x| seq > x.2 + 400) {
+                            b.jobs.clear();
+                        }
+                    }
                     {
                         let _p = Prof::new(0);
                         b.submit_cursor(q, Cursor::new(s, drawing, b.frame));
@@ -663,6 +683,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.effects.clear();
         b.shot_waits = 0;
         b.shot_writes = 0;
+        b.depth_vals.clear();
         b.shot_args = 0;
         b.traced_buffers.clear();
         b.wait_budget = 100_000;
@@ -680,11 +701,20 @@ struct Builder {
     ex: Exec,
     /// The pipelines built during this frame (at the command that lacked them) and their time, ms.
     built: (u32, f64),
+    /// The engine's copies from staging memory as recorded, waiting for the dispatch that makes
+    /// each (`copy_done`).
+    pending_copies: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// `DS_HALF_DRAW_WORDPROBE`: the watched words as last read.
+    word_vals: Vec<u32>,
+    /// `DS_HALF_DRAW_JOBPROBE`: the job blocks read at the shot's frame and their words then.
+    jobs: Vec<(u64, [u32; 6], u64)>,
     /// `DS_HALF_DRAW_ZEROWATCH`: the last zero count and the commands since it changed; the
     /// command being recorded writes the image through a storage view.
     zero_last: (u64, u32),
     zero_hit: bool,
     probe_vals: Vec<u32>,
+    /// `DS_HALF_DRAW_DEPTHPROBE`: the probes' last depth values.
+    depth_vals: Vec<u32>,
     /// Each queue's submissions not walked to their end (the first stopped at a memory wait).
     fifo: HashMap<u32, std::collections::VecDeque<Cursor>>,
     /// The words the builder's commands wrote to labels (RELEASE_MEM, WRITE_DATA), by address,
@@ -866,6 +896,51 @@ fn probes() -> &'static [(u32, u32)] {
     B.get_or_init(|| std::env::var("DS_HALF_DRAW_PROBES").ok().map(|v| v.split(';').filter_map(|p| { let mut it = p.split(','); Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?)) }).collect()).unwrap_or_default())
 }
 
+/// `DS_HALF_DRAW_DEPTHPROBE=x,y[;x,y...]`: at a shot's frame, the depth target's value at these
+/// texels after each draw into it, each change logged with the draw (which draw puts something
+/// there: the builder's cliff).
+fn depth_probes() -> &'static [(u32, u32)] {
+    static B: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    B.get_or_init(|| std::env::var("DS_HALF_DRAW_DEPTHPROBE").ok().map(|v| v.split(';').filter_map(|p| { let mut it = p.split(','); Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?)) }).collect()).unwrap_or_default())
+}
+
+/// `DS_HALF_DRAW_WORDPROBE=<address>[,<bytes>]`: at a shot's frame, the builder's GPU words there
+/// (20 bytes by default, 64 at most) after each dispatch, draw, effect, take and laid copy, each
+/// change logged with the command and the CPU's words beside them (which command writes a GPU-built
+/// draw list's arguments: the builder's cliff).
+fn word_probe() -> Option<(u64, u64)> {
+    static B: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *B.get_or_init(|| {
+        let v = std::env::var("DS_HALF_DRAW_WORDPROBE").ok()?;
+        let mut it = v.split([',', ';']);
+        let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        let n = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(20).clamp(4, 64);
+        Some((a & !3, n & !3))
+    })
+}
+
+/// `DS_HALF_DRAW_JOBPROBE=<program>`: at a shot's frame, each dispatch of the program's job
+/// block (its user data's table, the pointer at +24, six words there: the index culling's
+/// triangles, instance, source draw, output start and slot) logged as the builder read it, and
+/// logged again at each later submission where the CPU's words changed (read before the engine
+/// wrote them: the builder's cliff).
+fn job_probe() -> Option<u64> {
+    static B: OnceLock<Option<u64>> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_HALF_DRAW_JOBPROBE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+}
+
+/// The six words at a job block, if readable.
+fn job_words(j: u64) -> Option<[u32; 6]> {
+    if j == 0 || !crate::gpu::cp::guest_readable(j, 24) {
+        return None;
+    }
+    let mut v = [0u32; 6];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = unsafe { std::ptr::read_volatile((j + 4 * i as u64) as *const u32) };
+    }
+    Some(v)
+}
+
 /// `DS_HALF_DRAW_LATER=1`: a pipeline a command lacks built after the frame, the command left out
 /// until then (the frames come sooner, but a frame without some of its passes leaves wrong values
 /// in what the GPU carries to the next frames: the fog's histories turned non-finite at the
@@ -909,6 +984,22 @@ fn ww_keep() -> bool {
 fn no_skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_SKIP").ok().as_deref() != Some("1"))
+}
+
+/// `DS_HALF_DRAW_NOWAITQ=1` (a diagnosis): the queues do not stop at memory waits; each
+/// submission walked whole as it comes, as before the queues waited on each other's labels.
+fn no_waitq() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_NOWAITQ").ok().as_deref() == Some("1"))
+}
+
+/// `DS_HALF_DRAW_SNAPCOPIES=1`: the engine's copies from staging memory laid as they were recorded
+/// over the builder's copy dispatches (`copy_done`). Off by default: tried for the courtyard's cliff,
+/// which had another cause (the loads programs read on the GPU, `record`), and no difference it
+/// makes was found.
+fn snap_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_SNAPCOPIES").ok().as_deref() == Some("1"))
 }
 
 /// `DS_HALF_DRAW_PCACHE=<file>`: the builder's own pipeline cache, read at its start and written
@@ -1781,7 +1872,7 @@ impl Builder {
     fn label_wait(&mut self, op: u32, p: &[u32]) -> Option<bool> {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let c = w(0);
-        if (c >> 4) & 3 != 1 || self.force_wait {
+        if (c >> 4) & 3 != 1 || self.force_wait || no_waitq() {
             return None;
         }
         let wide = op == ::native::pm4::op::WAIT_REG_MEM64;
@@ -1969,6 +2060,13 @@ impl Builder {
             c += CH;
         }
         self.flush_uploads(&mut batch, &mut own, 1);
+        if let Some((a, _)) = word_probe() {
+            if self.shot.is_some() && a >= addr && a < end {
+                let piece = a & !(CH - 1);
+                let (fw, ew) = (self.frame_written.contains(&piece), self.ever_written.contains(&piece));
+                self.word_check(&|| format!("a take of {addr:#x}+{n:#x} (its piece's GPU writes: this frame {fw}, ever {ew})"));
+            }
+        }
     }
 
     /// A piece the builder's GPU wrote: the pages of it the guest CPU wrote since it was last taken
@@ -2133,6 +2231,13 @@ impl Builder {
         drop(pb);
         let ps = Prof::new(12);
         for (_, addr, dwords) in w.load_sources(user, code, &mut Guest) {
+            self.upload(addr, 4 * dwords as u64);
+        }
+        // (And the loads the program reads on the GPU itself, data-only ones: left out, the card
+        // kept what an earlier take brought. The index culling's job blocks, which the engine
+        // writes again each frame, were an earlier frame's: a draw slot got another mesh than its
+        // draw's instance data and the courtyard a cliff, run 20261218-133533.)
+        for (addr, dwords) in w.gpu_sources(user, code, &mut Guest) {
             self.upload(addr, 4 * dwords as u64);
         }
         drop(ps);
@@ -2383,6 +2488,9 @@ impl Builder {
             }
             _ => {}
         }
+        if word_probe().is_some() && self.shot.is_some() {
+            self.word_check(&|| format!("effect {op:#x} writing {wrote:x?}"));
+        }
         if let Some((a, n)) = wrote {
             // (The GPU's from now on, `gpu_written`; and named when it covers a traced range.)
             const CH: u64 = 64 << 10;
@@ -2411,7 +2519,21 @@ impl Builder {
     /// The engine's GPU copies recorded before this submission, laid over the memory on the card
     /// (the pieces they fall in first, so that no later upload of this frame covers them).
     fn lay_copies(&mut self, copies: &[(u64, Vec<u8>)]) {
+        // (With compute: the copies wait for the dispatch that makes each one, `copy_done`, so
+        // they land in order with the work around them.)
         if self.compute_now() {
+            if snap_copies() {
+                self.pending_copies.extend(copies.iter().cloned());
+                // (At most 512 MiB waiting: the oldest let go.)
+                let mut total: u64 = self.pending_copies.iter().map(|c| c.1.len() as u64).sum();
+                while total > (512 << 20) {
+                    if let Some(c) = self.pending_copies.pop_front() {
+                        total -= c.1.len() as u64;
+                    } else {
+                        break;
+                    }
+                }
+            }
             return;
         }
         for (dst, bytes) in copies {
@@ -2419,6 +2541,47 @@ impl Builder {
             if self.ex.upload_many(&[(*dst, &bytes[..])]).is_ok() {
                 COPIED.fetch_add(bytes.len() as u64, Relaxed);
             }
+        }
+    }
+
+    /// A dispatch that writes exactly a waiting copy's destination (`pending_copies`, the engine's
+    /// copy from staging memory as it recorded it): that copy laid over its destination after it
+    /// (`DS_HALF_DRAW_SNAPCOPIES=1`), for staging memory the engine would have reused before the
+    /// builder walked the copy.
+    fn copy_done(&mut self, ranges: &[(u64, u64)]) {
+        if self.pending_copies.is_empty() {
+            return;
+        }
+        for &(base, size) in ranges {
+            // (The copy's destination where the dispatch's written buffer begins, its V# at least as
+            // long as the copy.)
+            if let Some(i) = self.pending_copies.iter().position(|c| c.0 == base && c.1.len() as u64 <= size) {
+                let (dst, bytes) = self.pending_copies.remove(i).unwrap();
+                if self.ex.upload_many(&[(dst, &bytes[..])]).is_ok() {
+                    COPIED.fetch_add(bytes.len() as u64, Relaxed);
+                    COPIES_LAID.fetch_add(1, Relaxed);
+                }
+                if word_probe().is_some() && self.shot.is_some() {
+                    let len = bytes.len();
+                    self.word_check(&|| format!("the engine's copy laid at {dst:#x}+{len:#x}"));
+                }
+            }
+        }
+    }
+
+    /// `DS_HALF_DRAW_WORDPROBE`: the watched words on the builder's GPU after a command, a change
+    /// logged with it and the CPU's words.
+    fn word_check(&mut self, what: &dyn Fn() -> String) {
+        let Some((a, n)) = word_probe() else { return };
+        if self.shot.is_none() {
+            return;
+        }
+        let Ok(g) = self.ex.read_mirror(a, n) else { return };
+        let g: Vec<u32> = g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if g != self.word_vals {
+            let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(a, n).then(|| unsafe { std::slice::from_raw_parts(a as *const u32, (n / 4) as usize) }.to_vec());
+            crate::info!("half: frame builder: word probe: frame {} submission {}: {:x?} -> {g:x?} after {} (the CPU's now {c:x?})", self.frame + 1, self.sub_seq, self.word_vals, what());
+            self.word_vals = g;
         }
     }
 
@@ -2859,6 +3022,17 @@ impl Builder {
             return;
         };
         let wave64 = initiator & (1 << 15) == 0;
+        let mut job_at = 0u64;
+        if job_probe() == Some(p.hash) && self.shot.is_some() && user.len() >= 2 {
+            let t = user[0] as u64 | (user[1] as u64) << 32;
+            let j = if crate::gpu::cp::guest_readable(t + 24, 8) { unsafe { std::ptr::read_volatile((t + 24) as *const u64) } } else { 0 };
+            job_at = j;
+            let v = job_words(j);
+            crate::info!("half: frame builder: job probe: frame {} submission {}: dispatch {:016x} groups {groups:?}, table {t:#x}, job {j:#x}: {v:x?}", self.frame + 1, self.sub_seq, p.hash);
+            if let Some(v) = v {
+                self.jobs.push((j, v, self.sub_seq));
+            }
+        }
         let local = shadow::dispatch_local(regs);
         let rsrc2 = regs.get(Space::Sh, 0x213);
         if self.lost {
@@ -2949,6 +3123,25 @@ impl Builder {
         match dispatched {
             Ok(()) => {
                 COUNTS[5].fetch_add(1, Relaxed);
+                if !self.pending_copies.is_empty() {
+                    let ranges: Vec<(u64, u64)> = w.buffer_ranges(&user, code, &mut Guest).into_iter().filter(|(r, _, _)| p.plan.resources.get(*r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
+                    self.copy_done(&ranges);
+                }
+                // (`DS_HALF_DRAW_JOBPROBE`: the job block on the card as the dispatch read it, beside
+                // the CPU's, and its piece's state.)
+                if job_at != 0 {
+                    let g: Option<Vec<u32>> = self.ex.read_mirror(job_at, 24).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+                    let c = job_words(job_at);
+                    if g.as_deref() != c.as_ref().map(|c| &c[..]) {
+                        let piece = job_at & !0xFFFF;
+                        crate::info!("half: frame builder: job probe:   on the card {g:x?}, the CPU's {c:x?}: its piece taken {:?} (now submission {}), the builder's GPU wrote it this frame {} ever {}, kept {}, held {}", self.uploaded.get(&piece), self.sub_seq, self.frame_written.contains(&piece), self.ever_written.contains(&piece), self.gpu_written.contains_key(&piece), ::native::exec::held_any(job_at, 24));
+                    }
+                }
+                if word_probe().is_some() && self.shot.is_some() {
+                    let wr: Vec<(u64, u64)> = w.buffer_ranges(&user, code, &mut Guest).into_iter().filter(|(r, _, _)| p.plan.resources.get(*r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
+                    let hash = p.hash;
+                    self.word_check(&|| format!("dispatch cs {hash:016x} groups {groups:?}, writing {wr:x?}"));
+                }
                 self.check(|| format!("cs {:016x} groups {groups:?}", p.hash));
                 for (h, b) in std::mem::take(&mut self.nan_due) {
                     self.nan_check(h, b, &format!("cs {groups:?}"));
@@ -3171,11 +3364,47 @@ impl Builder {
                 COUNTS[1].fetch_add(1, Relaxed);
                 let ph = ps.as_ref().map_or(0, |p| p.0.hash);
                 self.check(|| format!("vs {:016x} ps {ph:016x} {:?}", vs.hash, plan.args));
+                if word_probe().is_some() && self.shot.is_some() {
+                    let vh = vs.hash;
+                    self.word_check(&|| format!("draw vs {vh:016x} ps {ph:016x}"));
+                }
                 self.nan_due.clear();
                 if !nan_bases().is_empty() && self.frame + 1 == nan_frame() {
                     let hit: Vec<u64> = plan.colors.iter().flatten().map(|c| c.key.base).filter(|b| nan_bases().contains(b)).collect();
                     for b in hit {
                         self.nan_check(ph, b, "draw ps");
+                    }
+                }
+                // (`DS_HALF_DRAW_DEPTHPROBE`: at a shot, the depth at the probes after this draw.)
+                if self.shot.is_some() && !depth_probes().is_empty() {
+                    if let Some((s, true)) = plan.depth.as_ref().map(|(s, w)| (s, *w || plan.dynamic.z_write)) {
+                        if plan.dynamic.z_write && s.key.width == 2560 {
+                            let k = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
+                            if let Some((img, _, _)) = k.and_then(|k| self.imgs.targets.get(&k)) {
+                                let reqs: Vec<(&NImage, u32, u32, u32, u32, u32, u32, u32)> = depth_probes().iter().map(|&(x, y)| (img, 0, 0, x, y, 1, 1, 4)).collect();
+                                if let Ok(boxes) = self.ex.read_boxes(&reqs) {
+                                    for (i, b) in boxes.iter().enumerate() {
+                                        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                                        if self.depth_vals.len() <= i {
+                                            self.depth_vals.resize(i + 1, u32::MAX);
+                                        }
+                                        if v != self.depth_vals[i] {
+                                            let (x, y) = depth_probes()[i];
+                                            crate::info!("half: frame builder: depth probe: frame {}: ({x}, {y}) {} -> {} after draw vs {:016x} ps {ph:016x}, args {:?}, indices {:x?}, reads {:x?}, stencil ref {:#x}", self.frame + 1, f32::from_bits(self.depth_vals[i]), f32::from_bits(v), vs.hash, plan.args, plan.indices, plan.reads, plan.dynamic.stencil[0].4);
+                                            self.depth_vals[i] = v;
+                                            // (An indirect draw: its arguments on the builder's GPU beside the CPU's.)
+                                            if let ::native::exec::DrawArgs::Indirect { args, max, stride, .. } = plan.args {
+                                                let n = (max as u64 * stride as u64).min(64);
+                                                let g: Option<Vec<u32>> = self.ex.read_mirror(args & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+                                                let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
+                                                let piece = args & !0xFFFF;
+                                                crate::info!("half: frame builder: depth probe:   its arguments on the builder's GPU {g:x?}, the CPU's {c:x?}; the builder's GPU wrote them this frame {} ever {}", self.frame_written.contains(&piece), self.ever_written.contains(&piece));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // (`DS_HALF_DRAW_ZEROWATCH`: at a shot, a draw writing the watched image counted.)
