@@ -104,6 +104,33 @@ impl Drop for Prof {
     }
 }
 
+/// `DS_HALF_DRAW_SHOW=1` (with `DS_HALF_DRAW_CONTINUOUS=1`): the window shows the builder's
+/// pictures. After each frame its display buffer is read back (`PICTURE`), and the current
+/// renderer, at its next flip, puts it into its own display image before handing that to its
+/// presenter (`take_picture`): the newest the builder finished, a frame behind at most.
+pub fn show_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var("DS_HALF_DRAW_SHOW").ok().as_deref() == Some("1"))
+}
+
+/// The builder's newest picture: its frame, the display buffer's address, size, format, texels.
+static PICTURE: Mutex<Option<(u64, u64, u32, u32, i32, Vec<u8>)>> = Mutex::new(None);
+static PICTURES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The builder's newest picture not yet taken, of this size and format (`show_on`): its frame and
+/// texels.
+pub fn take_picture(width: u32, height: u32, format: i32) -> Option<(u64, Vec<u8>)> {
+    let mut g = PICTURE.lock();
+    match g.as_ref() {
+        Some(p) if p.2 == width && p.3 == height && p.4 == format => {
+            let p = g.take()?;
+            PICTURES[1].fetch_add(1, Relaxed);
+            Some((p.0, p.5))
+        }
+        _ => None,
+    }
+}
+
 /// Texture data arriving in memory (`native_rt::watch::maker_write`: the texture makers and the
 /// streaming's reads), for the builder's textures made from memory before it: read again.
 static ARRIVALS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -261,7 +288,7 @@ pub fn status() -> String {
     }
     let c = |i: usize| COUNTS[i].load(Relaxed);
     format!(
-        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell)\n",
+        "    half: frame builder: {} frames drawn, {} draws and {} dispatches drawn, {} draws left out (no program {}, no plan {}, no pipeline {}, no record {}: dispatches' too), {} dispatches left out, {} waiting for their pipeline, {} MiB copied to the card ({} MiB of them the engine's GPU copies, {} MiB the GPU's kept from earlier frames); {} textures made ({} MiB, {} of them from memory partly mapped, {} from the GPU's), {} put off for the budget, {} image reads as zeros, {} views of the GPU's images ({} of depth targets); {} copies of colour texels into depth targets, {} the other way; {} images cleared by fills; memory waits met while polled {}, given up {}; {} pieces taken again in their frame (the CPU changed them after an earlier submission took them), {} not copied again (unchanged since); {} depth clears by fills of their HTILE; queues stopped at memory waits {} times, walked on past one {} times; {} textures' streamed-in levels read again, {} textures read again after data arrived in them; the builder's own pieces kept by the write watch {} times ({} pages the CPU wrote taken again, {} times it could not tell); its pictures for the window {} made, {} shown\n",
         c(0),
         c(1),
         c(5),
@@ -297,7 +324,9 @@ pub fn status() -> String {
         TEX_ARRIVED.load(Relaxed),
         WW_KEPT.load(Relaxed),
         WW_PAGES.load(Relaxed),
-        WW_UNTOLD.load(Relaxed)
+        WW_UNTOLD.load(Relaxed),
+        PICTURES[0].load(Relaxed),
+        PICTURES[1].load(Relaxed)
     )
 }
 
@@ -543,6 +572,23 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let _ = b.ex.wait_idle();
         }
         b.frame += 1;
+        // (`DS_HALF_DRAW_SHOW=1`: the frame's picture for the window.)
+        if show_on() {
+            if let Some(a) = b.display {
+                let at = b.imgs.by_base.get(&a).cloned().unwrap_or_default();
+                if let Some(&k) = at.iter().max_by_key(|k| k.2 as u64 * k.3 as u64) {
+                    if let Some((img, fmt, _)) = b.imgs.targets.get(&k) {
+                        let bytes = k.2 as u64 * k.3 as u64 * crate::gpu::images::texel_bytes(*fmt) as u64;
+                        if let Ok(raw) = b.ex.read_level(img, 0, 0, 1, bytes) {
+                            *PICTURE.lock() = Some((b.frame, a, k.2, k.3, fmt.as_raw(), raw));
+                            if PICTURES[0].fetch_add(1, Relaxed) == 0 {
+                                crate::info!("half: frame builder: its first picture for the window (frame {}, {}x{} {:?}): from now the window shows its pictures (DS_HALF_DRAW_SHOW=1)", b.frame, k.2, k.3, fmt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // (Every 30th frame: where the frames' time went since.)
         if b.frame % 30 == 0 {
             let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 / 30.0 / 1e6)).collect();

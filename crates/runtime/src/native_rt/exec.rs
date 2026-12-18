@@ -22446,6 +22446,21 @@ impl Lister {
                 }
             }
         }
+        // (`DS_HALF_DRAW_SHOW=1`: the new renderer's frame builder's newest picture put into this
+        // display image first, so the window, its shots and its other uses show the builder's
+        // frame.)
+        if super::frame::show_on() {
+            if let Some(img) = self.img.display_image(a) {
+                if let Some((_, px)) = super::frame::take_picture(img.desc.width, img.desc.height, img.desc.format.as_raw()) {
+                    if let Err(e) = self.ex.upload_level(img, 0, 0, 1, &px) {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                            crate::warn!("native present: the frame builder's picture not put into the display image: {e}");
+                        }
+                    }
+                }
+            }
+        }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
                 super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), fg: false, fgx: false });
@@ -22493,6 +22508,7 @@ impl Lister {
         // (Frame generation's inputs of this picture: copied beside it.)
         let fg = if super::own() { self.fg_inputs_for(a) } else { None };
         let fgx = if super::own() { self.fgx_inputs_for(flip) } else { None };
+        let Some(img) = self.img.display_image(a) else { return };
         let Some(img) = self.img.display_image(a) else { return };
         match self.ex.share_copy(img, slot, fg, fgx) {
             Ok(v) => {
