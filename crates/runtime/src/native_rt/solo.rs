@@ -197,7 +197,11 @@ static SCANNED: AtomicU64 = AtomicU64::new(0);
 /// The lists walked to their end before they were scanned.
 static ENDED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
 
-/// List `n` scanned (in their order, the scan's thread).
+/// The lists scanned beyond the first not scanned yet.
+static LATER: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// List `n` scanned, what it may write and name known: by whoever made its last record, the lists in any
+/// order (`SCANNED`: all up to it are).
 pub fn scanned(n: u64, plan: super::scan::Plan) {
     if CHAINING.load(Relaxed) {
         NAMED.lock().push((n, plan.names.clone(), plan.vague));
@@ -207,7 +211,13 @@ pub fn scanned(n: u64, plan: super::scan::Plan) {
         if !ENDED.lock().remove(&n) {
             g.push_back((n, std::sync::Arc::new(plan)));
         }
-        SCANNED.store(n, Release);
+        let mut later = LATER.lock();
+        later.insert(n);
+        let mut k = SCANNED.load(Acquire);
+        while later.remove(&(k + 1)) {
+            k += 1;
+        }
+        SCANNED.store(k, Release);
     }
     moved();
 }
@@ -226,11 +236,6 @@ pub fn ended(lists: &mut Vec<u64>) {
             None => {}
         }
     }
-}
-
-/// The moment a wait of list `n` on guest address `a` had been released by, where the scan found it so.
-pub fn released_by(n: u64, a: u64) -> Option<u32> {
-    PLANS.lock().iter().find(|p| p.0 == n).and_then(|p| p.1.met.iter().rev().find(|m| m.0 == a).map(|m| m.1))
 }
 
 /// With `DS_HALF_ALONE_SCAN=check`: what list `n` may write, waited for at most a second.
@@ -306,6 +311,9 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     let who = || unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
     if CHAINING.load(Relaxed) {
         mark("read waits", ranges.first().map_or(0, |r| r.0), who());
+        // (What holds it: the first list that may write there, or how far the lists are scanned.)
+        let by = PLANS.lock().iter().filter(|p| p.0 <= want && ranges.iter().any(|&(a, n)| p.1.writes(a, n))).map(|p| p.0).min();
+        mark(if by.is_some() { "read held by list" } else { "read held by scan" }, by.unwrap_or(SCANNED.load(Acquire)), want);
     }
     let mut g = GATE.lock();
     while !here() {
@@ -594,6 +602,18 @@ impl Show {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lists are scanned in any order: those up to a number are when all of them are.
+    #[test]
+    fn scanned_in_any_order() {
+        let at = SCANNED.load(Acquire);
+        for (n, then) in [(3, 0), (2, 0), (1, 3), (5, 3), (4, 5)] {
+            scanned(at + n, Default::default());
+            assert_eq!(SCANNED.load(Acquire), at + then, "after list {n}");
+        }
+        ended(&mut (1..=5).map(|n| at + n).collect());
+        assert!(PLANS.lock().iter().all(|p| p.0 <= at || p.0 > at + 5));
+    }
 
     /// A read waits for the last write over what it reads, not for what came after it elsewhere.
     #[test]

@@ -10,11 +10,16 @@
 //! engine being submissions ahead; beside the current renderer the builder runs it itself, so that the
 //! comparison of every frame there covers it too.
 //!
-//! **Their memory** is the list's, not each command's: what the commands of a stretch, to the list's next
-//! wait, read and write and which of the card's pages they need, each range once (`Cmd::Memory`), for the
-//! builder to see to before the first of them. The CPU's memory is one and the same for all of them, as it
-//! was when the list was handed over. Seen to at each command these were 80,000 looks a courtyard frame
-//! for a few thousand ranges.
+//! **Sections.** The scan's thread follows the registers and finds the programs; the records, most of the
+//! work, are made apart from that: a list is cut into sections of up to `STAGES` stages, and whoever comes
+//! first makes a section's records (`Maker`), one of a few helpers or the builder once it is there. On one
+//! thread it all took 20 ms of a courtyard frame's 41, and the game's reads wait for it (run
+//! 20261219-084304).
+//!
+//! **Their memory** is the section's, not each command's: what its commands read and write and which of the
+//! card's pages they need, each range once, for the builder to see to before the first of them. A section
+//! ends at a wait, so the CPU's memory is one and the same for all of it, as it was when the list was
+//! handed over or the wait released.
 //!
 //! **What they write.**
 //! The game reads some results without a label (the culling's masks and counts, the engine's
@@ -42,8 +47,8 @@ use ::native::exec::Groups;
 use ::native::pm4::{op, Command, DrawState, Regs, Space, Words};
 use ::native::record::{Memory, Registry, Sources, View, Writer};
 use agc::tape::{List, Op, Snapshot};
-use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use parking_lot::{Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 type Map<K, V> = crate::gpu::fx::Map<K, V>;
@@ -107,7 +112,7 @@ pub(super) fn named(hash: u64) -> Made {
     PROGS.read().as_ref().and_then(|g| g.0.values().flatten().find(|(p, _)| p.hash == hash).copied())
 }
 
-/// A stage of a draw or dispatch: its program, its code's address, its user words (`Stream::words`, the
+/// A stage of a draw or dispatch: its program, its code's address, its user words (`Body::words`, the
 /// first and how many) and its record as far as it could be made ahead.
 pub(super) struct Stage {
     pub p: &'static Prog,
@@ -117,7 +122,7 @@ pub(super) struct Stage {
     pub ready: Option<Ready>,
 }
 
-/// A stage's record made ahead: where its parts lie in the stream (the first and how many).
+/// A stage's record made ahead: where its parts lie in the section (the first and how many).
 #[derive(Clone, Copy)]
 pub(super) struct Ready {
     /// Its words, the places of images and samplers numbered by their asks (`TAG`).
@@ -127,15 +132,6 @@ pub(super) struct Ready {
     pub spans: (u32, u32),
     /// Its addresses are the card's (`PLACES` was there).
     pub placed: bool,
-}
-
-/// The memory of a list's stretch, to its next wait: where it lies in the stream (the first and how many).
-#[derive(Clone, Copy, Default)]
-pub(super) struct Part {
-    /// What its commands read and what they write, each once, and the card's pages both need.
-    pub reads: (u32, u32),
-    pub writes: (u32, u32),
-    pub claims: (u32, u32),
 }
 
 /// Where the card has guest memory, once the builder's executor is made.
@@ -157,19 +153,38 @@ pub(super) enum Cmd {
     Dispatch { cs: Stage, groups: Groups, wave64: bool, local: [u32; 3], rsrc2: u32 },
     /// A draw (true) or dispatch without a program.
     Left(bool),
-    /// A stretch begins.
-    Memory(Part),
-    Effect { op: u32, payload: Words },
+    /// `met`: a wait on memory the CPU had released as it was scanned, a moment after that: what the CPU
+    /// wrote before it released it is looked for by then (else 0).
+    Effect { op: u32, payload: Words, met: u32 },
     Private { op: u32, args: Words },
 }
 
-/// A submission's commands in their order, calls and chains followed, and what they refer to.
-#[derive(Default)]
+/// A submission's commands in their order, calls and chains followed, in sections.
 pub struct Stream {
+    pub(super) sections: Vec<Arc<Section>>,
+}
+
+/// The stages of a section, at most.
+const STAGES: u32 = 64;
+
+/// A section of a list: its commands in their order and what they refer to.
+pub(super) struct Section {
+    /// Its records: to be made, being made, made.
+    state: AtomicU8,
+    body: Mutex<Box<Body>>,
+    list: Arc<Told>,
+}
+
+const TO_MAKE: u8 = 0;
+const MAKING: u8 = 1;
+const READY: u8 = 2;
+
+#[derive(Default)]
+pub(super) struct Body {
     pub(super) cmds: Vec<Cmd>,
     pub(super) words: Vec<u32>,
-    /// The stretches' ranges: read (whole pages, from and to), written (the program, its resource, the
-    /// address and the bytes), the card's pages (from and to).
+    /// What it reads (whole pages, from and to), what it writes (the program, its resource, the address and
+    /// the bytes) and the card's pages both need (from and to).
     pub(super) reads: Vec<(u64, u64)>,
     pub(super) writes: Vec<(&'static Prog, u32, u64, u64)>,
     pub(super) claims: Vec<(u64, u64)>,
@@ -180,18 +195,25 @@ pub struct Stream {
     pub(super) read: Vec<u32>,
     /// The landings done before any of them was read (`pages::landings`).
     pub(super) seq: u64,
+    /// The moment what it reads was written by.
+    moment: u32,
+    /// Behind a wait the CPU had not released: its tables may not be written yet.
+    unsure: bool,
+    stages: u32,
 }
 
-/// Streams' room to use again: a courtyard frame's are ~8 MB.
-static ROOM: Mutex<Vec<Box<Stream>>> = Mutex::new(Vec::new());
+/// Sections' room to use again.
+static ROOM: Mutex<Vec<Box<Body>>> = Mutex::new(Vec::new());
 
-impl Stream {
-    fn new() -> Box<Stream> {
-        ROOM.lock().pop().unwrap_or_default()
+impl Body {
+    fn new(moment: u32, unsure: bool) -> Box<Body> {
+        let mut b = ROOM.lock().pop().unwrap_or_default();
+        (b.moment, b.unsure, b.stages) = (moment, unsure, 0);
+        b
     }
 
     /// Walked to its end.
-    pub fn done(mut self: Box<Stream>) {
+    pub(super) fn done(mut self: Box<Body>) {
         self.cmds.clear();
         self.words.clear();
         self.reads.clear();
@@ -201,9 +223,121 @@ impl Stream {
         self.spans.clear();
         self.read.clear();
         let mut g = ROOM.lock();
-        if g.len() < 64 {
+        if g.len() < 1024 {
             g.push(self);
         }
+    }
+}
+
+/// What a list may write and what it names, gathered as its sections are made; told once all are
+/// (`solo::scanned`).
+struct Told {
+    /// The list's number (0: beside the current renderer, nobody asks).
+    n: u64,
+    /// The sections not made yet, and one for the scan's own thread.
+    left: AtomicU32,
+    sum: Mutex<Sum>,
+}
+
+#[derive(Default)]
+struct Sum {
+    out: Vec<(u64, u64)>,
+    names: Vec<u32>,
+    vague: bool,
+    /// It may write anything, by why (`STATS`).
+    unsure: usize,
+}
+
+impl Told {
+    fn add(&self, out: &mut Vec<(u64, u64)>, names: &mut Names, unsure: usize) {
+        if self.n != 0 {
+            let mut g = self.sum.lock();
+            g.out.append(out);
+            g.names.append(&mut names.list);
+            g.vague |= names.vague;
+            g.unsure = g.unsure.max(unsure);
+        }
+        out.clear();
+        names.list.clear();
+        if self.left.fetch_sub(1, AcqRel) != 1 || self.n == 0 {
+            return;
+        }
+        let s = std::mem::take(&mut *self.sum.lock());
+        STATS[2].fetch_add(s.out.len() as u64, Relaxed);
+        if s.unsure > 0 {
+            STATS[2 + s.unsure].fetch_add(1, Relaxed);
+        }
+        let mut plan = Plan::of(s.out, s.unsure > 0 || how() == How::Off);
+        plan.names = s.names;
+        plan.names.sort_unstable();
+        plan.names.dedup_by_key(|m| *m >> 8);
+        plan.vague = s.vague;
+        super::solo::scanned(self.n, plan);
+    }
+}
+
+/// The sections to make, for the helpers.
+static TO_DO: Mutex<std::collections::VecDeque<Arc<Section>>> = Mutex::new(std::collections::VecDeque::new());
+static MORE: Condvar = Condvar::new();
+/// The builder waits for a section another makes.
+static MADE: Condvar = Condvar::new();
+static MADE_GATE: Mutex<()> = Mutex::new(());
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
+/// `DS_HALF_HELPERS=<n>`: the threads that make records beside the scan's and the builder's; by the
+/// processor's size otherwise.
+fn helpers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_HALF_HELPERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 6).clamp(1, 4)))
+}
+
+fn start_helpers() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        for _ in 0..helpers() {
+            let _ = std::thread::Builder::new().name("native-make".into()).spawn(|| {
+                crate::thread::pin_native();
+                let mut m = Maker::default();
+                while !crate::gpu::shutting_down() {
+                    let next = {
+                        let mut g = TO_DO.lock();
+                        if g.is_empty() {
+                            MORE.wait_for(&mut g, std::time::Duration::from_millis(50));
+                        }
+                        g.pop_front()
+                    };
+                    if let Some(s) = next {
+                        m.make(&s);
+                    }
+                }
+            });
+        }
+    });
+}
+
+impl Section {
+    /// Its body, its records made: by now, here, or waited for.
+    pub(super) fn take(&self, m: &mut Maker) -> Box<Body> {
+        if m.make(self) {
+            STATS[12].fetch_add(1, Relaxed);
+        } else if self.state.load(Acquire) != READY {
+            let t = std::time::Instant::now();
+            while self.state.load(Acquire) != READY {
+                if t.elapsed() < std::time::Duration::from_micros(30) {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                WAITING.fetch_add(1, SeqCst);
+                let mut g = MADE_GATE.lock();
+                if self.state.load(SeqCst) != READY {
+                    MADE.wait_for(&mut g, std::time::Duration::from_millis(1));
+                }
+                drop(g);
+                WAITING.fetch_sub(1, SeqCst);
+            }
+            STATS[13].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
+        std::mem::take(&mut *self.body.lock())
     }
 }
 
@@ -325,13 +459,10 @@ pub struct Plan {
     /// (`By`, the lowest byte); `vague`: others too (a table only the builder can read).
     pub names: Vec<u32>,
     pub vague: bool,
-    /// The waits on memory the CPU had released as the list was scanned, each with a moment after that:
-    /// what the CPU wrote before it released one is looked for by then.
-    pub met: Vec<(u64, u32)>,
 }
 
 impl Plan {
-    fn of(mut v: Vec<(u64, u64)>, anything: bool, met: Vec<(u64, u32)>) -> Plan {
+    fn of(mut v: Vec<(u64, u64)>, anything: bool) -> Plan {
         v.sort_unstable();
         let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(v.len());
         for (a, b) in v {
@@ -340,7 +471,7 @@ impl Plan {
                 _ => ranges.push((a, b)),
             }
         }
-        Plan { ranges, anything, met, ..Default::default() }
+        Plan { ranges, anything, ..Default::default() }
     }
 
     /// Whether it may name a byte of one of these ranges of guest memory (address, bytes).
@@ -386,8 +517,10 @@ impl Memory for Tables {
 
 /// Lists scanned, their nanoseconds, the ranges noted; those that may write anything, by why: a table
 /// behind the card or not readable, a wait the CPU has not released, a branch. The stages whose record
-/// was made ahead, and those left to the builder. The stretches' ranges read, written and claimed.
-pub static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// was made ahead, and those left to the builder. The sections' ranges read, written and claimed. The
+/// nanoseconds records were made in, by all; the sections the builder made itself, and the nanoseconds it
+/// waited for one; the sections.
+pub static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// With the check: the ranges the builder wrote that were compared, and those its list's plan lacked.
 pub static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -446,11 +579,11 @@ enum By {
     Effect,
 }
 
-/// What the list being scanned names of guest memory.
+/// What a section names of guest memory.
 #[derive(Default)]
 struct Names {
-    /// The list each MiB of the span was last named in.
-    met: Vec<u32>,
+    /// The MiBs named last, by their lowest bits, so that most are told once.
+    met: Vec<(u32, u32)>,
     now: u32,
     list: Vec<u32>,
     vague: bool,
@@ -459,7 +592,7 @@ struct Names {
 impl Names {
     fn begin(&mut self) {
         if self.met.is_empty() {
-            self.met = vec![0; ((SPAN_END - SPAN_BASE) >> 20) as usize];
+            self.met = vec![(0, 0); 1 << 10];
         }
         self.now += 1;
         self.list.clear();
@@ -472,51 +605,47 @@ impl Names {
         if b <= a {
             return;
         }
-        for m in (a - SPAN_BASE) >> 20..=(b - 1 - SPAN_BASE) >> 20 {
-            let e = &mut self.met[m as usize];
-            if *e != self.now {
-                *e = self.now;
-                self.list.push(((m + (SPAN_BASE >> 20)) as u32) << 8 | by as u32);
+        for m in (a >> 20) as u32..=((b - 1) >> 20) as u32 {
+            let e = &mut self.met[m as usize & 1023];
+            if *e != (m, self.now) {
+                *e = (m, self.now);
+                self.list.push(m << 8 | by as u32);
             }
         }
     }
 }
 
+/// The registers of each queue followed through its lists, the programs found, the lists cut into sections.
 #[derive(Default)]
 pub(super) struct Scan {
-    /// The ranges its stretch reads, writes and claims so far, and what its list names.
-    once: [Once; 3],
-    names: Names,
-    /// The moment what it reads here was written by, and the ranges for the thread that looks ahead.
-    moment: u32,
-    asking: bool,
-    asks: Vec<(u32, u64, u64)>,
     queues: Map<u32, (Regs, DrawState)>,
     /// Each queue's context stack (the port's private op 12).
     stacks: Map<u32, Vec<Vec<u32>>>,
     progs: Progs,
-    srcs: Sources,
     /// The last draw's state and what it was made from: the register file and its context registers'
     /// version, the primitive type, the pixel program's exports, whether a stage writes memory and
     /// whether indices are read. Draws in a row share it.
     state: Option<((u64, u64, u32, Option<u32>, bool, bool), Arc<draws::PlanState>)>,
     /// The labels the card's own commands write, as far as they were met.
     labels: crate::gpu::fx::Set<u64>,
+    /// What the list names itself: its effects' memory.
+    names: Names,
+    /// The moment what it reads here was written by.
+    moment: u32,
 }
 
 impl Scan {
-    /// The list handed over on `queue` at `moment` gone through.
-    pub(super) fn list(&mut self, queue: u32, s: &Snapshot, moment: u32) -> (Plan, Box<Stream>) {
+    /// List `n` (0: beside the current renderer), handed over on `queue` at `moment`, gone through.
+    pub(super) fn list(&mut self, n: u64, queue: u32, s: &Snapshot, moment: u32) -> Box<Stream> {
+        start_helpers();
         self.moment = moment;
-        self.asking = super::solo::on();
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
-        let mut st = Stream::new();
-        st.seq = pages::landings();
+        let told = Arc::new(Told { n, left: AtomicU32::new(1), sum: Default::default() });
+        let mut st = Box::new(Stream { sections: Vec::new() });
         self.names.begin();
-        let mut part = self.begin(&mut st);
+        let mut b = Body::new(moment, false);
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
-        let mut released: Vec<(u64, u32)> = Vec::new();
         let mut tops = s.top.iter();
         let mut stack: Vec<(&List, usize)> = Vec::new();
         let mut chains = 0u32;
@@ -540,20 +669,16 @@ impl Scan {
                 continue;
             }
             match super::tape::apply(e, l, &mut regs, &mut ds) {
-                Some(Command::Dispatch { groups, initiator }) => self.dispatch(&regs, Groups::Direct(groups), initiator, &mut st, &mut out, &mut unsure),
-                Some(Command::DispatchIndirect { addr, initiator }) => {
-                    self.reads(&mut st, addr, 12);
-                    self.dispatch(&regs, Groups::Indirect(addr), initiator, &mut st, &mut out, &mut unsure)
-                }
-                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => self.draw(&regs, &ds, &c, &mut st, &mut out, &mut unsure),
+                Some(Command::Dispatch { groups, initiator }) => self.dispatch(&regs, Groups::Direct(groups), initiator, &mut b),
+                Some(Command::DispatchIndirect { addr, initiator }) => self.dispatch(&regs, Groups::Indirect(addr), initiator, &mut b),
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => self.draw(&regs, &ds, &c, &mut b),
                 Some(Command::ClearState) => shadow::clear_context(&mut regs),
                 Some(Command::Effect { op, payload }) => {
-                    let waits = self.effect(op, &payload, &mut out, &mut unsure, &mut released);
-                    st.cmds.push(Cmd::Effect { op, payload });
+                    let (waits, met) = self.effect(op, &payload, &mut out, &mut unsure);
+                    b.cmds.push(Cmd::Effect { op, payload, met });
                     // (What the CPU writes before it releases the wait is the next commands' to see.)
                     if waits {
-                        self.end(&mut st, part);
-                        part = self.begin(&mut st);
+                        self.cut(&mut st, &told, &mut b, unsure == 2);
                     }
                 }
                 // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared registers come
@@ -597,7 +722,7 @@ impl Scan {
                         let a = args[0] as u64 | (args[1] as u64) << 32;
                         out.push((a, a + crate::gpu::lodstats::BUFFER_BYTES));
                     }
-                    st.cmds.push(Cmd::Private { op, args });
+                    b.cmds.push(Cmd::Private { op, args });
                 }
                 // (A chain goes on in the list it names, not back.)
                 Some(Command::Call { addr, dwords, chain }) => {
@@ -614,80 +739,54 @@ impl Scan {
                 }
                 _ => {}
             }
+            if b.stages >= STAGES {
+                self.cut(&mut st, &told, &mut b, unsure == 2);
+            }
         }
-        self.end(&mut st, part);
+        self.cut(&mut st, &told, &mut b, false);
+        b.done();
         self.queues.insert(queue, (regs, ds));
-        STATS[2].fetch_add(out.len() as u64, Relaxed);
-        if unsure > 0 {
-            STATS[2 + unsure].fetch_add(1, Relaxed);
-        }
         for &(a, b) in &out {
             self.names.add(a, b, By::Write);
         }
-        let mut plan = Plan::of(out, unsure > 0, released);
-        plan.names = self.names.list.clone();
-        plan.names.sort_unstable();
-        plan.vague = self.names.vague;
-        (plan, st)
+        told.add(&mut out, &mut self.names, unsure);
+        st
     }
 
-    /// A stretch begins: its command's place, and where its ranges will be.
-    fn begin(&mut self, st: &mut Stream) -> (usize, usize, usize, usize) {
-        self.once.iter_mut().for_each(|o| o.now += 1);
-        st.cmds.push(Cmd::Memory(Part::default()));
-        (st.cmds.len() - 1, st.reads.len(), st.writes.len(), st.claims.len())
-    }
-
-    /// It is over: its ranges joined and told.
-    fn end(&mut self, st: &mut Stream, (cmd, r, w, c): (usize, usize, usize, usize)) {
-        pages::ask(&mut self.asks);
-        join(&mut st.reads, r);
-        join(&mut st.claims, c);
-        let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
-        st.cmds[cmd] = Cmd::Memory(Part { reads: of(r, st.reads.len()), writes: of(w, st.writes.len()), claims: of(c, st.claims.len()) });
-        STATS[8].fetch_add((st.reads.len() - r) as u64, Relaxed);
-        STATS[9].fetch_add((st.writes.len() - w) as u64, Relaxed);
-        STATS[10].fetch_add((st.claims.len() - c) as u64, Relaxed);
-    }
-
-    /// The stretch reads guest [a, a + n).
-    fn reads(&mut self, st: &mut Stream, a: u64, n: u64) {
-        if n > 0 && self.once[0].first(a, n) {
-            let b = a.saturating_add(n);
-            // (A view over much more than a program can want of one set of the engine's frame memory spans
-            // both, and tells nothing of which its list is of: `solo::before_free`.)
-            if n <= WIDE {
-                self.names.add(a, b, By::Read);
-            }
-            st.reads.push((a & !4095, b.saturating_add(4095) & !4095));
-            self.ask(a, b);
+    /// The section so far, `b`, is whole: for the helpers and the builder. The next one behind a wait the
+    /// CPU has not released: `unsure`.
+    fn cut(&mut self, st: &mut Stream, told: &Arc<Told>, b: &mut Box<Body>, unsure: bool) {
+        if b.cmds.is_empty() {
+            (b.moment, b.unsure) = (self.moment, unsure);
+            return;
+        }
+        let body = std::mem::replace(b, Body::new(self.moment, unsure));
+        // (Without a stage there is nothing to make: counted, its list was told of only once the builder
+        // had walked it, and the game's reads waited for that, 12 ms of a frame's 36, run 20261219-084938.)
+        let work = body.stages > 0;
+        told.left.fetch_add(work as u32, AcqRel);
+        let s = Arc::new(Section { state: AtomicU8::new(if work { TO_MAKE } else { READY }), body: Mutex::new(body), list: told.clone() });
+        st.sections.push(s.clone());
+        if work {
+            TO_DO.lock().push_back(s);
+            MORE.notify_one();
         }
     }
 
-    /// Guest [a, b) is looked at ahead of the builder.
-    fn ask(&mut self, a: u64, b: u64) {
-        if self.asking {
-            self.asks.push((self.moment, a, b));
-            if self.asks.len() >= 64 {
-                pages::ask(&mut self.asks);
-            }
-        }
-    }
-
-    fn dispatch(&mut self, regs: &Regs, groups: Groups, initiator: u32, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
-        let Some(cs) = self.stage(0, regs, st, out, unsure) else {
-            st.cmds.push(Cmd::Left(false));
+    fn dispatch(&mut self, regs: &Regs, groups: Groups, initiator: u32, b: &mut Body) {
+        let Some(cs) = self.stage(0, regs, b) else {
+            b.cmds.push(Cmd::Left(false));
             return;
         };
-        st.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local: shadow::dispatch_local(regs), rsrc2: regs.get(Space::Sh, 0x213) });
+        b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local: shadow::dispatch_local(regs), rsrc2: regs.get(Space::Sh, 0x213) });
     }
 
-    fn draw(&mut self, regs: &Regs, ds: &DrawState, c: &Command, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
-        let Some(vs) = self.stage(2, regs, st, out, unsure) else {
-            st.cmds.push(Cmd::Left(true));
+    fn draw(&mut self, regs: &Regs, ds: &DrawState, c: &Command, b: &mut Body) {
+        let Some(vs) = self.stage(2, regs, b) else {
+            b.cmds.push(Cmd::Left(true));
             return;
         };
-        let ps = self.stage(1, regs, st, out, unsure);
+        let ps = self.stage(1, regs, b);
         // (The state of the draw before where its registers are those.)
         let writes = vs.p.writes || ps.as_ref().is_some_and(|p| p.p.writes);
         let of = (regs.id, regs.ctx_ver, regs.get(Space::Uconfig, 0x242), ps.as_ref().map(|p| p.p.mrt), writes, draws::draw_indexed(c).unwrap_or(false));
@@ -700,23 +799,11 @@ impl Scan {
             }),
         };
         let plan = state.and_then(|s| draws::plan_args(regs, ds, c, s));
-        if let Ok(p) = &plan {
-            if let Some((a, n)) = p.indices {
-                self.reads(st, a, n.min(256 << 20));
-            }
-            for &(a, n) in &p.reads {
-                self.reads(st, a, n.min(256 << 20));
-            }
-            for b in p.colors.iter().flatten().map(|c| c.key.base).chain(p.depth.iter().map(|d| d.0.key.base)) {
-                self.names.add(b, b + 1, By::Target);
-            }
-        }
-        st.cmds.push(Cmd::Draw { vs, ps, plan });
+        b.cmds.push(Cmd::Draw { vs, ps, plan });
     }
 
-    /// A stage's program as the registers stand, what it may write noted, and its record as far as the
-    /// game's own memory gives it.
-    fn stage(&mut self, kind: u8, regs: &Regs, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) -> Option<Stage> {
+    /// A stage's program and its user words as the registers stand.
+    fn stage(&mut self, kind: u8, regs: &Regs, b: &mut Body) -> Option<Stage> {
         let (pgm, rsrc2, user_reg, user_max) = shadow::stage_regs(kind);
         let code = (regs.get(Space::Sh, pgm) as u64 | (regs.get(Space::Sh, pgm + 1) as u64 & 0xFF) << 32) << 8;
         if code == 0 {
@@ -725,97 +812,18 @@ impl Scan {
         let nuser = shadow::user_count(kind, regs.get(Space::Sh, rsrc2));
         let (p, w) = self.progs.get(code, kind, nuser)?;
         let n = (nuser as usize).min(user_max).min(32);
-        let at = st.words.len();
+        let at = b.words.len();
         match regs.sh.get(user_reg as usize..user_reg as usize + n) {
-            Some(u) => st.words.extend_from_slice(u),
-            None => st.words.extend((0..n).map(|k| regs.get(Space::Sh, user_reg + k as u32))),
+            Some(u) => b.words.extend_from_slice(u),
+            None => b.words.extend((0..n).map(|k| regs.get(Space::Sh, user_reg + k as u32))),
         }
-        let user: [u32; 32] = std::array::from_fn(|k| if k < n { st.words[at + k] } else { 0 });
-        let user = &user[..n];
-        // (Behind a wait the CPU has not released its tables may not be written yet.)
-        let ready = if *unsure == 2 { None } else { self.ready(p, w, code, user, st, out) };
-        STATS[6 + ready.is_none() as usize].fetch_add(1, Relaxed);
-        // (What it writes is told by its record where that was made, `ready`.)
-        if ready.is_none() {
-            // (Its tables by the addresses among its user words.)
-            self.names.vague = true;
-            for x in user.windows(2) {
-                let a = x[0] as u64 | (x[1] as u64 & 0xFFFF) << 32;
-                self.names.add(a, a + 1, By::Table);
-            }
-            if p.writes {
-                let mut mem = Tables { behind: false };
-                let all = w.written_ranges(user, code, &mut mem, &mut |a, n| out.push((a, a + n.min(256 << 20))));
-                if !all || mem.behind {
-                    *unsure = (*unsure).max(1);
-                }
-            }
-        }
-        Some(Stage { p, w, code, user: (at as u32, n as u32), ready })
-    }
-
-    /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table the card has
-    /// and guest memory has not, one not readable now, a program that binds tables of images.
-    fn ready(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], st: &mut Stream, out: &mut Vec<(u64, u64)>) -> Option<Ready> {
-        use rdna::translate::native::HandleKind;
-        if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
-            return None;
-        }
-        let (rec, asks, spans, read) = (st.words.len(), st.asks.len(), st.spans.len(), st.read.len());
-        let n = w.dwords();
-        st.words.resize(rec + n, 0);
-        self.srcs.lean = true;
-        let mut mem = Own { spans: &mut st.spans, read: &mut st.read, left: false };
-        let mut reg = Asked { asks: &mut st.asks, first: asks };
-        let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut st.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
-        if !ok {
-            st.words.truncate(rec);
-            st.asks.truncate(asks);
-            st.spans.truncate(spans);
-            st.read.truncate(read);
-            return None;
-        }
-        // (Its memory the stretch's.)
-        let srcs = std::mem::take(&mut self.srcs);
-        for &(r, a, n) in &srcs.ranges {
-            let n = n.min(256 << 20);
-            if n == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
-                self.reads(st, a, n);
-            } else if self.once[1].first(a, n) {
-                st.writes.push((p, r as u32, a, n));
-                out.push((a, a.saturating_add(n)));
-                self.ask(a, a.saturating_add(n));
-            }
-        }
-        for &(a, n) in &srcs.gpu {
-            self.reads(st, a, 4 * n as u64);
-        }
-        self.srcs = srcs;
-        for &(a, n, _) in &st.spans[spans..] {
-            self.names.add(a, a + n as u64, By::Table);
-        }
-        for a in &st.asks[asks..] {
-            if let Ask::Image(t, _) = a {
-                let b = (t[0] as u64 | (t[1] as u64 & 0xFF) << 32) << 8;
-                self.names.add(b, b + 1, By::Image);
-            }
-        }
-        let places = PLACES.get();
-        if let Some(x) = places {
-            let (once, claims, end) = (&mut self.once[2], &mut st.claims, x.base + x.size);
-            x.place(w, &p.plan, &mut st.words[rec..rec + n], &mut |a, n| {
-                if once.first(a, n) {
-                    claims.push((a & !0xFFFF, (a.saturating_add(n + 0xFFFF) & !0xFFFF).min(end)));
-                }
-            });
-        }
-        let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
-        Some(Ready { rec: of(rec, rec + n), asks: of(asks, st.asks.len()), spans: of(spans, st.spans.len()), placed: places.is_some() })
+        b.stages += 1;
+        Some(Stage { p, w, code, user: (at as u32, n as u32), ready: None })
     }
 
     /// What the command processor may write, and the waits behind which the CPU may still be at work.
-    /// Whether it is a wait on memory.
-    fn effect(&mut self, o: u32, p: &[u32], out: &mut Vec<(u64, u64)>, unsure: &mut usize, released: &mut Vec<(u64, u32)>) -> bool {
+    /// Whether it is a wait on memory, and where the CPU had released it the moment after that.
+    fn effect(&mut self, o: u32, p: &[u32], out: &mut Vec<(u64, u64)>, unsure: &mut usize) -> (bool, u32) {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         match o {
@@ -848,15 +856,207 @@ impl Scan {
                 self.names.add(a, a + 8, By::Effect);
                 if met(a, wide, p) {
                     self.moment = super::solo::moment();
-                    released.push((a, self.moment));
-                } else if !self.labels.contains(&a) {
+                    return (true, self.moment);
+                }
+                if !self.labels.contains(&a) {
                     *unsure = (*unsure).max(2);
                 }
-                return true;
+                return (true, 0);
             }
             _ => {}
         }
-        false
+        (false, 0)
+    }
+}
+
+/// What makes a section's records (a helper's, the scan's and the builder's own).
+#[derive(Default)]
+pub(super) struct Maker {
+    /// The ranges the section reads, writes and claims so far, and what it names.
+    once: [Once; 3],
+    names: Names,
+    srcs: Sources,
+    /// The ranges for the thread that looks ahead.
+    asks: Vec<(u32, u64, u64)>,
+    out: Vec<(u64, u64)>,
+}
+
+impl Maker {
+    /// The records of section `s` made here, unless another has or is at it.
+    fn make(&mut self, s: &Section) -> bool {
+        if s.state.compare_exchange(TO_MAKE, MAKING, AcqRel, Relaxed).is_err() {
+            return false;
+        }
+        let t = std::time::Instant::now();
+        let mut unsure = 0;
+        {
+            let mut g = s.body.lock();
+            let b = &mut **g;
+            b.seq = pages::landings();
+            self.once.iter_mut().for_each(|o| o.now += 1);
+            self.names.begin();
+            let mut cmds = std::mem::take(&mut b.cmds);
+            for c in &mut cmds {
+                match c {
+                    Cmd::Dispatch { cs, groups, .. } => {
+                        if let Groups::Indirect(a) = groups {
+                            self.reads(b, *a, 12);
+                        }
+                        self.stage(cs, b, &mut unsure);
+                    }
+                    Cmd::Draw { vs, ps, plan } => {
+                        self.stage(vs, b, &mut unsure);
+                        if let Some(ps) = ps {
+                            self.stage(ps, b, &mut unsure);
+                        }
+                        let Ok(p) = plan else { continue };
+                        if let Some((a, n)) = p.indices {
+                            self.reads(b, a, n.min(256 << 20));
+                        }
+                        for &(a, n) in &p.reads {
+                            self.reads(b, a, n.min(256 << 20));
+                        }
+                        for a in p.colors.iter().flatten().map(|c| c.key.base).chain(p.depth.iter().map(|d| d.0.key.base)) {
+                            self.names.add(a, a + 1, By::Target);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b.cmds = cmds;
+            pages::ask(&mut self.asks);
+            join(&mut b.reads, 0);
+            join(&mut b.claims, 0);
+            for (s, n) in STATS[8..11].iter().zip([b.reads.len(), b.writes.len(), b.claims.len()]) {
+                s.fetch_add(n as u64, Relaxed);
+            }
+        }
+        s.state.store(READY, SeqCst);
+        if WAITING.load(SeqCst) != 0 {
+            drop(MADE_GATE.lock());
+            MADE.notify_all();
+        }
+        STATS[14].fetch_add(1, Relaxed);
+        STATS[11].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        s.list.add(&mut self.out, &mut self.names, unsure);
+        true
+    }
+
+    /// The section reads guest [a, a + n).
+    fn reads(&mut self, b: &mut Body, a: u64, n: u64) {
+        if n > 0 && self.once[0].first(a, n) {
+            let e = a.saturating_add(n);
+            // (A view over much more than a program can want of one set of the engine's frame memory spans
+            // both, and tells nothing of which its list is of: `solo::before_free`.)
+            if n <= WIDE {
+                self.names.add(a, e, By::Read);
+            }
+            b.reads.push((a & !4095, e.saturating_add(4095) & !4095));
+            self.ask(b.moment, a, e);
+        }
+    }
+
+    /// Guest [a, b) is looked at ahead of the builder.
+    fn ask(&mut self, moment: u32, a: u64, b: u64) {
+        if super::solo::on() {
+            self.asks.push((moment, a, b));
+            if self.asks.len() >= 64 {
+                pages::ask(&mut self.asks);
+            }
+        }
+    }
+
+    /// What stage `s` may write noted, and its record as far as the game's own memory gives it.
+    fn stage(&mut self, s: &mut Stage, b: &mut Body, unsure: &mut usize) {
+        let mut user = [0u32; 32];
+        let n = s.user.1 as usize;
+        user[..n].copy_from_slice(&b.words[s.user.0 as usize..][..n]);
+        let user = &user[..n];
+        s.ready = if b.unsure { None } else { self.ready(s.p, s.w, s.code, user, b) };
+        STATS[6 + s.ready.is_none() as usize].fetch_add(1, Relaxed);
+        // (What it writes is told by its record where that was made, `ready`.)
+        if s.ready.is_some() {
+            return;
+        }
+        // (Its tables by the addresses among its user words.)
+        self.names.vague = true;
+        for x in user.windows(2) {
+            let a = x[0] as u64 | (x[1] as u64 & 0xFFFF) << 32;
+            self.names.add(a, a + 1, By::Table);
+        }
+        if s.p.writes {
+            let mut mem = Tables { behind: false };
+            let (out, names) = (&mut self.out, &mut self.names);
+            let all = s.w.written_ranges(user, s.code, &mut mem, &mut |a, n| {
+                let e = a.saturating_add(n.min(256 << 20));
+                names.add(a, e, By::Write);
+                out.push((a, e));
+            });
+            if !all || mem.behind {
+                *unsure = (*unsure).max(1);
+            }
+        }
+    }
+
+    /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table the card has
+    /// and guest memory has not, one not readable now, a program that binds tables of images.
+    fn ready(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], b: &mut Body) -> Option<Ready> {
+        use rdna::translate::native::HandleKind;
+        if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
+            return None;
+        }
+        let (rec, asks, spans, read) = (b.words.len(), b.asks.len(), b.spans.len(), b.read.len());
+        let n = w.dwords();
+        b.words.resize(rec + n, 0);
+        self.srcs.lean = true;
+        let mut mem = Own { spans: &mut b.spans, read: &mut b.read, left: false };
+        let mut reg = Asked { asks: &mut b.asks, first: asks };
+        let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut b.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
+        if !ok {
+            b.words.truncate(rec);
+            b.asks.truncate(asks);
+            b.spans.truncate(spans);
+            b.read.truncate(read);
+            return None;
+        }
+        // (Its memory the section's.)
+        let srcs = std::mem::take(&mut self.srcs);
+        for &(r, a, n) in &srcs.ranges {
+            let n = n.min(256 << 20);
+            if n == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
+                self.reads(b, a, n);
+            } else if self.once[1].first(a, n) {
+                let e = a.saturating_add(n);
+                b.writes.push((p, r as u32, a, n));
+                self.names.add(a, e, By::Write);
+                self.out.push((a, e));
+                self.ask(b.moment, a, e);
+            }
+        }
+        for &(a, n) in &srcs.gpu {
+            self.reads(b, a, 4 * n as u64);
+        }
+        self.srcs = srcs;
+        for &(a, n, _) in &b.spans[spans..] {
+            self.names.add(a, a + n as u64, By::Table);
+        }
+        for a in &b.asks[asks..] {
+            if let Ask::Image(t, _) = a {
+                let a = (t[0] as u64 | (t[1] as u64 & 0xFF) << 32) << 8;
+                self.names.add(a, a + 1, By::Image);
+            }
+        }
+        let places = PLACES.get();
+        if let Some(x) = places {
+            let (once, claims, end) = (&mut self.once[2], &mut b.claims, x.base + x.size);
+            x.place(w, &p.plan, &mut b.words[rec..rec + n], &mut |a, n| {
+                if once.first(a, n) {
+                    claims.push((a & !0xFFFF, (a.saturating_add(n + 0xFFFF) & !0xFFFF).min(end)));
+                }
+            });
+        }
+        let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
+        Some(Ready { rec: of(rec, rec + n), asks: of(asks, b.asks.len()), spans: of(spans, b.spans.len()), placed: places.is_some() })
     }
 }
 
@@ -885,21 +1085,35 @@ type Handed = (u64, u32, Arc<Snapshot>, u32, bool);
 static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Handed>>> = OnceLock::new();
 
 /// Alone: submission `n` of `queue` handed over at `moment`, a frame's flip in it or not (the engine's
-/// thread): gone through by the scan's own thread, in their order, what it may write told
-/// (`solo::scanned`), its commands on to the builder (`frame::commands`).
+/// thread): gone through by the scan's own thread, in their order, its commands on to the builder
+/// (`frame::commands`), what it may write told as the last of its records is made (`solo::scanned`).
 pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Handed>();
         let _ = std::thread::Builder::new().name("native-scan".into()).spawn(move || {
             crate::thread::pin_native();
-            let mut s = Scan::default();
-            for (n, queue, snap, moment, flip) in rx {
+            let (mut s, mut m) = (Scan::default(), Maker::default());
+            loop {
+                // (Nothing to scan: a hand for the helpers.)
+                let next = match rx.try_recv() {
+                    Ok(x) => Some(x),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let piece = TO_DO.lock().pop_front();
+                        match piece {
+                            Some(p) => {
+                                m.make(&p);
+                                continue;
+                            }
+                            None => rx.recv().ok(),
+                        }
+                    }
+                };
+                let Some((n, queue, snap, moment, flip)) = next else { return };
                 let t = std::time::Instant::now();
-                let (mut plan, stream) = s.list(queue, &snap, moment);
+                let stream = s.list(n, queue, &snap, moment);
                 STATS[0].fetch_add(1, Relaxed);
                 STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-                plan.anything |= how() == How::Off;
-                super::solo::scanned(n, plan);
                 super::frame::commands(queue, snap, stream, moment, flip);
             }
         });
@@ -914,12 +1128,12 @@ mod tests {
 
     #[test]
     fn what_a_plan_writes() {
-        let p = Plan::of(vec![(0x2000, 0x2100), (0x1000, 0x1800), (0x1800, 0x1900), (0x1400, 0x1500)], false, Vec::new());
+        let p = Plan::of(vec![(0x2000, 0x2100), (0x1000, 0x1800), (0x1800, 0x1900), (0x1400, 0x1500)], false);
         assert_eq!(p.ranges, [(0x1000, 0x1900), (0x2000, 0x2100)]);
         for (a, n, w, c) in [(0x0f00, 0x100, false, false), (0x0f00, 0x101, true, false), (0x18ff, 1, true, true), (0x1900, 0x700, false, false), (0x1900, 0x701, true, false), (0x2000, 0x100, true, true), (0x2000, 0x101, true, false), (0x2100, 64, false, false), (0x1000, 0x2000, true, false)] {
             assert_eq!((p.writes(a, n), p.covers(a, n)), (w, c), "{a:#x}+{n:#x}");
         }
-        let any = Plan::of(Vec::new(), true, Vec::new());
+        let any = Plan::of(Vec::new(), true);
         assert!(any.writes(5, 1) && any.covers(5, 1));
         assert!(!Plan::default().writes(0, u64::MAX));
     }

@@ -19,7 +19,7 @@
 //! labels, presenting, every frame.
 
 use super::pages::{self, Pages};
-use super::scan::{Ask, Cmd, Part, Ready, Stage, TAG};
+use super::scan::{Ask, Cmd, Ready, Stage, TAG};
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
 use ::native::record::{Registry, View, Writer};
@@ -386,8 +386,8 @@ pub fn wake() {
     }
 }
 
-/// A submission being walked: its commands (`scan`), the next one, whether it is drawn, the frame it came
-/// in.
+/// A submission being walked: its sections (`scan`), the next one, and the one it is in with the next
+/// command there; whether it is drawn, the frame it came in.
 struct Cursor {
     /// The submission it came in, and what it stopped at last.
     sub: u64,
@@ -397,6 +397,8 @@ struct Cursor {
     /// Since when it stands at the same wait.
     since: Option<std::time::Instant>,
     stream: Box<super::scan::Stream>,
+    next: usize,
+    body: Option<Box<super::scan::Body>>,
     at: usize,
     drawing: bool,
     frame: u64,
@@ -404,11 +406,15 @@ struct Cursor {
 
 impl Cursor {
     fn new(stream: Box<super::scan::Stream>, drawing: bool, frame: u64, sub: u64, moment: u32) -> Cursor {
-        Cursor { sub, late: String::new(), moment, since: None, stream, at: 0, drawing, frame }
+        Cursor { sub, late: String::new(), moment, since: None, stream, next: 0, body: None, at: 0, drawing, frame }
+    }
+
+    fn position(&self) -> (usize, usize) {
+        (self.next, self.at)
     }
 }
 
-/// What a stream's commands refer to, apart from them (`scan::Stream`).
+/// What a section's commands refer to, apart from them (`scan::Body`).
 struct Room<'a> {
     words: &'a mut Vec<u32>,
     asks: &'a [Ask],
@@ -781,7 +787,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), got: Vec::new(), again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Default::default(), got: Vec::new(), again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.pages.state());
     }
@@ -890,7 +896,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     {
                         let _p = Prof::new(0);
                         // (Beside the current renderer made ready here, the engine held meanwhile.)
-                        let stream = stream.unwrap_or_else(|| b.scan.list(q, &s, moment).1);
+                        let stream = stream.unwrap_or_else(|| b.scan.list(0, q, &s, moment));
                         b.submit_cursor(q, Cursor::new(stream, drawing, b.frame, b.sub_seq, moment));
                         // (Nothing found left for after the engine goes on.)
                         b.flush_uploads();
@@ -1110,7 +1116,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 let a = b.pages.state();
                 let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
                 let s = super::scan::STATS.each_ref().map(|x| x.swap(0, Relaxed));
-                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables since; its stretches' ranges {:.0} read, {:.0} written, {:.0} of the card's pages", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0, s[8] as f64 / 30.0, s[9] as f64 / 30.0, s[10] as f64 / 30.0);
+                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables since; {:.0} sections made in {:.2} ms of all threads, {:.1} by the builder itself, {:.2} ms waited for one; their ranges {:.0} read, {:.0} written, {:.0} of the card's pages", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0, s[14] as f64 / 30.0, s[11] as f64 / 30e6, s[12] as f64 / 30.0, s[13] as f64 / 30e6, s[8] as f64 / 30.0, s[9] as f64 / 30.0, s[10] as f64 / 30.0);
                 let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
                 crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
@@ -1378,8 +1384,10 @@ struct Builder {
     /// The frame's command-processor effects by opcode (0x1_0000 | op: left out).
     effects: std::collections::BTreeMap<u32, u32>,
     cpipes: HashMap<(u64, u64, u32, u64), Option<Pipe>>,
-    /// The lists gone through here (beside the current renderer; alone its own thread does).
+    /// The lists gone through here (beside the current renderer; alone its own thread does), and the
+    /// records of a section nobody made yet when it is reached.
     scan: super::scan::Scan,
+    maker: super::scan::Maker,
     /// The places of a record's asks.
     got: Vec<u32>,
     /// Records the scan had made that the builder wrote again: a result came to a table's page since.
@@ -2802,13 +2810,32 @@ impl Builder {
                 self.plan = super::solo::plan_of(cur.sub);
             }
         }
-        let mut stream = std::mem::take(&mut cur.stream);
-        let super::scan::Stream { cmds, words, reads, writes, claims, asks, spans, read, seq } = &mut *stream;
-        let mut room = Room { words, asks, spans, read, seq: *seq };
-        // (What the stretches walked now write.)
-        let mut wrote: Vec<(u32, u32)> = Vec::new();
+        let mut body = cur.body.take();
         let done = loop {
-            let Some(cmd) = cmds.get(cur.at) else { break true };
+            let Some(b) = &mut body else {
+                let Some(s) = cur.stream.sections.get(cur.next) else { break true };
+                (cur.next, cur.at) = (cur.next + 1, 0);
+                let b = s.take(&mut self.maker);
+                if self.drawing {
+                    self.memory(&b.reads, &b.writes, &b.claims);
+                }
+                body = Some(b);
+                continue;
+            };
+            let super::scan::Body { cmds, words, writes, asks, spans, read, seq, .. } = &mut **b;
+            let Some(cmd) = cmds.get(cur.at) else {
+                // (What it wrote comes with the next point's mark: the list goes to the card in pieces.)
+                if self.solo && self.drawing {
+                    for &(_, _, a, n) in writes.iter() {
+                        self.acts.writes(a, n);
+                    }
+                }
+                if let Some(b) = body.take() {
+                    b.done();
+                }
+                continue;
+            };
+            let mut room = Room { words, asks, spans, read, seq: *seq };
             cur.at += 1;
             // (Alone a long list goes to the card in pieces: it works on the first while the rest is
             // walked. The game stands waiting for what the longest ones bring.)
@@ -2820,11 +2847,6 @@ impl Builder {
                 }
             }
             match cmd {
-                Cmd::Memory(m) if self.drawing => {
-                    let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
-                    self.memory(&reads[part(m.reads)], &writes[part(m.writes)], &claims[part(m.claims)]);
-                    wrote.push(m.writes);
-                }
                 Cmd::Draw { vs, ps, plan } if self.drawing => {
                     let t = self.cost.is_some().then(ticks);
                     self.draw(vs, ps.as_ref(), plan, &mut room);
@@ -2844,17 +2866,17 @@ impl Builder {
                 }
                 // (A wait on a label the builder's commands write: the queue waits here until
                 // another queue's commands write it.)
-                Cmd::Effect { op, payload } if self.drawing && (*op == ::native::pm4::op::WAIT_REG_MEM || *op == ::native::pm4::op::WAIT_REG_MEM64) && self.label_wait(*op, payload) == Some(false) => {
+                Cmd::Effect { op, payload, .. } if self.drawing && (*op == ::native::pm4::op::WAIT_REG_MEM || *op == ::native::pm4::op::WAIT_REG_MEM64) && self.label_wait(*op, payload) == Some(false) => {
                     cur.at -= 1;
                     break false;
                 }
                 // (The game's flushes, cache operations, label writes and waits: what was
                 // recorded before comes first, as the current renderer orders them.)
-                Cmd::Effect { op, payload } if self.drawing => {
-                    if let (Some(a), true) = (self.released.take(), self.solo) {
+                Cmd::Effect { op, payload, met } if self.drawing => {
+                    if let (Some(_), true) = (self.released.take(), self.solo) {
                         // (What the CPU wrote before it released the wait is to be seen: as of the scan of
                         // this list, where that found it released already, else as of now.)
-                        cur.moment = cur.moment.max(super::solo::released_by(cur.sub, a).unwrap_or_else(super::solo::moment));
+                        cur.moment = cur.moment.max(if *met != 0 { *met } else { super::solo::moment() });
                         self.pages.moment(&mut pages::Game, cur.moment);
                         WAITS_RELEASED.fetch_add(1, Relaxed);
                     }
@@ -2891,24 +2913,12 @@ impl Builder {
                 _ => {}
             }
         };
-        // (With the next point's mark, all of it recorded by then: the list goes to the card in pieces.)
-        if self.solo {
-            for x in wrote {
-                for &(_, _, a, n) in &writes[x.0 as usize..(x.0 + x.1) as usize] {
-                    self.acts.writes(a, n);
-                }
-            }
-        }
         self.drawing = drawing;
-        if done {
-            stream.done();
-        } else {
-            cur.stream = stream;
-        }
+        cur.body = body;
         done
     }
 
-    /// A stretch of a list begins (`scan`): the card's pages its commands need there, what they write the
+    /// A section of a list begins (`scan`): the card's pages its commands need there, what they write the
     /// GPU's from now on, what they read brought over.
     fn memory(&mut self, reads: &[(u64, u64)], writes: &[(&'static Prog, u32, u64, u64)], claims: &[(u64, u64)]) {
         let _p = Prof::new(11);
@@ -2991,7 +3001,7 @@ impl Builder {
             let queues: Vec<u32> = self.fifo.keys().copied().collect();
             for q in queues {
                 while let Some(mut cur) = self.fifo.get_mut(&q).and_then(|f| f.pop_front()) {
-                    let before = cur.at;
+                    let before = cur.position();
                     // (Walked after the engine's thread went on from its submission: said from
                     // frame `DS_HALF_DRAW_LATE` on, with what it had stopped at.)
                     if late_from() <= self.frame && cur.sub < self.sub_seq && !cur.late.is_empty() {
@@ -3008,10 +3018,10 @@ impl Builder {
                         continue;
                     }
                     cur.late = std::mem::take(&mut self.stopped_at);
-                    if cur.at != before || cur.since.is_none() {
+                    if cur.position() != before || cur.since.is_none() {
                         cur.since = Some(std::time::Instant::now());
                     }
-                    progress |= cur.at != before;
+                    progress |= cur.position() != before;
                     self.fifo.entry(q).or_default().push_front(cur);
                     break;
                 }
@@ -3393,7 +3403,7 @@ impl Builder {
             }
             self.got = got;
         }
-        // (Its memory was seen to at its stretch's begin.)
+        // (Its memory was seen to as its section began.)
         if !r.placed {
             self.ex.place(s.w, &s.p.plan, rec).ok()?;
         }
