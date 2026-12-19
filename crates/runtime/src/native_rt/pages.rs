@@ -1310,6 +1310,13 @@ pub fn written_back(a: u64, n: u64) {
     }
 }
 
+/// Whether the builder's GPU wrote in a page of guest [a, a + n), as far as the builder has come.
+pub fn gpus(a: u64, n: u64) -> bool {
+    let Some(own) = OWN.get() else { return false };
+    let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
+    y > x && any_own(own, (x - SPAN_BASE) / PAGE, (y - SPAN_BASE).div_ceil(PAGE))
+}
+
 /// Whether a page of guest [a, a + n) holds less than the card: the builder's GPU wrote in it and
 /// what it wrote does not go back.
 pub fn behind(a: u64, n: u64) -> bool {

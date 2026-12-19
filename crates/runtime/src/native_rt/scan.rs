@@ -1,6 +1,16 @@
-//! What the lists the engine hands over will write of the game's memory, known before the builder walks
-//! them (the new renderer alone, `solo`).
+//! The lists the engine hands over gone through once, ahead of the builder (`frame`): its commands made
+//! ready (`Stream`), and what they will write of the game's memory (`Plan`).
 //!
+//! **The commands.** What a draw or dispatch needs of the list and of the game's own memory alone is
+//! worked out here: the registers, the programs, the draw's state and arguments, and the record's words
+//! gathered through the game's tables (`Ready`). The builder does what takes the card: images and
+//! samplers given their places (`Ask`), memory brought over, the commands recorded. A table in a page the
+//! card writes in is left to the builder, which reads it when it comes to it (`Stage::ready` None), and so
+//! is one that became such a page since (`Stream::spans`). Alone this runs on a thread of its own, the
+//! engine being submissions ahead; beside the current renderer the builder runs it itself, so that the
+//! comparison of every frame there covers it too.
+//!
+//! **What they write.**
 //! The game reads some results without a label (the culling's masks and counts, the engine's
 //! readbacks) and waits here for the builder (`solo::wait_writes`). Until a list is walked nothing told
 //! whether it writes what is read, so a read waited until all that was handed over was walked: 14 of a
@@ -18,11 +28,13 @@
 //! memory and analysed ahead of the builder. A shader object the game makes where another was drops what
 //! was made there (`registered`), as the current renderer does since 2026-12-11.
 
+use super::draws;
 use super::pages;
 use super::shadow::{self, Prog};
-use ::native::pm4::{op, Command, DrawState, Regs, Space};
-use ::native::record::{Memory, Writer};
-use agc::tape::{List, Op, Snapshot, Space as TSpace};
+use ::native::exec::Groups;
+use ::native::pm4::{op, Command, DrawState, Regs, Space, Words};
+use ::native::record::{Memory, Registry, Sources, View, Writer};
+use agc::tape::{List, Op, Snapshot};
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -81,9 +93,143 @@ impl Progs {
         *self.by.entry((addr, kind, nuser)).or_insert_with(|| program((addr, kind, nuser)))
     }
 
-    /// Those met since the last drop.
-    pub(super) fn all(&self) -> impl Iterator<Item = (&'static Prog, &'static Writer<'static>)> + '_ {
-        self.by.values().flatten().copied()
+}
+
+/// A program met so far by its hash.
+pub(super) fn named(hash: u64) -> Made {
+    PROGS.read().as_ref().and_then(|g| g.0.values().flatten().find(|(p, _)| p.hash == hash).copied())
+}
+
+/// A stage of a draw or dispatch: its program, its code's address, its user words (`Stream::words`, the
+/// first and how many) and its record as far as it could be made ahead.
+pub(super) struct Stage {
+    pub p: &'static Prog,
+    pub w: &'static Writer<'static>,
+    pub code: u64,
+    pub user: (u32, u32),
+    pub ready: Option<Ready>,
+}
+
+/// A stage's record made ahead: where its parts lie in the stream (the first and how many).
+#[derive(Clone, Copy)]
+pub(super) struct Ready {
+    /// Its words, the places of images and samplers numbered by their asks (`TAG`).
+    pub rec: (u32, u32),
+    pub ranges: (u32, u32),
+    pub gpu: (u32, u32),
+    pub asks: (u32, u32),
+    /// The guest memory it was read from.
+    pub spans: (u32, u32),
+}
+
+/// What a record asks the builder for a place of.
+pub(super) enum Ask {
+    Image([u32; 8], View),
+    Sampler([u32; 4], bool),
+    None(View),
+}
+
+/// A record's word that stands for the place of ask `word & !TAG`.
+pub(super) const TAG: u32 = 0xFE00_0000;
+
+/// A list's command as the builder takes it.
+pub(super) enum Cmd {
+    Draw { vs: Stage, ps: Option<Stage>, plan: Result<draws::Plan, &'static str> },
+    Dispatch { cs: Stage, groups: Groups, wave64: bool, local: [u32; 3], rsrc2: u32 },
+    /// A draw (true) or dispatch without a program.
+    Left(bool),
+    Effect { op: u32, payload: Words },
+    Private { op: u32, args: Words },
+}
+
+/// A submission's commands in their order, calls and chains followed, and what they refer to.
+#[derive(Default)]
+pub struct Stream {
+    pub(super) cmds: Vec<Cmd>,
+    pub(super) words: Vec<u32>,
+    pub(super) ranges: Vec<(usize, u64, u64)>,
+    pub(super) gpu: Vec<(u64, u32)>,
+    pub(super) asks: Vec<Ask>,
+    pub(super) spans: Vec<(u64, u32)>,
+}
+
+/// Streams' room to use again: a courtyard frame's are ~8 MB.
+static ROOM: Mutex<Vec<Box<Stream>>> = Mutex::new(Vec::new());
+
+impl Stream {
+    fn new() -> Box<Stream> {
+        ROOM.lock().pop().unwrap_or_default()
+    }
+
+    /// Walked to its end.
+    pub fn done(mut self: Box<Stream>) {
+        self.cmds.clear();
+        self.words.clear();
+        self.ranges.clear();
+        self.gpu.clear();
+        self.asks.clear();
+        self.spans.clear();
+        let mut g = ROOM.lock();
+        if g.len() < 64 {
+            g.push(self);
+        }
+    }
+}
+
+/// Guest memory as a record is gathered from it ahead: the CPU's own pages alone, each span noted.
+struct Own<'a> {
+    spans: &'a mut Vec<(u64, u32)>,
+    left: bool,
+}
+
+impl Memory for Own<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let n = 4 * out.len() as u64;
+        if pages::gpus(addr, n) || !shadow::guest_mapped(addr, n) {
+            self.left = true;
+            return false;
+        }
+        self.spans.push((addr, n as u32));
+        shadow::Guest.read(addr, out)
+    }
+
+    fn direct(&mut self, addr: u64, n: u64) -> bool {
+        if pages::gpus(addr, n) || !shadow::guest_mapped(addr, n) {
+            return false;
+        }
+        self.spans.push((addr, n as u32));
+        true
+    }
+}
+
+/// The registry of a record made ahead: every place asked for noted, its number in the record.
+struct Asked<'a> {
+    asks: &'a mut Vec<Ask>,
+    first: usize,
+}
+
+impl Asked<'_> {
+    fn ask(&mut self, a: Ask) -> u32 {
+        self.asks.push(a);
+        TAG | (self.asks.len() - 1 - self.first) as u32
+    }
+}
+
+impl Registry for Asked<'_> {
+    fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
+        Ok(self.ask(Ask::Image(*t, view)))
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        Ok(self.ask(Ask::Sampler(*s, compare)))
+    }
+    fn none(&mut self, view: View) -> u32 {
+        self.ask(Ask::None(view))
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        shadow::reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
     }
 }
 
@@ -176,22 +322,31 @@ impl Memory for Tables {
 }
 
 /// Lists scanned, their nanoseconds, the ranges noted; those that may write anything, by why: a table
-/// behind the card or not readable, a wait the CPU has not released, a branch.
-pub static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// behind the card or not readable, a wait the CPU has not released, a branch. The stages whose record
+/// was made ahead, and those left to the builder.
+pub static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// With the check: the ranges the builder wrote that were compared, and those its list's plan lacked.
 pub static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     queues: Map<u32, (Regs, DrawState)>,
+    /// Each queue's context stack (the port's private op 12).
+    stacks: Map<u32, Vec<Vec<u32>>>,
     progs: Progs,
+    srcs: Sources,
+    /// The last draw's state and what it was made from: the register file and its context registers'
+    /// version, the primitive type, the pixel program's exports, whether a stage writes memory and
+    /// whether indices are read. Draws in a row share it.
+    state: Option<((u64, u64, u32, Option<u32>, bool, bool), Arc<draws::PlanState>)>,
     /// The labels the card's own commands write, as far as they were met.
     labels: crate::gpu::fx::Set<u64>,
 }
 
 impl Scan {
-    fn list(&mut self, queue: u32, s: &Snapshot) -> Plan {
+    pub(super) fn list(&mut self, queue: u32, s: &Snapshot) -> (Plan, Box<Stream>) {
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
+        let mut st = Stream::new();
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
         let mut released: Vec<u64> = Vec::new();
@@ -214,31 +369,62 @@ impl Scan {
                 continue;
             };
             top.1 += 1;
-            // (The context registers decide nothing here.)
-            if matches!(e.op, Op::Set { space: TSpace::Context, .. } | Op::Pairs { space: TSpace::Context, .. } | Op::ClearState | Op::Nop) {
+            if matches!(e.op, Op::Nop) {
                 continue;
             }
             match super::tape::apply(e, l, &mut regs, &mut ds) {
-                Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => self.writes(0, &regs, &mut out, &mut unsure),
-                Some(Command::Draw { .. } | Command::DrawIndirect { .. }) => {
-                    self.writes(2, &regs, &mut out, &mut unsure);
-                    self.writes(1, &regs, &mut out, &mut unsure);
+                Some(Command::Dispatch { groups, initiator }) => self.dispatch(&regs, Groups::Direct(groups), initiator, &mut st, &mut out, &mut unsure),
+                Some(Command::DispatchIndirect { addr, initiator }) => self.dispatch(&regs, Groups::Indirect(addr), initiator, &mut st, &mut out, &mut unsure),
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => self.draw(&regs, &ds, &c, &mut st, &mut out, &mut unsure),
+                Some(Command::ClearState) => shadow::clear_context(&mut regs),
+                Some(Command::Effect { op, payload }) => {
+                    self.effect(op, &payload, &mut out, &mut unsure, &mut released);
+                    st.cmds.push(Cmd::Effect { op, payload });
                 }
-                Some(Command::Effect { op, ref payload }) => self.effect(op, payload, &mut out, &mut unsure, &mut released),
-                // (The texture statistics.)
-                Some(Command::Private { op: 10, args }) if args.len() >= 4 => {
-                    let a = args[0] as u64 | (args[1] as u64) << 32;
-                    out.push((a, a + crate::gpu::lodstats::BUFFER_BYTES));
+                // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared registers come
+                // back when it pops them.)
+                Some(Command::Private { op: 12, args }) => {
+                    let stack = self.stacks.entry(queue).or_default();
+                    match args.first().copied() {
+                        Some(0) => shadow::clear_context(&mut regs),
+                        Some(1) => stack.push(regs.ctx.clone()),
+                        Some(2) => {
+                            if let Some(c) = stack.pop() {
+                                regs.ctx = c;
+                                regs.ctx_changed();
+                            }
+                        }
+                        Some(3) => {
+                            stack.push(regs.ctx.clone());
+                            shadow::clear_context(&mut regs);
+                        }
+                        _ => {}
+                    }
                 }
-                // (A branch: the buffer its compare picks now; by the time it runs it may be the other.)
+                // (The Agc branch, the buffer its compare picks, as the pre-walk takes it. Picked now, by
+                // the memory as it is: none was met in the courtyard, said when one is.)
                 Some(Command::Private { op: 8, args }) => {
                     unsure = unsure.max(3);
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        let cmp = args.get(1).copied().unwrap_or(0) as u64 | (args.get(2).copied().unwrap_or(0) as u64) << 32;
+                        crate::warn!("half: frame builder: a branch on {cmp:#x} taken as its list was scanned{}", if pages::behind(cmp, 8) { ": what the card wrote there is not in guest memory" } else { "" });
+                    }
                     if let Some(x) = shadow::branch_pick(&args).and_then(|(a, n)| s.list(a, n)) {
                         if stack.len() <= 4 {
                             stack.push((x, 0));
                         }
                     }
                 }
+                Some(Command::Private { op, args }) => {
+                    // (The texture statistics.)
+                    if op == 10 && args.len() >= 4 {
+                        let a = args[0] as u64 | (args[1] as u64) << 32;
+                        out.push((a, a + crate::gpu::lodstats::BUFFER_BYTES));
+                    }
+                    st.cmds.push(Cmd::Private { op, args });
+                }
+                // (A chain goes on in the list it names, not back.)
                 Some(Command::Call { addr, dwords, chain }) => {
                     if let Some(x) = s.list(addr, dwords) {
                         if chain && chains < 65536 {
@@ -259,29 +445,98 @@ impl Scan {
         if unsure > 0 {
             STATS[2 + unsure].fetch_add(1, Relaxed);
         }
-        Plan::of(out, unsure > 0, released)
+        (Plan::of(out, unsure > 0, released), st)
     }
 
-    /// What the program of a stage may write, as the registers stand.
-    fn writes(&mut self, kind: u8, regs: &Regs, out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
-        let (pgm, rsrc2, user_reg, user_max) = shadow::stage_regs(kind);
-        let addr = (regs.get(Space::Sh, pgm) as u64 | (regs.get(Space::Sh, pgm + 1) as u64 & 0xFF) << 32) << 8;
-        if addr == 0 {
+    fn dispatch(&mut self, regs: &Regs, groups: Groups, initiator: u32, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
+        let Some(cs) = self.stage(0, regs, st, out, unsure) else {
+            st.cmds.push(Cmd::Left(false));
             return;
+        };
+        st.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local: shadow::dispatch_local(regs), rsrc2: regs.get(Space::Sh, 0x213) });
+    }
+
+    fn draw(&mut self, regs: &Regs, ds: &DrawState, c: &Command, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
+        let Some(vs) = self.stage(2, regs, st, out, unsure) else {
+            st.cmds.push(Cmd::Left(true));
+            return;
+        };
+        let ps = self.stage(1, regs, st, out, unsure);
+        // (The state of the draw before where its registers are those.)
+        let writes = vs.p.writes || ps.as_ref().is_some_and(|p| p.p.writes);
+        let of = (regs.id, regs.ctx_ver, regs.get(Space::Uconfig, 0x242), ps.as_ref().map(|p| p.p.mrt), writes, draws::draw_indexed(c).unwrap_or(false));
+        let state = match &self.state {
+            Some((o, s)) if *o == of => Ok(s.clone()),
+            _ => draws::plan_state(regs, of.3, writes, of.5).map(|s| {
+                let s = Arc::new(s);
+                self.state = Some((of, s.clone()));
+                s
+            }),
+        };
+        let plan = state.and_then(|s| draws::plan_args(regs, ds, c, s));
+        st.cmds.push(Cmd::Draw { vs, ps, plan });
+    }
+
+    /// A stage's program as the registers stand, what it may write noted, and its record as far as the
+    /// game's own memory gives it.
+    fn stage(&mut self, kind: u8, regs: &Regs, st: &mut Stream, out: &mut Vec<(u64, u64)>, unsure: &mut usize) -> Option<Stage> {
+        let (pgm, rsrc2, user_reg, user_max) = shadow::stage_regs(kind);
+        let code = (regs.get(Space::Sh, pgm) as u64 | (regs.get(Space::Sh, pgm + 1) as u64 & 0xFF) << 32) << 8;
+        if code == 0 {
+            return None;
         }
         let nuser = shadow::user_count(kind, regs.get(Space::Sh, rsrc2));
-        let Some((p, w)) = self.progs.get(addr, kind, nuser) else { return };
-        if !p.writes {
-            return;
-        }
-        let mut user = [0u32; 32];
+        let (p, w) = self.progs.get(code, kind, nuser)?;
         let n = (nuser as usize).min(user_max).min(32);
-        user[..n].iter_mut().enumerate().for_each(|(k, u)| *u = regs.get(Space::Sh, user_reg + k as u32));
-        let mut mem = Tables { behind: false };
-        let all = w.written_ranges(&user[..n], addr, &mut mem, &mut |a, n| out.push((a, a + n.min(256 << 20))));
-        if !all || mem.behind {
-            *unsure = (*unsure).max(1);
+        let at = st.words.len();
+        match regs.sh.get(user_reg as usize..user_reg as usize + n) {
+            Some(u) => st.words.extend_from_slice(u),
+            None => st.words.extend((0..n).map(|k| regs.get(Space::Sh, user_reg + k as u32))),
         }
+        let user: [u32; 32] = std::array::from_fn(|k| if k < n { st.words[at + k] } else { 0 });
+        let user = &user[..n];
+        // (Behind a wait the CPU has not released its tables may not be written yet.)
+        let ready = if *unsure == 2 { None } else { self.ready(p, w, code, user, st) };
+        STATS[6 + ready.is_none() as usize].fetch_add(1, Relaxed);
+        if p.writes {
+            match &ready {
+                Some(r) => out.extend(st.ranges[r.ranges.0 as usize..][..r.ranges.1 as usize].iter().filter(|x| x.2 > 0 && p.plan.resources.get(x.0).is_some_and(|r| r.written)).map(|x| (x.1, x.1 + x.2.min(256 << 20)))),
+                None => {
+                    let mut mem = Tables { behind: false };
+                    let all = w.written_ranges(user, code, &mut mem, &mut |a, n| out.push((a, a + n.min(256 << 20))));
+                    if !all || mem.behind {
+                        *unsure = (*unsure).max(1);
+                    }
+                }
+            }
+        }
+        Some(Stage { p, w, code, user: (at as u32, n as u32), ready })
+    }
+
+    /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table in a page the
+    /// card writes in, one not readable now, a program that binds tables of images.
+    fn ready(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], st: &mut Stream) -> Option<Ready> {
+        use rdna::translate::native::HandleKind;
+        if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
+            return None;
+        }
+        let (rec, ranges, gpu, asks, spans) = (st.words.len(), st.ranges.len(), st.gpu.len(), st.asks.len(), st.spans.len());
+        let n = w.dwords();
+        st.words.resize(rec + n, 0);
+        self.srcs.lean = true;
+        let mut mem = Own { spans: &mut st.spans, left: false };
+        let mut reg = Asked { asks: &mut st.asks, first: asks };
+        let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut st.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
+        if !ok {
+            st.words.truncate(rec);
+            st.asks.truncate(asks);
+            st.spans.truncate(spans);
+            return None;
+        }
+        st.ranges.extend_from_slice(&self.srcs.ranges);
+        st.gpu.extend_from_slice(&self.srcs.gpu);
+        let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
+        Some(Ready { rec: of(rec, rec + n), ranges: of(ranges, st.ranges.len()), gpu: of(gpu, st.gpu.len()), asks: of(asks, st.asks.len()), spans: of(spans, st.spans.len()) })
     }
 
     /// What the command processor may write, and the waits behind which the CPU may still be at work.
@@ -344,30 +599,31 @@ fn met(a: u64, wide: bool, p: &[u32]) -> bool {
     }
 }
 
-static TX: OnceLock<Mutex<std::sync::mpsc::Sender<(u64, u32, Arc<Snapshot>)>>> = OnceLock::new();
+type Handed = (u64, u32, Arc<Snapshot>, u32, bool);
+static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Handed>>> = OnceLock::new();
 
-/// Submission `n` of `queue` handed over, in the engine's thread: scanned by the scan's own, in their
-/// order (`solo::scanned`).
-pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>) {
-    if how() == How::Off {
-        return;
-    }
+/// Alone: submission `n` of `queue` handed over at `moment`, a frame's flip in it or not (the engine's
+/// thread): gone through by the scan's own thread, in their order, what it may write told
+/// (`solo::scanned`), its commands on to the builder (`frame::commands`).
+pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, u32, Arc<Snapshot>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<Handed>();
         let _ = std::thread::Builder::new().name("native-scan".into()).spawn(move || {
             crate::thread::pin_native();
             let mut s = Scan::default();
-            for (n, queue, snap) in rx {
+            for (n, queue, snap, moment, flip) in rx {
                 let t = std::time::Instant::now();
-                let plan = s.list(queue, &snap);
+                let (mut plan, stream) = s.list(queue, &snap);
                 STATS[0].fetch_add(1, Relaxed);
                 STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                plan.anything |= how() == How::Off;
                 super::solo::scanned(n, plan);
+                super::frame::commands(queue, snap, stream, moment, flip);
             }
         });
         Mutex::new(tx)
     });
-    let _ = tx.lock().send((n, queue, s.clone()));
+    let _ = tx.lock().send((n, queue, s.clone(), moment, flip));
 }
 
 #[cfg(test)]
