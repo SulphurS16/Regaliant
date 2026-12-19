@@ -498,6 +498,11 @@ impl Memory for Own<'_> {
                 self.moved.push((addr, from, n as u32));
                 return shadow::Guest.read(from, out);
             }
+            if super::solo::chaining() {
+                let g = COPIES.read();
+                let near: Vec<String> = g.iter().rev().filter(|c| addr < c.to + c.n && c.to < addr + n).take(3).map(|c| format!("section {} frame {} {:#x}+{:#x} from {:#x}", c.order, c.frame, c.to, c.n, c.from)).collect();
+                crate::info!("half: scan: section {} of frame {}: a table at {addr:#x}+{n:#x} the card has alone; the copies there: {near:?}, {} known in all", self.at.0, self.at.1, g.len());
+            }
             self.left = true;
             return false;
         }
@@ -935,6 +940,10 @@ impl Scan {
         };
         if cs.p.hash == COPY {
             let user = b.words[cs.user.0 as usize..][..cs.user.1 as usize].to_vec();
+            if super::solo::chaining() {
+                let v: Vec<String> = cs.w.buffer_ranges(&user, cs.code, &mut shadow::Guest).iter().map(|r| format!("{} {:#x}+{:#x}{}", r.0, r.1, r.2, if cs.p.plan.resources.get(r.0).is_some_and(|x| x.written) { " written" } else { "" })).collect();
+                crate::info!("half: scan: section {} of frame {}: a dispatch of the engine's copy, {groups:?}: {v:?}", self.order + 1, self.frame);
+            }
             if let Some((to, from, n)) = copied(&cs, &user) {
                 let mut g = COPIES.write();
                 if g.len() >= 256 {
