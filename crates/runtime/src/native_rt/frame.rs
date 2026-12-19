@@ -464,10 +464,8 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     let g = tx.lock();
     let n = super::solo::handed();
     super::solo::mark("handed", n, queue as u64);
-    let (m, flip) = (super::solo::moment(), has_flip(snap));
-    super::solo::submitted(m, flip);
-    let _ = g.send(Item::Submission(queue, snap.clone(), None, m));
-    if flip {
+    let _ = g.send(Item::Submission(queue, snap.clone(), None, super::solo::moment()));
+    if has_flip(snap) {
         let _ = g.send(Item::End);
     }
     n
@@ -823,7 +821,6 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
                         b.frame_from = b.pages.at();
-                        b.pages.frame_begins();
                         // (`half gprof 1`: this frame on the card, command by command.)
                         if *K_GPROF.get() {
                             b.gprof = b.ex.gprof_begin().is_ok();
@@ -1081,15 +1078,6 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     crate::info!("half: alone: in the last 30 frames these pages began to go back: {} of small written ranges, {} of the arrays the game reads, {} the CPU wrote words in, {} it was told to have written in, {} asked for", w[0], w[1], w[2], w[3], w[4]);
                 }
                 crate::info!("half: alone: looked at ahead, a frame in the last 30: {:.1} rounds of {:.2} ms, {:.0} looks over {:.0} MiB, {:.0} pages found written, {:.0} of its GPU's compared, {:.0} with none of the CPU's", d[0], d[1] / 1e6 / d[0].max(0.01), d[2], d[3], d[4], d[5], d[6]);
-            }
-            {
-                let a = b.pages.state();
-                let n = a.late.swap(0, Relaxed);
-                if n > 0 {
-                    let names = crate::engine::names();
-                    let l: Vec<String> = std::mem::take(&mut *a.late_at.lock()).iter().take(12).map(|p| { let x = super::exec::SPAN_BASE + (p << 12); let o = crate::engine::owner(x); format!("{x:#x} ({o:#x} {})", names.get(&o).map_or("", |s| s.as_str())) }).collect();
-                    crate::info!("half: frame builder: {n} times in the last 30 frames a window nobody had written in for long was: the card had it from the next frame on: {}", l.join(", "));
-                }
             }
             let (m, o) = (b.pages.stats, b.said);
             b.said = m;

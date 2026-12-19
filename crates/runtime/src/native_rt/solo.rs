@@ -149,21 +149,6 @@ pub fn moments() -> u32 {
     MOMENTS.load(SeqCst)
 }
 
-/// The moment of the first submission of the newest frame handed over.
-static FRAME_FROM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static FLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub fn frame_from() -> u32 {
-    FRAME_FROM.load(SeqCst)
-}
-
-/// The engine hands a submission over at moment `m`, with a frame's flip in it or not.
-pub fn submitted(m: u32, flip: bool) {
-    if FLIPPED.swap(flip, SeqCst) {
-        FRAME_FROM.store(m, SeqCst);
-    }
-}
-
 fn moved() {
     let _g = GATE.lock();
     MOVED.notify_all();

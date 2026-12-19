@@ -1073,6 +1073,16 @@ pub fn record_extent(base: u64) -> Option<u64> {
     None
 }
 
+/// Where what a global pointer to `base` points into ends at the latest: the page allocator's
+/// allocation (`record_extent`), else the first MiB another allocator owns; None where nobody does.
+pub fn global_end(base: u64) -> Option<u64> {
+    if let Some(e) = record_extent(base) {
+        return Some(e);
+    }
+    let o = owner(base);
+    (o != 0).then(|| (1..=256).map(|k| ((base >> 20) + k) << 20).find(|&a| owner(a) != o).unwrap_or(base + (256 << 20)))
+}
+
 /// The page allocator's record holding `base`: (start, end, its allocator's
 /// ID), None outside every live record (as `record_extent`).
 pub fn record_of(base: u64) -> Option<(u64, u64, u8)> {

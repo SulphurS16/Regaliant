@@ -46,7 +46,10 @@
 //! again begins anew, and the words the CPU wrote in the card's pages are found and laid ready for the
 //! next command (`Pages::found`). The builder looks itself only at what that thread has not come to
 //! yet. On the builder's thread the looks were 8 of a frame's 64 ms, the comparisons' lock, held by
-//! the thread that stores the results, 5.5 (run 20261219-054141).
+//! the thread that stores the results, 5.5 (run 20261219-054141). Every window named is looked at every
+//! time: looked at once a frame where nobody had written for ~9 frames, the engine's frame memory, gone
+//! round after longer than that, reached the card a frame late (a frame twice as bright at the level's
+//! start, run 20261219-061529), for 2 ms a frame.
 //!
 //! What was tried before this (2026-12-18): every 64 KiB piece a frame named hashed at its first use
 //! and in each submission after, and what the builder's GPU had written taken again from guest
@@ -72,11 +75,7 @@ const PIECE: usize = 16;
 const CHUNK: usize = 64;
 /// Windows not due between two that are, looked at with them in one question.
 const GAP: usize = 2;
-/// The moments (some 44 a frame) a window goes without a page found written before it is looked at once
-/// a frame only, at the frame's first submission (`State::cold`): the level's meshes, ~800 MiB of what
-/// a frame's commands name. Twice as long each time one is found written all the same.
-const COLD: u32 = 400;
-/// The moments after which a window no command named is not looked at ahead any more.
+/// The moments (some 44 a frame) after which a window no command named is not looked at ahead any more.
 const NAMED: u32 = 150;
 
 /// What `Pages` asks of the game's memory. Pages are numbered from the span's start.
@@ -217,18 +216,10 @@ pub struct State {
     /// would reach the card in any order.
     ready: Mutex<std::collections::BTreeMap<u64, Box<Laid>>>,
     any: AtomicBool,
-    /// The moment a page of each window was last found written, or memory there given out; how often one
-    /// was when it counted as cold; and the last moment a command named it. (`COLD`.)
-    hot: Arc<Vec<AtomicU32>>,
-    strikes: Vec<AtomicU32>,
+    /// The last moment a command named each window.
     named: Vec<AtomicU32>,
     /// The landings done when each window was last looked at.
     seqs: Vec<AtomicU64>,
-    /// No window counts as cold (the tests; `DS_HALF_LOOKS=all`).
-    never: bool,
-    /// Pages found written in windows that counted as cold, and some of them for the log.
-    pub late: AtomicU64,
-    pub late_at: Mutex<Vec<u64>>,
     /// Ahead: rounds, their nanoseconds, questions to the system, windows, pages found written, the
     /// GPU's compared, those with no word of the CPU's.
     pub ahead: [AtomicU64; 7],
@@ -239,8 +230,6 @@ pub struct Pages {
     /// Ranges of many windows (the first, the end), and the last moment none of them was due at.
     seen: crate::gpu::fx::Map<(u32, u32), u32>,
     sub: u32,
-    /// The moment of the frame's first submission.
-    first: u32,
     frame: u32,
     /// The ranges `wrote` marked in this frame, and what `State::anew` was then.
     marked: HashMap<(u64, u64), u32>,
@@ -336,13 +325,8 @@ impl State {
             anew: AtomicU32::new(0),
             ready: Default::default(),
             any: AtomicBool::new(false),
-            hot: Arc::new(zeros(windows)),
-            strikes: zeros(windows),
             named: zeros(windows),
             seqs: bits(windows, 0),
-            never: true,
-            late: AtomicU64::new(0),
-            late_at: Mutex::new(Vec::new()),
             ahead: Default::default(),
         }
     }
@@ -390,13 +374,6 @@ impl State {
 
     fn is_own(&self, p: u64) -> bool {
         bit(&self.own, p)
-    }
-
-    /// Whether window `w` is one nobody writes in: looked at at a frame's first submission, not at each.
-    /// (What the CPU writes there later in a frame the card has from the next on, and the window is
-    /// looked at every time again for a while.)
-    fn cold(&self, w: usize, now: u32) -> bool {
-        !self.never && now.saturating_sub(self.hot[w].load(Ordering::Relaxed)) > COLD << self.strikes[w].load(Ordering::Relaxed).min(16)
     }
 
     /// The bytes of the span guest [a, a + n) has, from its start.
@@ -515,19 +492,6 @@ impl State {
                     }
                     for &p in found.iter().filter(|&&p| p >= p0 && p < p1) {
                         stats.written += 1;
-                        let win = p as usize / WINDOW;
-                        if self.hot[win].load(Ordering::Relaxed) < now {
-                            // (Named by commands and cold till now: words the card may have had late.)
-                            if self.looked[win].load(Ordering::Relaxed) != 0 && self.cold(win, now) {
-                                self.strikes[win].fetch_add(1, Ordering::Relaxed);
-                                self.late.fetch_add(1, Ordering::Relaxed);
-                                let mut l = self.late_at.lock();
-                                if l.len() < 64 {
-                                    l.push(p);
-                                }
-                            }
-                            self.hot[win].store(now, Ordering::Relaxed);
-                        }
                         let (w, m) = ((p / 64) as usize, 1u64 << (p % 64));
                         if self.untold[w].load(Ordering::Relaxed) & m != 0 {
                             self.untold[w].fetch_and(!m, Ordering::SeqCst);
@@ -560,13 +524,9 @@ impl State {
                 // command has named is said of by the first that does.)
                 for w in s..end {
                     self.seqs[w].store(seq, Ordering::SeqCst);
-                    if self.looked[w].load(Ordering::SeqCst) == 0 {
-                        if ahead {
-                            continue;
-                        }
-                        self.hot[w].store(now, Ordering::Relaxed);
+                    if !ahead || self.looked[w].load(Ordering::SeqCst) != 0 {
+                        self.looked[w].fetch_max(now, Ordering::SeqCst);
                     }
-                    self.looked[w].fetch_max(now, Ordering::SeqCst);
                 }
             }
             drop(found);
@@ -576,14 +536,14 @@ impl State {
 
     /// One round of the thread that looks ahead, for all the engine has handed over by moment `now`
     /// (read before this): what it gave out begins anew, then every window the last frames' commands
-    /// named is looked at, the cold ones once for the newest frame, begun at moment `first`.
-    fn round(&self, mem: &mut impl Memory, now: u32, first: u32) {
+    /// named is looked at.
+    fn round(&self, mem: &mut impl Memory, now: u32) {
         let t = std::time::Instant::now();
         let mut stats = Stats::default();
         self.begin_anew(mem, &mut stats);
         let due = |w: usize| {
-            let (at, named) = (self.looked[w].load(Ordering::SeqCst), self.named[w].load(Ordering::Relaxed));
-            named != 0 && at < now && named.saturating_add(NAMED) >= now && (at < first || !self.cold(w, now))
+            let named = self.named[w].load(Ordering::Relaxed);
+            named != 0 && named.saturating_add(NAMED) >= now && self.looked[w].load(Ordering::SeqCst) < now
         };
         for w in (0..self.looked.len()).step_by(CHUNK) {
             let e = (w + CHUNK).min(self.looked.len());
@@ -599,20 +559,13 @@ impl State {
 
 impl Pages {
     pub fn new() -> Pages {
-        let mut s = State::of(((SPAN_END - SPAN_BASE) / PAGE) as usize);
-        s.never = std::env::var("DS_HALF_LOOKS").ok().as_deref() == Some("all");
-        let _ = OWN.set(s.own.clone());
-        let _ = HOT.set(s.hot.clone());
-        Pages::with(s)
+        let p = Pages::of(((SPAN_END - SPAN_BASE) / PAGE) as usize);
+        let _ = OWN.set(p.s.own.clone());
+        p
     }
 
-    #[cfg(test)]
     fn of(pages: usize) -> Pages {
-        Pages::with(State::of(pages))
-    }
-
-    fn with(s: State) -> Pages {
-        Pages { s: Arc::new(s), seen: Default::default(), sub: 1, first: 1, frame: 0, marked: HashMap::new(), list: Vec::new(), stats: Stats::default(), trail: None }
+        Pages { s: Arc::new(State::of(pages)), seen: Default::default(), sub: 1, frame: 0, marked: HashMap::new(), list: Vec::new(), stats: Stats::default(), trail: None }
     }
 
     /// For the thread that looks ahead (`look_ahead`), and its counts.
@@ -635,11 +588,6 @@ impl Pages {
     pub fn moment(&mut self, mem: &mut impl Memory, n: u32) {
         self.sub = n;
         self.s.begin_anew(mem, &mut self.stats);
-    }
-
-    /// The submission now is a frame's first.
-    pub fn frame_begins(&mut self) {
-        self.first = self.sub;
     }
 
     /// The words laid ready so far into `out`, for the card before the next command and after `out`'s
@@ -686,11 +634,8 @@ impl Pages {
         let key = (w as u32, w1 as u32);
         let many = w1 - w >= 8;
         if !many || self.seen.get(&key).is_none_or(|&m| m < self.sub) {
-            let (s, sub, first) = (&self.s, self.sub, self.first);
-            let due = |w: usize| {
-                let at = s.looked[w].load(Ordering::Acquire);
-                at < sub && (at < first || !s.cold(w, sub))
-            };
+            let (s, sub) = (&self.s, self.sub);
+            let due = |w: usize| s.looked[w].load(Ordering::Acquire) < sub;
             while w < w1 {
                 if s.named[w].load(Ordering::Relaxed) != sub {
                     s.named[w].store(sub, Ordering::Relaxed);
@@ -1360,9 +1305,8 @@ pub fn unseen() -> Vec<(u64, u32, u32)> {
     std::mem::take(&mut *UNSEEN_AT.lock())
 }
 
-/// The pages the builder's GPU wrote (`State::own`), for the engine's threads, and `State::hot`.
+/// The pages the builder's GPU wrote (`State::own`), for the engine's threads.
 static OWN: OnceLock<Arc<Vec<AtomicU64>>> = OnceLock::new();
-static HOT: OnceLock<Arc<Vec<AtomicU32>>> = OnceLock::new();
 /// The blocks the engine gave out over such pages since the builder last asked.
 static GIVEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
@@ -1371,15 +1315,6 @@ static GIVEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 pub fn given(a: u64, n: u64) {
     let Some(own) = OWN.get() else { return };
     let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
-    // (And about to be written: its windows looked at every time from here on.)
-    if let Some(h) = HOT.get().filter(|_| y > x) {
-        let now = super::solo::moments();
-        for w in &h[((x - SPAN_BASE) >> 20) as usize..=((y - 1 - SPAN_BASE) >> 20) as usize] {
-            if w.load(Ordering::Relaxed) < now {
-                w.store(now, Ordering::Relaxed);
-            }
-        }
-    }
     if checking() && y > x {
         let mut g = GIVEN_LOG.lock();
         g.push_back((a, n, super::solo::moments()));
@@ -1626,7 +1561,7 @@ pub fn look_ahead(s: Arc<State>) {
                 continue;
             }
             last = now;
-            s.round(&mut Ahead, now, super::solo::frame_from());
+            s.round(&mut Ahead, now);
         }
     });
     if let Ok(t) = t {
@@ -2046,10 +1981,10 @@ mod tests {
         let s = v.state();
         m.set(20, 4, 1);
         m.set(21, 4, 1);
-        s.round(&mut m, 2, 0);
+        s.round(&mut m, 2);
         m.set(20, 4, 2);
         m.set(20, 5, 3);
-        s.round(&mut m, 3, 0);
+        s.round(&mut m, 3);
         assert!(!bit(&s.need, 20) && bit(&s.need, 21), "the GPU's page compared, the CPU's needed");
         v.moment(&mut m, 2);
         let looks = m.looks.len();
@@ -2062,9 +1997,9 @@ mod tests {
         // looked at.)
         m.set(20, 6, 1);
         m.set(600, 0, 1);
-        s.round(&mut m, 4, 0);
+        s.round(&mut m, 4);
         m.give(&v, at(20), PAGE);
-        s.round(&mut m, 5, 0);
+        s.round(&mut m, 5);
         let mut out = Copies::default();
         v.found(&mut out);
         assert!(out.is_empty() && !v.shared(at(20), 4) && m.writes == [600]);
@@ -2072,50 +2007,23 @@ mod tests {
         // (The range marked in this frame is the GPU's again where memory began anew since.)
         assert!(v.wrote(&mut m, at(20), PAGE) && !v.wrote(&mut m, at(20), PAGE));
         m.give(&v, at(20), PAGE);
-        s.round(&mut m, 6, 0);
+        s.round(&mut m, 6);
         assert!(!v.shared(at(20), 4) && v.wrote(&mut m, at(20), PAGE) && v.shared(at(20), 4));
     }
 
-    /// A window without a write for long is looked at at a frame's first submission alone, by the
-    /// builder or ahead; found written it is looked at each time again, for twice as long.
+    /// A window nobody named for long is not looked at ahead any more, and by the builder when one does.
     #[test]
-    fn cold_windows() {
-        let (mut st, mut m) = (State::of(4096), Fake::default());
-        st.never = false;
-        let mut v = Pages::with(st);
+    fn named_no_more() {
+        let (mut v, mut m) = (Pages::of(4096), Fake::default());
+        want(&mut v, &mut m, at(10), PAGE);
         let s = v.state();
-        want(&mut v, &mut m, at(10), PAGE);
-        v.moment(&mut m, 2 + COLD);
-        v.frame_begins();
-        want(&mut v, &mut m, at(10), PAGE);
-        let first = 2 + COLD;
+        s.round(&mut m, 1 + NAMED);
         assert_eq!(m.looks.len(), 2);
-        m.set(10, 1, 1);
-        v.moment(&mut m, first + 1);
-        assert_eq!(want(&mut v, &mut m, at(10), PAGE), [], "late in a frame, not seen");
-        s.round(&mut m, first + 1, first);
-        assert_eq!((m.looks.len(), s.late.load(Ordering::Relaxed)), (2, 0));
-        v.moment(&mut m, first + 2);
-        v.frame_begins();
-        assert_eq!(want(&mut v, &mut m, at(10), PAGE), [(at(10), PAGE)], "seen at the next one's start");
-        assert_eq!(s.late.load(Ordering::Relaxed), 1);
-        for k in [first + 3, first + 3 + COLD, first + 2 + 2 * COLD] {
-            m.set(10, 1, k);
-            v.moment(&mut m, k);
-            assert_eq!(want(&mut v, &mut m, at(10), PAGE), [(at(10), PAGE)], "every time again");
-        }
-        let now = first + 3 + 4 * COLD;
-        v.moment(&mut m, now);
-        want(&mut v, &mut m, at(10), PAGE);
-        let n = m.looks.len();
-        s.round(&mut m, now + 1, now + 1);
-        s.round(&mut m, now + 2, now + 1);
-        v.moment(&mut m, now + 2);
-        v.frame_begins();
-        assert_eq!((m.looks.len(), want(&mut v, &mut m, at(10), PAGE).len()), (n + 1, 0), "once for the newest frame");
-        // (Nobody named it for long: no more looked at ahead.)
-        s.round(&mut m, now + 3 + NAMED, now + 3 + NAMED);
-        assert_eq!(m.looks.len(), n + 2);
+        m.set(10, 0, 1);
+        s.round(&mut m, 2 + NAMED);
+        assert_eq!(m.looks.len(), 2);
+        v.moment(&mut m, 2 + NAMED);
+        assert_eq!((want(&mut v, &mut m, at(10), PAGE), m.looks.len()), (vec![(at(10), PAGE)], 3));
     }
 
     fn model(deaf: bool, ahead: bool) {
@@ -2291,7 +2199,7 @@ mod tests {
                 // (Handed over: the thread ahead may come before the builder, or after.)
                 let state = v.state();
                 if ahead && x.below(2) == 0 {
-                    state.round(&mut s.m, v.sub + 1, 0);
+                    state.round(&mut s.m, v.sub + 1);
                 }
                 v.submission(&mut s.m);
                 s.late.clear();
@@ -2304,7 +2212,7 @@ mod tests {
                     let n = (1 + x.below(most)).min(N * 1024 - a);
                     let mut busy = |s: &mut World, v: &Pages, x: &mut Rng| {
                         if ahead && x.below(3) == 0 {
-                            state.round(&mut s.m, v.sub, 0);
+                            state.round(&mut s.m, v.sub);
                         }
                         if x.below(4) == 0 {
                             let g = 4 * ((a + x.below(n)) / 4);

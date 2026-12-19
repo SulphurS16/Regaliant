@@ -26423,6 +26423,9 @@ pub(super) fn solo_start() {
     // names, `solo_want`: with none wanted the game read culling masks nothing had filled and drew
     // all it had, ~100,000 draws a frame, run 20261219-015618.)
     COHERENT.store(solo_all(), Ordering::Relaxed);
+    // (Where a pointer without a known end ends: else each names, and one a program writes through
+    // marks, 256 MiB from there, the CPU's heaps among them.)
+    let _ = ::native::record::GLOBAL_EXTENT.set(crate::engine::global_end);
 }
 
 /// Every page goes back.
