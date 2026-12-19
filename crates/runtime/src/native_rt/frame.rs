@@ -654,6 +654,16 @@ pub(super) fn piece_hash(b: &[u8]) -> u64 {
     x
 }
 
+/// A pipeline made at the command that needed it took over 30 ms since `t`: not one the preparation
+/// made. Named, the first 80 of them: each is a stutter at its first use.
+fn slow_made(t: std::time::Instant, what: impl FnOnce() -> String) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    if ms > 30.0 && N.fetch_add(1, Relaxed) < 80 {
+        crate::info!("half: frame builder: a pipeline not prepared, made at its use in {ms:.0} ms: {}", what().chars().take(400).collect::<String>());
+    }
+}
+
 /// Draws and dispatches left for a later frame, their pipeline built after this one.
 static LATER: AtomicU64 = AtomicU64::new(0);
 
@@ -4059,6 +4069,10 @@ impl Builder {
             COUNTS[3].fetch_add(1, Relaxed);
             return;
         };
+        // (Alone the form the preparation made, which takes whatever kind of image comes, as the
+        // current renderer begins with: the exact one was made on the spot, the title's first frame
+        // 54 s of it at every start, run 20261219-040857.)
+        let classes = if self.solo { super::exec::general_of(p, &classes) } else { classes };
         let key = (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, classes_hash(&classes));
         // (A pipeline it lacks built now, the engine waiting: a frame without one of its passes
         // leaves wrong values in what the GPU carries to the next frames. `DS_HALF_DRAW_LATER=1`
@@ -4078,6 +4092,7 @@ impl Builder {
             };
             self.built.0 += 1;
             self.built.1 += t.elapsed().as_secs_f64() * 1e3;
+            slow_made(t, || format!("cs {:016x}, group {local:?}, rsrc2 {rsrc2:#x}, wave64 {wave64}, classes {classes:?}", p.hash));
             self.cpipes.insert(key, made);
         }
         // (`DS_HALF_DRAW_WAITAT=<program>[;...]`, a diagnosis: everything before these dispatches done
@@ -4305,6 +4320,12 @@ impl Builder {
             None => (None, Vec::new()),
         };
         self.force_trace = false;
+        // (Alone its stages' prepared forms, as a dispatch's.)
+        let (vclasses, pclasses) = match &ps {
+            _ if !self.solo => (vclasses, pclasses),
+            Some(p) => (super::exec::general_of(vs, &vclasses), super::exec::general_of(p.0, &pclasses)),
+            None => (super::exec::general_of(vs, &vclasses), pclasses),
+        };
         // Its pipeline, by what its specs and its description are made of. (The specs worked out for
         // a pipeline it lacks alone: formatted as text for the key, they were ~50 of a frame's ~140
         // ms.)
@@ -4339,6 +4360,7 @@ impl Builder {
             };
             self.built.0 += 1;
             self.built.1 += t.elapsed().as_secs_f64() * 1e3;
+            slow_made(t, || format!("vs {:016x} ps {:016x}, classes {vclasses:?} {pclasses:?}, {:?}", vs.hash, psrc.map_or(0, |p| p.hash), plan.desc));
             self.pipes.insert(pkey, made);
         }
         if !self.pipes.contains_key(&pkey) {
