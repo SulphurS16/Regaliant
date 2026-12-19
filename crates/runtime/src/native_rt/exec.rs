@@ -6437,7 +6437,7 @@ pub(super) fn marks_on(ex: &mut Exec) {
         // (`=later`: the large ring for `native coherent`.)
         // (With imports the gather stores most pages straight into guest memory: the ring as usual.
         // Without them, the switch's or the device's, the large ring.)
-        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !(alone_default("DS_NATIVE_ALONE_IMPORTS") && ex.gpu.ext_host.is_some()) || super::solo::on();
+        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !(alone_default("DS_NATIVE_ALONE_IMPORTS") && ex.gpu.ext_host.is_some()) && !super::solo::on() || solo_all();
         // (`DS_NATIVE_WB_RING=<records>`, a test: the ring's size, rounded up to a power of two.)
         let ring = std::env::var("DS_NATIVE_WB_RING").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if all { 2 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS });
         if ring != ::native::exec::WB_RING_RECORDS {
@@ -6508,10 +6508,11 @@ pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, gather: bool, ranges: &[
 }
 
 /// The new renderer alone, once a frame: what the gathers list for the current renderer's order side,
-/// which does not run, let go.
-pub(super) fn solo_tidy() {
-    GATHER_LANDED.lock().clear();
+/// which does not run, let go: the pages they brought back since the last call.
+pub(super) fn solo_tidy() -> Vec<u64> {
+    let pages = std::mem::take(&mut *GATHER_LANDED.lock()).into_iter().flat_map(|x| x.1).collect();
     GATHER_LANDED_FIRST.store(u64::MAX, Ordering::Release);
+    pages
 }
 
 /// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
@@ -26422,10 +26423,45 @@ pub(super) fn solo_start() {
     let _ = ::native::gpu::LOG.set(native_log);
     super::ww::enable(SPAN_BASE, SPAN_END);
     ::native::store::set_device_for_store();
-    // (Every page its programs write comes back to guest memory, `exact_all`: with none wanted the
-    // game read culling masks nothing had filled and drew all it had, ~100,000 draws a frame, run
-    // 20261219-015618.)
-    COHERENT.store(true, Ordering::Relaxed);
+    // (Every page its programs write comes back to guest memory, `exact_all`, or those `pages::back`
+    // names, `solo_want`: with none wanted the game read culling masks nothing had filled and drew
+    // all it had, ~100,000 draws a frame, run 20261219-015618.)
+    COHERENT.store(solo_all(), Ordering::Relaxed);
+}
+
+/// Every page goes back.
+fn solo_all() -> bool {
+    super::solo::on() && super::solo::returns() != super::solo::Returns::Read
+}
+
+/// The new renderer alone: of the 64 pages from page `p` (a page number) on, those of `m` go back to
+/// guest memory from now on, or no longer.
+pub(super) fn solo_want(p: u64, m: u64, on: bool) {
+    let w = WANTED.load(Ordering::Relaxed) as *const AtomicU32;
+    if w.is_null() || exact_all() {
+        return;
+    }
+    let (b, n) = (MARKS_BASE >> 12, rdna::kernels::MARK_SPAN_BYTES >> 12);
+    let mut m = m;
+    while m != 0 {
+        let q = p + m.trailing_zeros() as u64;
+        m &= m - 1;
+        if q >= b && q < b + n {
+            let (i, bit) = (((q - b) >> 5) as usize, 1u32 << ((q - b) & 31));
+            // SAFETY: the map has a bit for each page of the window (`marks_on`).
+            let x = unsafe { &*w.add(i) };
+            if on {
+                x.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                x.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The pages and dwords that went back so far, and the pages lost for want of room in the ring.
+pub(super) fn solo_returned() -> [u64; 3] {
+    [0, 1, 2].map(|i| WB_APPLIED[i].load(Ordering::Relaxed))
 }
 
 fn run(rx: Receiver<Msg>) {

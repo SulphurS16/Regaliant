@@ -26,6 +26,42 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HALF_ALONE").ok().as_deref() == Some("1"))
 }
 
+/// What of the programs' results goes back to guest memory (`DS_HALF_ALONE_RETURN`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Returns {
+    /// What something reads, and the pages both the card and the CPU write in (`pages::back`).
+    Read,
+    /// All of it (`all`).
+    All,
+    /// All of it, with a count of what the rule would not have seen (`check`).
+    Check,
+}
+
+pub fn returns() -> Returns {
+    static R: OnceLock<Returns> = OnceLock::new();
+    *R.get_or_init(|| match std::env::var("DS_HALF_ALONE_RETURN").ok().as_deref() {
+        Some("all") => Returns::All,
+        Some("check") => Returns::Check,
+        _ => Returns::Read,
+    })
+}
+
+/// Spans the game reads of which nothing went back yet: asked for, and the last served.
+static FETCH: Mutex<(Vec<(u64, u64)>, u64)> = Mutex::new((Vec::new(), 0));
+static SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// The builder's, at a point: the spans asked for since the last, and the number to hand `served`.
+pub fn fetches() -> Option<(Vec<(u64, u64)>, u64)> {
+    let mut g = FETCH.lock();
+    (!g.0.is_empty()).then(|| (std::mem::take(&mut g.0), g.1))
+}
+
+/// The spans asked for up to number `n` are in guest memory.
+pub fn served(n: u64) {
+    SERVED.fetch_max(n, AcqRel);
+    moved();
+}
+
 /// Submissions the engine handed over, those the builder walked as far as their waits let it, and the
 /// last mark it sent after them; the marks the guest thread has come to.
 static HANDED: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +76,21 @@ static READS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// The engine hands a submission over: its number.
 pub fn handed() -> u64 {
     HANDED.fetch_add(1, AcqRel) + 1
+}
+
+/// Moments in the engine's time: one each time it hands a submission over, and one each time the
+/// builder finds a wait of the card's that the CPU has released. What a command reads, the CPU wrote
+/// before its submission's moment or its last such wait's (`Pages::moment`).
+static MOMENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// A moment, now.
+pub fn moment() -> u32 {
+    MOMENTS.fetch_add(1, SeqCst) + 1
+}
+
+/// The moments so far.
+pub fn moments() -> u32 {
+    MOMENTS.load(SeqCst)
 }
 
 fn moved() {
@@ -62,9 +113,31 @@ pub fn walked(n: u64) {
 /// The game reads what its card may have written in `ranges`: waits until what the submissions
 /// handed over so far write is in guest memory, at most `limit`. (A list that itself waits for
 /// something later is not waited for: nothing could bring it while the game stands here.)
-pub fn wait_writes(_ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    // (Memory whose results did not go back so far: they do from now on, and what the card holds of
+    // it comes over now.)
+    let mut asked = 0;
+    for &(a, n) in ranges.iter().filter(|&&(a, n)| n > 0 && !super::pages::all_back(a, n)) {
+        // (Of pages no program has written in there is nothing to fetch: they go back from now on.)
+        let behind = super::pages::behind(a, n);
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Relaxed) < 32 {
+            crate::info!("half: alone: the game reads {a:#x}+{n:#x}, which did not go back so far: from now on it does{}", if behind { ", and what the card holds of it is fetched" } else { "" });
+        }
+        if behind {
+            let mut g = FETCH.lock();
+            g.0.push((a, n));
+            g.1 += 1;
+            asked = g.1;
+        } else {
+            super::pages::back(a, n);
+        }
+    }
+    if asked != 0 {
+        super::frame::wake();
+    }
     let want = HANDED.load(Acquire);
-    let here = || WALKED.load(Acquire) >= want && ARRIVED.load(Acquire) >= SENT.load(Acquire);
+    let here = || WALKED.load(Acquire) >= want && SERVED.load(Acquire) >= asked && ARRIVED.load(Acquire) >= SENT.load(Acquire);
     if here() {
         return None;
     }
@@ -82,6 +155,36 @@ pub fn wait_writes(_ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     drop(g);
     READS[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     Some(here())
+}
+
+/// The engine's waits before it frees frame memory, and their microseconds.
+static FREES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The engine is about to free a frame's memory (`engine::arena_free_hook`): waits until the builder
+/// has read what the submissions handed over so far name. It keeps two sets and frees one at each
+/// frame's start, with the last draw of the frame before handed over some ten submissions earlier:
+/// the console's card is through with that by then, the builder was not always (run 20261219-030030).
+pub fn before_free() {
+    if !on() {
+        return;
+    }
+    let want = HANDED.load(Acquire);
+    if WALKED.load(Acquire) >= want {
+        return;
+    }
+    let t = Instant::now();
+    let mut g = GATE.lock();
+    while WALKED.load(Acquire) < want && t.elapsed() < Duration::from_secs(10) && !crate::gpu::shutting_down() {
+        MOVED.wait_for(&mut g, Duration::from_millis(2));
+    }
+    drop(g);
+    FREES[0].fetch_add(1, Relaxed);
+    FREES[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// `before_free`'s waits since the last call: how many, their milliseconds.
+pub fn frees() -> (u64, f64) {
+    (FREES[0].swap(0, Relaxed), FREES[1].swap(0, Relaxed) as f64 / 1e3)
 }
 
 /// The reads' waits since the last call: how many, their milliseconds, those given up.

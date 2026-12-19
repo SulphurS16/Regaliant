@@ -856,10 +856,13 @@ pub extern "sysv64" fn arena_free_hook(regs: *const u64, _arg: u32) {
     }
     let Some(i) = (0..64u64).find(|&i| mask >> i & 1 != 0 && rd64(arena + 0x528 + 8 * i) == Some(tag)) else { return };
     ARENA_FREES[0].fetch_add(1, Ordering::Relaxed);
+    // (The new renderer alone reads what the lists handed over name before it goes.)
+    crate::native_rt::solo::before_free();
     let head = arena + 0x518;
     let mut g = rd64(head).unwrap_or(0);
     let mut gn = 0;
     let mut mibs = 0u64;
+    let mut run = (0u64, 0u64);
     while g != head && g != 0 && gn < 64 {
         gn += 1;
         let used = g + 0x10;
@@ -873,6 +876,14 @@ pub extern "sysv64" fn arena_free_hook(regs: *const u64, _arg: u32) {
                     continue;
                 }
                 let s = base + u * unit;
+                // (The new renderer's frame builder: whatever the card or the CPU left there is dead.
+                // Most of the frame allocators' callers do not come by the engine's allocate.)
+                if run.0 + run.1 == s {
+                    run.1 += unit;
+                } else {
+                    crate::native_rt::pages::freed(run.0, run.1);
+                    run = (s, unit);
+                }
                 for m in (s >> 20)..((s + unit) >> 20) {
                     if m < MIB_ENTRIES {
                         let p = unsafe { t.add(m as usize) };
@@ -886,6 +897,8 @@ pub extern "sysv64" fn arena_free_hook(regs: *const u64, _arg: u32) {
         }
         g = rd64(g).unwrap_or(0);
     }
+    crate::native_rt::pages::freed(run.0, run.1);
+    crate::native_rt::pages::freed_by(tag, mibs);
     ARENA_FREES[1].fetch_add(mibs, Ordering::Relaxed);
 }
 

@@ -131,6 +131,8 @@ static K_READCHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_READCHECK", |v| v.trim(
 static K_CMPMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_CMPMEM", spans);
 static K_WAITAT: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_WAITAT", hexes);
 static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1");
+/// `half draws 1`: the next frame's draws by kind (targets, depth state) in the log.
+static K_DRAWS: Knob<bool> = Knob::new("DS_HALF_DRAW_DRAWS", |v| v.trim() == "1");
 static K_WATCHJUMP: Knob<Option<f32>> = Knob::new("DS_HALF_DRAW_WATCHJUMP", |v| v.trim().parse().ok());
 
 /// The control channel's `half <switch> [<value>]`: a switch of the builder's by its environment
@@ -157,6 +159,7 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "WATCHJUMP" => _ = K_WATCHJUMP.set(value),
         "READCHECK" => _ = K_READCHECK.set(value),
         "GPROF" => _ = K_GPROF.set(value),
+        "DRAWS" => _ = K_DRAWS.set(value),
         "WAITAT" => _ = K_WAITAT.set(value),
         "CMPMEM" => _ = K_CMPMEM.set(value),
         _ => return Err(format!("no switch '{name}' of the frame builder to set while it runs")),
@@ -224,16 +227,37 @@ pub fn shot(name: &str) {
 /// time waiting for the engine's next submission. Logged every 30th frame.
 static PROF: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const PROF_NAMES: [&str; 18] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "looks", "claims"];
-struct Prof(usize, std::time::Instant);
+struct Prof(usize, u64);
 impl Prof {
     fn new(i: usize) -> Prof {
-        Prof(i, std::time::Instant::now())
+        Prof(i, ticks())
     }
 }
 impl Drop for Prof {
     fn drop(&mut self) {
-        PROF[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+        PROF[self.0].fetch_add(ticks().wrapping_sub(self.1), Relaxed);
     }
+}
+
+/// A cheap clock for `Prof`, some ten readings a command: the processor's counter where it has one
+/// the program can read, else nanoseconds.
+fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 processor has it.
+    return unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        static T: OnceLock<std::time::Instant> = OnceLock::new();
+        T.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// Nanoseconds a tick of `ticks`, measured since the first call.
+fn ns_a_tick() -> f64 {
+    static T: OnceLock<(std::time::Instant, u64)> = OnceLock::new();
+    let &(t, c) = T.get_or_init(|| (std::time::Instant::now(), ticks()));
+    let n = ticks().wrapping_sub(c);
+    if n < 1 << 20 { 1.0 } else { t.elapsed().as_nanos() as f64 / n as f64 }
 }
 
 /// `DS_HALF_DRAW_SHOW=1` (with `DS_HALF_DRAW_CONTINUOUS=1`): the window shows the builder's
@@ -325,10 +349,19 @@ static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Item>>> = OnceLock::new();
 
 enum Item {
     /// A submission: its registers followed; drawn while a frame is taken, the engine's thread
-    /// held until its memory has been taken (the third).
-    Submission(u32, Arc<Snapshot>, Option<(std::sync::mpsc::SyncSender<()>, Vec<(u64, Vec<u8>)>)>),
+    /// held until its memory has been taken (the third); alone its moment (`solo::moment`).
+    Submission(u32, Arc<Snapshot>, Option<(std::sync::mpsc::SyncSender<()>, Vec<(u64, Vec<u8>)>)>, u32),
     /// The frame's last submission went over.
     End,
+    /// Alone: something is asked of it at its next point (`solo::fetches`).
+    Wake,
+}
+
+/// Alone: the builder, if it waits for the engine, looks at what it is asked for.
+pub fn wake() {
+    if let Some(tx) = TX.get() {
+        let _ = tx.lock().send(Item::Wake);
+    }
 }
 
 /// A submission being walked: its snapshot, the lists entered (each with the entry it goes on at),
@@ -337,6 +370,8 @@ struct Cursor {
     /// The submission it came in, and what it stopped at last.
     sub: u64,
     late: String,
+    /// Alone: what it reads from here on the CPU wrote before this moment (`Pages::moment`).
+    moment: u32,
     /// Since when it stands at the same wait.
     since: Option<std::time::Instant>,
     snap: Arc<Snapshot>,
@@ -348,9 +383,9 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn new(snap: Arc<Snapshot>, drawing: bool, frame: u64, sub: u64) -> Cursor {
+    fn new(snap: Arc<Snapshot>, drawing: bool, frame: u64, sub: u64, moment: u32) -> Cursor {
         let tops = snap.top.iter().copied().collect();
-        Cursor { sub, late: String::new(), since: None, snap, stack: Vec::new(), tops, chains: 0, drawing, frame }
+        Cursor { sub, late: String::new(), moment, since: None, snap, stack: Vec::new(), tops, chains: 0, drawing, frame }
     }
 
     /// Where it stands: stopped at the same place twice means no command went by.
@@ -407,7 +442,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     COUNTS[6].fetch_add(1, Relaxed);
     let g = tx.lock();
     let n = super::solo::handed();
-    let _ = g.send(Item::Submission(queue, snap.clone(), None));
+    let _ = g.send(Item::Submission(queue, snap.clone(), None, super::solo::moment()));
     if has_flip(snap) {
         let _ = g.send(Item::End);
     }
@@ -444,7 +479,7 @@ pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
             let copies = std::mem::take(&mut *COPIES.lock());
             {
                 let g = tx.lock();
-                let _ = g.send(Item::Submission(queue, snap.clone(), Some((atx, copies))));
+                let _ = g.send(Item::Submission(queue, snap.clone(), Some((atx, copies)), 0));
                 if flip {
                     // (Continuous: the next frame taken from this flip on, none left out.)
                     if !CONTINUOUS.load(Relaxed) {
@@ -459,7 +494,7 @@ pub fn submit(queue: u32, snap: &Arc<Snapshot>) {
             if c == 2 {
                 COPIES.lock().clear();
             }
-            let _ = tx.lock().send(Item::Submission(queue, snap.clone(), None));
+            let _ = tx.lock().send(Item::Submission(queue, snap.clone(), None, 0));
             if (c == 0 || CONTINUOUS.load(Relaxed)) && has_flip(snap) {
                 CAPTURE.store(1, Relaxed);
             }
@@ -519,6 +554,8 @@ static TEX_REFRESHED: AtomicU64 = AtomicU64::new(0);
 static TEX_ARRIVED: AtomicU64 = AtomicU64::new(0);
 /// Memory waits a queue stopped at (its label not written yet), and walked past at a frame's end.
 static WAITS_HELD: AtomicU64 = AtomicU64::new(0);
+/// Alone: memory waits the CPU had released, not a command of the builder's.
+static WAITS_RELEASED: AtomicU64 = AtomicU64::new(0);
 static WAITS_FORCED: AtomicU64 = AtomicU64::new(0);
 /// Image reads given zeros, by reason: the reads and the textures' addresses.
 static ZERO_REASONS: Mutex<std::collections::BTreeMap<String, (u64, HashSet<u64>)>> = Mutex::new(std::collections::BTreeMap::new());
@@ -678,12 +715,12 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), stopped_at: String::new(), cmp_last: HashMap::new(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::new), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::new(), stopped_at: String::new(), cmp_last: HashMap::new(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
         use rdna::translate::{ImageDim, NumClass};
-        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None, imgs: None, trace: None, gpu_mem: None };
+        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None, imgs: None, trace: None, gpu_mem: None, miss: None };
         let _ = reg.sampler(&[0; 4], false);
         for storage in [false, true] {
             for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
@@ -730,14 +767,18 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 PROF[9].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
             }
             match got {
-                Ok(Item::Submission(q, s, ack)) => {
+                Ok(Item::Submission(q, s, ack, moment)) => {
                     let drawing = ack.is_some() || solo;
                     b.drawing = drawing;
                     b.sub_seq += 1;
                     // (One of its own for each of the engine's: the next one's uploads go in front
                     // of its commands, `Exec::upload_ahead`, and the card begins meanwhile.)
                     b.submit_now();
-                    b.pages.submission(&mut pages::Game);
+                    if solo {
+                        b.pages.moment(&mut pages::Game, moment);
+                    } else {
+                        b.pages.submission(&mut pages::Game);
+                    }
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
                         b.frame_from = b.pages.at();
@@ -775,7 +816,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     }
                     {
                         let _p = Prof::new(0);
-                        b.submit_cursor(q, Cursor::new(s, drawing, b.frame, b.sub_seq));
+                        b.submit_cursor(q, Cursor::new(s, drawing, b.frame, b.sub_seq, moment));
                         // (Nothing found left for after the engine goes on.)
                         b.flush_uploads();
                     }
@@ -801,10 +842,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     }
                 }
                 Ok(Item::End) => break,
+                Ok(Item::Wake) => b.point(),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if !b.fifo.is_empty() {
                         b.submit_now();
-                        b.pages.submission(&mut pages::Game);
+                        if !solo {
+                            b.pages.submission(&mut pages::Game);
+                        }
                         b.pump();
                         if solo {
                             b.unstick();
@@ -821,7 +865,20 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.unstick();
         b.point();
         if solo {
-            super::exec::solo_tidy();
+            b.arena = crate::engine::arena_owner();
+            let landed = super::exec::solo_tidy();
+            // (The check: whose memory the results brought back lie in, and what the rule keeps of it.)
+            if b.writers.is_some() {
+                for p in landed {
+                    let e = b.back_by.entry(crate::engine::owner(p << 12)).or_insert((0, 0, u64::MAX, 0));
+                    *e = (e.0 + 1, e.1 + pages::goes_back(p) as u64, e.2.min(p << 12), e.3.max(p << 12));
+                }
+                if b.frame % 30 == 29 {
+                    let names = crate::engine::names();
+                    let l: Vec<String> = std::mem::take(&mut b.back_by).into_iter().map(|(o, (n, r, lo, hi))| format!("allocator {o:#x} {}: {:.0} pages, {:.0} by the rule, within {lo:#x}..{hi:#x}", names.get(&o).map_or("", |s| s.as_str()), n as f64 / 30.0, r as f64 / 30.0)).collect();
+                    crate::info!("half: alone: return check: a frame's results by whose memory they lie in: {}", l.join("; "));
+                }
+            }
         }
         let items = vec![(); n];
         {
@@ -829,7 +886,20 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             if let Err(e) = b.ex.flush() {
                 crate::warn!("half: frame builder: the frame's work not submitted: {e}");
             }
-            let _ = b.ex.wait_idle();
+            if solo {
+                // (Two frames on their way at most. What no command named for 8 frames, the soonest
+                // `sweep` gives anything back, the card is through with.)
+                b.ends.push_back(b.ex.lane_submitted(0));
+                while b.ends.len() > 2 {
+                    let v = b.ends.pop_front().unwrap_or(0);
+                    if let Err(e) = b.ex.wait_value(v) {
+                        crate::error!("half: alone: the card's frame not done: {e}");
+                        break;
+                    }
+                }
+            } else {
+                let _ = b.ex.wait_idle();
+            }
         }
         b.frame += 1;
         if std::mem::take(&mut b.gprof) {
@@ -856,6 +926,35 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
         b.own_list.clear();
         b.own_seen.clear();
+        if let Some(w) = &mut b.writers {
+            // (What the rule of what goes back would not have seen, by the program whose range the
+            // word lies in, the smallest of the newest.)
+            let found = pages::unseen();
+            let mut by: HashMap<(u64, u64), (u32, (u64, u32, u32), u64, u32)> = HashMap::new();
+            for x in &found {
+                let at = w.iter().filter(|(k, _)| x.0 >= k.0 && x.0 < k.0 + k.1).max_by_key(|(k, f)| (**f, u64::MAX - k.1)).map_or((0, 0, 0, 0, 0), |(k, f)| (k.2, k.1, k.0, f.0, f.1));
+                // (In a block given out after the card's write: the look ran ahead of that news, which
+                // comes before any command that reads the block, and then all of it goes.)
+                if pages::given_lately(x.0).iter().any(|g| g.2 >= at.4) {
+                    continue;
+                }
+                by.entry((at.0, at.1)).or_insert((0, *x, at.2, at.4)).0 += 1;
+            }
+            static N: AtomicU64 = AtomicU64::new(0);
+            for ((h, size), (n, (a, v, g), base, m)) in by {
+                if N.fetch_add(1, Relaxed) < 400 {
+                    crate::info!(
+                        "half: alone: return check: frame {}: {n} words the CPU wrote again where the card had changed them and nothing went back: the first {a:#x}, {v:#x} over {g:#x}; in {base:#x}+{size:#x} of program {h:016x}, its submission's moment {m}, now {}; blocks given out there (address, bytes, moment) {:x?}; the allocation kept {:x?}",
+                        b.frame,
+                        super::solo::moments(),
+                        pages::given_lately(a),
+                        crate::half::allocs::holding(a)
+                    );
+                }
+            }
+            let at = b.frame;
+            w.retain(|_, f| f.0 + 120 > at);
+        }
         // (`DS_HALF_DRAW_NANFRAMES`: the watched images' values not finite after the frame.)
         for &base in nan_frames() {
             let keys: Vec<TKey> = b.imgs.by_base.get(&base).cloned().unwrap_or_default();
@@ -895,7 +994,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
         // (Every 30th frame: where the frames' time went since.)
         if b.frame % 30 == 0 {
-            let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 / 30.0 / 1e6)).collect();
+            let ms = ns_a_tick() / 30.0 / 1e6;
+            let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 * ms)).collect();
             crate::info!("half: frame builder: a frame's time in the last 30 frames, ms: {}", parts.join(", "));
             {
                 let s = &b.ex.stats;
@@ -906,7 +1006,16 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
             if solo {
                 let (n, ms, up) = super::solo::reads();
-                crate::info!("half: alone: in the last 30 frames {n} of the game's reads of its results waited {ms:.0} ms in all, {up} given up; {} pictures so far not shown for want of a slot", b.show.skipped);
+                crate::info!("half: alone: in the last 30 frames {n} of the game's reads of its results waited {ms:.0} ms in all, {up} given up; {} of its card's waits the CPU had released; {} pictures so far not shown for want of a slot", WAITS_RELEASED.swap(0, Relaxed), b.show.skipped);
+                let r = super::exec::solo_returned();
+                let d: Vec<f64> = r.iter().zip(b.returned).map(|(x, y)| (x - y) as f64 / 30.0).collect();
+                b.returned = r;
+                let (fr, fms) = super::solo::frees();
+                let f = [0, 1].map(|i| FETCHED[i].swap(0, Relaxed));
+                if f[0] > 0 {
+                    crate::info!("half: alone: in the last 30 frames guest memory fetched from the card {} times, {} pages", f[0], f[1]);
+                }
+                crate::info!("half: alone: a frame in the last 30: {:.0} pages of results back in guest memory ({:.0} KiB of them written), {:.0} lost (the ring full); in all 30 the engine waited {fr} times before it freed a frame's memory, {fms:.0} ms", d[0], d[1] / 256.0, d[2]);
             }
             let (m, o) = (b.pages.stats, b.said);
             b.said = m;
@@ -971,14 +1080,19 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         let drawn = COUNTS[1].load(Relaxed);
         b.prev_draws = drawn - b.draws_at_start;
         b.draws_at_start = drawn;
-        {
+        if b.listing || b.shot.is_some() {
             let mut g = COLOUR_DRAWS.lock();
-            if (b.frame >= 4 && b.frame <= 5) || b.shot.is_some() {
+            if b.listing || b.shot.is_some() {
                 for (k, (n, vh, ph)) in g.iter() {
                     crate::info!("half: frame builder: frame {}: {n} draws into colour {:x} ({}) with depth {:x} ({}), test {} write {} compare {} mask {:x} clear {}; the first vs {vh:016x} ps {ph:016x}", b.frame, k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8);
                 }
             }
             g.clear();
+        }
+        // (The next frame's: the first ones, and one asked for while it runs.)
+        b.listing = b.frame == 4 || *K_DRAWS.get();
+        if *K_DRAWS.get() {
+            K_DRAWS.set("");
         }
         // (A burst starts at the first frame of 4,000 draws or more, its pictures at its end.)
         if burst() > 0 && !b.burst_done && b.burst_left == 0 && COUNTS[1].load(Relaxed) >= 4000 && b.frame >= 2 {
@@ -1061,6 +1175,23 @@ struct Builder {
     solo: bool,
     acts: super::solo::Acts,
     show: super::solo::Show,
+    /// The last frames' last submissions (their values on the executor's timeline).
+    ends: std::collections::VecDeque<u64>,
+    /// The wait just met was released by the CPU (`label_wait`): looks from before it do not count.
+    released: bool,
+    /// This frame's draws are counted by kind (`COLOUR_DRAWS`).
+    listing: bool,
+    /// `DS_HALF_ALONE_RETURN=check`: the ranges programs wrote (address, bytes, program) and the last
+    /// frame each did, with the moment of its submission.
+    writers: Option<HashMap<(u64, u64, u64), (u64, u32)>>,
+    /// Alone: the engine's frame memory's allocator (`engine::arena_owner`), and the large ranges the
+    /// programs wrote outside it, with the frames they did.
+    arena: u8,
+    large: HashMap<(u64, u64), u32>,
+    /// With the check: the pages brought back by allocator (all, by the rule, the first, the last).
+    back_by: std::collections::BTreeMap<u8, (u64, u64, u64, u64)>,
+    /// What had gone back to guest memory at the last log line (`exec::solo_returned`).
+    returned: [u64; 3],
     /// The wait the last list stopped at (`label_wait`).
     stopped_at: String,
     /// `DS_HALF_DRAW_CMPMEM`: how many words of each span differed last.
@@ -1188,7 +1319,27 @@ struct Reg<'a> {
     /// What the builder's GPU wrote of the game's memory, and the frame: a texture in such memory
     /// is built from the builder's GPU window, once a frame.
     gpu_mem: Option<(&'a Pages, u64)>,
+    /// Alone: the spans of guest memory the record read that are `pages::behind` the card.
+    miss: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
 }
+
+/// Alone: guest memory as the records read it, what is behind the card noted (`Builder::fetch`).
+struct Noted<'a>(&'a std::cell::RefCell<Vec<(u64, u64)>>);
+
+impl ::native::record::Memory for Noted<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let n = 4 * out.len() as u64;
+        if pages::behind(addr, n) {
+            self.0.borrow_mut().push((addr, n));
+        }
+        Guest.read(addr, out)
+    }
+}
+
+/// A texture's memory is behind the card: not made from it now (`Reg::miss`).
+const BEHIND: &str = "its memory is fetched first";
+/// Alone: guest memory fetched from the card: how often, the pages.
+static FETCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `DS_HALF_DRAW_TRACE=<address>[;<address>...]` (hex, `;` `+` or `,` between): the programs whose records name an image
 /// at one of these addresses logged, once a frame each, with every image they name and what the
@@ -1796,7 +1947,7 @@ impl Reg<'_> {
             }
         }
         let r = self.texture_made(t, view);
-        if let (Err(e), Some(tex)) = (&r, self.tex.as_deref_mut()) {
+        if let (Err(e), Some(tex)) = (r.as_ref().map_err(|e| e.clone()), self.tex.as_deref_mut().filter(|_| r.as_ref().err().is_none_or(|e| e != BEHIND))) {
             tex.failed.insert(key, (e.clone(), frame));
         }
         r
@@ -1810,7 +1961,7 @@ impl Reg<'_> {
         }
         let frame = self.frame();
         let epoch = (self.imgs.as_deref().map_or(0, |m| m.epoch), crate::half::textures::targets_made());
-        let Reg { ex, zero, tex, gpu_mem, .. } = self;
+        let Reg { ex, zero, tex, gpu_mem, miss, .. } = self;
         let Some(tex) = tex.as_deref_mut() else { return Err("no textures".into()) };
         let ts = crate::gpu::desc::Tsharp::decode(t);
         if ts.base == 0 {
@@ -1861,6 +2012,10 @@ impl Reg<'_> {
         // (Written by the builder's GPU in this frame, or earlier and still held by the current
         // renderer: the GPU's newest words, guest memory's not.)
         let asked = have.and_then(|i| tex.images[i].as_ref()).filter(|m| m.asked == frame).map(|m| m.gpu_frame);
+        if let Some(m) = miss.filter(|_| pages::behind(ts.base, size)) {
+            m.borrow_mut().push((ts.base, size));
+            return Err(BEHIND.into());
+        }
         let gpu_frame = asked.unwrap_or_else(|| gpu_mem.and_then(|(pages, f)| pages.gpu_wrote(ts.base, size, ::native::exec::held_any).then_some(f)));
         // (The T#'s LOD clamp (MIN_LOD, 4.8 fixed point): the streamed texture's finest level in
         // memory now; the levels finer than it hold no texels yet.)
@@ -2181,6 +2336,7 @@ impl Registry for Reg<'_> {
         } else {
             match self.texture(t, view) {
                 Ok(i) => (i, "a texture".into()),
+                Err(e) if e == BEHIND => (self.zero_view(view), BEHIND.into()),
                 Err(e) => {
                     TEX_COUNTS[3].fetch_add(1, Relaxed);
                     // (By reason, the textures' addresses too; at a shot each one listed. A reason
@@ -2270,6 +2426,9 @@ impl Builder {
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
         let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
         self.cur_queue = queue;
+        if self.solo {
+            self.pages.moment(&mut pages::Game, cur.moment);
+        }
         let s = cur.snap.clone();
         let done = 'run: loop {
             let Some(&mut (lp, ref mut i)) = cur.stack.last_mut() else {
@@ -2312,6 +2471,12 @@ impl Builder {
                 // (The game's flushes, cache operations, label writes and waits: what was
                 // recorded before comes first, as the current renderer orders them.)
                 Some(Command::Effect { op, payload }) if self.drawing => {
+                    if std::mem::take(&mut self.released) && self.solo {
+                        // (What the CPU wrote before it released the wait is to be seen.)
+                        cur.moment = super::solo::moment();
+                        self.pages.moment(&mut pages::Game, cur.moment);
+                        WAITS_RELEASED.fetch_add(1, Relaxed);
+                    }
                     self.ex.order();
                     self.effect(op, &payload);
                 }
@@ -2364,6 +2529,10 @@ impl Builder {
                 }
                 // (The Agc branch, the buffer its compare picks, as the pre-walk takes it.)
                 Some(Command::Private { op: 8, args }) => {
+                    let cmp = args.get(1).copied().unwrap_or(0) as u64 | (args.get(2).copied().unwrap_or(0) as u64) << 32;
+                    if self.solo && pages::behind(cmp, 8) {
+                        self.fetch(&[(cmp, 8)]);
+                    }
                     if let Some((a, n)) = shadow::branch_pick(&args) {
                         if let Some(x) = s.list(a, n) {
                             if cur.stack.len() <= 4 {
@@ -2482,16 +2651,27 @@ impl Builder {
         // (Its word the builder's own or guest memory's, `label_is_ours`. A label its commands never
         // wrote: guest memory's, whoever writes it, the CPU or a list not walked yet.)
         let frame = self.frame;
-        let word = |labels: &HashMap<u64, (u32, u64, u64)>, a: u64| -> u32 {
+        if self.solo && pages::behind(addr, 8) {
+            self.fetch(&[(addr, 8)]);
+        }
+        // (And whether the CPU wrote it, or a program: not the word the builder's command wrote last.)
+        let word = |labels: &HashMap<u64, (u32, u64, u64)>, a: u64| -> (u32, bool) {
             let own = labels.get(&a);
             if own.is_none_or(|x| !label_is_ours(Some((x.1, x.2)), frame, pages::label_arrived(a))) && crate::gpu::cp::guest_readable(a, 4) {
                 // SAFETY: readable memory of the game's.
-                return unsafe { std::ptr::read_volatile(a as *const u32) };
+                let x = unsafe { std::ptr::read_volatile(a as *const u32) };
+                return (x, own.is_none_or(|o| o.0 != x));
             }
-            own.map_or(0, |x| x.0)
+            (own.map_or(0, |x| x.0), false)
         };
-        let lo = word(&self.labels, addr);
-        let v = if wide { lo as u64 | (word(&self.labels, addr + 4) as u64) << 32 } else { lo as u64 };
+        let (lo, mut cpu) = word(&self.labels, addr);
+        let v = if wide {
+            let (hi, c) = word(&self.labels, addr + 4);
+            cpu |= c;
+            lo as u64 | (hi as u64) << 32
+        } else {
+            lo as u64
+        };
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
         let (v, r) = (v & mask, reference & mask);
@@ -2511,12 +2691,17 @@ impl Builder {
             WAITS_HELD.fetch_add(1, Relaxed);
             self.stopped_at = format!("{addr:#x} holds {v:#x}, function {} of {r:#x}; the builder's own {:x?}, arrived {} times", c & 7, self.labels.get(&addr), pages::label_arrived(addr));
         }
+        self.released = met && cpu;
         Some(met)
     }
 
     /// A label word the builder's commands write: its value, the frame, how often so far.
     fn label_put(&mut self, a: u64, v: u32) {
         pages::label(a);
+        // (The guest thread stores it, `acts`.)
+        if self.solo {
+            pages::back(a, 4);
+        }
         let n = self.labels.get(&a).map_or(0, |x| x.2) + 1;
         self.labels.insert(a, (v, self.frame, n));
     }
@@ -2569,10 +2754,55 @@ impl Builder {
         if self.solo { s } else { ::native::exec::unmarked(&s) }
     }
 
+    /// Alone: what the card holds of the pages at these spans whose results did not go back so far
+    /// (`pages::behind`) into guest memory, now, and from now on it goes back.
+    fn fetch(&mut self, spans: &[(u64, u64)]) {
+        let mut parts = Vec::new();
+        spans.iter().for_each(|&(a, n)| pages::behind_parts(a, n, &mut parts));
+        parts.sort_unstable();
+        parts.dedup();
+        if parts.is_empty() {
+            return;
+        }
+        // (The CPU's newest words to the card first: what comes back is both.)
+        for &(a, n) in &parts {
+            self.upload(a, n);
+        }
+        self.flush_uploads();
+        const MOST: u64 = 1 << 20;
+        let pieces: Vec<(u64, u64)> = parts.iter().flat_map(|&(a, n)| (0..n.div_ceil(MOST)).map(move |k| (a + k * MOST, MOST.min(n - k * MOST)))).filter(|&(a, n)| self.ex.mirror.contains(a, n)).collect();
+        match self.ex.read_mirror_many(&pieces) {
+            Ok(read) => {
+                for (&(a, _), g) in pieces.iter().zip(&read) {
+                    for (k, page) in g.chunks_exact(4096).enumerate() {
+                        let w: Vec<u32> = page.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        pages::land_page(a + 4096 * k as u64, &w);
+                    }
+                }
+            }
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 16 {
+                    crate::warn!("half: alone: {} spans of the card's memory not fetched: {e}", pieces.len());
+                }
+            }
+        }
+        for &(a, n) in &parts {
+            pages::back(a, n);
+        }
+        FETCHED[0].fetch_add(1, Relaxed);
+        FETCHED[1].fetch_add(parts.iter().map(|x| x.1 / 4096).sum(), Relaxed);
+    }
+
     /// Alone: the work so far to the card, and what the game waits for behind it to the guest thread.
     fn point(&mut self) {
         if !self.solo {
             return;
+        }
+        // (What the game asked for of memory that did not go back.)
+        if let Some((spans, n)) = super::solo::fetches() {
+            self.fetch(&spans);
+            super::solo::served(n);
         }
         if let Err(e) = self.acts.send(&mut self.ex) {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -2663,8 +2893,23 @@ impl Builder {
         let mut srcs = ::native::record::Sources::default();
         let r = {
             let _p = Prof::new(10);
-            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)) };
-            w.write_ex(user, code, &mut Guest, &mut reg, &mut rec, Some(&mut srcs))
+            let miss = std::cell::RefCell::new(Vec::new());
+            let mut tries = 0;
+            loop {
+                let solo = self.solo;
+                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)), miss: solo.then_some(&miss) };
+                let r = if solo { w.write_ex(user, code, &mut Noted(&miss), &mut reg, &mut rec, Some(&mut srcs)) } else { w.write_ex(user, code, &mut Guest, &mut reg, &mut rec, Some(&mut srcs)) };
+                let list = std::mem::take(&mut *miss.borrow_mut());
+                tries += 1;
+                // (Pointers behind pointers: once for each step of a chain at most.)
+                if list.is_empty() || tries > 8 {
+                    break r;
+                }
+                self.fetch(&list);
+                trace.clear();
+                srcs = ::native::record::Sources::default();
+                rec.fill(0);
+            }
         };
         // (`DS_HALF_DRAW_ZEROWATCH`: this program writes the watched image through a storage view.)
         if let Some(zb) = zw {
@@ -2739,6 +2984,17 @@ impl Builder {
         }
         // (What the program reads on the card: its buffers, and the memory its scalar loads read
         // there, descriptor tables and constants.)
+        if self.writers.is_some() {
+            let m = self.pages.at();
+            for (a, what) in srcs.ranges.iter().map(|x| (x.1, "a buffer")).chain(srcs.loads.iter().map(|x| (x.1, "a load"))) {
+                if let Some(f) = pages::freed_after(a, m) {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 40 {
+                        crate::warn!("half: alone: return check: program {:016x} of a submission of moment {m} names {what} at {a:#x}, whose MiB the engine freed at moment {f}", p.hash);
+                    }
+                }
+            }
+        }
         let pb = Prof::new(11);
         for &(_, base, size) in &srcs.ranges {
             // (Its pages claimed whole, the CPU's readable or not: a write through a device address
@@ -2793,7 +3049,22 @@ impl Builder {
         let pm = Prof::new(13);
         for &(r, base, size) in &srcs.ranges {
             if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
-                self.pages.wrote(&mut pages::Game, base, size.min(256 << 20), &mut self.batch);
+                if self.pages.wrote(&mut pages::Game, base, size.min(256 << 20), &mut self.batch) && self.solo {
+                    let n = size.min(256 << 20);
+                    pages::written_back(base, n);
+                    // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame
+                    // memory, a new one each time, never.)
+                    if n > 64 << 10 && crate::engine::owner(base) != self.arena {
+                        let e = self.large.entry((base, n)).or_insert(0);
+                        *e += 1;
+                        if *e == 1 || *e == pages::FIRST_FRAMES {
+                            pages::back_for_now(base, n, *e == 1);
+                        }
+                    }
+                    if let Some(w) = &mut self.writers {
+                        w.insert((base, size, p.hash), (self.frame, self.pages.at()));
+                    }
+                }
                 if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
                     self.own_list.push((p.hash, r, base, size));
                 }
@@ -2929,7 +3200,12 @@ impl Builder {
                 let (from, to) = (a64(w(1), w(2)), a64(w(3), w(4)));
                 if matches!(dst, 1 | 2 | 5) {
                     match src {
-                        1 | 2 => self.acts.copy(from, to, if wide { 8 } else { 4 }),
+                        1 | 2 => {
+                            if pages::behind(from, 8) {
+                                self.fetch(&[(from, 8)]);
+                            }
+                            self.acts.copy(from, to, if wide { 8 } else { 4 })
+                        }
                         5 if wide => self.acts.write(to, &[from as u32, (from >> 32) as u32]),
                         5 => self.acts.write(to, &[from as u32]),
                         9 => self.acts.clock(to),
@@ -3019,8 +3295,12 @@ impl Builder {
                     if self.ex.fill(dst, bytes, src as u32).is_ok() {
                         wrote = Some((dst, bytes));
                     }
-                    if self.solo && bytes <= 64 {
-                        self.acts.write(dst, &vec![src as u32; (bytes / 4) as usize]);
+                    if self.solo {
+                        if bytes <= 64 {
+                            self.acts.write(dst, &vec![src as u32; (bytes / 4) as usize]);
+                        } else if bytes <= 64 << 10 {
+                            self.acts.range(dst, bytes);
+                        }
                     }
                     self.fills(dst, dst + bytes, src as u32 == 0);
                 } else if matches!(src_sel, 0 | 3) && !sas && self.ex.mirror.contains(src, bytes) && bytes <= 32 << 20 {
@@ -3820,6 +4100,8 @@ impl Builder {
             Ok(()) => {
                 COUNTS[5].fetch_add(1, Relaxed);
                 self.acts.wrote |= p.writes;
+                // (Its name in the card's profile, and its checkpoint where they are on.)
+                self.ex.checkpoint(p.hash, false);
                 // (`DS_HALF_DRAW_JOBPROBE`: the job block on the card as the dispatch read it, beside
                 // the CPU's, and its piece's state.)
                 if job_at != 0 {
@@ -3942,7 +4224,7 @@ impl Builder {
             }
         }
         // (Diagnosis: the draws by their first colour target (0: depth only) and depth state.)
-        {
+        if self.listing || self.shot.is_some() {
             let c = plan.colors.iter().flatten().next();
             let d = &plan.dynamic;
             let k = (c.map_or(0, |c| c.key.base), c.map_or(0, |c| c.key.format.as_raw()), plan.depth.as_ref().map_or(0, |(s, _)| s.key.base), plan.depth.as_ref().map_or(0, |(s, _)| s.key.format.as_raw()), d.z_test, d.z_write, d.z_op.as_raw(), plan.desc.masks[0], plan.ds_clear.is_some());
@@ -4074,6 +4356,7 @@ impl Builder {
                 COUNTS[1].fetch_add(1, Relaxed);
                 self.acts.wrote |= writes;
                 let ph = ps.as_ref().map_or(0, |p| p.0.hash);
+                self.ex.checkpoint(if ph != 0 { ph } else { vs.hash }, true);
                 self.check(|| format!("vs {:016x} ps {ph:016x} {:?}", vs.hash, plan.args));
                 if word_probe().is_some() && self.shot.is_some() {
                     let vh = vs.hash;
