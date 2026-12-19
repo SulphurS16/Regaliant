@@ -156,9 +156,20 @@ pub fn walked(n: u64) {
     moved();
 }
 
-/// The game reads what its card may have written in `ranges`: waits until what the submissions
-/// handed over so far write is in guest memory, at most `limit`. (A list that itself waits for
-/// something later is not waited for: nothing could bring it while the game stands here.)
+/// What the builder's commands may have written of guest memory and is not there yet: from, to, and the
+/// mark it comes with, in their order.
+static WRITES: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The mark after which the last write so far over `ranges` is in guest memory (0: it is).
+fn last_write(writes: &std::collections::VecDeque<(u64, u64, u64)>, ranges: &[(u64, u64)]) -> u64 {
+    writes.iter().rev().find(|w| ranges.iter().any(|&(a, n)| w.0 < a + n && a < w.1)).map_or(0, |w| w.2)
+}
+
+/// The game reads what its card may have written in `ranges`: waits until the submissions handed over
+/// so far are walked and the last write of theirs there is in guest memory, at most `limit`. (A list
+/// that itself waits for something later is not waited for: nothing could bring it while the game
+/// stands here. Until 2026-12-19 everything they wrote was waited for: 10-14 ms of a frame's 84 for an
+/// entry of a ring an earlier frame had filled, run 20261219-034140.)
 pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     // (Memory whose results did not go back so far: they do from now on, and what the card holds of
     // it comes over now.)
@@ -183,7 +194,21 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
         super::frame::wake();
     }
     let want = HANDED.load(Acquire);
-    let here = || WALKED.load(Acquire) >= want && SERVED.load(Acquire) >= asked && ARRIVED.load(Acquire) >= SENT.load(Acquire);
+    let need = std::cell::Cell::new(None);
+    let here = || {
+        if WALKED.load(Acquire) < want || SERVED.load(Acquire) < asked {
+            return false;
+        }
+        let arrived = ARRIVED.load(Acquire);
+        // (Looked up once, with every list walked: what is handed over later is not this read's.)
+        let n = match need.get() {
+            Some(n) => n,
+            None if arrived >= SENT.load(Acquire) => 0,
+            None => last_write(&WRITES.lock(), ranges),
+        };
+        need.set(Some(n));
+        arrived >= n
+    };
     if here() {
         return None;
     }
@@ -271,6 +296,8 @@ pub struct Acts {
     ranges: Vec<(u64, u64)>,
     /// Its programs wrote memory since the last gather.
     pub wrote: bool,
+    /// What its commands may have written since the last point, each range once (`WRITES`).
+    spans: crate::gpu::fx::Set<(u64, u64)>,
 }
 
 impl Acts {
@@ -289,6 +316,11 @@ impl Acts {
     pub fn statistics(&mut self, buf: u64, reset: bool) {
         self.list.push(Done::Lod(buf, reset));
     }
+    /// A command may write guest [a, a + n).
+    pub fn writes(&mut self, a: u64, n: u64) {
+        self.spans.insert((a, n));
+    }
+
     /// A copy or fill of the card's wrote guest [a, a + n).
     pub fn range(&mut self, a: u64, n: u64) {
         if n > 0 {
@@ -330,6 +362,15 @@ impl Acts {
                 Some(l) if a <= l.0 + l.1 => l.1 = l.1.max(a + n - l.0),
                 _ => joined.push((a, n)),
             }
+        }
+        {
+            // (Told before the mark is: a reader that finds every list walked finds these too.)
+            let mut g = WRITES.lock();
+            let done = ARRIVED.load(Acquire);
+            while g.front().is_some_and(|w| w.2 <= done) {
+                g.pop_front();
+            }
+            g.extend(self.spans.drain().map(|(a, b)| (a, a.saturating_add(b), n)));
         }
         SENT.store(n, Release);
         let r = super::exec::solo_send(ex, list, std::mem::take(&mut self.wrote), &joined);
@@ -412,5 +453,22 @@ impl Show {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read waits for the last write over what it reads, not for what came after it elsewhere.
+    #[test]
+    fn the_last_write_there() {
+        let w: std::collections::VecDeque<_> = [(0x1000, 0x2000, 5), (0x1800, 0x1900, 6), (0x8000, 0x9000, 7), (0x1000, 0x1010, 8)].into();
+        assert_eq!(last_write(&w, &[(0x1840, 8)]), 6);
+        assert_eq!(last_write(&w, &[(0x1a00, 0x100)]), 5);
+        assert_eq!(last_write(&w, &[(0x100c, 4)]), 8);
+        assert_eq!(last_write(&w, &[(0x2000, 0x6000)]), 0, "between them: the ends are not in them");
+        assert_eq!(last_write(&w, &[(0x3000, 4), (0x8ffc, 4)]), 7, "any of several ranges");
+        assert_eq!(last_write(&w, &[]), 0);
     }
 }

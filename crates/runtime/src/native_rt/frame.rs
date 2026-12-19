@@ -721,7 +721,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -1200,6 +1200,8 @@ struct Builder {
     solo: bool,
     acts: super::solo::Acts,
     show: super::solo::Show,
+    /// The draws and dispatches recorded since work last went to the card.
+    since: u32,
     /// The last frames' last submissions (their values on the executor's timeline).
     ends: std::collections::VecDeque<u64>,
     /// The wait just met was released by the CPU (`label_wait`): looks from before it do not count.
@@ -1363,6 +1365,8 @@ impl ::native::record::Memory for Noted<'_> {
 
 /// A texture's memory is behind the card: not made from it now (`Reg::miss`).
 const BEHIND: &str = "its memory is fetched first";
+/// Alone: the draws and dispatches of a list that go to the card in one piece.
+const PIECE: u32 = 192;
 /// Alone: guest memory fetched from the card: how often, the pages.
 static FETCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -2474,6 +2478,15 @@ impl Builder {
             let e = &l.entries[*i];
             *i += 1;
             let cmd = super::tape::apply(e, l, &mut regs, &mut ds);
+            // (Alone a long list goes to the card in pieces: it works on the first while the rest is
+            // walked. The game stands waiting for what the longest ones bring.)
+            if self.solo && self.drawing && matches!(cmd, Some(Command::Draw { .. } | Command::DrawIndirect { .. } | Command::Dispatch { .. } | Command::DispatchIndirect { .. })) {
+                self.since += 1;
+                if self.since > PIECE {
+                    self.since = 0;
+                    self.submit_now();
+                }
+            }
             match cmd {
                 Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => self.draw(&regs, &ds, &c),
                 Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) if self.drawing && !self.compute_now() => {
@@ -2765,6 +2778,9 @@ impl Builder {
     /// Guest [addr, addr + n) the next command's to write, outside the programs (labels, fills and
     /// copies): what the card lacks there goes to it first, the pages the GPU's from now on.
     fn claim(&mut self, addr: u64, n: u64) {
+        if self.solo {
+            self.acts.writes(addr, n);
+        }
         self.upload(addr, n);
         self.flush_uploads();
         self.pages.wrote(&mut pages::Game, addr, n, &mut self.batch);
@@ -3071,6 +3087,9 @@ impl Builder {
         let pm = Prof::new(13);
         for &(r, base, size) in &srcs.ranges {
             if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
+                if self.solo {
+                    self.acts.writes(base, size.min(256 << 20));
+                }
                 if self.pages.wrote(&mut pages::Game, base, size.min(256 << 20), &mut self.batch) && self.solo {
                     let n = size.min(256 << 20);
                     pages::written_back(base, n);
