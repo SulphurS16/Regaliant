@@ -101,7 +101,8 @@ extern "sysv64" fn create(w: i32, h: i32, d: i32, a4: i32, a5: i32, format: u32,
         at.entry(base).or_insert([0, 0])[kind] += 1;
     }
     if kind == 1 {
-        TARGETS.fetch_add(1, Ordering::Release);
+        let nth = TARGETS.fetch_add(1, Ordering::Release) + 1;
+        LAST_TARGET.lock().get_or_insert_with(HashMap::new).insert(base, nth);
     }
     t
 }
@@ -134,6 +135,23 @@ pub fn named(base: u64) -> Option<String> {
     let g = MADE.lock();
     let m = g.as_ref()?.values().find(|e| e.base == base)?;
     Some(format!("'{}' usage {}", m.name, m.usage))
+}
+
+/// The newest target or storage image the engine's maker made at memory `base`: how many it had made
+/// by then (0: none).
+pub fn target_serial(base: u64) -> u64 {
+    LAST_TARGET.lock().as_ref().and_then(|m| m.get(&base).copied()).unwrap_or(0)
+}
+
+static LAST_TARGET: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Width, height and slices of the texture the engine's maker made at memory `base`, from its
+/// descriptor (the lamps' kept shadows: 1024x1024, 80 slices).
+pub fn slices_at(base: u64) -> Option<(u32, u32, u32)> {
+    let g = MADE.lock();
+    let m = g.as_ref()?.values().find(|e| e.base == base)?;
+    let t = crate::gpu::desc::Tsharp::decode(&m.desc);
+    Some((t.width, t.height, if matches!(t.ty, 11 | 12 | 13 | 15) { t.depth.max(1) } else { 1 }))
 }
 
 #[allow(dead_code)]

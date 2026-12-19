@@ -306,6 +306,19 @@ pub fn texture_arrived(base: u64, len: u64) {
     }
 }
 
+/// Textures from files as the engine's loaders tell them (`half::streaming`): the texture's memory, its
+/// descriptor, and the slices of it the file came into (the first, how many; None: the texture itself).
+static FILED: Mutex<Vec<(u64, [u32; 8], Option<(u32, u32)>)>> = Mutex::new(Vec::new());
+
+pub fn texture_filed(base: u64, desc: [u32; 8], slices: Option<(u32, u32)>) {
+    if on() && base != 0 {
+        let mut g = FILED.lock();
+        if g.len() < 1 << 16 {
+            g.push((base, desc, slices));
+        }
+    }
+}
+
 /// The engine's GPU copies from staging memory (`half::copies`), their sources' bytes as the
 /// copies were recorded, while a frame is to be taken: given to the next submission taken, whose
 /// memory they are laid over (when the builder runs no compute, `DS_HALF_DRAW_COMPUTE=0`).
@@ -1535,9 +1548,122 @@ struct Imgs {
     /// The images something drew, stored or cleared, and the ones read before anything did.
     filled: HashSet<TKey>,
     unfilled: HashSet<TKey>,
+    /// Slices that came from files into arrays the GPU draws into too, by the array's memory, with its
+    /// descriptor: the lamps' kept shadows. An image made there later has them read in as well.
+    filed: HashMap<u64, ([u32; 8], std::collections::BTreeSet<u32>)>,
+    /// Memory of images the GPU wrote where a file's texture lies now (with the targets the engine had
+    /// made by then): read as that texture until the GPU writes there again or a newer target is made.
+    gone: HashMap<u64, u64>,
+}
+
+/// The slices of a target first drawn into slice `need` - 1: all the engine made it with, where that is
+/// known (the array of the lamps' kept shadows: 80): made as large as each draw needed, it would be
+/// made anew as it grows, the slices before left behind.
+fn slices_for(need: u32, made: Option<u32>) -> u32 {
+    let n = if need > 1 { need.next_power_of_two().min(2048) } else { 1 };
+    match made {
+        Some(m) if m >= need => m,
+        _ => n,
+    }
 }
 
 impl Imgs {
+    /// A new image `k` takes along what the largest image of its kind at that address holds (it is
+    /// made again with more slices or levels).
+    fn carry(&mut self, ex: &mut Exec, k: TKey, img: &NImage) {
+        let f = vk::Format::from_raw(k.1);
+        let depth = crate::gpu::images::is_depth(f);
+        let like = |o: &TKey| *o != k && o.2 == k.2 && o.3 == k.3 && (o.5 | k.5) & VOLUME == 0 && if depth { o.1 == k.1 } else { !crate::gpu::images::is_depth(vk::Format::from_raw(o.1)) && crate::gpu::images::texel_bytes(vk::Format::from_raw(o.1)) == crate::gpu::images::texel_bytes(f) };
+        let Some(old) = self.by_base.get(&k.0).and_then(|ks| ks.iter().copied().filter(like).max_by_key(|o| (self.written.get(&k.0) == Some(o), o.4))) else { return };
+        let Some((from, _, _)) = self.targets.get(&old) else { return };
+        let r = ex.carry(from, img);
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Relaxed) < 64 {
+            crate::info!("half: frame builder: the image at {:#x} {f:?} {}x{} made again with {} slices in place of {}, what it held taken along{}", k.0, k.2, k.3, k.4, old.4, r.map_or_else(|e| format!(": NOT, {e}"), |_| String::new()));
+        }
+    }
+
+    /// Whether the memory at `base` holds a file's texture now, not the image the GPU wrote there.
+    fn is_gone(&self, base: u64) -> bool {
+        !self.gone.is_empty() && self.gone.get(&base).is_some_and(|&n| crate::half::textures::target_serial(base) <= n)
+    }
+
+    /// Slices `list` of the texture at `base` (`desc`), from the game's memory into the images there
+    /// (`only` one of them, just made): how many went in.
+    fn read_slices(&self, ex: &mut Exec, base: u64, desc: &[u32; 8], list: &[u32], only: Option<TKey>) -> Result<u32, String> {
+        let ts = crate::gpu::desc::Tsharp::decode(desc);
+        let el = crate::gpu::images::elem_log2(ts.format).ok_or("its texel size")?;
+        let levels = (ts.max_mip + 1).clamp(1, 16);
+        let l = crate::gpu::tiling::layout(ts.sw_mode, el, ts.width, ts.height, levels, (169..=182).contains(&ts.format)).ok_or("its layout")?;
+        let Some(&last) = list.iter().max() else { return Ok(0) };
+        let size = l.size(last + 1);
+        if !crate::gpu::cp::guest_readable(base, size) {
+            return Err("its memory".into());
+        }
+        // SAFETY: readable memory of the game's (checked above).
+        let src = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
+        let keys: Vec<TKey> = self.by_base.get(&base).into_iter().flatten().copied().filter(|k| only.is_none_or(|o| o == *k) && k.2 == ts.width && k.3 == ts.height && k.5 & VOLUME == 0 && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == 1 << el).collect();
+        let (mut n, mut buf) = (0, Vec::new());
+        for k in keys {
+            let Some((img, _, _)) = self.targets.get(&k) else { continue };
+            if img.aspect == (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+                continue;
+            }
+            for &z in list.iter().filter(|&&z| z < k.4.max(1)) {
+                for mip in 0..levels.min(k.5 & (VOLUME - 1)).max(1) {
+                    l.detile(src, mip as usize, z, &mut buf);
+                    ex.upload_level(img, mip, z, 1, &buf)?;
+                }
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// What the loaders told (`FILED`): a slice of an array into its images, a texture in the place of
+    /// an image the GPU wrote.
+    fn file_came(&mut self, ex: &mut Exec, base: u64, desc: [u32; 8], slices: Option<(u32, u32)>) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        match slices {
+            Some((z0, n)) => {
+                let list: Vec<u32> = (z0..z0 + n).collect();
+                let e = self.filed.entry(base).or_insert_with(|| (desc, Default::default()));
+                e.0 = desc;
+                e.1.extend(&list);
+                if !self.by_base.contains_key(&base) {
+                    return;
+                }
+                let r = self.read_slices(ex, base, &desc, &list, None);
+                if N.fetch_add(1, Relaxed) < 24 {
+                    crate::info!("half: frame builder: slices {z0}..{} of {base:#x} {} from a file: {}", z0 + n, crate::half::textures::named(base).unwrap_or_default(), r.map_or_else(|e| format!("NOT read into its images: {e}"), |n| format!("read into its images ({n} in all)")));
+                }
+            }
+            None => {
+                if !(self.by_base.contains_key(&base) || self.stencil_of.contains_key(&base) || crate::half::textures::target_at(base)) {
+                    return;
+                }
+                // (One of its size the GPU writes too begins with the file's texels.)
+                let layers = { let t = crate::gpu::desc::Tsharp::decode(&desc); if matches!(t.ty, 11 | 12 | 13 | 15) { t.depth.clamp(1, 256) } else { 1 } };
+                let _ = self.read_slices(ex, base, &desc, &(0..layers).collect::<Vec<u32>>(), None);
+                if self.gone.insert(base, crate::half::textures::targets_made()).is_none() && N.fetch_add(1, Relaxed) < 24 {
+                    crate::info!("half: frame builder: a file's texture lies at {base:#x} now, where the GPU wrote an image: read from memory");
+                }
+                self.epoch += 1;
+            }
+        }
+    }
+
+    /// The slices that came from files before image `k` was made there, read into it.
+    fn read_filed(&self, ex: &mut Exec, k: TKey) {
+        let Some((desc, set)) = self.filed.get(&k.0) else { return };
+        let list: Vec<u32> = set.iter().copied().collect();
+        let r = self.read_slices(ex, k.0, desc, &list, Some(k));
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Relaxed) < 24 {
+            crate::info!("half: frame builder: the image made at {:#x} {:?}: {} slices that came from files before it: {}", k.0, vk::Format::from_raw(k.1), list.len(), r.map_or_else(|e| format!("NOT read: {e}"), |n| format!("{n} read in")));
+        }
+    }
+
     /// A new image at its address.
     fn add(&mut self, ex: &mut Exec, k: TKey, img: NImage, fmt: vk::Format) {
         // (One of the same key there already was found by nothing: given up, never left behind. Two
@@ -1570,6 +1696,9 @@ impl Imgs {
 
     /// An image about to be drawn to, stored to or cleared.
     fn fill(&mut self, k: TKey) {
+        if !self.gone.is_empty() && self.gone.remove(&k.0).is_some() {
+            self.epoch += 1;
+        }
         if !self.filled.contains(&k) {
             self.filled.insert(k);
             if self.unfilled.remove(&k) {
@@ -2200,6 +2329,9 @@ impl Reg<'_> {
         // (A sampled view of memory nothing drew or wrote yet: a texture, unless the engine made it
         // as a target or storage image (`half::textures::target_at`), whose texels in guest memory
         // are stale: then the image made here, zeroed, as the GPU's.)
+        if !view.storage && imgs.is_gone(ts.base) {
+            return None;
+        }
         if !view.storage && !imgs.by_base.contains_key(&ts.base) && !imgs.stencil_of.contains_key(&ts.base) && !crate::half::textures::target_at(ts.base) {
             return None;
         }
@@ -2290,7 +2422,9 @@ impl Reg<'_> {
                 }
                 let img = ex.make_image(&ImageDesc { format: fmt, width: ts.width, height: ts.height, layers: t_layers, levels, ty3d: vol, cube: false }).ok()?;
                 let k = (ts.base, fmt.as_raw(), ts.width, ts.height, t_layers, levels | if vol { VOLUME } else { 0 });
+                imgs.carry(ex, k, &img);
                 imgs.add(ex, k, img, fmt);
+                imgs.read_filed(ex, k);
                 k
             }
         };
@@ -3150,13 +3284,15 @@ impl Builder {
         let id = match found {
             Some(k) => k,
             None => {
-                let layers = if need > 1 { need.next_power_of_two().min(2048) } else { 1 };
+                let layers = slices_for(need, crate::half::textures::slices_at(key.base).filter(|x| !key.ty3d && x.0 == key.width && x.1 == key.height).map(|x| x.2));
                 let levels = key.levels.max(mip + 1).max(1);
                 let d = ImageDesc { format: key.format, width: key.width.max(1), height: key.height.max(1), layers, levels, ty3d: key.ty3d, cube: key.cube };
                 match self.ex.make_image(&d) {
                     Ok(img) => {
                         let id = (key.base, key.format.as_raw(), key.width, key.height, layers, levels | if key.ty3d { VOLUME } else { 0 });
+                        self.imgs.carry(&mut self.ex, id, &img);
                         self.imgs.add(&mut self.ex, id, img, key.format);
+                        self.imgs.read_filed(&mut self.ex, id);
                         id
                     }
                     Err(e) => {
@@ -3527,6 +3663,12 @@ impl Builder {
     /// Texture data that arrived since (`ARRIVALS`): the textures made from that memory marked to
     /// be read again at their next use.
     fn texture_arrivals(&mut self) {
+        // (The lamps' kept shadows come from files into an array the GPU draws into: never read into it,
+        // those lamps shone without their shadows, the hall and the cellar of 1-1 a fifth too bright,
+        // runs 20261219-044455 and -051017.)
+        for (base, desc, slices) in std::mem::take(&mut *FILED.lock()) {
+            self.imgs.file_came(&mut self.ex, base, desc, slices);
+        }
         let arrived = std::mem::take(&mut *ARRIVALS.lock());
         if arrived.is_empty() {
             return;
@@ -4745,6 +4887,16 @@ mod tests {
             };
             assert_eq!(native_class(f), want, "{name} ({raw})");
         }
+    }
+
+    /// A target's slices: the engine's, where they hold the slice drawn; else as before.
+    #[test]
+    fn slices() {
+        assert_eq!(slices_for(1, Some(80)), 80, "the lamps' shadows, whole from the first draw");
+        assert_eq!(slices_for(41, Some(80)), 80);
+        assert_eq!(slices_for(81, Some(80)), 128, "more than the engine made: another image there");
+        assert_eq!((slices_for(1, None), slices_for(3, None), slices_for(4, None)), (1, 4, 4));
+        assert_eq!(slices_for(1, Some(1)), 1);
     }
 
     /// The switches' values as they are written, and a switch set again.

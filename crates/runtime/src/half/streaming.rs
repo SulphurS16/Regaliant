@@ -28,6 +28,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// lowered, bytes; files put into a slice of an array; bytes of stream reads told.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// The descriptor of the texture whose fields begin with it at `a`.
+fn desc_at(a: u64) -> Option<[u32; 8]> {
+    rd::<[u32; 8]>(a)
+}
+
 fn rd<T: Copy>(a: u64) -> Option<T> {
     crate::gpu::cp::guest_readable(a, std::mem::size_of::<T>() as u64).then(|| unsafe { std::ptr::read_unaligned(a as *const T) })
 }
@@ -105,6 +110,9 @@ extern "sysv64" fn from_file(build: u64, end: u64, x: u64, tag: u64) -> u64 {
     if let (Some(base), Some(resident)) = (rd::<u64>(tex + 0x98), rd::<u32>(tex + 0x27c)) {
         if base != 0 {
             FILES.lock().get_or_insert_with(Default::default).insert(base, resident as u64);
+            if let Some(d) = desc_at(tex + 0xbc) {
+                crate::native_rt::frame::texture_filed(base, d, None);
+            }
         }
     }
     tex
@@ -127,6 +135,10 @@ extern "sysv64" fn into_pool(pool: u64, stream: u64, slice: i32, desc: u64) {
     }
     let at = base + bytes / faces * faces * slice as u64;
     crate::native_rt::watch::maker_write(at, bytes);
+    // (And whose slice it is: an array the GPU draws into as well, the lamps' kept shadows.)
+    if let Some(d) = desc_at(pool + 0xbc) {
+        crate::native_rt::frame::texture_filed(base, d, Some((slice as u32 * faces as u32, faces as u32)));
+    }
     COUNTS[6].fetch_add(1, Relaxed);
 }
 
