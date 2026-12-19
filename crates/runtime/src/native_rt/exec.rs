@@ -5881,7 +5881,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         let _gate = super::importgate::store();
         // (The new renderer's frame builder tells these stores from the CPU's.)
-        let mut land = super::pages::landing();
+        let mut land = super::pages::landing(base);
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
@@ -6663,10 +6663,8 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         let _gate = super::importgate::store();
-                                        let mut land = super::pages::landing();
-                                        let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
-                                        land.note_span(buf, crate::gpu::lodstats::BUFFER_BYTES);
-                                        drop(land);
+                                        let (mut sampled, mut by_mip) = Default::default();
+                                        super::pages::store_span(buf, crate::gpu::lodstats::BUFFER_BYTES, || (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) });
                                         static LOD_LOG: AtomicU64 = AtomicU64::new(0);
                                         let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
                                         if k < 4 || k.is_power_of_two() || k % 300 == 0 {
@@ -6683,9 +6681,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
                                         let _gate = super::importgate::store();
-                                        let mut land = super::pages::landing();
-                                        unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
-                                        land.note_span(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        super::pages::store_span(buf, crate::gpu::lodstats::BUFFER_BYTES, || _ = unsafe { crate::gpu::lodstats::report(buf, 1, reset) });
                                     }
                                 }
                             },

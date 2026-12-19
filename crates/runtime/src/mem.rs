@@ -2161,6 +2161,18 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     r
 }
 
+/// The 4 KiB page at guest address `a` as it stands, or None where nothing is there to read: asked of
+/// the system, so that memory the game gives back meanwhile is no fault.
+pub fn page_if_there(a: u64) -> Option<[u32; 1024]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut w = [0u32; 1024];
+    let mut got = 0usize;
+    // SAFETY: the system checks the source; the destination is ours and as long.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), a as *const _, w.as_mut_ptr() as *mut _, 4096, &mut got) } != 0;
+    (ok && got == 4096).then_some(w)
+}
+
 /// `take_written` with no other reader of the write watch to tell (the new renderer alone,
 /// `native_rt::ww::half_take`): the pages of guest [lo, hi) written since their last take, into `out`
 /// as page addresses in order. Memory the write watch does not cover goes the long way.

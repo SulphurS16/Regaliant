@@ -135,6 +135,8 @@ static K_WAITAT: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_WAITAT", hexes);
 /// `half-chain.csv`.
 static K_CHAIN: Knob<u64> = Knob::new("DS_HALF_DRAW_CHAIN", |v| v.trim().parse().unwrap_or(0));
 static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1");
+/// `half cost <frames>`: the walk's time in the next frames' draws and dispatches by program, in the log.
+static K_COST: Knob<u32> = Knob::new("DS_HALF_DRAW_COST", |v| v.trim().parse().unwrap_or(0));
 /// `half draws 1`: the next frame's draws by kind (targets, depth state) in the log.
 static K_DRAWS: Knob<bool> = Knob::new("DS_HALF_DRAW_DRAWS", |v| v.trim() == "1");
 static K_WATCHJUMP: Knob<Option<f32>> = Knob::new("DS_HALF_DRAW_WATCHJUMP", |v| v.trim().parse().ok());
@@ -163,6 +165,7 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "WATCHJUMP" => _ = K_WATCHJUMP.set(value),
         "READCHECK" => _ = K_READCHECK.set(value),
         "GPROF" => _ = K_GPROF.set(value),
+        "COST" => _ = K_COST.set(value),
         "CHAIN" => _ = K_CHAIN.set(value),
         "DRAWS" => _ = K_DRAWS.set(value),
         "WAITAT" => _ = K_WAITAT.set(value),
@@ -461,8 +464,10 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     let g = tx.lock();
     let n = super::solo::handed();
     super::solo::mark("handed", n, queue as u64);
-    let _ = g.send(Item::Submission(queue, snap.clone(), None, super::solo::moment()));
-    if has_flip(snap) {
+    let (m, flip) = (super::solo::moment(), has_flip(snap));
+    super::solo::submitted(m, flip);
+    let _ = g.send(Item::Submission(queue, snap.clone(), None, m));
+    if flip {
         let _ = g.send(Item::End);
     }
     n
@@ -744,7 +749,10 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    if solo {
+        pages::look_ahead(b.pages.state());
+    }
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -815,6 +823,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
                         b.frame_from = b.pages.at();
+                        b.pages.frame_begins();
                         // (`half gprof 1`: this frame on the card, command by command.)
                         if *K_GPROF.get() {
                             b.gprof = b.ex.gprof_begin().is_ok();
@@ -1064,6 +1073,24 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 }
                 crate::info!("half: alone: a frame in the last 30: {:.0} pages of results back in guest memory ({:.0} KiB of them written), {:.0} lost (the ring full); in all 30 the engine waited {fr} times before it freed a frame's memory, {fms:.0} ms", d[0], d[1] / 256.0, d[2]);
             }
+            if solo {
+                let a = b.pages.state();
+                let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
+                let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
+                if w.iter().sum::<u64>() > 0 {
+                    crate::info!("half: alone: in the last 30 frames these pages began to go back: {} of small written ranges, {} of the arrays the game reads, {} the CPU wrote words in, {} it was told to have written in, {} asked for", w[0], w[1], w[2], w[3], w[4]);
+                }
+                crate::info!("half: alone: looked at ahead, a frame in the last 30: {:.1} rounds of {:.2} ms, {:.0} looks over {:.0} MiB, {:.0} pages found written, {:.0} of its GPU's compared, {:.0} with none of the CPU's", d[0], d[1] / 1e6 / d[0].max(0.01), d[2], d[3], d[4], d[5], d[6]);
+            }
+            {
+                let a = b.pages.state();
+                let n = a.late.swap(0, Relaxed);
+                if n > 0 {
+                    let names = crate::engine::names();
+                    let l: Vec<String> = std::mem::take(&mut *a.late_at.lock()).iter().take(12).map(|p| { let x = super::exec::SPAN_BASE + (p << 12); let o = crate::engine::owner(x); format!("{x:#x} ({o:#x} {})", names.get(&o).map_or("", |s| s.as_str())) }).collect();
+                    crate::info!("half: frame builder: {n} times in the last 30 frames a window nobody had written in for long was: the card had it from the next frame on: {}", l.join(", "));
+                }
+            }
             let (m, o) = (b.pages.stats, b.said);
             b.said = m;
             let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
@@ -1213,6 +1240,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.sweep();
         }
         b.build_later();
+        b.cost_end();
         drop(between);
     }
 }
@@ -1237,7 +1265,7 @@ struct Builder {
     /// Alone: the engine's frame memory's allocator (`engine::arena_owner`), and the large ranges the
     /// programs wrote outside it, with the frames they did.
     arena: u8,
-    large: HashMap<(u64, u64), u32>,
+    large: HashMap<(u64, u64), (u32, u64)>,
     /// With the check: the pages brought back by allocator (all, by the rule, the first, the last).
     back_by: std::collections::BTreeMap<u8, (u64, u64, u64, u64)>,
     /// What had gone back to guest memory at the last log line (`exec::solo_returned`).
@@ -1248,6 +1276,10 @@ struct Builder {
     cmp_last: HashMap<u64, u32>,
     /// This submission is one `DS_HALF_DRAW_LISTOF` lists.
     listed: bool,
+    /// `half cost`: the frames left, those asked for, and by program (a draw's two) the commands, their
+    /// time (`ticks`) and a pipeline's first one; the programs of the command walked now.
+    cost: Option<(u32, u32, HashMap<(u64, u64), (u64, u64)>)>,
+    now_prog: (u64, u64),
     /// A profile of this frame on the card is under way (`half gprof 1`), and the executor's counts
     /// as last logged.
     gprof: bool,
@@ -2632,14 +2664,24 @@ impl Builder {
                 }
             }
             match cmd {
-                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => self.draw(&regs, &ds, &c),
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) if self.drawing => {
+                    let t = self.cost.is_some().then(ticks);
+                    self.draw(&regs, &ds, &c);
+                    self.costs(t);
+                }
                 Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) if self.drawing && !self.compute_now() => {
                     COUNTS[3].fetch_add(1, Relaxed);
                 }
-                Some(Command::Dispatch { groups, initiator }) if self.drawing => self.dispatch(&regs, Groups::Direct(groups), initiator),
+                Some(Command::Dispatch { groups, initiator }) if self.drawing => {
+                    let t = self.cost.is_some().then(ticks);
+                    self.dispatch(&regs, Groups::Direct(groups), initiator);
+                    self.costs(t);
+                }
                 Some(Command::DispatchIndirect { addr, initiator }) if self.drawing => {
+                    let t = self.cost.is_some().then(ticks);
                     self.upload(addr, 12);
                     self.dispatch(&regs, Groups::Indirect(addr), initiator);
+                    self.costs(t);
                 }
                 Some(Command::ClearState) => shadow::clear_context(&mut regs),
                 // (A wait on a label the builder's commands write: the queue waits here until
@@ -2744,6 +2786,54 @@ impl Builder {
         self.drawing = drawing;
         self.queues.insert(queue, (regs, ds));
         done
+    }
+
+    /// `half cost`: the command just walked, begun at `t`.
+    fn costs(&mut self, t: Option<u64>) {
+        if let (Some(t), Some((_, _, by))) = (t, &mut self.cost) {
+            let e = by.entry(self.now_prog).or_insert((0, 0));
+            *e = (e.0 + 1, e.1 + ticks().wrapping_sub(t));
+        }
+    }
+
+    /// `half cost` at a frame's end: the lists once its frames are over.
+    fn cost_end(&mut self) {
+        if let Some((left, _, _)) = &mut self.cost {
+            *left -= 1;
+            if *left > 0 {
+                return;
+            }
+        }
+        let Some((_, n, by)) = self.cost.take() else {
+            let n = *K_COST.get();
+            if n > 0 {
+                K_COST.set("");
+                self.cost = Some((n, n, HashMap::default()));
+            }
+            return;
+        };
+        let f = n.max(1) as f64;
+        let ms = |t: u64| t as f64 * ns_a_tick() / 1e6 / f;
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        for (what, is) in [("draws", true), ("dispatches", false)] {
+            let of = v.iter().filter(|x| (x.0 .0 != 0) == is);
+            let (k, n, t) = of.fold((0, 0, 0), |a, x| (a.0 + 1, a.1 + x.1 .0, a.2 + x.1 .1));
+            crate::info!("half: frame builder: cost: a frame's {what}: {:.0} of {k} programs, {:.2} ms", n as f64 / f, ms(t));
+        }
+        let of = |h: u64| self.progs.values().flatten().find(|(p, _)| p.hash == h).map_or(String::new(), |(p, w)| {
+            use rdna::analysis::ResKind as K;
+            let c = |k: K| p.plan.resources.iter().filter(|r| r.kind == k).count();
+            format!("{} loads, {} buffers, {} globals ({} written), {} images, {} tables, {} samplers, {} dwords", p.plan.loads.len(), c(K::Buffer), c(K::Global), p.plan.resources.iter().filter(|r| r.written && matches!(r.kind, K::Buffer | K::Global)).count(), c(K::Image), c(K::ImageTable), c(K::Sampler), w.dwords())
+        });
+        for ((a, b), (n, t)) in v.iter().take(70) {
+            let each = ms(*t) * f * 1e3 / (*n).max(1) as f64;
+            if *a != 0 {
+                crate::info!("half: frame builder: cost:   {:.2} ms in {:.0} draws, {each:.1} us each: vs {a:016x} ({}) ps {b:016x} ({})", ms(*t), *n as f64 / f, of(*a), of(*b));
+            } else {
+                crate::info!("half: frame builder: cost:   {:.2} ms in {:.0} dispatches, {each:.1} us each: cs {b:016x} ({})", ms(*t), *n as f64 / f, of(*b));
+            }
+        }
     }
 
     /// A submission of `queue` handed over: walked after the queue's earlier ones still waiting,
@@ -2927,7 +3017,7 @@ impl Builder {
         }
         self.upload(addr, n);
         self.flush_uploads();
-        self.pages.wrote(&mut pages::Game, addr, n, &mut self.batch);
+        self.pages.wrote(&mut pages::Game, addr, n);
         self.flush_uploads();
     }
 
@@ -3028,9 +3118,22 @@ impl Builder {
 
     /// What `upload` found copied to the card, before the next command.
     fn flush_uploads(&mut self) {
+        self.pages.found(&mut self.batch);
         if self.batch.is_empty() {
             return;
         }
+        // (The words kept after the runs: where both are of one page, in two copies.)
+        let (r, k) = (&self.batch.runs, &self.batch.kept);
+        if !r.is_empty() && !k.is_empty() && (r.len() * k.len() > 4096 || k.iter().any(|k| r.iter().any(|r| k.0 < r.0 + r.1 && r.0 < k.0 + 4 * k.2 as u64))) {
+            let (kept, words) = (std::mem::take(&mut self.batch.kept), std::mem::take(&mut self.batch.words));
+            self.copy_batch();
+            (self.batch.kept, self.batch.words) = (kept, words);
+        }
+        self.copy_batch();
+    }
+
+    /// The batch to the card in one copy.
+    fn copy_batch(&mut self) {
         {
             let _p = Prof::new(2);
             let _c = Prof::new(15);
@@ -3234,16 +3337,19 @@ impl Builder {
                 if self.solo {
                     self.acts.writes(base, size.min(256 << 20));
                 }
-                if self.pages.wrote(&mut pages::Game, base, size.min(256 << 20), &mut self.batch) && self.solo {
+                if self.pages.wrote(&mut pages::Game, base, size.min(256 << 20)) && self.solo {
                     let n = size.min(256 << 20);
                     pages::written_back(base, n);
                     // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame
                     // memory, a new one each time, never.)
                     if n > 64 << 10 && crate::engine::owner(base) != self.arena {
-                        let e = self.large.entry((base, n)).or_insert(0);
-                        *e += 1;
-                        if *e == 1 || *e == pages::FIRST_FRAMES {
-                            pages::back_for_now(base, n, *e == 1);
+                        let (k, last) = self.large.entry((base, n)).or_insert((0, u64::MAX));
+                        if *last != self.frame {
+                            *last = self.frame;
+                            *k += 1;
+                            if *k == 1 || *k == pages::FIRST_FRAMES {
+                                pages::back_for_now(base, n, *k == 1);
+                            }
                         }
                     }
                     if let Some(w) = &mut self.writers {
@@ -4185,6 +4291,7 @@ impl Builder {
             COUNTS[3].fetch_add(1, Relaxed);
             return;
         };
+        self.now_prog = (0, p.hash);
         let wave64 = initiator & (1 << 15) == 0;
         let mut job_at = 0u64;
         if job_probe() == Some(p.hash) && self.shot.is_some() && user.len() >= 2 {
@@ -4342,6 +4449,7 @@ impl Builder {
             return;
         };
         let ps = self.stage(1, regs);
+        self.now_prog = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash));
         let writes = vs.writes || ps.as_ref().is_some_and(|p| p.0.writes);
         let planned = {
             let _p = Prof::new(7);
