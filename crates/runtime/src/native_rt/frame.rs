@@ -415,6 +415,7 @@ struct Room<'a> {
     gpu: &'a [(u64, u32)],
     asks: &'a [Ask],
     spans: &'a [(u64, u32)],
+    seq: u64,
 }
 
 impl Room<'_> {
@@ -1109,7 +1110,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 let a = b.pages.state();
                 let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
                 let s = super::scan::STATS.each_ref().map(|x| x.swap(0, Relaxed));
-                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: their tables' pages became the GPU's since", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0);
+                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables' pages since", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0);
                 let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
                 crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
@@ -1381,7 +1382,7 @@ struct Builder {
     scan: super::scan::Scan,
     /// The places of a record's asks.
     got: Vec<u32>,
-    /// Records the scan had made that the builder wrote again: a table's page became the GPU's since.
+    /// Records the scan had made that the builder wrote again: a result came to a table's page since.
     again: u64,
     /// Pipelines a frame lacked, built after it (not while the engine is held).
     todo_g: Vec<((u64, u64, u64), &'static Prog, Option<&'static Prog>, rdna::translate::Spec, Option<rdna::translate::Spec>, ::native::exec::GfxDesc)>,
@@ -2802,8 +2803,8 @@ impl Builder {
             }
         }
         let mut stream = std::mem::take(&mut cur.stream);
-        let super::scan::Stream { cmds, words, ranges, gpu, asks, spans } = &mut *stream;
-        let mut room = Room { words, ranges, gpu, asks, spans };
+        let super::scan::Stream { cmds, words, ranges, gpu, asks, spans, seq } = &mut *stream;
+        let mut room = Room { words, ranges, gpu, asks, spans, seq: *seq };
         let done = loop {
             let Some(cmd) = cmds.get(cur.at) else { break true };
             cur.at += 1;
@@ -3285,10 +3286,10 @@ impl Builder {
     /// card) into the room `slot` keeps for it, the caller's to give back; and the classes of the
     /// images it binds (`classes_sig`).
     fn record(&mut self, s: &Stage, room: &mut Room, slot: usize) -> Option<(Rec, u64)> {
-        // (The scan's, where no check wants more of it and its tables' pages are the CPU's still.)
+        // (The scan's, where no check wants more of it and its tables stand as it read them.)
         if let Some(r) = s.ready.as_ref().filter(|_| self.plain()) {
             let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
-            if room.spans[part(r.spans)].iter().any(|&(a, n)| pages::gpus(a, n as u64)) {
+            if room.spans[part(r.spans)].iter().any(|&(a, n)| !pages::unchanged(a, n as u64, room.seq)) {
                 self.again += 1;
             } else {
                 let _p = Prof::new(1);

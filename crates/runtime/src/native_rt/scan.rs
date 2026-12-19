@@ -4,9 +4,9 @@
 //! **The commands.** What a draw or dispatch needs of the list and of the game's own memory alone is
 //! worked out here: the registers, the programs, the draw's state and arguments, and the record's words
 //! gathered through the game's tables (`Ready`). The builder does what takes the card: images and
-//! samplers given their places (`Ask`), memory brought over, the commands recorded. A table in a page the
-//! card writes in is left to the builder, which reads it when it comes to it (`Stage::ready` None), and so
-//! is one that became such a page since (`Stream::spans`). Alone this runs on a thread of its own, the
+//! samplers given their places (`Ask`), memory brought over, the commands recorded. A table the card has
+//! written and guest memory has not is left to the builder (`Stage::ready` None), and so is one where a
+//! result of the card's has come since it was read here (`Stream::spans`, `pages::unchanged`). Alone this runs on a thread of its own, the
 //! engine being submissions ahead; beside the current renderer the builder runs it itself, so that the
 //! comparison of every frame there covers it too.
 //!
@@ -151,6 +151,8 @@ pub struct Stream {
     pub(super) gpu: Vec<(u64, u32)>,
     pub(super) asks: Vec<Ask>,
     pub(super) spans: Vec<(u64, u32)>,
+    /// The landings done before any of them was read (`pages::landings`).
+    pub(super) seq: u64,
 }
 
 /// Streams' room to use again: a courtyard frame's are ~8 MB.
@@ -176,7 +178,8 @@ impl Stream {
     }
 }
 
-/// Guest memory as a record is gathered from it ahead: the CPU's own pages alone, each span noted.
+/// Guest memory as a record is gathered from it ahead, each span noted: what the card has and guest
+/// memory has not is left.
 struct Own<'a> {
     spans: &'a mut Vec<(u64, u32)>,
     left: bool,
@@ -185,7 +188,7 @@ struct Own<'a> {
 impl Memory for Own<'_> {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
-        if pages::gpus(addr, n) || !shadow::guest_mapped(addr, n) {
+        if pages::behind(addr, n) || !shadow::guest_mapped(addr, n) {
             self.left = true;
             return false;
         }
@@ -194,7 +197,7 @@ impl Memory for Own<'_> {
     }
 
     fn direct(&mut self, addr: u64, n: u64) -> bool {
-        if pages::gpus(addr, n) || !shadow::guest_mapped(addr, n) {
+        if pages::behind(addr, n) || !shadow::guest_mapped(addr, n) {
             return false;
         }
         self.spans.push((addr, n as u32));
@@ -347,6 +350,7 @@ impl Scan {
     pub(super) fn list(&mut self, queue: u32, s: &Snapshot) -> (Plan, Box<Stream>) {
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
         let mut st = Stream::new();
+        st.seq = pages::landings();
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
         let mut released: Vec<u64> = Vec::new();
@@ -513,8 +517,8 @@ impl Scan {
         Some(Stage { p, w, code, user: (at as u32, n as u32), ready })
     }
 
-    /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table in a page the
-    /// card writes in, one not readable now, a program that binds tables of images.
+    /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table the card has
+    /// and guest memory has not, one not readable now, a program that binds tables of images.
     fn ready(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], st: &mut Stream) -> Option<Ready> {
         use rdna::translate::native::HandleKind;
         if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {

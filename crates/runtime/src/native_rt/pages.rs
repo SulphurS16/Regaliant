@@ -1056,6 +1056,30 @@ fn shard(p: u64) -> &'static Mutex<Words> {
 /// The landings of results done so far, a page's each: one is numbered once its words are stored, so
 /// that a look taken after that number has its mark.
 static LANDINGS: AtomicU64 = AtomicU64::new(0);
+/// The last landing in each page of the span, kept words there or not.
+static LANDED_AT: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+
+/// A landing in page `p` (absolute) done: its number.
+fn landed(p: u64) -> u64 {
+    let n = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(x) = LANDED_AT.get().and_then(|v| v.get(p.checked_sub(SPAN_BASE / PAGE)? as usize)) {
+        x.store(n, Ordering::SeqCst);
+    }
+    n
+}
+
+/// The landings done so far, for `unchanged`.
+pub fn landings() -> u64 {
+    LANDINGS.load(Ordering::SeqCst)
+}
+
+/// Whether guest [a, a + n) reads now as it did after landing `seq`, as far as the card goes: none of its
+/// results came there since, and none is missing there.
+pub fn unchanged(a: u64, n: u64, seq: u64) -> bool {
+    let Some(v) = LANDED_AT.get() else { return !gpus(a, n) };
+    let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
+    y <= x || (v[((x - SPAN_BASE) / PAGE) as usize..(y - SPAN_BASE).div_ceil(PAGE) as usize].iter().all(|l| l.load(Ordering::SeqCst) <= seq) && !behind(a, n))
+}
 
 /// The frame builder looks at the write watch (`start`).
 static ON: AtomicBool = AtomicBool::new(false);
@@ -1104,6 +1128,7 @@ pub fn label_stored(a: u64, n: usize) {
 /// The builder starts: from now on the write watch keeps what it has not looked at.
 pub fn start() {
     super::ww::half_start();
+    let _ = LANDED_AT.set((0..(SPAN_END - SPAN_BASE) / PAGE).map(|_| AtomicU64::new(0)).collect());
     if super::solo::on() && super::solo::returns() != super::solo::Returns::All {
         let _ = BACK.set((0..(SPAN_END - SPAN_BASE) / PAGE / 64).map(|_| AtomicU64::new(0)).collect());
     }
@@ -1122,8 +1147,10 @@ pub fn landing(a: u64) -> Landing {
 impl Drop for Landing {
     /// Its words stored: the landing numbered.
     fn drop(&mut self) {
-        if let Some(w) = self.0.as_mut().and_then(|m| m.get_mut(&self.1)).filter(|w| w.landed == u64::MAX) {
-            w.landed = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(m) = self.0.as_mut() else { return };
+        let n = landed(self.1);
+        if let Some(w) = m.get_mut(&self.1).filter(|w| w.landed == u64::MAX) {
+            w.landed = n;
         }
     }
 }
@@ -1167,8 +1194,8 @@ pub fn store_span(a: u64, n: u64, f: impl FnOnce()) {
     parts.sort_unstable();
     let mut held: Vec<(usize, MutexGuard<'static, Words>)> = parts.into_iter().map(|i| (i, KEPT[i].lock())).collect();
     f();
-    let seq = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
     for p in p0..p1 {
+        let seq = landed(p);
         let (x, y) = ((p * PAGE).max(a & !3), ((p + 1) * PAGE).min(a + n));
         if let Some((_, m)) = held.iter_mut().find(|h| h.0 == p as usize % KEPT.len()) {
             // SAFETY: memory the host has just stored to.
@@ -1361,7 +1388,7 @@ pub fn land_page(a: u64, card: &[u32]) {
         }
     }
     if n > 0 {
-        w.landed = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
+        w.landed = landed(p);
     }
     LANDED_WORDS.fetch_add(n, Ordering::Relaxed);
 }
