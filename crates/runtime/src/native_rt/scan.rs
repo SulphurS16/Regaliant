@@ -122,10 +122,13 @@ pub fn how() -> How {
 pub struct Plan {
     ranges: Vec<(u64, u64)>,
     pub anything: bool,
+    /// The waits on memory the CPU had released as the list was scanned, and the moment then.
+    pub met: Vec<u64>,
+    pub moment: u32,
 }
 
 impl Plan {
-    fn of(mut v: Vec<(u64, u64)>, anything: bool) -> Plan {
+    fn of(mut v: Vec<(u64, u64)>, anything: bool, met: Vec<u64>) -> Plan {
         v.sort_unstable();
         let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(v.len());
         for (a, b) in v {
@@ -134,7 +137,10 @@ impl Plan {
                 _ => ranges.push((a, b)),
             }
         }
-        Plan { ranges, anything }
+        // (A moment after the CPU's release: the thread that looks ahead looks for it, and the builder
+        // finds what the CPU wrote before it there when it comes to the wait.)
+        let moment = if met.is_empty() { 0 } else { super::solo::moment() };
+        Plan { ranges, anything, met, moment }
     }
 
     /// Whether it may write in guest [a, a + n).
@@ -188,6 +194,7 @@ impl Scan {
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
+        let mut released: Vec<u64> = Vec::new();
         let mut tops = s.top.iter();
         let mut stack: Vec<(&List, usize)> = Vec::new();
         let mut chains = 0u32;
@@ -217,7 +224,7 @@ impl Scan {
                     self.writes(2, &regs, &mut out, &mut unsure);
                     self.writes(1, &regs, &mut out, &mut unsure);
                 }
-                Some(Command::Effect { op, ref payload }) => self.effect(op, payload, &mut out, &mut unsure),
+                Some(Command::Effect { op, ref payload }) => self.effect(op, payload, &mut out, &mut unsure, &mut released),
                 // (The texture statistics.)
                 Some(Command::Private { op: 10, args }) if args.len() >= 4 => {
                     let a = args[0] as u64 | (args[1] as u64) << 32;
@@ -252,7 +259,7 @@ impl Scan {
         if unsure > 0 {
             STATS[2 + unsure].fetch_add(1, Relaxed);
         }
-        Plan::of(out, unsure > 0)
+        Plan::of(out, unsure > 0, released)
     }
 
     /// What the program of a stage may write, as the registers stand.
@@ -278,7 +285,7 @@ impl Scan {
     }
 
     /// What the command processor may write, and the waits behind which the CPU may still be at work.
-    fn effect(&mut self, o: u32, p: &[u32], out: &mut Vec<(u64, u64)>, unsure: &mut usize) {
+    fn effect(&mut self, o: u32, p: &[u32], out: &mut Vec<(u64, u64)>, unsure: &mut usize, released: &mut Vec<u64>) {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         match o {
@@ -305,7 +312,9 @@ impl Scan {
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 if (w(0) >> 4) & 3 == 1 => {
                 let wide = o == op::WAIT_REG_MEM64;
                 let a = ::native::pm4::wait_addr(w(1), w(2), wide);
-                if !self.labels.contains(&a) && !met(a, wide, p) {
+                if met(a, wide, p) {
+                    released.push(a);
+                } else if !self.labels.contains(&a) {
                     *unsure = (*unsure).max(2);
                 }
             }
@@ -367,12 +376,12 @@ mod tests {
 
     #[test]
     fn what_a_plan_writes() {
-        let p = Plan::of(vec![(0x2000, 0x2100), (0x1000, 0x1800), (0x1800, 0x1900), (0x1400, 0x1500)], false);
+        let p = Plan::of(vec![(0x2000, 0x2100), (0x1000, 0x1800), (0x1800, 0x1900), (0x1400, 0x1500)], false, Vec::new());
         assert_eq!(p.ranges, [(0x1000, 0x1900), (0x2000, 0x2100)]);
         for (a, n, w, c) in [(0x0f00, 0x100, false, false), (0x0f00, 0x101, true, false), (0x18ff, 1, true, true), (0x1900, 0x700, false, false), (0x1900, 0x701, true, false), (0x2000, 0x100, true, true), (0x2000, 0x101, true, false), (0x2100, 64, false, false), (0x1000, 0x2000, true, false)] {
             assert_eq!((p.writes(a, n), p.covers(a, n)), (w, c), "{a:#x}+{n:#x}");
         }
-        let any = Plan::of(Vec::new(), true);
+        let any = Plan::of(Vec::new(), true, Vec::new());
         assert!(any.writes(5, 1) && any.covers(5, 1));
         assert!(!Plan::default().writes(0, u64::MAX));
     }

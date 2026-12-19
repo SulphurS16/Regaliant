@@ -206,6 +206,11 @@ pub fn ended(lists: &mut Vec<u64>) {
     }
 }
 
+/// The moment a wait of list `n` on guest address `a` had been released by, where the scan found it so.
+pub fn released_by(n: u64, a: u64) -> Option<u32> {
+    PLANS.lock().iter().find(|p| p.0 == n).filter(|p| p.1.met.contains(&a)).map(|p| p.1.moment)
+}
+
 /// With `DS_HALF_ALONE_SCAN=check`: what list `n` may write, waited for at most a second.
 pub fn plan_of(n: u64) -> Option<std::sync::Arc<super::scan::Plan>> {
     let t = Instant::now();

@@ -124,9 +124,10 @@ pub trait Memory {
 pub struct Copies {
     /// Runs of guest bytes, from guest memory.
     pub runs: Vec<(u64, u64)>,
-    /// Runs of words, from `words`: the guest address, the first one there and how many.
-    pub kept: Vec<(u64, u32, u32)>,
-    pub words: Vec<u32>,
+    /// Runs of words kept: the guest address, the page of `laid` they are in, the first one there and how
+    /// many.
+    pub kept: Vec<(u64, u32, u32, u32)>,
+    laid: Vec<Box<Laid>>,
 }
 
 impl Copies {
@@ -137,7 +138,21 @@ impl Copies {
     pub fn clear(&mut self) {
         self.runs.clear();
         self.kept.clear();
-        self.words.clear();
+        if !self.laid.is_empty() {
+            let mut g = LAID.lock();
+            g.append(&mut self.laid);
+            g.truncate(4096);
+        }
+    }
+
+    /// The words of a run kept.
+    pub fn words(&self, k: &(u64, u32, u32, u32)) -> &[u32] {
+        &self.laid[k.1 as usize].words[k.2 as usize..(k.2 + k.3) as usize]
+    }
+
+    /// The words kept taken out, the runs left.
+    pub fn take_kept(&mut self) -> Copies {
+        Copies { runs: Vec::new(), kept: std::mem::take(&mut self.kept), laid: std::mem::take(&mut self.laid) }
     }
 
     fn run(&mut self, a: u64, n: u64) {
@@ -146,22 +161,16 @@ impl Copies {
             _ => self.runs.push((a, n)),
         }
     }
-
-    fn keep(&mut self, a: u64, w: &[u32]) {
-        let at = self.words.len() as u32;
-        self.words.extend_from_slice(w);
-        match self.kept.last_mut() {
-            Some(l) if l.0 + 4 * l.2 as u64 == a && l.1 + l.2 == at => l.2 += w.len() as u32,
-            _ => self.kept.push((a, at, w.len() as u32)),
-        }
-    }
 }
 
 /// Words of a page on their way to the card: the newest of each, whoever found it.
-struct Laid {
+pub struct Laid {
     words: [u32; 1024],
     set: [u64; 16],
 }
+
+/// Their room, used again: ~900 a frame.
+static LAID: Mutex<Vec<Box<Laid>>> = Mutex::new(Vec::new());
 
 /// What the takes did, for the log.
 #[derive(Default, Clone, Copy)]
@@ -386,7 +395,11 @@ impl State {
     /// Words of page `p` from its word `k` on laid ready for the card.
     fn lay(&self, p: u64, k: usize, w: &[u32]) {
         let mut g = self.ready.lock();
-        let l = g.entry(p).or_insert_with(|| Box::new(Laid { words: [0; 1024], set: [0; 16] }));
+        let l = g.entry(p).or_insert_with(|| {
+            let mut l = LAID.lock().pop().unwrap_or_else(|| Box::new(Laid { words: [0; 1024], set: [0; 16] }));
+            l.set = [0; 16];
+            l
+        });
         l.words[k..k + w.len()].copy_from_slice(w);
         words(k as u64, (k + w.len()) as u64, |i, m| l.set[i] |= m);
         self.any.store(true, Ordering::SeqCst);
@@ -602,7 +615,9 @@ impl Pages {
             std::mem::take(&mut *g)
         };
         for (p, l) in pages {
-            runs(|w| l.set[w], 0, 1024, |x, y| out.keep(SPAN_BASE + p * PAGE + 4 * x, &l.words[x as usize..y as usize]));
+            let i = out.laid.len() as u32;
+            runs(|w| l.set[w], 0, 1024, |x, y| out.kept.push((SPAN_BASE + p * PAGE + 4 * x, i, x as u32, (y - x) as u32)));
+            out.laid.push(l);
         }
     }
 
@@ -940,7 +955,22 @@ struct Kept {
 
 impl Kept {
     fn of(words: &[u32; 1024]) -> Box<Kept> {
-        Box::new(Kept { words: *words, gpu: [0; 16], fresh: [0; 16], landed: 0, old: None })
+        match SPARE.lock().pop() {
+            Some(mut k) => {
+                k.words = *words;
+                (k.gpu, k.fresh, k.landed, k.old) = ([0; 16], [0; 16], 0, None);
+                k
+            }
+            None => Box::new(Kept { words: *words, gpu: [0; 16], fresh: [0; 16], landed: 0, old: None }),
+        }
+    }
+
+    /// Its room for another's.
+    fn spare(self: Box<Kept>) {
+        let mut g = SPARE.lock();
+        if g.len() < 4096 {
+            g.push(self);
+        }
     }
 
     /// A result stored at word `k` by landing `n`.
@@ -1011,6 +1041,9 @@ impl Kept {
 }
 
 type Words = std::collections::BTreeMap<u64, Box<Kept>>;
+
+/// Kept pages' room to use again.
+static SPARE: Mutex<Vec<Box<Kept>>> = Mutex::new(Vec::new());
 
 /// The pages the builder's GPU wrote (by their number in the whole address space), in parts with a
 /// lock each: the thread that stores the results holds a page's while it does.
@@ -1513,7 +1546,9 @@ impl Memory for Game {
     fn drop_kept(&mut self, p0: u64, p1: u64) {
         for p in p0..p1 {
             let p = SPAN_BASE / PAGE + p;
-            if shard(p).lock().remove(&p).is_some() {
+            let was = shard(p).lock().remove(&p);
+            if let Some(k) = was {
+                k.spare();
                 KEPT_PAGES.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -1722,7 +1757,7 @@ mod tests {
         let mut out = Copies::default();
         v.want(m, a, n, &mut out);
         v.found(&mut out);
-        let mut all: Vec<(u64, u64)> = out.runs.iter().copied().chain(out.kept.iter().map(|x| (x.0, 4 * x.2 as u64))).collect();
+        let mut all: Vec<(u64, u64)> = out.runs.iter().copied().chain(out.kept.iter().map(|x| (x.0, 4 * x.3 as u64))).collect();
         all.sort_unstable();
         let mut joined: Vec<(u64, u64)> = Vec::new();
         for (a, n) in all {
@@ -2042,7 +2077,7 @@ mod tests {
         let mut out = Copies::default();
         v.want(&mut m, at(20), PAGE, &mut out);
         v.found(&mut out);
-        assert_eq!((out.runs.len(), &out.kept[..], &out.words[..], m.looks.len()), (0, &[(at(20) + 16, 0, 2)][..], &[2, 3][..], looks));
+        assert_eq!((out.runs.len(), &out.kept[..], out.words(&out.kept[0]), m.looks.len()), (0, &[(at(20) + 16, 0, 4, 2)][..], &[2, 3][..], looks));
         assert_eq!(want(&mut v, &mut m, at(20), 2 * PAGE), [(at(21), PAGE)]);
         // (Given out again, what lay ready for it is dropped with it; a window nobody named is not
         // looked at.)
@@ -2197,10 +2232,10 @@ mod tests {
                         self.card.insert(at, v);
                     }
                 }
-                for &(s, first, n) in &out.kept {
-                    for k in 0..n as u64 {
-                        let w = (s - SPAN_BASE) / 4 + k;
-                        self.card.insert((w / 1024, (w % 1024) as usize), out.words[(first as u64 + k) as usize]);
+                for run in &out.kept {
+                    for (k, &x) in out.words(run).iter().enumerate() {
+                        let w = (run.0 - SPAN_BASE) / 4 + k as u64;
+                        self.card.insert((w / 1024, (w % 1024) as usize), x);
                     }
                 }
                 out.clear();

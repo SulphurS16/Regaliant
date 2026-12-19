@@ -748,7 +748,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: Default::default(), ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: Default::default(), ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.pages.state());
     }
@@ -1247,8 +1247,9 @@ struct Builder {
     since: u32,
     /// The last frames' last submissions (their values on the executor's timeline).
     ends: std::collections::VecDeque<u64>,
-    /// The wait just met was released by the CPU (`label_wait`): looks from before it do not count.
-    released: bool,
+    /// The wait just met was released by the CPU (`label_wait`), on this address: looks from before it do
+    /// not count.
+    released: Option<u64>,
     /// This frame's draws are counted by kind (`COLOUR_DRAWS`).
     listing: bool,
     /// `DS_HALF_ALONE_RETURN=check`: the ranges programs wrote (address, bytes, program) and the last
@@ -1455,6 +1456,8 @@ struct Same {
 
 /// A texture's memory is behind the card: not made from it now (`Reg::miss`).
 const BEHIND: &str = "its memory is fetched first";
+/// The largest range the placing of a record claims whole (`Exec::place`, its caps).
+const CLAIMED_WHOLE: u64 = 1 << 20;
 /// Alone: the draws and dispatches of a list that go to the card in one piece.
 const PIECE: u32 = 192;
 /// Alone: guest memory fetched from the card: how often, the pages.
@@ -2825,9 +2828,10 @@ impl Builder {
                 // (The game's flushes, cache operations, label writes and waits: what was
                 // recorded before comes first, as the current renderer orders them.)
                 Some(Command::Effect { op, payload }) if self.drawing => {
-                    if std::mem::take(&mut self.released) && self.solo {
-                        // (What the CPU wrote before it released the wait is to be seen.)
-                        cur.moment = super::solo::moment();
+                    if let (Some(a), true) = (self.released.take(), self.solo) {
+                        // (What the CPU wrote before it released the wait is to be seen: as of the scan of
+                        // this list, where that found it released already, else as of now.)
+                        cur.moment = cur.moment.max(super::solo::released_by(cur.sub, a).unwrap_or_else(super::solo::moment));
                         self.pages.moment(&mut pages::Game, cur.moment);
                         WAITS_RELEASED.fetch_add(1, Relaxed);
                     }
@@ -3096,7 +3100,7 @@ impl Builder {
             WAITS_HELD.fetch_add(1, Relaxed);
             self.stopped_at = format!("{addr:#x} holds {v:#x}, function {} of {r:#x}; the builder's own {:x?}, arrived {} times", c & 7, self.labels.get(&addr), pages::label_arrived(addr));
         }
-        self.released = met && cpu;
+        self.released = (met && cpu).then_some(addr);
         Some(met)
     }
 
@@ -3263,10 +3267,10 @@ impl Builder {
         }
         // (The words kept after the runs: where both are of one page, in two copies.)
         let (r, k) = (&self.batch.runs, &self.batch.kept);
-        if !r.is_empty() && !k.is_empty() && (r.len() * k.len() > 4096 || k.iter().any(|k| r.iter().any(|r| k.0 < r.0 + r.1 && r.0 < k.0 + 4 * k.2 as u64))) {
-            let (kept, words) = (std::mem::take(&mut self.batch.kept), std::mem::take(&mut self.batch.words));
+        if !r.is_empty() && !k.is_empty() && (r.len() * k.len() > 4096 || k.iter().any(|k| r.iter().any(|r| k.0 < r.0 + r.1 && r.0 < k.0 + 4 * k.3 as u64))) {
+            let kept = self.batch.take_kept();
             self.copy_batch();
-            (self.batch.kept, self.batch.words) = (kept, words);
+            self.batch = kept;
         }
         self.copy_batch();
     }
@@ -3279,7 +3283,10 @@ impl Builder {
             // SAFETY: readable memory of the game's (`Pages::take`), the engine's submitting thread
             // held meanwhile; and words, as bytes.
             let mut items: Vec<(u64, &[u8])> = self.batch.runs.iter().map(|&(a, n)| (a, unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) })).collect();
-            items.extend(self.batch.kept.iter().map(|&(a, k, n)| (a, unsafe { std::slice::from_raw_parts(self.batch.words[k as usize..].as_ptr() as *const u8, 4 * n as usize) })));
+            items.extend(self.batch.kept.iter().map(|k| {
+                let w = self.batch.words(k);
+                (k.0, unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, 4 * w.len()) })
+            }));
             COUNTS[4].fetch_add(items.iter().map(|x| x.1.len() as u64).sum(), Relaxed);
             if crate::half::allocs::on() {
                 items.iter().for_each(|x| crate::half::allocs::copied(x.0, x.1.len() as u64));
@@ -3292,7 +3299,7 @@ impl Builder {
             }
         }
         if let (Some((a, _)), true) = (word_probe(), self.shot.is_some()) {
-            if let Some((r, n)) = self.batch.runs.iter().copied().chain(self.batch.kept.iter().map(|x| (x.0, 4 * x.2 as u64))).find(|&(r, n)| a >= r && a < r + n) {
+            if let Some((r, n)) = self.batch.runs.iter().copied().chain(self.batch.kept.iter().map(|x| (x.0, 4 * x.3 as u64))).find(|&(r, n)| a >= r && a < r + n) {
                 self.word_check(&|| format!("a copy of {r:#x}+{n:#x}"));
             }
         }
@@ -3460,7 +3467,8 @@ impl Builder {
             // into a page never claimed faults, as GPU-only memory, a target's metadata, has none
             // uploaded.)
             let (m, g) = (&mut self.ex.mirror, &self.ex.gpu);
-            if size > 0 && m.contains(base, 4) {
+            // (Where the placing caps what it claims of a large one; it claims the rest itself.)
+            if size > CLAIMED_WHOLE && m.contains(base, 4) {
                 let n = size.min(256 << 20).min(m.base + m.size - base);
                 let _ = m.claim(g, base, n);
             }
