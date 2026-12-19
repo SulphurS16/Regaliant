@@ -561,6 +561,8 @@ pub(super) struct Prog {
     /// found once: a command binding one to a depth view takes the variant that compares on the
     /// GPU's sampler (`exec::Run::depth_entries`).
     pub(super) cmp_images: u64,
+    /// It uses the card's global counters (GDS), found once.
+    pub(super) gds: bool,
 }
 
 /// The images (resources below 64) program `insts` reads with depth comparisons
@@ -1806,7 +1808,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32], exe: Option<bo
     }
     let params = insts.iter().filter(|i| i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target())).fold(0u32, |m, i| m | 1 << (i.exp_target() - 32));
     let cmp_images = cmp_images_of(&insts, &plan);
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params, cmp_images }, end))
+    let gds = insts.iter().any(|i| i.enc == rdna::Enc::Ds && i.ds_gds());
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params, cmp_images, gds }, end))
 }
 
 /// `DS_NATIVE_GPU_CHAINS=<hash>+<hash>` or `all` (core system 3's batches, NATIVE-DESIGN.md 10

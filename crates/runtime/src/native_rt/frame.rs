@@ -401,13 +401,15 @@ struct Cursor {
     next: usize,
     body: Option<Box<super::scan::Body>>,
     at: usize,
+    /// The next of the section's steps (`scan::Step`).
+    step: usize,
     drawing: bool,
     frame: u64,
 }
 
 impl Cursor {
     fn new(stream: Box<super::scan::Stream>, drawing: bool, frame: u64, sub: u64, moment: u32) -> Cursor {
-        Cursor { sub, late: String::new(), moment, since: None, stream, next: 0, body: None, at: 0, drawing, frame }
+        Cursor { sub, late: String::new(), moment, since: None, stream, next: 0, body: None, at: 0, step: 0, drawing, frame }
     }
 
     fn position(&self) -> (usize, usize) {
@@ -809,7 +811,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1118,7 +1120,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 let now = [s.gpu_busy_ns, s.gpu_timed, s.full_barriers, s.light_barriers, s.passes, s.dispatches, s.draws];
                 let d: Vec<f64> = now.iter().zip(b.ex_said).map(|(x, y)| (x - y) as f64 / 30.0).collect();
                 b.ex_said = now;
-                crate::info!("half: frame builder: on the card a frame in the last 30: busy {:.1} ms in {:.1} command buffers; {:.0} full and {:.0} light barriers, {:.0} passes, {:.0} dispatches, {:.0} draws", d[0] / 1e6, d[1], d[2], d[3], d[4], d[5], d[6]);
+                crate::info!("half: frame builder: on the card a frame in the last 30: busy {:.1} ms in {:.1} command buffers; {:.0} full and {:.0} light barriers, {:.0} passes, {:.0} dispatches, {:.0} draws; {:.0} steps between the game's waits, {:.0} of them behind a barrier", d[0] / 1e6, d[1], d[2], d[3], d[4], d[5], d[6], b.steps.n[0] as f64 / 30.0, b.steps.n[1] as f64 / 30.0);
+                b.steps.n = [0; 2];
             }
             if solo {
                 let (n, ms, up) = super::solo::reads();
@@ -1424,6 +1427,9 @@ struct Builder {
     /// records than the scan's (`plain`), as of this section.
     memo: Memo,
     is_plain: bool,
+    /// The steps recorded since the last barrier, and whether barriers go by them (`set_plain`).
+    steps: ::native::exec::steps::Steps,
+    stepping: bool,
     /// Records the scan had made that the builder wrote again: a result came to a table's page since.
     again: u64,
     /// Pipelines a frame lacked, built after it (not while the engine is held).
@@ -2985,8 +2991,7 @@ impl Builder {
     fn run_cursor(&mut self, queue: u32, cur: &mut Cursor) -> bool {
         let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
         self.cur_queue = queue;
-        self.is_plain = self.plain();
-        self.memo.targets(crate::half::textures::targets_made());
+        self.set_plain();
         if self.solo {
             self.moment = cur.moment;
             if super::scan::how() == super::scan::How::Check {
@@ -2997,7 +3002,7 @@ impl Builder {
         let done = loop {
             let Some(b) = &mut body else {
                 let Some(s) = cur.stream.sections.get(cur.next) else { break true };
-                (cur.next, cur.at) = (cur.next + 1, 0);
+                (cur.next, cur.at, cur.step) = (cur.next + 1, 0, 0);
                 // (The one it needs, should the thread that sees to its memory stand behind another.)
                 self.mem.need(s.index);
                 let b = self.maker.as_mut().map(|m| s.take(m)).unwrap_or_default();
@@ -3007,12 +3012,11 @@ impl Builder {
                 if self.drawing {
                     self.section(&b, index);
                 }
-                self.is_plain = self.plain();
-                self.memo.targets(crate::half::textures::targets_made());
+                self.set_plain();
                 body = Some(b);
                 continue;
             };
-            let super::scan::Body { cmds, words, reads, writes, asks, spans, read, seq, .. } = &mut **b;
+            let super::scan::Body { cmds, words, reads, writes, asks, spans, read, seq, steps, touch, images, .. } = &mut **b;
             let Some(cmd) = cmds.get(cur.at) else {
                 // (What it wrote comes with the next point's mark: the list goes to the card in pieces.)
                 if self.solo && self.drawing {
@@ -3029,6 +3033,15 @@ impl Builder {
                 }
                 continue;
             };
+            // (A step begins: whether it has to wait for those before it.)
+            let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
+            let touched = |s: &super::scan::Step| ::native::exec::steps::Touched { reads: &touch[part(s.reads)], writes: &touch[part(s.writes)], seen: &images[part(s.seen)], drawn: &images[part(s.drawn)] };
+            while let Some(s) = steps.get(cur.step).filter(|s| s.cmd as usize <= cur.at) {
+                cur.step += 1;
+                if self.stepping && self.drawing && self.steps.next(&touched(s), s.waits, s.unknown) {
+                    self.ex.order();
+                }
+            }
             let mut room = Room { words, asks, spans, read, seq: *seq, seen: Seen { reads, writes } };
             cur.at += 1;
             // (Alone a long list goes to the card in pieces: it works on the first while the rest is
@@ -3038,6 +3051,11 @@ impl Builder {
                 if self.since > PIECE {
                     self.since = 0;
                     self.submit_now();
+                    // (The step this command is of goes on behind that: what it touches counts on. Forgotten
+                    // there, a later step did not wait for it and the world was black, run 20261219-225825.)
+                    if let Some(s) = cur.step.checked_sub(1).and_then(|k| steps.get(k)).filter(|_| self.stepping) {
+                        self.steps.next(&touched(s), false, s.unknown);
+                    }
                 }
             }
             // (While the chain is recorded: the commands that take long.)
@@ -3078,7 +3096,9 @@ impl Builder {
                         self.submit_now();
                         WAITS_RELEASED.fetch_add(1, Relaxed);
                     }
-                    self.ex.order();
+                    if !self.stepping {
+                        self.ex.order();
+                    }
                     self.effect(*op, payload);
                 }
                 // (The flip: the display buffer it shows, for the pictures.)
@@ -3530,6 +3550,8 @@ impl Builder {
     /// What is recorded so far handed to the card.
     fn submit_now(&mut self) {
         let _p = Prof::new(8);
+        // (The next one begins with a barrier for all before it.)
+        self.steps.clear();
         if let Err(e) = self.ex.flush() {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Relaxed) < 8 {
@@ -3620,6 +3642,12 @@ impl Builder {
         if let Some(r) = s.ready.as_ref().filter(|_| self.is_plain) {
             if room.spans[r.spans.0 as usize..(r.spans.0 + r.spans.1) as usize].iter().any(|x| !pages::unchanged(x.a, x.n as u64, room.seq) && !super::scan::stands(s.w, x, room.read)) {
                 self.again += 1;
+                // (It may touch other memory than its step told.)
+                if self.stepping {
+                    self.ex.order();
+                    self.steps.clear();
+                    self.steps.add_unknown();
+                }
             } else {
                 let _p = Prof::new(1);
                 let sig = self.record_ready(s, r, room)?;
@@ -3644,6 +3672,46 @@ impl Builder {
     fn give(&mut self, r: Rec, slot: usize) {
         if let Rec::Own(v) = r {
             self.recs[slot] = v;
+        }
+    }
+
+    /// As of here: whether the scan's records do (`plain`), and whether barriers go by what the steps touch
+    /// (`DS_HALF_STEPS=0`: a full one at each of the game's flushes and waits, as until 2026-12-19).
+    fn set_plain(&mut self) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        self.is_plain = self.plain();
+        self.memo.targets(crate::half::textures::targets_made());
+        let stepping = self.is_plain && *ON.get_or_init(|| std::env::var("DS_HALF_STEPS").ok().as_deref() != Some("0"));
+        if stepping != self.stepping {
+            // (What was recorded the other way: before all that comes.)
+            self.ex.order();
+            self.steps.clear();
+            self.stepping = stepping;
+        }
+    }
+
+    /// The command processor writes words at guest `a`: recorded when it has to be, in its order among the
+    /// steps.
+    fn put_words(&mut self, a: u64, vals: &[u32]) -> Result<(), String> {
+        if !self.stepping {
+            return self.ex.write(a, vals);
+        }
+        let w = [(a, a + 4 * vals.len() as u64)];
+        let t = ::native::exec::steps::Touched { writes: &w, ..Default::default() };
+        if !self.steps.meets(&t) && self.ex.write_later(a, vals)? {
+            self.steps.add(&t);
+            return Ok(());
+        }
+        self.ex.order();
+        self.steps.clear();
+        self.ex.write(a, vals)
+    }
+
+    /// Before work of the command processor's that is recorded by itself, with a barrier after it.
+    fn by_itself(&mut self) {
+        if self.stepping {
+            self.ex.order();
+            self.steps.clear();
         }
     }
 
@@ -4018,7 +4086,7 @@ impl Builder {
                 if !vals.is_empty() {
                     self.claim(a, 4 * vals.len() as u64);
                     super::solo::mark("label", a, self.sub_seq);
-                    if self.ex.write(a, &vals).is_ok() {
+                    if self.put_words(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
@@ -4069,7 +4137,7 @@ impl Builder {
                     let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
                     let a = a64(w(1), w(2));
                     self.claim(a, 4 * vals.len() as u64);
-                    if self.ex.write(a, &vals).is_ok() {
+                    if self.put_words(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
@@ -4140,6 +4208,7 @@ impl Builder {
                     *self.effects.entry(0x1_0000 | op).or_insert(0) += 1;
                 } else if src_sel == 2 {
                     self.claim(dst, bytes);
+                    self.by_itself();
                     if self.ex.fill(dst, bytes, src as u32).is_ok() {
                         wrote = Some((dst, bytes));
                     }
@@ -4154,6 +4223,7 @@ impl Builder {
                 } else if matches!(src_sel, 0 | 3) && !sas && self.ex.mirror.contains(src, bytes) && bytes <= 32 << 20 {
                     self.upload(src, bytes);
                     self.claim(dst, bytes);
+                    self.by_itself();
                     if self.ex.copy(src, dst, bytes).is_ok() {
                         wrote = Some((dst, bytes));
                     }

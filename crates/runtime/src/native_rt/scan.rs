@@ -230,6 +230,24 @@ pub struct Stream {
 /// The stages of a section, at most.
 const STAGES: u32 = 64;
 
+/// The commands between two of the game's waits on the card, or a section's part of them: what they touch,
+/// so that the builder records a barrier only where it is needed (`native::exec::steps`).
+#[derive(Clone, Copy)]
+pub(super) struct Step {
+    /// Its first command.
+    pub cmd: u32,
+    /// One of the game's flushes or waits comes right before it (else it goes on with the step before).
+    pub waits: bool,
+    /// What one of its commands touches only the builder can tell.
+    pub unknown: bool,
+    /// The memory it reads and writes (`Body::touch`), the images it reads and writes by their address
+    /// (`Body::images`): the first and how many, each in order.
+    pub reads: (u32, u32),
+    pub writes: (u32, u32),
+    pub seen: (u32, u32),
+    pub drawn: (u32, u32),
+}
+
 /// A section of a list: its commands in their order and what they refer to.
 pub(super) struct Section {
     /// Its records: to be made, being made, made; its memory seen to (`memory`); the builder through it.
@@ -263,6 +281,12 @@ pub(super) struct Body {
     pub(super) seq: u64,
     /// What the command processor writes in it (address and bytes).
     pub(super) effects: Vec<(u64, u64)>,
+    /// Its steps in their order, and what they touch.
+    pub(super) steps: Vec<Step>,
+    pub(super) touch: Vec<(u64, u64)>,
+    pub(super) images: Vec<u64>,
+    /// One of the game's waits comes right before its first command that draws or computes.
+    waits: bool,
     /// What one of its programs writes only the builder can tell, when it comes to it.
     pub(super) alone: bool,
     /// Its number in the order of all sections and its frame; the tables its records were read from
@@ -281,9 +305,9 @@ pub(super) struct Body {
 static ROOM: Mutex<Vec<Box<Body>>> = Mutex::new(Vec::new());
 
 impl Body {
-    fn new(moment: u32, unsure: bool) -> Box<Body> {
+    fn new(moment: u32, unsure: bool, waits: bool) -> Box<Body> {
         let mut b = ROOM.lock().pop().unwrap_or_default();
-        (b.moment, b.unsure, b.stages, b.alone) = (moment, unsure, 0, false);
+        (b.moment, b.unsure, b.stages, b.alone, b.waits) = (moment, unsure, 0, false, waits);
         b
     }
 
@@ -298,6 +322,9 @@ impl Body {
         self.spans.clear();
         self.read.clear();
         self.effects.clear();
+        self.steps.clear();
+        self.touch.clear();
+        self.images.clear();
         self.moved.clear();
         let mut g = ROOM.lock();
         if g.len() < 1024 {
@@ -851,6 +878,8 @@ pub(super) struct Scan {
     flips: bool,
     /// The moment what it reads here was written by.
     moment: u32,
+    /// One of the game's waits on the card came since the last draw or dispatch.
+    waits: bool,
 }
 
 impl Scan {
@@ -862,7 +891,9 @@ impl Scan {
         let told = Arc::new(Told { n, left: AtomicU32::new(1), sum: Default::default() });
         let mut st = Box::new(Stream { sections: Vec::new() });
         self.names.begin();
-        let mut b = Body::new(moment, false);
+        // (A list waits for what came before it.)
+        self.waits = true;
+        let mut b = Body::new(moment, false, true);
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
         let mut tops = s.top.iter();
@@ -895,6 +926,7 @@ impl Scan {
                 Some(Command::Effect { op, payload }) => {
                     let (waits, met) = self.effect(op, &payload, &mut b, &mut out, &mut unsure);
                     b.cmds.push(Cmd::Effect { op, payload, met });
+                    self.waits = true;
                     // (What the CPU writes before it releases the wait is the next commands' to see.)
                     if waits {
                         self.cut(&mut st, &told, &mut b, unsure == 2);
@@ -978,10 +1010,10 @@ impl Scan {
     /// CPU has not released: `unsure`.
     fn cut(&mut self, st: &mut Stream, told: &Arc<Told>, b: &mut Box<Body>, unsure: bool) {
         if b.cmds.is_empty() {
-            (b.moment, b.unsure) = (self.moment, unsure);
+            (b.moment, b.unsure, b.waits) = (self.moment, unsure, self.waits);
             return;
         }
-        let mut body = std::mem::replace(b, Body::new(self.moment, unsure));
+        let mut body = std::mem::replace(b, Body::new(self.moment, unsure, self.waits));
         self.order += 1;
         (body.order, body.frame) = (self.order, self.frame);
         // (Without a stage there is nothing to make: counted, its list was told of only once the builder
@@ -1006,6 +1038,7 @@ impl Scan {
             b.cmds.push(Cmd::Left(false));
             return;
         };
+        self.waits = false;
         if cs.p.hash == COPY {
             let user = b.words[cs.user.0 as usize..][..cs.user.1 as usize].to_vec();
             if super::solo::chaining() {
@@ -1031,6 +1064,7 @@ impl Scan {
             return;
         };
         let ps = self.stage(1, regs, b);
+        self.waits = false;
         // (The state of the draw before where its registers are those.)
         let writes = vs.p.writes || ps.as_ref().is_some_and(|p| p.p.writes);
         let of = (regs.id, regs.ctx_ver, regs.get(Space::Uconfig, 0x242), ps.as_ref().map(|p| p.p.mrt), writes, draws::draw_indexed(c).unwrap_or(false));
@@ -1134,11 +1168,95 @@ impl Scan {
 pub(super) struct Maker {
     /// The ranges the section reads, writes and claims so far, and what it names.
     once: [Once; 3],
+    /// What the step it is at touches so far.
+    step: Touching,
     names: Names,
     srcs: Sources,
     /// The ranges for the thread that looks ahead.
     asks: Vec<(u32, u64, u64)>,
     out: Vec<(u64, u64)>,
+}
+
+/// What a step touches as its commands are gone through.
+#[derive(Default)]
+struct Touching {
+    /// Its first command, once there is one, and whether a wait of the game's comes before it.
+    cmd: Option<u32>,
+    waits: bool,
+    unknown: bool,
+    once: Once,
+    reads: Vec<(u64, u64)>,
+    writes: Vec<(u64, u64)>,
+    seen: Vec<u64>,
+    drawn: Vec<u64>,
+}
+
+/// The card's global counters as memory a step touches: no address of the game's.
+const COUNTERS: (u64, u64) = (4, 8);
+
+impl Touching {
+    fn begin(&mut self, waits: bool) {
+        (self.cmd, self.waits, self.unknown) = (None, waits, false);
+        self.once.now += 1;
+        self.reads.clear();
+        self.writes.clear();
+        self.seen.clear();
+        self.drawn.clear();
+    }
+
+    fn reads(&mut self, a: u64, n: u64) {
+        if n > 0 && self.once.first(a, n) {
+            self.reads.push((a, a.saturating_add(n)));
+        }
+    }
+
+    /// The step is whole: told to the section.
+    fn end(&mut self, b: &mut Body) {
+        let Some(cmd) = self.cmd else { return };
+        join(&mut self.reads, 0);
+        join(&mut self.writes, 0);
+        let mut memory = |v: &[(u64, u64)]| {
+            let at = b.touch.len() as u32;
+            b.touch.extend_from_slice(v);
+            (at, v.len() as u32)
+        };
+        let (reads, writes) = (memory(&self.reads), memory(&self.writes));
+        let mut images = |v: &mut Vec<u64>| {
+            v.sort_unstable();
+            v.dedup();
+            let at = b.images.len() as u32;
+            b.images.extend_from_slice(v);
+            (at, v.len() as u32)
+        };
+        let (seen, drawn) = (images(&mut self.seen), images(&mut self.drawn));
+        b.steps.push(Step { cmd, waits: self.waits, unknown: self.unknown, reads, writes, seen, drawn });
+    }
+
+    /// What a draw reads besides its programs, and its targets.
+    fn draw(&mut self, p: &draws::Plan) {
+        if let Some((a, n)) = p.indices {
+            self.reads(a, n);
+        }
+        for &(a, n) in &p.reads {
+            self.reads(a, n);
+        }
+        self.drawn.extend(p.colors.iter().flatten().map(|c| c.key.base));
+        if let Some((s, _)) = &p.depth {
+            let cleared = p.ds_clear.is_some();
+            if p.dynamic.z_write || cleared {
+                self.drawn.push(s.key.base);
+            } else {
+                self.seen.push(s.key.base);
+            }
+            if s.stencil != 0 {
+                if p.dynamic.s_test || cleared {
+                    self.drawn.push(s.stencil);
+                } else {
+                    self.seen.push(s.stencil);
+                }
+            }
+        }
+    }
 }
 
 impl Maker {
@@ -1155,21 +1273,31 @@ impl Maker {
             b.seq = pages::landings();
             self.once.iter_mut().for_each(|o| o.now += 1);
             self.names.begin();
+            self.step.begin(b.waits);
             let mut cmds = std::mem::take(&mut b.cmds);
-            for c in &mut cmds {
+            for (k, c) in cmds.iter_mut().enumerate() {
                 match c {
+                    // (One of the game's waits: what follows is another step.)
+                    Cmd::Effect { .. } => {
+                        self.step.end(b);
+                        self.step.begin(true);
+                    }
                     Cmd::Dispatch { cs, groups, .. } => {
+                        self.step.cmd.get_or_insert(k as u32);
                         if let Groups::Indirect(a) = groups {
                             self.reads(b, *a, 12);
+                            self.step.reads(*a, 12);
                         }
                         self.stage(cs, b, &mut unsure);
                     }
                     Cmd::Draw { vs, ps, plan } => {
+                        self.step.cmd.get_or_insert(k as u32);
                         self.stage(vs, b, &mut unsure);
                         if let Some(ps) = ps {
                             self.stage(ps, b, &mut unsure);
                         }
                         let Ok(p) = plan else { continue };
+                        self.step.draw(p);
                         if let Some((a, n)) = p.indices {
                             self.reads(b, a, n.min(256 << 20));
                         }
@@ -1184,6 +1312,7 @@ impl Maker {
                 }
             }
             b.cmds = cmds;
+            self.step.end(b);
             pages::ask(&mut self.asks);
             join(&mut b.reads, 0);
             join(&mut b.claims, 0);
@@ -1235,6 +1364,7 @@ impl Maker {
         if s.ready.is_some() {
             return;
         }
+        self.step.unknown = true;
         b.alone |= s.p.writes;
         // (Its tables by the addresses among its user words.)
         self.names.vague = true;
@@ -1292,8 +1422,18 @@ impl Maker {
         }
         // (Its memory the section's.)
         let srcs = std::mem::take(&mut self.srcs);
+        if p.gds {
+            self.step.writes.push(COUNTERS);
+        }
         for &(r, a, n) in &srcs.ranges {
             let n = n.min(256 << 20);
+            if p.plan.resources.get(r).is_some_and(|x| x.written) {
+                if n > 0 {
+                    self.step.writes.push((a, a.saturating_add(n)));
+                }
+            } else {
+                self.step.reads(a, n);
+            }
             if n == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
                 if n > WIDE && super::solo::chaining() {
                     say_wide(p, r, a, n);
@@ -1309,6 +1449,7 @@ impl Maker {
         }
         for &(a, n) in &srcs.gpu {
             self.reads(b, a, 4 * n as u64);
+            self.step.reads(a, 4 * n as u64);
         }
         self.srcs = srcs;
         for s in &b.spans[spans..] {
@@ -1317,6 +1458,9 @@ impl Maker {
         for x in b.asks[asks..].iter().filter(|x| x.what == What::Image) {
             let a = (x.t[0] as u64 | (x.t[1] as u64 & 0xFF) << 32) << 8;
             self.names.add(a, a + 1, By::Image);
+            if a != 0 {
+                (if x.view.storage { &mut self.step.drawn } else { &mut self.step.seen }).push(a);
+            }
         }
         let places = PLACES.get();
         if let Some(x) = places {
