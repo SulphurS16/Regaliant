@@ -676,6 +676,35 @@ pub fn commit() {
 pub static KEPT_PAGES: AtomicU64 = AtomicU64::new(0);
 pub static LANDED_WORDS: AtomicU64 = AtomicU64::new(0);
 
+/// The labels the builder's commands wrote (each word's guest address), with how often the current
+/// renderer's own write of each has come to guest memory since the builder's first.
+static LABELS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The builder's commands write the word at `a` as a label: its arrivals counted from here on (the
+/// builder walks a submission before the current renderer has it).
+pub fn label(a: u64) {
+    LABELS.lock().get_or_insert_with(HashMap::new).entry(a).or_insert(0);
+}
+
+/// How often the current renderer's write of the label at `a` has arrived.
+pub fn label_arrived(a: u64) -> u64 {
+    LABELS.lock().as_ref().and_then(|m| m.get(&a).copied()).unwrap_or(0)
+}
+
+/// The host stored `n` words of the command processor's at guest address `a` (`native_guest_write`).
+pub fn label_stored(a: u64, n: usize) {
+    if n > 64 || !ON.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(m) = LABELS.lock().as_mut() {
+        for k in 0..n as u64 {
+            if let Some(c) = m.get_mut(&(a + 4 * k)) {
+                *c += 1;
+            }
+        }
+    }
+}
+
 /// The builder starts: from now on the write watch keeps what it has not looked at.
 pub fn start() {
     super::ww::half_start();

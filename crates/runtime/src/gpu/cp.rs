@@ -1145,6 +1145,7 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
         for (k, &v) in data.iter().enumerate() {
             unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
         }
+        crate::native_rt::pages::label_stored(a, data.len());
     }
     // (Native running on its own: main's caches are not made; its own write tracking sees the
     // stores through the write watch's marks, NATIVE-DESIGN.md 7o.)

@@ -128,6 +128,9 @@ static K_OWNCHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_OWNCHECK", |v| v.trim() 
 static K_DUMPMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_DUMPMEM", spans);
 static K_WATCHMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_WATCHMEM", spans);
 static K_READCHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_READCHECK", |v| v.trim() == "1");
+static K_CMPMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_CMPMEM", spans);
+static K_WAITAT: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_WAITAT", hexes);
+static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1");
 static K_WATCHJUMP: Knob<Option<f32>> = Knob::new("DS_HALF_DRAW_WATCHJUMP", |v| v.trim().parse().ok());
 
 /// The control channel's `half <switch> [<value>]`: a switch of the builder's by its environment
@@ -153,6 +156,9 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "WATCHMEM" => _ = K_WATCHMEM.set(value),
         "WATCHJUMP" => _ = K_WATCHJUMP.set(value),
         "READCHECK" => _ = K_READCHECK.set(value),
+        "GPROF" => _ = K_GPROF.set(value),
+        "WAITAT" => _ = K_WAITAT.set(value),
+        "CMPMEM" => _ = K_CMPMEM.set(value),
         _ => return Err(format!("no switch '{name}' of the frame builder to set while it runs")),
     }
     Ok(())
@@ -326,6 +332,9 @@ enum Item {
 /// A submission being walked: its snapshot, the lists entered (each with the entry it goes on at),
 /// the top lists still to walk, the chains followed, whether it is drawn, the frame it came in.
 struct Cursor {
+    /// The submission it came in, and what it stopped at last.
+    sub: u64,
+    late: String,
     snap: Arc<Snapshot>,
     stack: Vec<(*const List, usize)>,
     tops: std::collections::VecDeque<usize>,
@@ -335,9 +344,9 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn new(snap: Arc<Snapshot>, drawing: bool, frame: u64) -> Cursor {
+    fn new(snap: Arc<Snapshot>, drawing: bool, frame: u64, sub: u64) -> Cursor {
         let tops = snap.top.iter().copied().collect();
-        Cursor { snap, stack: Vec::new(), tops, chains: 0, drawing, frame }
+        Cursor { sub, late: String::new(), snap, stack: Vec::new(), tops, chains: 0, drawing, frame }
     }
 
     /// Where it stands: stopped at the same place twice means no command went by.
@@ -345,6 +354,32 @@ impl Cursor {
         let (l, i) = self.stack.last().map_or((0, 0), |x| (x.0 as usize, x.1));
         (self.stack.len(), l, i, self.tops.len(), self.chains)
     }
+}
+
+/// `DS_HALF_DRAW_LISTOF=<text>` (a diagnosis): the first three submissions with a marker that begins
+/// with it, each command as the engine recorded it (the movies' decoder marks its lists "BinkGPU").
+fn list_marked(s: &Snapshot, queue: u32) -> bool {
+    static WANT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let Some(want) = WANT.get_or_init(|| std::env::var("DS_HALF_DRAW_LISTOF").ok().filter(|v| !v.is_empty()).map(String::into_bytes)) else { return false };
+    let marked = |l: &List| l.entries.iter().any(|e| matches!(e.op, Op::Private { op: 2 | 3 | 4 | 5 | 6, .. }) && l.words(e).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().windows(want.len()).any(|w| w == &want[..]));
+    if N.load(Relaxed) >= 3 || !s.lists.iter().any(marked) || N.fetch_add(1, Relaxed) >= 3 {
+        return false;
+    }
+    for (k, l) in s.lists.iter().enumerate() {
+        crate::info!("half: frame builder: list: queue {queue:#x}, list {k} of {}, {} commands", s.lists.len(), l.entries.len());
+        for e in &l.entries {
+            let w = l.words(e);
+            let w = &w[..w.len().min(12)];
+            match e.op {
+                Op::Set { space, reg, .. } => crate::info!("half: frame builder: list:   {space:?} {reg:#x} <- {w:x?}"),
+                Op::Effect { op, .. } => crate::info!("half: frame builder: list:   effect {op:#x} {w:x?}"),
+                Op::Private { op, .. } => crate::info!("half: frame builder: list:   private {op} {w:x?}"),
+                o => crate::info!("half: frame builder: list:   {o:x?} {w:x?}"),
+            }
+        }
+    }
+    true
 }
 
 /// Counts: frames drawn, draws drawn, draws left out (no program, no plan, no pipeline, no record),
@@ -483,6 +518,26 @@ fn waits_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_WAITS").ok().as_deref() == Some("1"))
 }
 
+/// `DS_HALF_DRAW_LATE=<frame>` (a diagnosis): from this frame on, the lists walked only after the
+/// engine's thread went on from their submission.
+fn late_from() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_DRAW_LATE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX))
+}
+
+/// Whether a label's word is the one the builder's own commands wrote last (`own`: the frame they did
+/// and how often so far), or guest memory's. Theirs for as long as the current renderer's write by the
+/// same command has not come to guest memory (`arrived` times so far); from then on guest memory's: the
+/// engine's queue semaphores are words of a ring the CPU clears before it gives one out again (the
+/// builder's 1 of a slot's last use met every wait at once, run 20261218-075150). Judged by guest
+/// memory from the next frame on, whatever had arrived, a frame's label held its old value now and
+/// then: every queue's lists were put aside and walked after the game had gone on and filled their
+/// inputs anew, and a movie broke from that frame on (run 20261219-012200, frame 140). A write not
+/// seen to arrive in 8 frames counts as arrived.
+fn label_is_ours(own: Option<(u64, u64)>, frame: u64, arrived: u64) -> bool {
+    own.is_some_and(|(f, n)| f == frame || (arrived < n && frame < f + 8))
+}
+
 /// Memory waits met while the builder polled them (the CPU released them), and given up.
 static WAITS_MET: AtomicU64 = AtomicU64::new(0);
 static WAITS_GIVEN_UP: AtomicU64 = AtomicU64::new(0);
@@ -536,6 +591,8 @@ pub(super) fn piece_hash(b: &[u8]) -> u64 {
 static LATER: AtomicU64 = AtomicU64::new(0);
 
 fn run(rx: std::sync::mpsc::Receiver<Item>) {
+    // (With the renderer's other threads: on their CPUs, and known to the sampler.)
+    crate::thread::pin_native();
     // (Its device only after the current renderer's. Continuous, the engine waits meanwhile with its
     // first submission; else the builder joins the game 20 s later.)
     let t0 = std::time::Instant::now();
@@ -561,6 +618,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         Ok(mut x) => {
             // (The current renderer's held pages read too: no other source for them here.)
             x.upload_held = true;
+            // (A submission's uploads in front of it; `DS_HALF_DRAW_INPLACE=1` in their places.)
+            x.upload_ahead = std::env::var("DS_HALF_DRAW_INPLACE").ok().as_deref() != Some("1");
             x
         }
         Err(e) => {
@@ -576,7 +635,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, stopped_at: String::new(), cmp_last: HashMap::new(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -622,7 +681,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 }
             }
             let waited = std::time::Instant::now();
-            let got = rx.recv_timeout(std::time::Duration::from_millis(100));
+            // (Lists that wait for a label the CPU writes: looked at again meanwhile.)
+            let got = rx.recv_timeout(std::time::Duration::from_millis(if b.fifo.is_empty() { 100 } else { 2 }));
             if n > 0 {
                 PROF[9].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
             }
@@ -631,10 +691,18 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     let drawing = ack.is_some();
                     b.drawing = drawing;
                     b.sub_seq += 1;
+                    // (One of its own for each of the engine's: the next one's uploads go in front
+                    // of its commands, `Exec::upload_ahead`, and the card begins meanwhile.)
+                    b.submit_now();
                     b.pages.submission(&mut pages::Game);
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
                         b.frame_from = b.pages.at();
+                        // (`half gprof 1`: this frame on the card, command by command.)
+                        if *K_GPROF.get() {
+                            b.gprof = b.ex.gprof_begin().is_ok();
+                            K_GPROF.set("");
+                        }
                     }
                     n += b.drawing as usize;
                     let ack = ack.map(|(a, copies)| {
@@ -642,6 +710,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         a
                     });
                     let flip = has_flip(&s);
+                    // (Its programs traced whole, as at a shot.)
+                    b.listed = list_marked(&s, q);
                     b.texture_arrivals();
                     if !b.jobs.is_empty() {
                         let seq = b.sub_seq;
@@ -662,7 +732,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     }
                     {
                         let _p = Prof::new(0);
-                        b.submit_cursor(q, Cursor::new(s, drawing, b.frame));
+                        b.submit_cursor(q, Cursor::new(s, drawing, b.frame, b.sub_seq));
                         // (Nothing found left for after the engine goes on.)
                         b.flush_uploads();
                     }
@@ -684,7 +754,14 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     }
                 }
                 Ok(Item::End) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !b.fifo.is_empty() {
+                        b.submit_now();
+                        b.pages.submission(&mut pages::Game);
+                        b.pump();
+                        b.flush_uploads();
+                    }
+                }
                 Err(_) => return,
             }
         }
@@ -700,6 +777,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let _ = b.ex.wait_idle();
         }
         b.frame += 1;
+        if std::mem::take(&mut b.gprof) {
+            b.gpu_profile();
+        }
         if !b.gbuf_stencil.is_empty() {
             let list: Vec<String> = std::mem::take(&mut b.gbuf_stencil).into_iter().map(|((t, op, r, m, z), n)| format!("{n}: test {t} compare {op} ref {r:#x} mask {m:#x} depth compare {z}")).collect();
             crate::info!("half: frame builder: frame {}: the draws into the packed G-buffer by stencil test: {}", b.frame, list.join("; "));
@@ -715,6 +795,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.own_check();
             b.pictures();
             b.shot = shot;
+        }
+        if !K_CMPMEM.get().is_empty() {
+            b.compare_memory();
         }
         b.own_list.clear();
         b.own_seen.clear();
@@ -759,6 +842,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         if b.frame % 30 == 0 {
             let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 / 30.0 / 1e6)).collect();
             crate::info!("half: frame builder: a frame's time in the last 30 frames, ms: {}", parts.join(", "));
+            {
+                let s = &b.ex.stats;
+                let now = [s.gpu_busy_ns, s.gpu_timed, s.full_barriers, s.light_barriers, s.passes, s.dispatches, s.draws];
+                let d: Vec<f64> = now.iter().zip(b.ex_said).map(|(x, y)| (x - y) as f64 / 30.0).collect();
+                b.ex_said = now;
+                crate::info!("half: frame builder: on the card a frame in the last 30: busy {:.1} ms in {:.1} command buffers; {:.0} full and {:.0} light barriers, {:.0} passes, {:.0} dispatches, {:.0} draws", d[0] / 1e6, d[1], d[2], d[3], d[4], d[5], d[6]);
+            }
             let (m, o) = (b.pages.stats, b.said);
             b.said = m;
             let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
@@ -908,6 +998,16 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
 
 struct Builder {
     ex: Exec,
+    /// The wait the last list stopped at (`label_wait`).
+    stopped_at: String,
+    /// `DS_HALF_DRAW_CMPMEM`: how many words of each span differed last.
+    cmp_last: HashMap<u64, u32>,
+    /// This submission is one `DS_HALF_DRAW_LISTOF` lists.
+    listed: bool,
+    /// A profile of this frame on the card is under way (`half gprof 1`), and the executor's counts
+    /// as last logged.
+    gprof: bool,
+    ex_said: [u64; 7],
     /// The pipelines built during this frame (at the command that lacked them) and their time, ms.
     built: (u32, f64),
     /// `DS_HALF_DRAW_WORDPROBE`: the watched words as last read.
@@ -930,7 +1030,7 @@ struct Builder {
     fifo: HashMap<u32, std::collections::VecDeque<Cursor>>,
     /// The words the builder's commands wrote to labels (RELEASE_MEM, WRITE_DATA), by address,
     /// with the frame they wrote them in.
-    labels: HashMap<u64, (u32, u64)>,
+    labels: HashMap<u64, (u32, u64, u64)>,
     /// Waits walked past without judging (`unstick`).
     force_wait: bool,
     /// At a shot: the waits and label writes logged so far, and the queue being walked.
@@ -2226,10 +2326,19 @@ impl Builder {
             for q in queues {
                 while let Some(mut cur) = self.fifo.get_mut(&q).and_then(|f| f.pop_front()) {
                     let before = cur.position();
+                    // (Walked after the engine's thread went on from its submission: said from
+                    // frame `DS_HALF_DRAW_LATE` on, with what it had stopped at.)
+                    if late_from() <= self.frame && cur.sub < self.sub_seq && !cur.late.is_empty() {
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        if N.fetch_add(1, Relaxed) < 2000 {
+                            crate::info!("half: frame builder: late: frame {} submission {}: queue {q:#x}'s list of submission {} tried again: it stopped at {}", self.frame + 1, self.sub_seq, cur.sub, cur.late);
+                        }
+                    }
                     if self.run_cursor(q, &mut cur) {
                         progress = true;
                         continue;
                     }
+                    cur.late = std::mem::take(&mut self.stopped_at);
                     progress |= cur.position() != before;
                     self.fifo.entry(q).or_default().push_front(cur);
                     break;
@@ -2277,23 +2386,16 @@ impl Builder {
             let cpu = if crate::gpu::cp::guest_readable(addr, 4) { Some(unsafe { std::ptr::read_volatile(addr as *const u32) }) } else { None };
             crate::info!("half: frame builder: shot wait: queue {:#x} at {addr:#x} func {} ref {:#x} mask {:#x}{}: the builder's label {:?} (now frame {}), the CPU's word {cpu:x?}", self.cur_queue, c & 7, w(3), w(4), if wide { " (64-bit)" } else { "" }, self.labels.get(&addr), self.frame);
         }
-        // (A label the builder's commands wrote in this frame: its word. One they wrote in an
-        // earlier frame: the CPU's word, as the engine's queue semaphores are words of a ring the
-        // CPU clears before it gives one out again (the builder's 1 of a slot's last use met every
-        // wait at once, run 20261218-075150). Never written by them: not judged.)
-        self.labels.get(&addr)?;
+        // (Its word the builder's own or guest memory's, `label_is_ours`. A label its commands never
+        // wrote: guest memory's, whoever writes it, the CPU or a list not walked yet.)
         let frame = self.frame;
-        let word = |labels: &HashMap<u64, (u32, u64)>, a: u64| -> u32 {
-            match labels.get(&a) {
-                Some(&(v, f)) if f == frame => v,
-                other => {
-                    if crate::gpu::cp::guest_readable(a, 4) {
-                        unsafe { std::ptr::read_volatile(a as *const u32) }
-                    } else {
-                        other.map_or(0, |x| x.0)
-                    }
-                }
+        let word = |labels: &HashMap<u64, (u32, u64, u64)>, a: u64| -> u32 {
+            let own = labels.get(&a);
+            if own.is_none_or(|x| !label_is_ours(Some((x.1, x.2)), frame, pages::label_arrived(a))) && crate::gpu::cp::guest_readable(a, 4) {
+                // SAFETY: readable memory of the game's.
+                return unsafe { std::ptr::read_volatile(a as *const u32) };
             }
+            own.map_or(0, |x| x.0)
         };
         let lo = word(&self.labels, addr);
         let v = if wide { lo as u64 | (word(&self.labels, addr + 4) as u64) << 32 } else { lo as u64 };
@@ -2310,10 +2412,20 @@ impl Builder {
             6 => v > r,
             _ => true,
         };
+        // (A queue that met a label before its producer's list was walked went past it: each of the
+        // semaphores' ring at its first use, the async queues' work ahead of the work it reads.)
         if !met {
             WAITS_HELD.fetch_add(1, Relaxed);
+            self.stopped_at = format!("{addr:#x} holds {v:#x}, function {} of {r:#x}; the builder's own {:x?}, arrived {} times", c & 7, self.labels.get(&addr), pages::label_arrived(addr));
         }
         Some(met)
+    }
+
+    /// A label word the builder's commands write: its value, the frame, how often so far.
+    fn label_put(&mut self, a: u64, v: u32) {
+        pages::label(a);
+        let n = self.labels.get(&a).map_or(0, |x| x.2) + 1;
+        self.labels.insert(a, (v, self.frame, n));
     }
 
     fn stage(&mut self, kind: u8, regs: &Regs) -> Option<(&'static Prog, &'static Writer<'static>, u64, Vec<u32>)> {
@@ -2358,6 +2470,17 @@ impl Builder {
         self.flush_uploads();
     }
 
+    /// What is recorded so far handed to the card.
+    fn submit_now(&mut self) {
+        let _p = Prof::new(8);
+        if let Err(e) = self.ex.flush() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("half: frame builder: work not submitted: {e}");
+            }
+        }
+    }
+
     /// What `upload` found copied to the card, before the next command.
     fn flush_uploads(&mut self) {
         if self.batch.is_empty() {
@@ -2395,17 +2518,21 @@ impl Builder {
         let _p = Prof::new(1);
         let mut rec = vec![0u32; w.dwords()];
         // (Continuous: the traces at the shots' frames only, not in every frame.)
-        let trace_now = !CONTINUOUS.load(Relaxed) || self.shot.is_some();
+        let trace_now = !CONTINUOUS.load(Relaxed) || self.shot.is_some() || self.listed;
+        self.force_trace |= self.listed;
         let whole = trace_now && (trace_progs().contains(&p.hash) || std::mem::take(&mut self.force_trace)) && !self.traced.contains(&p.hash);
         let nan_on = !nan_bases().is_empty() && self.frame + 1 == nan_frame();
         let watch_on = self.watching();
         let zw = zero_watch().filter(|_| self.shot.is_some());
         let tracing = (trace_now && (!trace_bases().is_empty() || whole) && !self.traced.contains(&p.hash)) || nan_on || watch_on || zw.is_some();
         let mut trace = Vec::new();
+        // (What the command reads and writes comes with its record: asked for apart, each of its
+        // pointer chains was read up to four times more, ~25 of a frame's ~140 ms.)
+        let mut srcs = ::native::record::Sources::default();
         let r = {
             let _p = Prof::new(10);
             let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)) };
-            w.write(user, code, &mut Guest, &mut reg, &mut rec)
+            w.write_ex(user, code, &mut Guest, &mut reg, &mut rec, Some(&mut srcs))
         };
         // (`DS_HALF_DRAW_ZEROWATCH`: this program writes the watched image through a storage view.)
         if let Some(zb) = zw {
@@ -2481,7 +2608,7 @@ impl Builder {
         // (What the program reads on the card: its buffers, and the memory its scalar loads read
         // there, descriptor tables and constants.)
         let pb = Prof::new(11);
-        for (_, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+        for &(_, base, size) in &srcs.ranges {
             // (Its pages claimed whole, the CPU's readable or not: a write through a device address
             // into a page never claimed faults, as GPU-only memory, a target's metadata, has none
             // uploaded.)
@@ -2495,26 +2622,26 @@ impl Builder {
         }
         drop(pb);
         let ps = Prof::new(12);
-        for (_, addr, dwords) in w.load_sources(user, code, &mut Guest) {
+        for &(_, addr, dwords) in &srcs.loads {
             self.upload(addr, 4 * dwords as u64);
         }
         // (And the loads the program reads on the GPU itself, data-only ones: left out, the card
         // kept what an earlier take brought. The index culling's job blocks, which the engine
         // writes again each frame, were an earlier frame's: a draw slot got another mesh than its
         // draw's instance data and the courtyard a cliff, run 20261218-133533.)
-        for (addr, dwords) in w.gpu_sources(user, code, &mut Guest) {
+        for &(addr, dwords) in &srcs.gpu {
             self.upload(addr, 4 * dwords as u64);
         }
         self.flush_uploads();
         drop(ps);
         if *K_READCHECK.get() {
-            for (_, addr, dwords) in w.load_sources(user, code, &mut Guest) {
+            for &(_, addr, dwords) in &srcs.loads {
                 self.reads.note(&self.pages, p.hash, self.sub_seq, addr, dwords, false);
             }
-            for (addr, dwords) in w.gpu_sources(user, code, &mut Guest) {
+            for &(addr, dwords) in &srcs.gpu {
                 self.reads.note(&self.pages, p.hash, self.sub_seq, addr, dwords, false);
             }
-            for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+            for &(r, base, size) in &srcs.ranges {
                 if !p.plan.resources.get(r).is_some_and(|x| x.written) {
                     self.reads.note(&self.pages, p.hash, self.sub_seq, base, (size / 4).min(u32::MAX as u64) as u32, true);
                 }
@@ -2522,7 +2649,7 @@ impl Builder {
         }
         // (`DS_HALF_DRAW_TRACE`: a buffer of its covering a traced address, named once a frame.)
         if !trace_bases().is_empty() {
-            for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+            for &(r, base, size) in &srcs.ranges {
                 if let Some(&t) = trace_bases().iter().find(|&&t| t >= base && t < base + size.max(4)) {
                     if self.traced_buffers.insert((p.hash, r)) {
                         crate::info!("half: frame builder: trace: frame {} program {:016x} at {code:#x}: resource {r} {:?} at {base:#x}+{size:#x} covers {t:#x}{}", self.frame + 1, p.hash, p.plan.resources.get(r).map(|x| x.kind), if p.plan.resources.get(r).is_some_and(|x| x.written) { ", written" } else { ", read" });
@@ -2532,7 +2659,7 @@ impl Builder {
         }
         // (Its written buffers' memory the GPU's from now on.)
         let pm = Prof::new(13);
-        for (r, base, size) in w.buffer_ranges(user, code, &mut Guest) {
+        for &(r, base, size) in &srcs.ranges {
             if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
                 self.pages.wrote(&mut pages::Game, base, size.min(256 << 20), &mut self.batch);
                 if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
@@ -2644,7 +2771,7 @@ impl Builder {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
-                        self.labels.insert(a + 4 * k as u64, (v, self.frame));
+                        self.label_put(a + 4 * k as u64, v);
                     }
                     if self.shot.is_some() && self.shot_writes < 48 {
                         self.shot_writes += 1;
@@ -2664,7 +2791,7 @@ impl Builder {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
-                        self.labels.insert((a & !3) + 4 * k as u64, (v, self.frame));
+                        self.label_put((a & !3) + 4 * k as u64, v);
                     }
                     if self.shot.is_some() && self.shot_writes < 48 {
                         self.shot_writes += 1;
@@ -2709,6 +2836,7 @@ impl Builder {
                         self.wait_budget = self.wait_budget.saturating_sub(t0.elapsed().as_micros() as u64);
                         if met(addr) == Some(true) {
                             WAITS_MET.fetch_add(1, Relaxed);
+                            self.submit_now();
                             self.pages.submission(&mut pages::Game);
                         } else {
                             WAITS_GIVEN_UP.fetch_add(1, Relaxed);
@@ -2783,6 +2911,34 @@ impl Builder {
             let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(a, n).then(|| unsafe { std::slice::from_raw_parts(a as *const u32, (n / 4) as usize) }.to_vec());
             crate::info!("half: frame builder: word probe: frame {} submission {}: {:x?} -> {g:x?} after {} (the CPU's now {c:x?})", self.frame + 1, self.sub_seq, self.word_vals, what());
             self.word_vals = g;
+        }
+    }
+
+    /// The frame's time on the card by kind and program (a timestamp after every command: nothing
+    /// runs beside another, so the sum is more than the frame takes).
+    fn gpu_profile(&mut self) {
+        let marks = match self.ex.gprof_take() {
+            Ok(m) => m,
+            Err(e) => {
+                crate::warn!("half: frame builder: no profile of frame {}: {e}", self.frame);
+                return;
+            }
+        };
+        let mut by: HashMap<(u8, u64), (u64, u32)> = HashMap::new();
+        let mut kinds: std::collections::BTreeMap<u8, (u64, u32)> = Default::default();
+        for &(k, h, _, ns, _) in &marks {
+            let e = by.entry((k, h)).or_default();
+            *e = (e.0 + ns, e.1 + 1);
+            let e = kinds.entry(k).or_default();
+            *e = (e.0 + ns, e.1 + 1);
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let all: Vec<String> = kinds.iter().map(|(k, (ns, n))| format!("{} {:.2} ms in {n}", ::native::exec::GK_NAMES[*k as usize], ms(*ns))).collect();
+        crate::info!("half: frame builder: profile: frame {} on the card, {} marks: {}", self.frame, marks.len(), all.join(", "));
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for ((k, h), (ns, n)) in v.iter().take(40) {
+            crate::info!("half: frame builder: profile:   {:.3} ms in {n} of {} {h:016x}", ms(*ns), ::native::exec::GK_NAMES[*k as usize]);
         }
     }
 
@@ -3080,6 +3236,36 @@ impl Builder {
             let e = &by[&h];
             if e.equal < e.dwords {
                 crate::info!("half: frame builder: own check: {h:016x}: {} ranges, {:.2}% of {} dwords equal; the worst: {}", e.ranges, e.equal as f64 / e.dwords as f64 * 100.0, e.dwords, e.worst.1);
+            }
+        }
+    }
+
+    /// `DS_HALF_DRAW_CMPMEM=<address>:<bytes>[;...]` (hex): after every frame the card's words of
+    /// each span beside guest memory's (the CPU's, and the current renderer's results, a frame or
+    /// two behind), a line whenever how many differ changes.
+    fn compare_memory(&mut self) {
+        let list = K_CMPMEM.get();
+        let runs: Vec<(u64, u64)> = list.iter().map(|&(a, n)| (a & !3, n & !3)).filter(|&(a, n)| n > 0 && self.ex.mirror.contains(a, n) && crate::gpu::cp::guest_readable(a, n)).collect();
+        let Ok(card) = self.ex.read_mirror_many(&runs) else { return };
+        for (&(a, n), g) in runs.iter().zip(&card) {
+            // SAFETY: readable memory of the game's (checked above).
+            let word = |k: usize| unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) };
+            let mut off = 0u32;
+            let (mut first, mut last) = (0usize, 0usize);
+            for (k, c) in g.chunks_exact(4).enumerate() {
+                if u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != word(k) {
+                    if off == 0 {
+                        first = k;
+                    }
+                    last = k;
+                    off += 1;
+                }
+            }
+            let before = self.cmp_last.insert(a, off).unwrap_or(0);
+            if off != before {
+                let some = |k: usize| g[4 * k..].chunks_exact(4).take(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>();
+                let theirs: Vec<u32> = (first..(first + 4).min(n as usize / 4)).map(word).collect();
+                crate::info!("half: frame builder: compared: frame {}: {a:#x}+{n:#x}: {off} of {} words differ (before {before}), from +{:#x} to +{:#x}: the card's {:x?}, guest memory's {theirs:x?}", self.frame, n / 4, 4 * first, 4 * last, some(first));
             }
         }
     }
@@ -3404,6 +3590,11 @@ impl Builder {
             self.built.0 += 1;
             self.built.1 += t.elapsed().as_secs_f64() * 1e3;
             self.cpipes.insert(key, made);
+        }
+        // (`DS_HALF_DRAW_WAITAT=<program>[;...]`, a diagnosis: everything before these dispatches done
+        // before they begin; 1 for every dispatch.)
+        if !K_WAITAT.get().is_empty() && (K_WAITAT.get().contains(&p.hash) || K_WAITAT.get().contains(&1)) {
+            self.ex.order();
         }
         let traced = self.traced.contains(&p.hash);
         // (The engine's fill kernel: each thread stores s4-s7 through the V# in s0-s3 at its index,
@@ -4040,6 +4231,16 @@ mod tests {
     }
 
     /// The switches' values as they are written, and a switch set again.
+    /// Whose word a label is: the builder's until the same write has come to guest memory.
+    #[test]
+    fn labels() {
+        assert!(!label_is_ours(None, 5, 0), "never written by it");
+        assert!(label_is_ours(Some((5, 1)), 5, 1), "in this frame, whatever arrived");
+        assert!(label_is_ours(Some((138, 70)), 139, 69), "the frame's label of run 20261219-012200");
+        assert!(!label_is_ours(Some((138, 70)), 139, 70), "arrived: the CPU may have written it since");
+        assert!(!label_is_ours(Some((10, 3)), 18, 2), "not seen to arrive for too long");
+    }
+
     #[test]
     fn switches() {
         assert_eq!(hexes("0x10cbb00000; 1427e00000"), [0x10_cbb0_0000, 0x14_27e0_0000]);
