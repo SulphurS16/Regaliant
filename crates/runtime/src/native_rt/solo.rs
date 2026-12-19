@@ -99,6 +99,18 @@ pub fn mark(what: &'static str, a: u64, b: u64) {
     }
 }
 
+/// The chain is being recorded.
+pub fn chaining() -> bool {
+    CHAINING.load(Relaxed)
+}
+
+/// The clock at the last chain's first mark.
+static CHAIN_START: AtomicU64 = AtomicU64::new(0);
+
+pub fn chain_start() -> u64 {
+    CHAIN_START.load(Acquire)
+}
+
 /// At a frame's end: whether the frames asked for are over and their chain is written.
 pub fn chain_over() -> bool {
     if !CHAINING.load(Relaxed) {
@@ -110,10 +122,12 @@ pub fn chain_over() -> bool {
         if g.0 > 0 {
             return false;
         }
+        let list = std::mem::take(&mut g.1);
+        CHAIN_START.store(list.first().map_or(0, |x| x.0), Release);
         CHAINING.store(false, Release);
-        std::mem::take(&mut g.1)
+        list
     };
-    let t0 = list.first().map_or(0, |x| x.0);
+    let t0 = chain_start();
     let text: String = std::iter::once("us,what,a,b\n".to_string()).chain(list.iter().map(|x| format!("{:.1},{},{},{}\n", (x.0 - t0) as f64 / 1e3, x.1, x.2, x.3))).collect();
     crate::run_dir().is_some_and(|d| std::fs::write(d.join("half-chain.csv"), text).is_ok())
 }
