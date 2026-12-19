@@ -551,6 +551,19 @@ impl Once {
 /// A range read that is larger names no memory in particular.
 const WIDE: u64 = 16 << 20;
 
+/// For the log, while the chain is recorded: a range read that is larger than `WIDE`, once for each
+/// resource of a program that has one.
+fn say_wide(p: &Prog, r: usize, a: u64, n: u64) {
+    static SAID: Mutex<Option<crate::gpu::fx::Map<(u64, usize), u32>>> = Mutex::new(None);
+    let mut g = SAID.lock();
+    let k = g.get_or_insert_with(Default::default).entry((p.hash, r)).or_insert(0);
+    *k += 1;
+    if *k == 1 || *k == 100 {
+        let x = p.plan.resources.get(r);
+        crate::info!("half: scan: program {:016x} resource {r} ({:?}, extent {:?}) reads {a:#x}+{n:#x} ({} MiB), its block's end {:x?}, {k} times so far", p.hash, x.map(|x| x.kind), x.map(|x| x.extent), n >> 20, crate::engine::global_end(a));
+    }
+}
+
 /// Ranges (from, to) put in order, those that touch joined; `v` from its entry `k` on.
 fn join(v: &mut Vec<(u64, u64)>, k: usize) {
     v[k..].sort_unstable();
@@ -1024,6 +1037,9 @@ impl Maker {
         for &(r, a, n) in &srcs.ranges {
             let n = n.min(256 << 20);
             if n == 0 || !p.plan.resources.get(r).is_some_and(|x| x.written) {
+                if n > WIDE && super::solo::chaining() {
+                    say_wide(p, r, a, n);
+                }
                 self.reads(b, a, n);
             } else if self.once[1].first(a, n) {
                 let e = a.saturating_add(n);

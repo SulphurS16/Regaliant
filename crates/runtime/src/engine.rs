@@ -1078,10 +1078,29 @@ pub fn record_extent(base: u64) -> Option<u64> {
     None
 }
 
-/// Where what a global pointer to `base` points into ends at the latest: the page allocator's
-/// allocation (`record_extent`), else the first MiB another allocator owns; None where nobody does.
+/// The end of the GPU arena's frame allocations that hold `base`, by the MiBs' table (`ALLOC`): the mark
+/// of its MiB, or where one allocation after another fills the MiBs whole, of the first that is not. None
+/// where no frame allocation is. What the pointer's own allocation holds is below it: that was placed in
+/// one piece, before the list that names it was handed over. (Without it the one table of the frame that
+/// hundreds of programs read through a pointer reached to the arena's end, 114 MiB looked at for each
+/// list, 3 GiB a courtyard frame, run 20261219-085805.)
+fn frame_end(base: u64, entry: impl Fn(u64) -> u64) -> Option<u64> {
+    let mark = |m: u64| entry(m) & 0x1F_FFFF;
+    let mut m = base >> 20;
+    if mark(m) <= base & 0xF_FFFF {
+        return None;
+    }
+    while mark(m) == 1 << 20 && mark(m + 1) != 0 {
+        m += 1;
+    }
+    Some((m << 20) + mark(m))
+}
+
+/// Where what a global pointer to `base` points into ends at the latest: the frame allocations placed
+/// there so far (`frame_end`), the page allocator's allocation (`record_extent`), else the first MiB
+/// another allocator owns; None where nobody does.
 pub fn global_end(base: u64) -> Option<u64> {
-    if let Some(e) = record_extent(base) {
+    if let Some(e) = frame_end(base, alloc_entry).or_else(|| record_extent(base)) {
         return Some(e);
     }
     let o = owner(base);
@@ -2019,4 +2038,27 @@ pub fn sites_weighted(items: &[(u64, u8, u64)], n: usize, per: f64) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_frame_allocations_end() {
+        // (MiBs 5 to 7: one allocation over 5 and 6 into 7; 9 full, nothing after it; 12 freed.)
+        let e = |m: u64| match m {
+            5 | 6 => 3 << 32 | 1 << 20,
+            7 => 3 << 32 | 0x4000,
+            9 => 1 << 32 | 1 << 20,
+            12 => 8 << 32,
+            _ => 0,
+        };
+        let at = |m: u64, o: u64| (m << 20) + o;
+        assert_eq!(frame_end(at(5, 0x100), e), Some(at(7, 0x4000)));
+        assert_eq!(frame_end(at(7, 0x3FF8), e), Some(at(7, 0x4000)));
+        assert_eq!(frame_end(at(7, 0x4000), e), None);
+        assert_eq!(frame_end(at(9, 0), e), Some(at(10, 0)));
+        assert_eq!((frame_end(at(12, 0), e), frame_end(at(20, 64), e)), (None, None));
+    }
 }
