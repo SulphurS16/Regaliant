@@ -6566,6 +6566,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     let waited = tw.elapsed();
+                    super::solo::mark("card passed", v, waited.as_nanos() as u64);
                     let seen = super::shadow::hand_clock_ns();
                     let ta = Instant::now();
                     let mut by_kind = [0u64; 10];
@@ -6594,6 +6595,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     wb_turn_count(2, addr, &data);
                                 }
                                 super::ww::zero_clear(addr, data.len() as u64 * 4, super::ww::ZC_GUEST);
+                                super::solo::mark("label there", addr, data.first().copied().unwrap_or(0) as u64);
                                 crate::gpu::cp::native_guest_write(addr, &data)
                             }
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),

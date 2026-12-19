@@ -24,6 +24,7 @@ pub mod images;
 pub mod importgate;
 pub mod imports;
 pub mod livecheck;
+pub mod memory;
 pub mod present;
 pub mod ww;
 pub mod frame;

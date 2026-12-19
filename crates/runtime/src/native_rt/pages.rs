@@ -155,7 +155,8 @@ impl Copies {
         Copies { runs: Vec::new(), kept: std::mem::take(&mut self.kept), laid: std::mem::take(&mut self.laid) }
     }
 
-    fn run(&mut self, a: u64, n: u64) {
+    /// Guest [a, a + n) from guest memory.
+    pub fn run(&mut self, a: u64, n: u64) {
         match self.runs.last_mut() {
             Some(l) if l.0 + l.1 == a => l.1 += n,
             _ => self.runs.push((a, n)),
@@ -195,6 +196,8 @@ pub struct Stats {
     /// Blocks the engine gave out again over pages of the builder's GPU's, and those pages.
     pub blocks: u64,
     pub afresh: u64,
+    /// Pages that became the builder's GPU's, their words kept.
+    pub kept: u64,
 }
 
 /// What the builder and the thread that looks ahead of it share.
@@ -383,6 +386,19 @@ impl State {
 
     fn is_own(&self, p: u64) -> bool {
         bit(&self.own, p)
+    }
+
+    /// Whether the builder's GPU wrote in a 64 KiB piece of guest [a, a + n) in frame `frame` (so many
+    /// ended before it) or a later one seen to ahead, or in an earlier one and `kept` says the piece (its
+    /// address and bytes) holds its words still.
+    pub fn gpu_wrote(&self, a: u64, n: u64, frame: u32, kept: impl Fn(u64, u64) -> bool) -> bool {
+        let Some((a, b)) = self.clip(a, n) else { return false };
+        let size = PIECE as u64 * PAGE;
+        (a / size..=(b - 1) / size).any(|g| match self.gpu[g as usize].load(Ordering::Relaxed) {
+            0 => false,
+            f if f > frame => true,
+            _ => kept(SPAN_BASE + g * size, size),
+        })
     }
 
     /// The bytes of the span guest [a, a + n) has, from its start.
@@ -838,7 +854,7 @@ impl Pages {
     /// Those of pages [p0, p1) that are not the GPU's yet become so: their words kept as they stand, and
     /// on their way to the card.
     fn take_over(&mut self, mem: &mut impl Memory, p0: u64, p1: u64) {
-        let bytes = &mut self.stats.bytes;
+        let (bytes, all) = (&mut self.stats.bytes, &mut self.stats.kept);
         let s = &self.s;
         runs(|w| !s.own[w].load(Ordering::SeqCst), p0, p1, |x, y| {
             // (No longer needed before they are read, as in `take`; again where nothing is mapped.)
@@ -851,6 +867,7 @@ impl Pages {
                 *bytes += PAGE;
                 s.lay(p, 0, w)
             });
+            *all += kept;
             if kept < y - x {
                 s.need_all(x, y);
             }
@@ -871,16 +888,14 @@ impl Pages {
         }
     }
 
-    /// Whether the builder's GPU wrote in a 64 KiB piece of guest [a, a + n) in this frame, or in an
-    /// earlier one and `kept` says the piece (its address and bytes) holds its words still.
+    /// The frames ended so far.
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    /// `State::gpu_wrote` as of this frame.
     pub fn gpu_wrote(&self, a: u64, n: u64, kept: impl Fn(u64, u64) -> bool) -> bool {
-        let Some((a, b)) = self.clip(a, n) else { return false };
-        let size = PIECE as u64 * PAGE;
-        (a / size..=(b - 1) / size).any(|g| match self.s.gpu[g as usize].load(Ordering::Relaxed) {
-            0 => false,
-            f if f == self.frame + 1 => true,
-            _ => kept(SPAN_BASE + g * size, size),
-        })
+        self.s.gpu_wrote(a, n, self.frame, kept)
     }
 
     /// What is known of the page at address `a`, for the log.
@@ -1303,7 +1318,7 @@ pub fn theirs(a: u64, out: &mut [bool]) {
 /// Alone: the pages whose results go back to guest memory, a bit a page of the span.
 static BACK: OnceLock<Vec<AtomicU64>> = OnceLock::new();
 /// A written range up to this size goes back whole.
-const BACK_MAX: u64 = 64 << 10;
+pub const BACK_MAX: u64 = 64 << 10;
 /// A larger one outside the engine's frame memory goes back in the first frames it is written in: what
 /// a load or a first use makes once and the CPU then works in (a pool the card fills with one value:
 /// the CPU's zeros over it were not seen, run 20261219-030030). Written frame after frame it stops.
@@ -1341,9 +1356,56 @@ pub fn all_back(a: u64, n: u64) -> bool {
 /// was asked for or fetched.
 pub static BACK_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// How often pages of each MiB began to go back, by why.
+static BACK_AT: Mutex<std::collections::BTreeMap<u64, [u32; 5]>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// For the log: why pages of guest [a, a + n) go back, with how many do now.
+pub fn why_back(a: u64, n: u64) -> String {
+    let Some(b) = BACK.get() else { return String::new() };
+    let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
+    if y <= x {
+        return String::new();
+    }
+    let mut now = 0;
+    words((x - SPAN_BASE) / PAGE, (y - SPAN_BASE).div_ceil(PAGE), |w, m| now += (b[w].load(Ordering::Relaxed) & m).count_ones());
+    let mut by = [0u32; 5];
+    for v in BACK_AT.lock().range(x >> 20..=(y - 1) >> 20) {
+        by.iter_mut().zip(v.1).for_each(|(s, k)| *s += k);
+    }
+    format!("; {now} of its {} pages go back, begun so far in its MiBs: {} as small ranges, {} under arrays the game reads, {} for the CPU's words, {} for its writes told of, {} asked for", (y - x).div_ceil(PAGE), by[0], by[1], by[2], by[3], by[4])
+}
+
 /// From now on what the card writes in the pages of guest [a, a + n) goes back.
 pub fn back(a: u64, n: u64) {
     back_as(4, a, n);
+}
+
+/// `back`, and the pages that did not go back before (a word of the bits and those of it).
+pub fn back_new(a: u64, n: u64) -> Vec<(usize, u64)> {
+    let Some(b) = BACK.get() else { return Vec::new() };
+    let (x, y) = (a.max(SPAN_BASE), a.saturating_add(n).min(SPAN_END));
+    let mut new = Vec::new();
+    if y > x {
+        words((x - SPAN_BASE) / PAGE, (y - SPAN_BASE).div_ceil(PAGE), |w, m| {
+            let m = m & !b[w].load(Ordering::Relaxed);
+            if m != 0 {
+                new.push((w, m));
+            }
+        });
+        back(a, n);
+    }
+    new
+}
+
+/// Such pages go back no more.
+pub fn back_no_more(pages: &[(usize, u64)]) {
+    let Some(b) = BACK.get() else { return };
+    for &(w, m) in pages {
+        let was = m & b[w].fetch_and(!m, Ordering::Relaxed);
+        if was != 0 {
+            super::exec::solo_want(SPAN_BASE / PAGE + 64 * w as u64, was, false);
+        }
+    }
 }
 
 fn back_as(why: usize, a: u64, n: u64) {
@@ -1355,6 +1417,7 @@ fn back_as(why: usize, a: u64, n: u64) {
             let new = m & !b[w].fetch_or(m, Ordering::Relaxed);
             if new != 0 {
                 BACK_WHY[why].fetch_add(new.count_ones() as u64, Ordering::Relaxed);
+                BACK_AT.lock().entry((SPAN_BASE >> 20) + (w as u64 >> 2)).or_default()[why] += new.count_ones();
                 super::exec::solo_want(SPAN_BASE / PAGE + 64 * w as u64, new, true);
             }
         });

@@ -18,6 +18,7 @@
 //! aspect. Not yet: texture arrays, cubes and 3D textures from memory, the GPU's memory writes and
 //! labels, presenting, every frame.
 
+use super::memory;
 use super::pages::{self, Pages};
 use super::scan::{Ask, Cmd, Ready, Stage, TAG};
 use super::shadow::{self, Guest, Prog};
@@ -421,6 +422,25 @@ struct Room<'a> {
     spans: &'a [(u64, u32, u32)],
     read: &'a [u32],
     seq: u64,
+    seen: Seen<'a>,
+}
+
+/// The memory seen to as the section began: read (whole pages, from and to, in order) and written.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    reads: &'a [(u64, u64)],
+    writes: &'a [(&'static Prog, u32, u64, u64)],
+}
+
+impl Seen<'_> {
+    fn read(&self, a: u64, n: u64) -> bool {
+        let i = self.reads.partition_point(|r| r.1 <= a);
+        n == 0 || self.reads.get(i).is_some_and(|r| r.0 <= a && r.1 >= a.saturating_add(n))
+    }
+
+    fn written(&self, a: u64, n: u64) -> bool {
+        self.writes.iter().any(|w| (w.2, w.3) == (a, n))
+    }
 }
 
 impl Room<'_> {
@@ -784,12 +804,14 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         super::exec::marks_on(&mut ex);
     }
     let _ = super::scan::PLACES.set(ex.places());
+    let part = if solo || continuous_on() { ex.staging_part(memory::RING) } else { None };
+    let mem = memory::start(Pages::new(), part);
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Default::default(), got: Vec::new(), again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), got: Vec::new(), again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
-        pages::look_ahead(b.pages.state());
+        pages::look_ahead(b.mem.state.clone());
     }
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
@@ -853,14 +875,12 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         let _p = Prof::new(18);
                         b.submit_now();
                     }
-                    if solo {
-                        b.pages.moment(&mut pages::Game, moment);
-                    } else {
-                        b.pages.submission(&mut pages::Game);
-                    }
+                    // (Beside the current renderer each submission is a moment of its own.)
+                    let moment = if solo { moment } else { super::solo::moment() };
+                    b.moment = moment;
                     if b.drawing && n == 0 {
                         t0 = std::time::Instant::now();
-                        b.frame_from = b.pages.at();
+                        b.frame_from = moment;
                         // (`half gprof 1`: this frame on the card, command by command.)
                         if *K_GPROF.get() {
                             b.gprof = b.ex.gprof_begin().is_ok();
@@ -931,7 +951,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     if !b.fifo.is_empty() {
                         b.submit_now();
                         if !solo {
-                            b.pages.submission(&mut pages::Game);
+                            b.moment = super::solo::moment();
                         }
                         b.pump();
                         if solo {
@@ -960,7 +980,6 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         b.unstick();
         b.point();
         if solo {
-            b.arena = crate::engine::arena_owner();
             let landed = super::exec::solo_tidy();
             // (The check: whose memory the results brought back lie in, and what the rule keeps of it.)
             if b.writers.is_some() {
@@ -1005,8 +1024,10 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             crate::info!("half: frame builder: frame {}: the draws into the packed G-buffer by stencil test: {}", b.frame, list.join("; "));
         }
         if *K_READCHECK.get() {
-            b.pages.trail.get_or_insert_default();
-            b.reads.check(&mut b.ex, &b.pages, b.frame);
+            let mem = b.mem.clone();
+            let mut g = mem.lock();
+            g.pages.trail.get_or_insert_default();
+            b.reads.check(&mut b.ex, &g.pages, b.frame);
         }
         // (`DS_HALF_DRAW_WATCHMEM`: the watched memory after the frame; at a jump the frame as a shot.)
         if !K_WATCHMEM.get().is_empty() && b.watch_memory() && b.jumps < 4 {
@@ -1113,10 +1134,18 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 crate::info!("half: alone: a frame in the last 30: {:.0} pages of results back in guest memory ({:.0} KiB of them written), {:.0} lost (the ring full); in all 30 the engine waited {fr} times before it freed a frame's memory, {fms:.0} ms", d[0], d[1] / 256.0, d[2]);
             }
             if solo {
-                let a = b.pages.state();
+                let a = b.mem.state.clone();
                 let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
                 let s = super::scan::STATS.each_ref().map(|x| x.swap(0, Relaxed));
                 crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables since; {:.0} sections made in {:.2} ms of all threads, {:.1} by the builder itself, {:.2} ms waited for one; their ranges {:.0} read, {:.0} written, {:.0} of the card's pages", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0, s[14] as f64 / 30.0, s[11] as f64 / 30e6, s[12] as f64 / 30.0, s[13] as f64 / 30e6, s[8] as f64 / 30.0, s[9] as f64 / 30.0, s[10] as f64 / 30.0);
+                if b.mem.ahead() {
+                    let m = memory::STATS.each_ref().map(|x| x.swap(0, Relaxed) as f64 / 30.0);
+                    crate::info!("half: alone: memory seen to ahead, a frame in the last 30: {:.2} ms, {:.1} MiB gathered, {:.2} batches without room; {:.1} ranges only the builder knew of, {:.2} of them with parts of later sections', {:.2} of those written; {:.2} stops behind a section", m[0] / 1e6, m[1] / 1048576.0, m[2], m[3], m[4], m[5], m[6]);
+                }
+                let mv = MOVED.each_ref().map(|x| x.load(Relaxed));
+                if mv != [0; 2] {
+                    crate::info!("half: scan check: tables read at their copy's source so far: {} as the card has them, {} not", mv[0], mv[1]);
+                }
                 let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
                 crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
@@ -1125,11 +1154,11 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 }
                 crate::info!("half: alone: looked at ahead, a frame in the last 30: {:.1} rounds of {:.2} ms, {:.0} looks over {:.0} MiB, {:.0} pages found written, {:.0} of its GPU's compared, {:.0} with none of the CPU's", d[0], d[1] / 1e6 / d[0].max(0.01), d[2], d[3], d[4], d[5], d[6]);
             }
-            let (m, o) = (b.pages.stats, b.said);
+            let (m, o) = (b.mem.lock().pages.stats, b.said);
             b.said = m;
             let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
             crate::info!(
-                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} blocks given out again over {:.0} pages of its GPU's; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}",
+                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} blocks given out again over {:.0} pages of its GPU's; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}; {:.0} pages that became its GPU's, their words kept",
                 d(m.bytes, o.bytes) / 1048576.0,
                 d(m.looks, o.looks),
                 d(m.windows, o.windows),
@@ -1146,7 +1175,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 d(m.through, o.through),
                 pages::KEPT_PAGES.load(Relaxed),
                 pages::LANDED_WORDS.load(Relaxed),
-                super::ww::HALF_GAVE_UP.load(Relaxed)
+                super::ww::HALF_GAVE_UP.load(Relaxed),
+                d(m.kept, o.kept),
             );
             crate::info!(
                 "half: frame builder: frame {}: {} views in the heap ({} made, {} given back so far), {} T#s named; {} textures held ({} MiB; {} made, {} given up), read from its GPU's memory {} times so far, again after data arrived {}, levels streamed in {}; {} images the GPU writes ({} MiB); {} image reads as zeros so far; {} dispatches drawn and {} left out, draws left out: no program {}, no plan {}, no pipeline {}, no record {} (dispatches' too)",
@@ -1264,10 +1294,14 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         for (h, n) in std::mem::take(&mut b.traced_runs) {
             crate::info!("half: frame builder: trace: frame {}: program {h:016x}: {} recorded, {} waiting for their pipeline, {} left out", b.frame, n[0], n[1], n[2]);
         }
-        b.pages.end_frame();
+        // (Alone the thread that sees to the sections' memory ends its frames itself.)
+        b.ended_frames += 1;
+        if !solo || !b.mem.ahead() {
+            b.mem.lock().end_frame();
+        }
         // (Not continuous: the frames till the next one drawn pass the card by.)
         if !CONTINUOUS.load(Relaxed) {
-            b.pages.forget();
+            b.mem.lock().pages.forget();
         }
         b.tex.bytes = 0;
         if b.frame % 32 == 0 || b.zero.tight() {
@@ -1297,10 +1331,6 @@ struct Builder {
     /// `DS_HALF_ALONE_RETURN=check`: the ranges programs wrote (address, bytes, program) and the last
     /// frame each did, with the moment of its submission.
     writers: Option<HashMap<(u64, u64, u64), (u64, u32)>>,
-    /// Alone: the engine's frame memory's allocator (`engine::arena_owner`), and the large ranges the
-    /// programs wrote outside it, with the frames they did.
-    arena: u8,
-    large: HashMap<(u64, u64), (u32, u64)>,
     /// With the check: the pages brought back by allocator (all, by the rule, the first, the last).
     back_by: std::collections::BTreeMap<u8, (u64, u64, u64, u64)>,
     /// What had gone back to guest memory at the last log line (`exec::solo_returned`).
@@ -1387,7 +1417,7 @@ struct Builder {
     /// The lists gone through here (beside the current renderer; alone its own thread does), and the
     /// records of a section nobody made yet when it is reached.
     scan: super::scan::Scan,
-    maker: super::scan::Maker,
+    maker: Option<Box<super::scan::Maker>>,
     /// The places of a record's asks.
     got: Vec<u32>,
     /// Records the scan had made that the builder wrote again: a result came to a table's page since.
@@ -1409,7 +1439,15 @@ struct Builder {
     /// Their attachment views by image, format, level and layer.
     views: HashMap<((u64, i32, u32, u32, u32, u32), i32, u32, u32), vk::ImageView>,
     /// The game's memory on the card: what it lacks of the CPU's words, what the builder's GPU wrote.
-    pages: Pages,
+    mem: Arc<memory::Shared>,
+    /// The batches recorded: the value their work completes with, how far the ring is used with them.
+    ring: std::collections::VecDeque<(u64, u64)>,
+    /// What a command reads now the CPU wrote before this moment.
+    moment: u32,
+    /// The frames ended, as the pages count them.
+    ended_frames: u32,
+    /// What the command processor writes in the section walked, seen to as it began.
+    effects_now: Vec<(u64, u64)>,
     /// What goes to the card before the next command (`upload`).
     batch: pages::Copies,
     /// What the last draw shares with one of the same state, and the room of the commands' records and
@@ -1451,7 +1489,8 @@ struct Reg<'a> {
     trace: Option<&'a mut Vec<(u64, bool, String)>>,
     /// What the builder's GPU wrote of the game's memory, and the frame: a texture in such memory
     /// is built from the builder's GPU window, once a frame.
-    gpu_mem: Option<(&'a Pages, u64)>,
+    /// The pages' state, the frames ended before this one by its count, and the frame.
+    gpu_mem: Option<(&'a pages::State, u32, u64)>,
     /// Alone: the spans of guest memory the record read that are `pages::behind` the card.
     miss: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
 }
@@ -1506,6 +1545,8 @@ const CLAIMED_WHOLE: u64 = 1 << 20;
 const PIECE: u32 = 192;
 /// Alone: guest memory fetched from the card: how often, the pages.
 static FETCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// With the scan check: tables read at a copy's source that were the card's words, and those that were not.
+static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `DS_HALF_DRAW_TRACE=<address>[;<address>...]` (hex, `;` `+` or `,` between): the programs whose records name an image
 /// at one of these addresses logged, once a frame each, with every image they name and what the
@@ -2260,7 +2301,7 @@ impl Reg<'_> {
 impl Reg<'_> {
     /// The frame being drawn.
     fn frame(&self) -> u64 {
-        self.gpu_mem.map_or(0, |g| g.1)
+        self.gpu_mem.map_or(0, |g| g.2)
     }
 
     /// What `texture` answered for this T# before, while it holds: no texture data arrived in its
@@ -2399,7 +2440,7 @@ impl Reg<'_> {
             m.borrow_mut().push((ts.base, size));
             return Err(BEHIND.into());
         }
-        let gpu_frame = asked.unwrap_or_else(|| gpu_mem.and_then(|(pages, f)| pages.gpu_wrote(ts.base, size, ::native::exec::held_any).then_some(f)));
+        let gpu_frame = asked.unwrap_or_else(|| gpu_mem.and_then(|(pages, n, f)| pages.gpu_wrote(ts.base, size, n, ::native::exec::held_any).then_some(f)));
         // (The T#'s LOD clamp (MIN_LOD, 4.8 fixed point): the streamed texture's finest level in
         // memory now; the levels finer than it hold no texels yet.)
         let resident = if ty3d { 0 } else { (ts.min_lod >> 8).min(levels - 1) };
@@ -2805,7 +2846,7 @@ impl Builder {
         let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
         self.cur_queue = queue;
         if self.solo {
-            self.pages.moment(&mut pages::Game, cur.moment);
+            self.moment = cur.moment;
             if super::scan::how() == super::scan::How::Check {
                 self.plan = super::solo::plan_of(cur.sub);
             }
@@ -2815,14 +2856,19 @@ impl Builder {
             let Some(b) = &mut body else {
                 let Some(s) = cur.stream.sections.get(cur.next) else { break true };
                 (cur.next, cur.at) = (cur.next + 1, 0);
-                let b = s.take(&mut self.maker);
+                // (The one it needs, should the thread that sees to its memory stand behind another.)
+                self.mem.need(s.index);
+                let b = self.maker.as_mut().map(|m| s.take(m)).unwrap_or_default();
+                self.mem.need(0);
+                let index = s.index;
+                super::solo::mark("in", index, cur.sub);
                 if self.drawing {
-                    self.memory(&b.reads, &b.writes, &b.claims);
+                    self.section(&b, index);
                 }
                 body = Some(b);
                 continue;
             };
-            let super::scan::Body { cmds, words, writes, asks, spans, read, seq, .. } = &mut **b;
+            let super::scan::Body { cmds, words, reads, writes, asks, spans, read, seq, .. } = &mut **b;
             let Some(cmd) = cmds.get(cur.at) else {
                 // (What it wrote comes with the next point's mark: the list goes to the card in pieces.)
                 if self.solo && self.drawing {
@@ -2833,9 +2879,13 @@ impl Builder {
                 if let Some(b) = body.take() {
                     b.done();
                 }
+                if let Some(s) = cur.stream.sections.get(cur.next - 1) {
+                    super::solo::mark("out", s.index, cur.sub);
+                    s.through();
+                }
                 continue;
             };
-            let mut room = Room { words, asks, spans, read, seq: *seq };
+            let mut room = Room { words, asks, spans, read, seq: *seq, seen: Seen { reads, writes } };
             cur.at += 1;
             // (Alone a long list goes to the card in pieces: it works on the first while the rest is
             // walked. The game stands waiting for what the longest ones bring.)
@@ -2846,6 +2896,8 @@ impl Builder {
                     self.submit_now();
                 }
             }
+            // (While the chain is recorded: the commands that take long.)
+            let long = super::solo::chaining().then(|| (std::time::Instant::now(), cmd.said()));
             match cmd {
                 Cmd::Draw { vs, ps, plan } if self.drawing => {
                     let t = self.cost.is_some().then(ticks);
@@ -2877,7 +2929,9 @@ impl Builder {
                         // (What the CPU wrote before it released the wait is to be seen: as of the scan of
                         // this list, where that found it released already, else as of now.)
                         cur.moment = cur.moment.max(if *met != 0 { *met } else { super::solo::moment() });
-                        self.pages.moment(&mut pages::Game, cur.moment);
+                        self.moment = cur.moment;
+                        // (What is copied from here on is not to come before what was recorded.)
+                        self.submit_now();
                         WAITS_RELEASED.fetch_add(1, Relaxed);
                     }
                     self.ex.order();
@@ -2912,31 +2966,106 @@ impl Builder {
                 }
                 _ => {}
             }
+            if let Some((t, what)) = long.filter(|l| l.0.elapsed().as_micros() > 300) {
+                let x = |i: usize| TEX_COUNTS[i].load(Relaxed);
+                crate::info!("half: frame builder: {:.2} ms in list {}, section {} of {}, command {}: {what}; textures so far {} made, {} again, {} bytes this frame", t.elapsed().as_secs_f64() * 1e3, cur.sub, cur.next - 1, cur.stream.sections.len(), cur.at - 1, x(0), x(1), self.tex.bytes);
+            }
         };
         self.drawing = drawing;
         cur.body = body;
         done
     }
 
-    /// A section of a list begins (`scan`): the card's pages its commands need there, what they write the
-    /// GPU's from now on, what they read brought over.
-    fn memory(&mut self, reads: &[(u64, u64)], writes: &[(&'static Prog, u32, u64, u64)], claims: &[(u64, u64)]) {
+    /// A section of a list begins (`scan`): the card's pages its commands need there, and its memory: what
+    /// they write the GPU's from now on, what they read brought over; seen to ahead where it has a number
+    /// (`memory`).
+    fn section(&mut self, b: &super::scan::Body, index: u64) {
         let _p = Prof::new(11);
-        for &(a, b) in claims {
-            let _ = self.ex.mirror.claim(&self.ex.gpu, a, b - a);
+        for &(a, e) in &b.claims {
+            let _ = self.ex.mirror.claim(&self.ex.gpu, a, e - a);
         }
-        for &(p, r, a, n) in writes {
-            self.writes_range(p, r as usize, a, n);
+        for &(p, r, a, n) in &b.writes {
+            self.say_written(p, r as usize, a, n);
         }
-        for &(a, b) in reads {
-            let mut a = a;
-            while a < b {
-                let n = (b - a).min(256 << 20);
-                self.upload(a, n);
-                a += n;
+        // (With the scan check: the tables read at a copy's source as the card has them.)
+        if super::scan::how() == super::scan::How::Check {
+            for &(a, from, n) in &b.moved {
+                let Ok(g) = self.ex.read_mirror(a, n as u64) else { continue };
+                // SAFETY: readable memory of the game's, the source of a copy of this frame's or the last's.
+                let c = unsafe { std::slice::from_raw_parts(from as *const u8, n as usize) };
+                MOVED[(g[..] != *c) as usize].fetch_add(1, Relaxed);
+                if g[..] != *c && MOVED[1].load(Relaxed) < 16 {
+                    crate::warn!("half: scan check: the table at {a:#x}+{n:#x}, read at its copy's source {from:#x}: not what the card has");
+                }
             }
         }
+        self.effects_now.clear();
+        self.effects_now.extend_from_slice(&b.effects);
+        if index != 0 {
+            self.staged(index);
+            return;
+        }
+        let mem = self.mem.clone();
+        mem.lock().see(b, &mut self.batch);
         self.flush_uploads();
+    }
+
+    /// The copies of the sections up to `index`, gathered ahead, recorded in their order.
+    fn staged(&mut self, index: u64) {
+        let _p = Prof::new(2);
+        for b in self.mem.batches(index) {
+            if !b.copies.is_empty() {
+                COUNTS[4].fetch_add(b.copies.iter().map(|c| c.2).sum(), Relaxed);
+                self.copy_staged(&b.copies);
+                let now = self.ex.values().0;
+                self.ring.push_back((now, b.end));
+            }
+            if let Some(r) = b.rest {
+                let own = std::mem::replace(&mut self.batch, r);
+                self.flush_batch();
+                self.batch = own;
+            }
+        }
+        // (The ring's bytes the card is through with given back.)
+        if !self.ring.is_empty() {
+            let done = self.ex.values().1;
+            while let Some((_, end)) = self.ring.pop_front_if(|x| x.0 <= done) {
+                self.mem.freed(end);
+            }
+        }
+    }
+
+    fn copy_staged(&mut self, copies: &[(u64, u64, u64)]) {
+        if let Err(e) = self.ex.upload_staged(copies) {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Relaxed) < 16 {
+                crate::warn!("half: frame builder: {} runs of the game's memory not copied to the card: {e}", copies.len());
+            }
+        }
+    }
+
+    /// A command reads or writes guest [a, a + n), which its section does not name: what the card lacks of
+    /// it into `batch`, the pages the GPU's from now on where it writes.
+    fn own_range(&mut self, a: u64, n: u64, written: bool) {
+        let n = n.min(256 << 20);
+        let mem = self.mem.clone();
+        let mut g = mem.lock();
+        if mem.ahead() {
+            let (parts, runs) = mem.own(a, n, written);
+            if !parts.is_empty() {
+                self.copy_staged(&parts);
+            }
+            for (x, k) in runs {
+                self.batch.run(x, k);
+            }
+        }
+        g.pages.moment(&mut pages::Game, self.moment);
+        if written {
+            g.write((0, 0), a, n, &mut self.batch);
+        } else {
+            g.read(a, a.saturating_add(n), &mut self.batch);
+        }
+        g.pages.found(&mut self.batch);
     }
 
     /// `half cost`: the command just walked, begun at `t`.
@@ -3137,7 +3266,7 @@ impl Builder {
     /// A command reads (or writes a part of) guest [addr, addr + n): what the card lacks of the CPU's
     /// words there goes to it before the command (`flush_uploads`).
     fn upload(&mut self, addr: u64, n: u64) {
-        self.pages.want(&mut pages::Game, addr, n.min(256 << 20), &mut self.batch);
+        self.own_range(addr, n, false);
     }
 
     /// Guest [addr, addr + n) the next command's to write, outside the programs (labels, fills and
@@ -3147,10 +3276,11 @@ impl Builder {
             self.acts.writes(addr, n);
             self.planned(0, addr, n);
         }
-        self.upload(addr, n);
-        self.flush_uploads();
-        self.pages.wrote(&mut pages::Game, addr, n);
-        self.flush_uploads();
+        // (Seen to as its section began.)
+        if !self.effects_now.contains(&(addr, n)) {
+            self.own_range(addr, n, true);
+            self.flush_batch();
+        }
     }
 
     /// With `DS_HALF_ALONE_SCAN=check`: guest [a, a + n), about to be written by program `h` (0: the
@@ -3172,6 +3302,10 @@ impl Builder {
     /// Alone: what the card holds of the pages at these spans whose results did not go back so far
     /// (`pages::behind`) into guest memory, now, and from now on it goes back.
     fn fetch(&mut self, spans: &[(u64, u64)]) {
+        {
+            let mut g = self.mem.lock();
+            spans.iter().for_each(|&(a, n)| g.learn(a, n));
+        }
         let mut parts = Vec::new();
         spans.iter().for_each(|&(a, n)| pages::behind_parts(a, n, &mut parts));
         parts.sort_unstable();
@@ -3202,8 +3336,9 @@ impl Builder {
                 }
             }
         }
-        for &(a, n) in &parts {
-            pages::back(a, n);
+        {
+            let mut g = self.mem.lock();
+            parts.iter().for_each(|&(a, n)| g.asked(a, n));
         }
         FETCHED[0].fetch_add(1, Relaxed);
         FETCHED[1].fetch_add(parts.iter().map(|x| x.1 / 4096).sum(), Relaxed);
@@ -3261,7 +3396,15 @@ impl Builder {
 
     /// What `upload` found copied to the card, before the next command.
     fn flush_uploads(&mut self) {
-        self.pages.found(&mut self.batch);
+        if !self.mem.ahead() {
+            let mem = self.mem.clone();
+            mem.lock().pages.found(&mut self.batch);
+        }
+        self.flush_batch();
+    }
+
+    /// `batch` copied to the card, before the next command.
+    fn flush_batch(&mut self) {
         if self.batch.is_empty() {
             return;
         }
@@ -3343,7 +3486,7 @@ impl Builder {
         let user = room.user(s);
         let mut rec = std::mem::take(&mut self.recs[slot]);
         let mut srcs = std::mem::take(&mut self.srcs);
-        let sig = self.record_into(s.p, s.w, s.code, &user, &mut rec, &mut srcs);
+        let sig = self.record_into(s.p, s.w, s.code, &user, &mut rec, &mut srcs, room.seen);
         self.srcs = srcs;
         match sig {
             Some(s) => Some((Rec::Own(rec), s)),
@@ -3378,7 +3521,7 @@ impl Builder {
             loop {
                 got.clear();
                 let solo = self.solo;
-                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: None, gpu_mem: Some((&self.pages, self.frame)), miss: solo.then_some(&miss) };
+                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: None, gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss) };
                 for a in asks {
                     got.push(match a {
                         Ask::Image(t, v) => reg.image(t, *v).ok()?,
@@ -3410,7 +3553,7 @@ impl Builder {
         Some(classes_sig(&s.p.layout, rec))
     }
 
-    fn record_into(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &mut Vec<u32>, srcs: &mut ::native::record::Sources) -> Option<u64> {
+    fn record_into(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &mut Vec<u32>, srcs: &mut ::native::record::Sources, seen: Seen) -> Option<u64> {
         let _p = Prof::new(1);
         rec.resize(w.dwords(), 0);
         // (Continuous: the traces at the shots' frames only, not in every frame.)
@@ -3433,7 +3576,7 @@ impl Builder {
             let mut tries = 0;
             loop {
                 let solo = self.solo;
-                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)), miss: solo.then_some(&miss) };
+                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss) };
                 let r = w.write_ex(user, code, &mut Noted(solo.then_some(&miss)), &mut reg, rec, Some(srcs));
                 let list = std::mem::take(&mut *miss.borrow_mut());
                 tries += 1;
@@ -3503,7 +3646,7 @@ impl Builder {
                 let n = (4 * (*dwords as u64)).min(64);
                 let g: Option<Vec<u32>> = self.ex.read_mirror(addr & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                 let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(addr & !3, n).then(|| unsafe { std::slice::from_raw_parts((addr & !3) as *const u32, (n / 4) as usize) }.to_vec());
-                crate::info!("half: frame builder: trace:   load {k} at {addr:#x} ({dwords} dwords): the builder's GPU {g:x?}, the CPU's {c:x?}; {}, held {}", self.pages.said(*addr), ::native::exec::held_any(*addr, 4));
+                crate::info!("half: frame builder: trace:   load {k} at {addr:#x} ({dwords} dwords): the builder's GPU {g:x?}, the CPU's {c:x?}; {}, held {}", self.mem.lock().pages.said(*addr), ::native::exec::held_any(*addr, 4));
             }
         } else if trace_now && tracing && !trace_bases().is_empty() && !self.traced.contains(&p.hash) && trace.iter().any(|(b, _, _)| trace_bases().contains(b)) {
             self.traced.insert(p.hash);
@@ -3519,7 +3662,7 @@ impl Builder {
         // (What the program reads on the card: its buffers, and the memory its scalar loads read
         // there, descriptor tables and constants.)
         if self.writers.is_some() {
-            let m = self.pages.at();
+            let m = self.moment;
             for (a, what) in srcs.ranges.iter().map(|x| (x.1, "a buffer")).chain(srcs.loads.iter().map(|x| (x.1, "a load"))) {
                 if let Some(f) = pages::freed_after(a, m) {
                     static N: AtomicU64 = AtomicU64::new(0);
@@ -3529,12 +3672,12 @@ impl Builder {
                 }
             }
         }
-        self.placed(p, w, rec, &srcs.ranges, &srcs.gpu)
+        self.placed(p, w, rec, &srcs.ranges, &srcs.gpu, seen)
     }
 
     /// What a record's command needs on the card brought there, what it writes told, its addresses made the
     /// card's: the classes of the images it binds (`classes_sig`).
-    fn placed(&mut self, p: &'static Prog, w: &'static Writer<'static>, rec: &mut [u32], ranges: &[(usize, u64, u64)], gpu: &[(u64, u32)]) -> Option<u64> {
+    fn placed(&mut self, p: &'static Prog, w: &'static Writer<'static>, rec: &mut [u32], ranges: &[(usize, u64, u64)], gpu: &[(u64, u32)], seen: Seen) -> Option<u64> {
         let pb = Prof::new(11);
         for &(r, base, size) in ranges {
             // (Its pages claimed whole, the CPU's readable or not: a write through a device address
@@ -3552,8 +3695,11 @@ impl Builder {
                 if self.solo {
                     self.acts.writes(base, size.min(256 << 20));
                 }
-                self.writes_range(p, r, base, size);
-            } else {
+                if !seen.written(base, size.min(256 << 20)) {
+                    self.say_written(p, r, base, size);
+                    self.own_range(base, size, true);
+                }
+            } else if !seen.read(base, size.min(256 << 20)) {
                 self.upload(base, size);
             }
         }
@@ -3564,17 +3710,19 @@ impl Builder {
         // writes again each frame, were an earlier frame's: a draw slot got another mesh than its
         // draw's instance data and the courtyard a cliff, run 20261218-133533.)
         for &(addr, dwords) in gpu {
-            self.upload(addr, 4 * dwords as u64);
+            if !seen.read(addr, 4 * dwords as u64) {
+                self.upload(addr, 4 * dwords as u64);
+            }
         }
         self.flush_uploads();
         drop(ps);
         if *K_READCHECK.get() {
             for &(addr, dwords) in gpu {
-                self.reads.note(&self.pages, p.hash, self.sub_seq, addr, dwords, false);
+                self.reads.note(&self.mem.lock().pages, p.hash, self.sub_seq, addr, dwords, false);
             }
             for &(r, base, size) in ranges {
                 if !p.plan.resources.get(r).is_some_and(|x| x.written) {
-                    self.reads.note(&self.pages, p.hash, self.sub_seq, base, (size / 4).min(u32::MAX as u64) as u32, true);
+                    self.reads.note(&self.mem.lock().pages, p.hash, self.sub_seq, base, (size / 4).min(u32::MAX as u64) as u32, true);
                 }
             }
         }
@@ -3596,28 +3744,12 @@ impl Builder {
 
     /// The program reads and writes guest [base, base + size) through its resource `r`: what the card
     /// lacks there goes to it first, the memory is the GPU's from now on.
-    fn writes_range(&mut self, p: &'static Prog, r: usize, base: u64, size: u64) {
-        let n = size.min(256 << 20);
+    fn say_written(&mut self, p: &'static Prog, r: usize, base: u64, size: u64) {
         if self.solo {
-            self.planned(p.hash, base, n);
+            self.planned(p.hash, base, size.min(256 << 20));
         }
-        if self.pages.want_to_write(&mut pages::Game, base, n, &mut self.batch) && self.solo {
-            pages::written_back(base, n);
-            // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame memory, a new
-            // one each time, never.)
-            if n > 64 << 10 && crate::engine::owner(base) != self.arena {
-                let (k, last) = self.large.entry((base, n)).or_insert((0, u64::MAX));
-                if *last != self.frame {
-                    *last = self.frame;
-                    *k += 1;
-                    if *k == 1 || *k == pages::FIRST_FRAMES {
-                        pages::back_for_now(base, n, *k == 1);
-                    }
-                }
-            }
-            if let Some(w) = &mut self.writers {
-                w.insert((base, size, p.hash), (self.frame, self.pages.at()));
-            }
+        if let Some(w) = &mut self.writers {
+            w.insert((base, size, p.hash), (self.frame, self.moment));
         }
         if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
             self.own_list.push((p.hash, r, base, size));
@@ -3717,6 +3849,7 @@ impl Builder {
                 };
                 if !vals.is_empty() {
                     self.claim(a, 4 * vals.len() as u64);
+                    super::solo::mark("label", a, self.sub_seq);
                     if self.ex.write(a, &vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
@@ -3821,7 +3954,7 @@ impl Builder {
                         if met(addr) == Some(true) {
                             WAITS_MET.fetch_add(1, Relaxed);
                             self.submit_now();
-                            self.pages.submission(&mut pages::Game);
+                            self.moment = super::solo::moment();
                         } else {
                             WAITS_GIVEN_UP.fetch_add(1, Relaxed);
                         }
@@ -4125,7 +4258,7 @@ impl Builder {
         if self.ex.flush().and_then(|_| self.ex.wait_idle()).is_err() {
             return;
         }
-        let list = self.pages.settled(&mut pages::Game, self.frame_from);
+        let list = self.mem.lock().pages.settled(&mut pages::Game, self.frame_from);
         let (mut same, mut unread, mut since) = (0u64, 0u64, 0u64);
         let mut differ: Vec<(u64, usize, usize)> = Vec::new();
         for (mut a, mut n) in list {
@@ -4153,7 +4286,7 @@ impl Builder {
         let mut bad: Vec<String> = Vec::new();
         let mut stale = 0u64;
         for (a, first, dwords) in differ {
-            if !self.pages.still(&mut pages::Game, a) {
+            if !self.mem.lock().pages.still(&mut pages::Game, a) {
                 since += 1;
                 continue;
             }
@@ -4665,7 +4798,7 @@ impl Builder {
                     let g: Option<Vec<u32>> = self.ex.read_mirror(job_at, 24).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                     let c = job_words(job_at);
                     if g.as_deref() != c.as_ref().map(|c| &c[..]) {
-                        crate::info!("half: frame builder: job probe:   on the card {g:x?}, the CPU's {c:x?}: {}, held {}", self.pages.said(job_at), ::native::exec::held_any(job_at, 24));
+                        crate::info!("half: frame builder: job probe:   on the card {g:x?}, the CPU's {c:x?}: {}, held {}", self.mem.lock().pages.said(job_at), ::native::exec::held_any(job_at, 24));
                     }
                 }
                 if word_probe().is_some() && self.shot.is_some() {
@@ -4840,7 +4973,7 @@ impl Builder {
             let g = self.ex.read_mirror(args & !3, n).ok();
             let cpu: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
             let gw: Option<Vec<u32>> = g.map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
-            crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; {}", vs.hash, self.pages.said(args));
+            crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; {}", vs.hash, self.mem.lock().pages.said(args));
         }
         let Some(Some(pipe)) = self.pipes.get(&pkey) else {
             LEFT[2].fetch_add(1, Relaxed);
@@ -4911,7 +5044,7 @@ impl Builder {
                                                 let n = (max as u64 * stride as u64).min(64);
                                                 let g: Option<Vec<u32>> = self.ex.read_mirror(args & !3, n).ok().map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
                                                 let c: Option<Vec<u32>> = crate::gpu::cp::guest_readable(args & !3, n).then(|| unsafe { std::slice::from_raw_parts((args & !3) as *const u32, (n / 4) as usize) }.to_vec());
-                                                crate::info!("half: frame builder: depth probe:   its arguments on the builder's GPU {g:x?}, the CPU's {c:x?}; {}", self.pages.said(args));
+                                                crate::info!("half: frame builder: depth probe:   its arguments on the builder's GPU {g:x?}, the CPU's {c:x?}; {}", self.mem.lock().pages.said(args));
                                             }
                                         }
                                     }

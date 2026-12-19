@@ -2161,9 +2161,20 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     r
 }
 
-/// The 4 KiB page at guest address `a` as it stands, or None where nothing is there to read: asked of
-/// the system, so that memory the game gives back meanwhile is no fault.
+/// The 4 KiB page at guest address `a` as it stands, or None where nothing is there to read. Memory the
+/// game gives back meanwhile is no fault: read where the mapping table shows it and still holds once its
+/// readers are waited for (`GUEST_READERS`), else asked of the system (2.2 us a page, 5.4 ms of the thread
+/// that looks ahead a courtyard frame, run 20261219-093700).
 pub fn page_if_there(a: u64) -> Option<[u32; 1024]> {
+    let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let (_, e, ok) = span_at(a);
+    if ok && e >= a + 4096 {
+        let _readers = GUEST_READERS.read();
+        if table_view_held_for(g0, a, a + 4096) {
+            // SAFETY: mapped and readable, and kept so while the lock is held.
+            return Some(unsafe { std::ptr::read_volatile(a as *const [u32; 1024]) });
+        }
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut w = [0u32; 1024];

@@ -159,6 +159,19 @@ pub(super) enum Cmd {
     Private { op: u32, args: Words },
 }
 
+impl Cmd {
+    /// What it is, for the log.
+    pub(super) fn said(&self) -> String {
+        match self {
+            Cmd::Draw { vs, ps, plan } => format!("a draw of vs {:016x} ps {:016x}, {:?}", vs.p.hash, ps.as_ref().map_or(0, |p| p.p.hash), plan.as_ref().map(|p| p.args)),
+            Cmd::Dispatch { cs, groups, .. } => format!("a dispatch of cs {:016x}, {groups:?}", cs.p.hash),
+            Cmd::Left(_) => "nothing".into(),
+            Cmd::Effect { op, payload, .. } => format!("effect {op:#x} {:x?}", &payload[..payload.len().min(6)]),
+            Cmd::Private { op, .. } => format!("the port's own {op}"),
+        }
+    }
+}
+
 /// A submission's commands in their order, calls and chains followed, in sections.
 pub struct Stream {
     pub(super) sections: Vec<Arc<Section>>,
@@ -169,15 +182,19 @@ const STAGES: u32 = 64;
 
 /// A section of a list: its commands in their order and what they refer to.
 pub(super) struct Section {
-    /// Its records: to be made, being made, made.
+    /// Its records: to be made, being made, made; its memory seen to (`memory`); the builder through it.
     state: AtomicU8,
     body: Mutex<Box<Body>>,
     list: Arc<Told>,
+    /// Its number among those whose memory is seen to ahead (0: by the builder).
+    pub(super) index: u64,
 }
 
 const TO_MAKE: u8 = 0;
 const MAKING: u8 = 1;
 const READY: u8 = 2;
+const SEEN: u8 = 3;
+const WALKED: u8 = 4;
 
 #[derive(Default)]
 pub(super) struct Body {
@@ -195,8 +212,17 @@ pub(super) struct Body {
     pub(super) read: Vec<u32>,
     /// The landings done before any of them was read (`pages::landings`).
     pub(super) seq: u64,
+    /// What the command processor writes in it (address and bytes).
+    pub(super) effects: Vec<(u64, u64)>,
+    /// What one of its programs writes only the builder can tell, when it comes to it.
+    pub(super) alone: bool,
+    /// Its number in the order of all sections and its frame; the tables its records were read from
+    /// elsewhere than where they are named (`copied_from`: the address, where, the bytes).
+    order: u64,
+    frame: u64,
+    pub(super) moved: Vec<(u64, u64, u32)>,
     /// The moment what it reads was written by.
-    moment: u32,
+    pub(super) moment: u32,
     /// Behind a wait the CPU had not released: its tables may not be written yet.
     unsure: bool,
     stages: u32,
@@ -208,7 +234,7 @@ static ROOM: Mutex<Vec<Box<Body>>> = Mutex::new(Vec::new());
 impl Body {
     fn new(moment: u32, unsure: bool) -> Box<Body> {
         let mut b = ROOM.lock().pop().unwrap_or_default();
-        (b.moment, b.unsure, b.stages) = (moment, unsure, 0);
+        (b.moment, b.unsure, b.stages, b.alone) = (moment, unsure, 0, false);
         b
     }
 
@@ -222,6 +248,8 @@ impl Body {
         self.asks.clear();
         self.spans.clear();
         self.read.clear();
+        self.effects.clear();
+        self.moved.clear();
         let mut g = ROOM.lock();
         if g.len() < 1024 {
             g.push(self);
@@ -315,30 +343,118 @@ fn start_helpers() {
     });
 }
 
+/// Waits until `there`, which whoever makes it so tells (`wake`).
+pub(super) fn wait_for(there: impl Fn() -> bool) {
+    let t = std::time::Instant::now();
+    while !there() {
+        if t.elapsed() < std::time::Duration::from_micros(30) {
+            std::hint::spin_loop();
+            continue;
+        }
+        WAITING.fetch_add(1, SeqCst);
+        let mut g = MADE_GATE.lock();
+        if !there() {
+            MADE.wait_for(&mut g, std::time::Duration::from_millis(1));
+        }
+        drop(g);
+        WAITING.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Something a thread may wait for (`wait_for`) is so now, its store done.
+pub(super) fn wake() {
+    if WAITING.load(SeqCst) != 0 {
+        drop(MADE_GATE.lock());
+        MADE.notify_all();
+    }
+}
+
 impl Section {
-    /// Its body, its records made: by now, here, or waited for.
+    /// Waits until it is in `state` or beyond.
+    fn wait(&self, state: u8) {
+        wait_for(|| self.state.load(SeqCst) >= state);
+    }
+
+    fn reach(&self, state: u8) {
+        self.state.store(state, SeqCst);
+        wake();
+    }
+
+    /// Its records made: by now, here, or waited for.
+    pub(super) fn made(&self, m: &mut Maker) {
+        if !m.make(self) {
+            self.wait(READY);
+        }
+    }
+
+    pub(super) fn body(&self) -> parking_lot::MutexGuard<'_, Box<Body>> {
+        self.body.lock()
+    }
+
+    /// Its memory is seen to.
+    pub(super) fn seen(&self) {
+        self.reach(SEEN);
+    }
+
+    /// Its body for the builder, its records made and its memory seen to where that is done ahead.
     pub(super) fn take(&self, m: &mut Maker) -> Box<Body> {
         if m.make(self) {
             STATS[12].fetch_add(1, Relaxed);
-        } else if self.state.load(Acquire) != READY {
+        }
+        let state = if self.index != 0 { SEEN } else { READY };
+        if self.state.load(Acquire) < state {
             let t = std::time::Instant::now();
-            while self.state.load(Acquire) != READY {
-                if t.elapsed() < std::time::Duration::from_micros(30) {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                WAITING.fetch_add(1, SeqCst);
-                let mut g = MADE_GATE.lock();
-                if self.state.load(SeqCst) != READY {
-                    MADE.wait_for(&mut g, std::time::Duration::from_millis(1));
-                }
-                drop(g);
-                WAITING.fetch_sub(1, SeqCst);
-            }
+            self.wait(state);
             STATS[13].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         }
         std::mem::take(&mut *self.body.lock())
     }
+
+    /// The builder is through it.
+    pub(super) fn through(&self) {
+        self.reach(WALKED);
+    }
+
+    pub(super) fn walked(&self) -> bool {
+        self.state.load(Acquire) == WALKED
+    }
+}
+
+/// The engine's copy on the card (eboot+0x914e10, `half::copies`): of what the CPU has just made in the
+/// frame's memory, the materials' parameters (4 MiB a frame) among it.
+const COPY: u64 = 0x9bd4_e2b8_2140_4a17;
+
+/// Such a copy as the lists were gone through: the section it was the last of, the frame, where to, where
+/// from, the bytes.
+#[derive(Clone, Copy)]
+struct Copied {
+    order: u64,
+    frame: u64,
+    to: u64,
+    from: u64,
+    n: u64,
+}
+
+static COPIES: RwLock<std::collections::VecDeque<Copied>> = RwLock::new(std::collections::VecDeque::new());
+
+/// A dispatch of `COPY`'s ranges, where it copies one buffer into another of its size.
+fn copied(s: &Stage, user: &[u32]) -> Option<(u64, u64, u64)> {
+    let ranges = s.w.buffer_ranges(user, s.code, &mut shadow::Guest);
+    let one = |written: bool| {
+        let mut v = ranges.iter().filter(|r| r.2 > 0 && s.p.plan.resources.get(r.0).is_some_and(|x| x.written == written));
+        v.next().filter(|_| v.next().is_none()).map(|r| (r.1, r.2))
+    };
+    let ((to, n), (from, m)) = (one(true)?, one(false)?);
+    (n == m && to != from).then_some((to, from, n))
+}
+
+/// Where the CPU has what stands at guest [a, a + n) for a section (its number in order, its frame): in the
+/// source of the last copy there before it, of its frame or the one before (the engine frees a frame's
+/// memory a frame later).
+fn copied_from(order: u64, frame: u64, a: u64, n: u64) -> Option<u64> {
+    let g = COPIES.read();
+    let c = g.iter().rev().find(|c| c.order < order && a < c.to + c.n && c.to < a + n)?;
+    (c.frame + 1 >= frame && c.to <= a && a + n <= c.to + c.n).then(|| c.from + (a - c.to))
 }
 
 /// Guest memory as a record is gathered from it ahead, each span noted: what the card has and guest
@@ -346,6 +462,9 @@ impl Section {
 struct Own<'a> {
     spans: &'a mut Vec<(u64, u32, u32)>,
     read: &'a mut Vec<u32>,
+    /// The section's number in order and its frame (`copied_from`), and what was read elsewhere so.
+    at: (u64, u64),
+    moved: &'a mut Vec<(u64, u64, u32)>,
     left: bool,
 }
 
@@ -372,7 +491,17 @@ pub(super) fn stands(a: u64, words: &[u32]) -> bool {
 impl Memory for Own<'_> {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
-        if pages::behind(addr, n) || !shadow::guest_mapped(addr, n) {
+        if pages::behind(addr, n) {
+            // (The card's copy of what the CPU has: read there.)
+            if let Some(from) = copied_from(self.at.0, self.at.1, addr, n).filter(|&a| !pages::behind(a, n) && shadow::guest_mapped(a, n)) {
+                self.note(from, n);
+                self.moved.push((addr, from, n as u32));
+                return shadow::Guest.read(from, out);
+            }
+            self.left = true;
+            return false;
+        }
+        if !shadow::guest_mapped(addr, n) {
             self.left = true;
             return false;
         }
@@ -643,6 +772,10 @@ pub(super) struct Scan {
     labels: crate::gpu::fx::Set<u64>,
     /// What the list names itself: its effects' memory.
     names: Names,
+    /// The sections cut and the frames gone through so far.
+    order: u64,
+    frame: u64,
+    flips: bool,
     /// The moment what it reads here was written by.
     moment: u32,
 }
@@ -687,7 +820,7 @@ impl Scan {
                 Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => self.draw(&regs, &ds, &c, &mut b),
                 Some(Command::ClearState) => shadow::clear_context(&mut regs),
                 Some(Command::Effect { op, payload }) => {
-                    let (waits, met) = self.effect(op, &payload, &mut out, &mut unsure);
+                    let (waits, met) = self.effect(op, &payload, &mut b, &mut out, &mut unsure);
                     b.cmds.push(Cmd::Effect { op, payload, met });
                     // (What the CPU writes before it releases the wait is the next commands' to see.)
                     if waits {
@@ -735,6 +868,7 @@ impl Scan {
                         let a = args[0] as u64 | (args[1] as u64) << 32;
                         out.push((a, a + crate::gpu::lodstats::BUFFER_BYTES));
                     }
+                    self.flips |= op == 1;
                     b.cmds.push(Cmd::Private { op, args });
                 }
                 // (A chain goes on in the list it names, not back.)
@@ -759,6 +893,7 @@ impl Scan {
         self.cut(&mut st, &told, &mut b, false);
         b.done();
         self.queues.insert(queue, (regs, ds));
+        self.frame += std::mem::take(&mut self.flips) as u64;
         for &(a, b) in &out {
             self.names.add(a, b, By::Write);
         }
@@ -773,16 +908,23 @@ impl Scan {
             (b.moment, b.unsure) = (self.moment, unsure);
             return;
         }
-        let body = std::mem::replace(b, Body::new(self.moment, unsure));
+        let mut body = std::mem::replace(b, Body::new(self.moment, unsure));
+        self.order += 1;
+        (body.order, body.frame) = (self.order, self.frame);
         // (Without a stage there is nothing to make: counted, its list was told of only once the builder
         // had walked it, and the game's reads waited for that, 12 ms of a frame's 36, run 20261219-084938.)
         let work = body.stages > 0;
         told.left.fetch_add(work as u32, AcqRel);
-        let s = Arc::new(Section { state: AtomicU8::new(if work { TO_MAKE } else { READY }), body: Mutex::new(body), list: told.clone() });
+        let index = super::memory::number();
+        let s = Arc::new(Section { state: AtomicU8::new(if work { TO_MAKE } else { READY }), body: Mutex::new(body), list: told.clone(), index });
         st.sections.push(s.clone());
         if work {
-            TO_DO.lock().push_back(s);
+            TO_DO.lock().push_back(s.clone());
             MORE.notify_one();
+        }
+        super::solo::mark("cut", index, told.n);
+        if index != 0 {
+            super::memory::push(s);
         }
     }
 
@@ -791,6 +933,18 @@ impl Scan {
             b.cmds.push(Cmd::Left(false));
             return;
         };
+        if cs.p.hash == COPY {
+            let user = b.words[cs.user.0 as usize..][..cs.user.1 as usize].to_vec();
+            if let Some((to, from, n)) = copied(&cs, &user) {
+                let mut g = COPIES.write();
+                if g.len() >= 256 {
+                    g.pop_front();
+                }
+                g.push_back(Copied { order: self.order + 1, frame: self.frame, to, from, n });
+                // (The section ends with it: what comes after may read what it copies.)
+                b.stages = b.stages.max(STAGES);
+            }
+        }
         b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local: shadow::dispatch_local(regs), rsrc2: regs.get(Space::Sh, 0x213) });
     }
 
@@ -836,7 +990,8 @@ impl Scan {
 
     /// What the command processor may write, and the waits behind which the CPU may still be at work.
     /// Whether it is a wait on memory, and where the CPU had released it the moment after that.
-    fn effect(&mut self, o: u32, p: &[u32], out: &mut Vec<(u64, u64)>, unsure: &mut usize) -> (bool, u32) {
+    /// (`Body::effects` as `frame::Builder::effect` claims them.)
+    fn effect(&mut self, o: u32, p: &[u32], b: &mut Body, out: &mut Vec<(u64, u64)>, unsure: &mut usize) -> (bool, u32) {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         match o {
@@ -845,12 +1000,20 @@ impl Scan {
                 self.labels.insert(a);
                 self.labels.insert(a + 4);
                 out.push((a, a + 8));
+                match (w(1) >> 29) & 7 {
+                    1 => b.effects.push((a, 4)),
+                    2 => b.effects.push((a, 8)),
+                    _ => {}
+                }
             }
             op::WRITE_DATA => {
                 let a = a64(w(1), w(2)) & !3;
                 let n = 4 * p.len().saturating_sub(3).max(1) as u64;
                 (0..n / 4).for_each(|k| _ = self.labels.insert(a + 4 * k));
                 out.push((a, a + n));
+                if matches!((w(0) >> 8) & 0xF, 1 | 2 | 5) && p.len() > 3 {
+                    b.effects.push((a64(w(1), w(2)), if (w(0) >> 16) & 1 != 0 { 4 } else { n }));
+                }
             }
             op::COPY_DATA => {
                 let a = a64(w(3), w(4));
@@ -861,7 +1024,14 @@ impl Scan {
                 let a = a64(w(3), w(4));
                 out.push((a, a + (w(5) & 0x03FF_FFFF) as u64));
                 let from = a64(w(1), w(2));
-                self.names.add(from, from + (w(5) & 0x03FF_FFFF) as u64, By::Effect);
+                let n = (w(5) & 0x03FF_FFFF) as u64;
+                self.names.add(from, from + n, By::Effect);
+                if n != 0 && n & 3 == 0 && (w(0) >> 20) & 3 == 0 && w(5) >> 27 & 7 == 0 {
+                    let sel = (w(0) >> 29) & 3;
+                    if sel == 2 || (matches!(sel, 0 | 3) && w(5) >> 26 & 1 == 0 && n <= 32 << 20) {
+                        b.effects.push((a, n));
+                    }
+                }
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 if (w(0) >> 4) & 3 == 1 => {
                 let wide = o == op::WAIT_REG_MEM64;
@@ -944,11 +1114,8 @@ impl Maker {
                 s.fetch_add(n as u64, Relaxed);
             }
         }
-        s.state.store(READY, SeqCst);
-        if WAITING.load(SeqCst) != 0 {
-            drop(MADE_GATE.lock());
-            MADE.notify_all();
-        }
+        super::solo::mark("made", s.index, s.list.n);
+        s.reach(READY);
         STATS[14].fetch_add(1, Relaxed);
         STATS[11].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         s.list.add(&mut self.out, &mut self.names, unsure);
@@ -991,6 +1158,7 @@ impl Maker {
         if s.ready.is_some() {
             return;
         }
+        b.alone |= s.p.writes;
         // (Its tables by the addresses among its user words.)
         self.names.vague = true;
         for x in user.windows(2) {
@@ -1018,11 +1186,11 @@ impl Maker {
         if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
             return None;
         }
-        let (rec, asks, spans, read) = (b.words.len(), b.asks.len(), b.spans.len(), b.read.len());
+        let (rec, asks, spans, read, moved) = (b.words.len(), b.asks.len(), b.spans.len(), b.read.len(), b.moved.len());
         let n = w.dwords();
         b.words.resize(rec + n, 0);
         self.srcs.lean = true;
-        let mut mem = Own { spans: &mut b.spans, read: &mut b.read, left: false };
+        let mut mem = Own { spans: &mut b.spans, read: &mut b.read, at: (b.order, b.frame), moved: &mut b.moved, left: false };
         let mut reg = Asked { asks: &mut b.asks, first: asks };
         let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut b.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
         if !ok {
@@ -1030,6 +1198,7 @@ impl Maker {
             b.asks.truncate(asks);
             b.spans.truncate(spans);
             b.read.truncate(read);
+            b.moved.truncate(moved);
             return None;
         }
         // (Its memory the section's.)
@@ -1130,6 +1299,9 @@ pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
                 let stream = s.list(n, queue, &snap, moment);
                 STATS[0].fetch_add(1, Relaxed);
                 STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                if flip {
+                    super::memory::end_frame();
+                }
                 super::frame::commands(queue, snap, stream, moment, flip);
             }
         });
@@ -1152,6 +1324,19 @@ mod tests {
         let any = Plan::of(Vec::new(), true);
         assert!(any.writes(5, 1) && any.covers(5, 1));
         assert!(!Plan::default().writes(0, u64::MAX));
+    }
+
+    /// What a copy put somewhere is read at its source: of the last one before the section, whole in it, of
+    /// its frame or the one before.
+    #[test]
+    fn a_table_at_its_copys_source() {
+        let c = |order, frame, from| Copied { order, frame, to: 0x9000, from, n: 0x1000 };
+        COPIES.write().extend([c(10, 3, 0x10000), c(20, 4, 0x20000)]);
+        let at = |order, frame, a, n| copied_from(order, frame, a, n);
+        assert_eq!((at(10, 3, 0x9100, 64), at(11, 3, 0x9100, 64), at(21, 4, 0x9100, 64)), (None, Some(0x10100), Some(0x20100)));
+        assert_eq!((at(25, 5, 0x9FC0, 64), at(25, 6, 0x9FC0, 64), at(25, 5, 0x9FC0, 65), at(25, 5, 0x8FFF, 2)), (Some(0x20FC0), None, None, None));
+        assert_eq!(at(25, 5, 0xA000, 64), None);
+        COPIES.write().clear();
     }
 
     #[test]
