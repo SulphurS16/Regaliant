@@ -78,6 +78,51 @@ pub fn handed() -> u64 {
     HANDED.fetch_add(1, AcqRel) + 1
 }
 
+/// The chain of some frames, for the speed work: what each side did when (nanoseconds, what, two
+/// numbers), written once the frames are over. `half chain <frames>`.
+static CHAIN: Mutex<(u64, Vec<(u64, &'static str, u64, u64)>)> = Mutex::new((0, Vec::new()));
+static CHAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn chain(frames: u64) {
+    *CHAIN.lock() = (frames + 1, Vec::with_capacity(1 << 16));
+    CHAINING.store(true, Release);
+}
+
+/// Something happened in the chain.
+pub fn mark(what: &'static str, a: u64, b: u64) {
+    if CHAINING.load(Relaxed) {
+        let t = ::native::exec::clock_ns();
+        let mut g = CHAIN.lock();
+        if g.1.len() < 1 << 18 {
+            g.1.push((t, what, a, b));
+        }
+    }
+}
+
+/// At a frame's end: whether the frames asked for are over and their chain is written.
+pub fn chain_over() -> bool {
+    if !CHAINING.load(Relaxed) {
+        return false;
+    }
+    let list = {
+        let mut g = CHAIN.lock();
+        g.0 -= 1;
+        if g.0 > 0 {
+            return false;
+        }
+        CHAINING.store(false, Release);
+        std::mem::take(&mut g.1)
+    };
+    let t0 = list.first().map_or(0, |x| x.0);
+    let text: String = std::iter::once("us,what,a,b\n".to_string()).chain(list.iter().map(|x| format!("{:.1},{},{},{}\n", (x.0 - t0) as f64 / 1e3, x.1, x.2, x.3))).collect();
+    crate::run_dir().is_some_and(|d| std::fs::write(d.join("half-chain.csv"), text).is_ok())
+}
+
+/// The last mark sent.
+pub fn sent() -> u64 {
+    SENT.load(Acquire)
+}
+
 /// Moments in the engine's time: one each time it hands a submission over, and one each time the
 /// builder finds a wait of the card's that the CPU has released. What a command reads, the CPU wrote
 /// before its submission's moment or its last such wait's (`Pages::moment`).
@@ -101,6 +146,7 @@ fn moved() {
 /// Everything up to the builder's mark `n` is in guest memory (the guest thread).
 pub fn arrived(n: u64) {
     ARRIVED.fetch_max(n, AcqRel);
+    mark("arrived", n, 0);
     moved();
 }
 
@@ -143,6 +189,10 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     }
     let t = Instant::now();
     READS[0].fetch_add(1, Relaxed);
+    let who = || unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
+    if CHAINING.load(Relaxed) {
+        mark("read waits", ranges.first().map_or(0, |r| r.0), who());
+    }
     let mut g = GATE.lock();
     while !here() {
         let left = limit.saturating_sub(t.elapsed());
@@ -153,6 +203,9 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
         MOVED.wait_for(&mut g, left.min(Duration::from_millis(2)));
     }
     drop(g);
+    if CHAINING.load(Relaxed) {
+        mark("read goes on", want, who());
+    }
     READS[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     Some(here())
 }
@@ -173,11 +226,13 @@ pub fn before_free() {
         return;
     }
     let t = Instant::now();
+    mark("free waits", want, 0);
     let mut g = GATE.lock();
     while WALKED.load(Acquire) < want && t.elapsed() < Duration::from_secs(10) && !crate::gpu::shutting_down() {
         MOVED.wait_for(&mut g, Duration::from_millis(2));
     }
     drop(g);
+    mark("free goes on", want, 0);
     FREES[0].fetch_add(1, Relaxed);
     FREES[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
 }

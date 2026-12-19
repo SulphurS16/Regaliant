@@ -2161,6 +2161,45 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     r
 }
 
+/// `take_written` with no other reader of the write watch to tell (the new renderer alone,
+/// `native_rt::ww::half_take`): the pages of guest [lo, hi) written since their last take, into `out`
+/// as page addresses in order. Memory the write watch does not cover goes the long way.
+pub fn take_written_alone(lo: u64, hi: u64, out: &mut Vec<u64>) -> Option<()> {
+    if crate::sections::on() || !write_watched() || views_on() || hi <= lo {
+        return take_written(lo, hi - lo, out, WW_WHO_HALF);
+    }
+    let mut query = |a: u64, e: u64| -> Option<()> {
+        let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
+        let mut at = a;
+        while at < e {
+            let mut count: usize = addrs.len();
+            let mut gran = 0u32;
+            if unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as _, (e - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 {
+                return None;
+            }
+            out.extend(addrs[..count].iter().map(|&p| p as u64));
+            if count < addrs.len() {
+                break;
+            }
+            at = addrs[count - 1] as u64 + 4096;
+        }
+        Some(())
+    };
+    if !mixed() {
+        return query(lo, hi);
+    }
+    // (One query for each window's allocation, none may span two; a window never made holds nothing.)
+    if lo < GUEST_BASE || hi > GUEST_END {
+        return None;
+    }
+    for (a, e) in window_pieces(lo, hi) {
+        if mixed_made(a) {
+            query(a, e)?;
+        }
+    }
+    Some(())
+}
+
 /// The pages of guest [lo, hi) written since their last take, into `out` (page addresses in
 /// order), resetting nothing (`gpu::zk`: the pages of a zero store the CPU wrote); None where a
 /// query cannot tell (no write watching, section-backed memory, a view window, whose writes

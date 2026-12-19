@@ -164,6 +164,11 @@ pub struct Stats {
 pub struct Pages {
     /// A bit a page: the card lacks the CPU's words of it (every page at first).
     need: Vec<u64>,
+    /// A bit for each word of `need` that may have one set (a range of 112 MiB, which thousands of a
+    /// frame's commands name, is 448 of its words and 7 of these).
+    need1: Vec<u64>,
+    /// Ranges of many windows (the first, the end), and a moment none of them was last looked at before.
+    seen: crate::gpu::fx::Map<(u32, u32), u32>,
     /// A bit a page: the builder's GPU wrote in it (or may have: a written buffer covers it), its
     /// words kept. Read by the engine's threads (`given`), changed here alone.
     own: Arc<Vec<AtomicU64>>,
@@ -263,6 +268,8 @@ impl Pages {
         let w = pages.div_ceil(64);
         Pages {
             need: vec![u64::MAX; w],
+            need1: vec![u64::MAX; w.div_ceil(64)],
+            seen: Default::default(),
             own: Arc::new((0..w).map(|_| AtomicU64::new(0)).collect()),
             looked: vec![0; pages.div_ceil(WINDOW)],
             gpu: vec![0; pages.div_ceil(PIECE)],
@@ -300,6 +307,37 @@ impl Pages {
         self.blocks = list;
     }
 
+    /// Pages [p0, p1) needed.
+    fn need_all(&mut self, p0: u64, p1: u64) {
+        words(p0, p1, |w, m| {
+            self.need[w] |= m;
+            self.need1[w / 64] |= 1 << (w % 64);
+        });
+    }
+
+    /// Whether one of pages [p0, p1) is needed.
+    fn any_needed(&mut self, p0: u64, p1: u64) -> bool {
+        let (w0, w1) = (p0 / 64, p1.div_ceil(64));
+        let mut any = false;
+        let (need, need1) = (&self.need, &mut self.need1);
+        words(w0, w1, |i, m| {
+            let mut l = need1[i] & m;
+            while l != 0 && !any {
+                let w = 64 * i as u64 + l.trailing_zeros() as u64;
+                l &= l - 1;
+                let v = need[w as usize];
+                if v == 0 {
+                    need1[i] &= !(1 << (w % 64));
+                    continue;
+                }
+                let lo = if 64 * w < p0 { u64::MAX << (p0 - 64 * w) } else { u64::MAX };
+                let hi = if 64 * (w + 1) > p1 { u64::MAX >> (64 * (w + 1) - p1) } else { u64::MAX };
+                any = v & lo & hi != 0;
+            }
+        });
+        any
+    }
+
     fn own(&self, w: usize) -> u64 {
         self.own[w].load(Ordering::Relaxed)
     }
@@ -327,7 +365,10 @@ impl Pages {
                 mem.drop_kept(x, y);
                 mem.no_more_back(x, y);
                 self.untold.retain(|&p| p < x || p >= y);
-                words(x, y, |w, m| self.need[w] |= m);
+                words(x, y, |w, m| {
+                    self.need[w] |= m;
+                    self.need1[w / 64] |= 1 << (w % 64);
+                });
                 self.last[x as usize..y as usize].fill(0);
             });
             words(p0, p1, |w, m| {
@@ -345,7 +386,7 @@ impl Pages {
             if k1 - k0 < PAGE && self.is_own(p) {
                 mem.afresh(p, (k0 / 4) as usize, k1.div_ceil(4) as usize);
                 if !bit(&self.need, p) {
-                    self.need[(p / 64) as usize] |= 1 << (p % 64);
+                    self.need_all(p, p + 1);
                     self.untold.insert(p);
                 }
             }
@@ -364,6 +405,8 @@ impl Pages {
     /// Nothing on the card counts any more (the builder missed frames): all taken again.
     pub fn forget(&mut self) {
         self.need.fill(u64::MAX);
+        self.need1.fill(u64::MAX);
+        self.seen.clear();
         for w in self.own.iter() {
             w.store(0, Ordering::Relaxed);
         }
@@ -385,30 +428,42 @@ impl Pages {
         let Some((a, b)) = self.clip(a, n) else { return };
         let (p0, p1) = (a / PAGE, b.div_ceil(PAGE));
         let (mut w, w1) = (p0 as usize / WINDOW, (p1 as usize - 1) / WINDOW + 1);
-        while w < w1 {
-            if self.looked[w] >= self.sub {
-                w += 1;
-                continue;
+        let key = (w as u32, w1 as u32);
+        let many = w1 - w >= 8;
+        if !many || self.seen.get(&key).is_none_or(|&m| m < self.sub) {
+            let mut least = u32::MAX;
+            while w < w1 {
+                if self.looked[w] >= self.sub {
+                    least = least.min(self.looked[w]);
+                    w += 1;
+                    continue;
+                }
+                // (The moments before the look, not after it.)
+                let now = mem.moment().unwrap_or(self.sub).max(self.sub);
+                least = least.min(now);
+                let s = w;
+                while w < w1 && self.looked[w] < self.sub {
+                    self.looked[w] = now;
+                    w += 1;
+                }
+                self.look(mem, s, w);
             }
-            // (The moments before the look, not after it.)
-            let now = mem.moment().unwrap_or(self.sub).max(self.sub);
-            let s = w;
-            while w < w1 && self.looked[w] < self.sub {
-                self.looked[w] = now;
-                w += 1;
+            if many {
+                if self.seen.len() > 4096 {
+                    self.seen.clear();
+                }
+                self.seen.insert(key, least);
             }
-            self.look(mem, s, w);
         }
-        // (Nothing needed, the common answer: a look over the words.)
-        let mut any = false;
-        words(p0, p1, |w, m| any |= self.need[w] & m != 0);
-        if any {
+        // (Nothing needed, the common answer.)
+        if self.any_needed(p0, p1) {
             self.take(mem, p0, p1, out);
         }
     }
 
     /// Windows [w0, w1): the pages the CPU wrote since the last look needed again.
     fn look(&mut self, mem: &mut impl Memory, w0: usize, w1: usize) {
+        let _p = super::frame::Prof::new(16);
         let (p0, p1) = ((w0 * WINDOW) as u64, ((w1 * WINDOW) as u64).min(self.need.len() as u64 * 64));
         let mut found = std::mem::take(&mut self.found);
         found.clear();
@@ -418,13 +473,14 @@ impl Pages {
             for &p in found.iter().filter(|&&p| p >= p0 && p < p1) {
                 self.stats.written += 1;
                 self.need[(p / 64) as usize] |= 1 << (p % 64);
+                self.need1[(p / 64 / 64) as usize] |= 1 << (p / 64 % 64);
                 if !self.untold.is_empty() {
                     self.untold.remove(&p);
                 }
             }
         } else {
             self.stats.untold += (w1 - w0) as u64;
-            words(p0, p1, |w, m| self.need[w] |= m);
+            self.need_all(p0, p1);
             self.untold.retain(|&p| p < p0 || p >= p1);
         }
         self.found = found;

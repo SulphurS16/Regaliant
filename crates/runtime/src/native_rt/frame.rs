@@ -26,7 +26,8 @@ use ::native::record::{Registry, View, Writer};
 use agc::tape::{List, Op, Snapshot};
 use ash::vk;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+// (A command asks these tables some ten times: the port's quick hash, not the library's.)
+use crate::gpu::fx::{Map as HashMap, Set as HashSet};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -130,6 +131,9 @@ static K_WATCHMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_WATCHMEM", sp
 static K_READCHECK: Knob<bool> = Knob::new("DS_HALF_DRAW_READCHECK", |v| v.trim() == "1");
 static K_CMPMEM: Knob<Vec<(u64, u64)>> = Knob::new("DS_HALF_DRAW_CMPMEM", spans);
 static K_WAITAT: Knob<Vec<u64>> = Knob::new("DS_HALF_DRAW_WAITAT", hexes);
+/// `half chain <frames>`: the chain of the next frames, alone (`solo::mark`), into the run's
+/// `half-chain.csv`.
+static K_CHAIN: Knob<u64> = Knob::new("DS_HALF_DRAW_CHAIN", |v| v.trim().parse().unwrap_or(0));
 static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1");
 /// `half draws 1`: the next frame's draws by kind (targets, depth state) in the log.
 static K_DRAWS: Knob<bool> = Knob::new("DS_HALF_DRAW_DRAWS", |v| v.trim() == "1");
@@ -159,6 +163,7 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "WATCHJUMP" => _ = K_WATCHJUMP.set(value),
         "READCHECK" => _ = K_READCHECK.set(value),
         "GPROF" => _ = K_GPROF.set(value),
+        "CHAIN" => _ = K_CHAIN.set(value),
         "DRAWS" => _ = K_DRAWS.set(value),
         "WAITAT" => _ = K_WAITAT.set(value),
         "CMPMEM" => _ = K_CMPMEM.set(value),
@@ -225,11 +230,11 @@ pub fn shot(name: &str) {
 /// memory taken (uploads), textures made, draws and dispatches recorded on the executor, the
 /// command processor's effects, draw plans, the frame's end (submit and wait for its GPU), and the
 /// time waiting for the engine's next submission. Logged every 30th frame.
-static PROF: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
-const PROF_NAMES: [&str; 18] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "looks", "claims"];
-struct Prof(usize, u64);
+static PROF: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+const PROF_NAMES: [&str; 21] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "looks", "claims", "submits", "points", "between frames"];
+pub(super) struct Prof(usize, u64);
 impl Prof {
-    fn new(i: usize) -> Prof {
+    pub(super) fn new(i: usize) -> Prof {
         Prof(i, ticks())
     }
 }
@@ -442,6 +447,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     COUNTS[6].fetch_add(1, Relaxed);
     let g = tx.lock();
     let n = super::solo::handed();
+    super::solo::mark("handed", n, queue as u64);
     let _ = g.send(Item::Submission(queue, snap.clone(), None, super::solo::moment()));
     if has_flip(snap) {
         let _ = g.send(Item::End);
@@ -715,7 +721,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::new), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::new(), stopped_at: String::new(), cmp_last: HashMap::new(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::new(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::new(), labels: HashMap::new(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::new(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::new(), traced_runs: HashMap::new(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::new(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::new(), cpipes: HashMap::new(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::new(), progs: HashMap::new(), pipes: HashMap::new(), imgs: Imgs::default(), views: HashMap::new(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::new(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     // (Index 0 of each kind of the heap a view of zeros and a sampler: an index nothing wrote is
     // never read.)
     {
@@ -771,9 +777,13 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     let drawing = ack.is_some() || solo;
                     b.drawing = drawing;
                     b.sub_seq += 1;
+                    super::solo::mark("walk", b.sub_seq, q as u64);
                     // (One of its own for each of the engine's: the next one's uploads go in front
                     // of its commands, `Exec::upload_ahead`, and the card begins meanwhile.)
-                    b.submit_now();
+                    {
+                        let _p = Prof::new(18);
+                        b.submit_now();
+                    }
                     if solo {
                         b.pages.moment(&mut pages::Game, moment);
                     } else {
@@ -837,8 +847,11 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         let _ = a.send(());
                     }
                     if solo {
+                        let _p = Prof::new(19);
+                        super::solo::mark("walked", b.sub_seq, 0);
                         b.point();
                         super::solo::walked(b.sub_seq);
+                        super::solo::mark("sent", b.sub_seq, super::solo::sent());
                     }
                 }
                 Ok(Item::End) => break,
@@ -861,6 +874,17 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
         }
         last = std::time::Instant::now();
+        let between = Prof::new(20);
+        if solo {
+            super::solo::mark("frame", b.frame + 1, 0);
+            if super::solo::chain_over() {
+                crate::info!("half: alone: the chain of the last frames written: half-chain.csv");
+            }
+            if *K_CHAIN.get() > 0 {
+                super::solo::chain(*K_CHAIN.get());
+                K_CHAIN.set("");
+            }
+        }
         // (Submissions still waiting on labels from frames before: walked on.)
         b.unstick();
         b.point();
@@ -930,7 +954,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             // (What the rule of what goes back would not have seen, by the program whose range the
             // word lies in, the smallest of the newest.)
             let found = pages::unseen();
-            let mut by: HashMap<(u64, u64), (u32, (u64, u32, u32), u64, u32)> = HashMap::new();
+            let mut by: HashMap<(u64, u64), (u32, (u64, u32, u32), u64, u32)> = HashMap::default();
             for x in &found {
                 let at = w.iter().filter(|(k, _)| x.0 >= k.0 && x.0 < k.0 + k.1).max_by_key(|(k, f)| (**f, u64::MAX - k.1)).map_or((0, 0, 0, 0, 0), |(k, f)| (k.2, k.1, k.0, f.0, f.1));
                 // (In a block given out after the card's write: the look ran ahead of that news, which
@@ -1166,6 +1190,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.sweep();
         }
         b.build_later();
+        drop(between);
     }
 }
 
@@ -2266,7 +2291,7 @@ impl Reg<'_> {
         if ts.max_mip + 1 > key.5 & (VOLUME - 1) && !vol {
             static N: Mutex<Option<HashSet<(TKey, u32)>>> = Mutex::new(None);
             let mut g = N.lock();
-            let s = g.get_or_insert_with(HashSet::new);
+            let s = g.get_or_insert_with(HashSet::default);
             if s.len() < 64 && s.insert((key, ts.max_mip)) {
                 crate::warn!("half: frame builder: the image at {:#x} {fmt:?} {}x{} has {} levels, a T# names {} (its levels {}..{})", ts.base, ts.width, ts.height, key.5 & (VOLUME - 1), ts.max_mip + 1, ts.base_level, ts.last_level);
             }
@@ -2350,7 +2375,7 @@ impl Registry for Reg<'_> {
                         if !g.contains_key(&reason) {
                             crate::warn!("half: frame builder: an image read given zeros: {} (the first for this reason)", line());
                         }
-                        let r = g.entry(reason).or_insert((0, HashSet::new()));
+                        let r = g.entry(reason).or_insert((0, HashSet::default()));
                         r.0 += 1;
                         if r.1.len() < 100_000 {
                             r.1.insert(ts.base);
@@ -2734,8 +2759,6 @@ impl Builder {
     /// A command reads (or writes a part of) guest [addr, addr + n): what the card lacks of the CPU's
     /// words there goes to it before the command (`flush_uploads`).
     fn upload(&mut self, addr: u64, n: u64) {
-        let _p = Prof::new(2);
-        let _l = Prof::new(16);
         self.pages.want(&mut pages::Game, addr, n.min(256 << 20), &mut self.batch);
     }
 
@@ -3002,7 +3025,6 @@ impl Builder {
             // uploaded.)
             let (m, g) = (&mut self.ex.mirror, &self.ex.gpu);
             if size > 0 && m.contains(base, 4) {
-                let _pc = Prof::new(17);
                 let n = size.min(256 << 20).min(m.base + m.size - base);
                 let _ = m.claim(g, base, n);
             }
@@ -3372,7 +3394,7 @@ impl Builder {
                 return;
             }
         };
-        let mut by: HashMap<(u8, u64), (u64, u32)> = HashMap::new();
+        let mut by: HashMap<(u8, u64), (u64, u32)> = HashMap::default();
         let mut kinds: std::collections::BTreeMap<u8, (u64, u32)> = Default::default();
         for &(k, h, _, ns, _) in &marks {
             let e = by.entry((k, h)).or_default();
@@ -3631,7 +3653,7 @@ impl Builder {
             worst: (u64, String),
         }
         let mut order: Vec<u64> = Vec::new();
-        let mut by: HashMap<u64, By> = HashMap::new();
+        let mut by: HashMap<u64, By> = HashMap::default();
         // (Finite values as floats: the least, the most, their mean; those not finite.)
         let floats = |v: &[u8]| {
             let (mut lo, mut hi, mut sum, mut n, mut bad) = (f32::MAX, f32::MIN, 0f64, 0u64, 0u64);
@@ -3793,7 +3815,7 @@ impl Builder {
             }
             self.watched.insert(base);
             crate::info!("half: frame builder: nan watch: frame {}: {base:#x} first not finite after {what} {h:016x}; the images its records name:", self.frame + 1);
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for (b, st, l) in &trace {
                 crate::info!("half: frame builder: nan watch:   {}{l}", if *st { "(written) " } else { "" });
                 if seen.insert(*b) {

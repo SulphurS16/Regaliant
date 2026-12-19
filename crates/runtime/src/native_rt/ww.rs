@@ -464,6 +464,36 @@ pub fn half_take(p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
     if p0 < b || p1 > e || p1 <= p0 {
         return false;
     }
+    // (Alone nobody else reads these marks: the system asked directly, and only what others marked
+    // meanwhile, the host's own writes, looked for in the record. With the other readers told, a
+    // look cost three times what the system took, 24 of a frame's 65 ms, run 20261219-032911.)
+    if super::solo::on() {
+        let first = out.len();
+        if crate::mem::take_written_alone(p0 << 12, p1 << 12, out).is_none() {
+            return false;
+        }
+        out[first..].iter_mut().for_each(|a| *a >>= 12);
+        let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
+        for (w, word) in h.iter().enumerate().take(w1 + 1).skip(w0) {
+            if word.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let lo = b + 64 * w as u64;
+            let mut m = !0u64;
+            if lo < p0 {
+                m &= !0u64 << (p0 - lo);
+            }
+            if lo + 64 > p1 {
+                m &= !0u64 >> (lo + 64 - p1);
+            }
+            let mut got = word.fetch_and(!m, Ordering::SeqCst) & m;
+            while got != 0 {
+                out.push(lo + got.trailing_zeros() as u64);
+                got &= got - 1;
+            }
+        }
+        return true;
+    }
     let mut os: Vec<u64> = Vec::new();
     if super::watch::take(p0 << 12, (p1 - p0) << 12, &mut os, None, crate::mem::WW_WHO_HALF).is_none() {
         return false;
