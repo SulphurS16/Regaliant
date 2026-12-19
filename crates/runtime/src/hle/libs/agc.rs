@@ -482,6 +482,7 @@ sysv! {
                     // (The native walk's programs at this address decoded again: another shader
                     // may have been there before, `native_rt::shadow::registered`.)
                     crate::native_rt::shadow::registered(addr);
+                    crate::native_rt::scan::registered(addr);
                     if crate::native_rt::cmdcheck::on() {
                         crate::native_rt::cmdcheck::table(regs, n);
                     }

@@ -463,6 +463,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     COUNTS[6].fetch_add(1, Relaxed);
     let g = tx.lock();
     let n = super::solo::handed();
+    super::scan::hand(n, queue, snap);
     super::solo::mark("handed", n, queue as u64);
     let _ = g.send(Item::Submission(queue, snap.clone(), None, super::solo::moment()));
     if has_flip(snap) {
@@ -747,7 +748,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: Default::default(), ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.pages.state());
     }
@@ -1073,6 +1074,9 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             if solo {
                 let a = b.pages.state();
                 let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
+                let s = super::scan::STATS.each_ref().map(|x| x.swap(0, Relaxed));
+                let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
+                crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
                 if w.iter().sum::<u64>() > 0 {
                     crate::info!("half: alone: in the last 30 frames these pages began to go back: {} of small written ranges, {} of the arrays the game reads, {} the CPU wrote words in, {} it was told to have written in, {} asked for", w[0], w[1], w[2], w[3], w[4]);
@@ -1347,7 +1351,11 @@ struct Builder {
     lost: bool,
     nth: u64,
     queues: HashMap<u32, (Regs, DrawState)>,
-    progs: HashMap<(u64, u8, u16), Option<(&'static Prog, &'static Writer<'static>)>>,
+    progs: super::scan::Progs,
+    /// Alone: the lists walked to their end since the last point (`solo::ended`), and with
+    /// `DS_HALF_ALONE_SCAN=check` what the one being walked may write.
+    ended: Vec<u64>,
+    plan: Option<Arc<super::scan::Plan>>,
     pipes: HashMap<(u64, u64, u64), Option<GfxPipe>>,
     /// The images the GPU writes (targets and storage images), one per address.
     imgs: Imgs,
@@ -2686,6 +2694,9 @@ impl Builder {
         self.cur_queue = queue;
         if self.solo {
             self.pages.moment(&mut pages::Game, cur.moment);
+            if super::scan::how() == super::scan::How::Check {
+                self.plan = super::solo::plan_of(cur.sub);
+            }
         }
         let s = cur.snap.clone();
         let done = 'run: loop {
@@ -2874,7 +2885,7 @@ impl Builder {
             let (k, n, t) = of.fold((0, 0, 0), |a, x| (a.0 + 1, a.1 + x.1 .0, a.2 + x.1 .1));
             crate::info!("half: frame builder: cost: a frame's {what}: {:.0} of {k} programs, {:.2} ms", n as f64 / f, ms(t));
         }
-        let of = |h: u64| self.progs.values().flatten().find(|(p, _)| p.hash == h).map_or(String::new(), |(p, w)| {
+        let of = |h: u64| self.progs.all().find(|(p, _)| p.hash == h).map_or(String::new(), |(p, w)| {
             use rdna::analysis::ResKind as K;
             let c = |k: K| p.plan.resources.iter().filter(|r| r.kind == k).count();
             format!("{} loads, {} buffers, {} globals ({} written), {} images, {} tables, {} samplers, {} dwords", p.plan.loads.len(), c(K::Buffer), c(K::Global), p.plan.resources.iter().filter(|r| r.written && matches!(r.kind, K::Buffer | K::Global)).count(), c(K::Image), c(K::ImageTable), c(K::Sampler), w.dwords())
@@ -2914,6 +2925,9 @@ impl Builder {
                     }
                     if self.run_cursor(q, &mut cur) {
                         progress = true;
+                        if self.solo {
+                            self.ended.push(cur.sub);
+                        }
                         continue;
                     }
                     cur.late = std::mem::take(&mut self.stopped_at);
@@ -3045,17 +3059,7 @@ impl Builder {
             Some(w) => user.0[..user.1].copy_from_slice(w),
             None => (0..user.1).for_each(|k| user.0[k] = regs.get(Space::Sh, user_reg + k as u32)),
         }
-        let e = self.progs.entry((addr, kind, nuser)).or_insert_with(|| match shadow::read_and_make(kind, addr, nuser) {
-            Ok((p, _)) => Some(shadow::keep(Box::new(p))),
-            Err(e) => {
-                static N: AtomicU64 = AtomicU64::new(0);
-                if N.fetch_add(1, Relaxed) < 8 {
-                    crate::warn!("half: frame builder: no program for kind {kind} at {addr:#x}: {e}");
-                }
-                None
-            }
-        });
-        e.map(|(p, w)| (p, w, addr, user))
+        self.progs.get(addr, kind, nuser).map(|(p, w)| (p, w, addr, user))
     }
 
     /// Copies guest [addr, addr+n) to the card's window of it, as it stands now: whole 64 KiB
@@ -3071,11 +3075,22 @@ impl Builder {
     fn claim(&mut self, addr: u64, n: u64) {
         if self.solo {
             self.acts.writes(addr, n);
+            self.planned(0, addr, n);
         }
         self.upload(addr, n);
         self.flush_uploads();
         self.pages.wrote(&mut pages::Game, addr, n);
         self.flush_uploads();
+    }
+
+    /// With `DS_HALF_ALONE_SCAN=check`: guest [a, a + n), about to be written by program `h` (0: the
+    /// command processor), is among what its list was found to write.
+    fn planned(&self, h: u64, a: u64, n: u64) {
+        let Some(p) = &self.plan else { return };
+        super::scan::CHECKED[0].fetch_add(1, Relaxed);
+        if !p.covers(a, n) && super::scan::CHECKED[1].fetch_add(1, Relaxed) < 40 {
+            crate::warn!("half: alone: scan check: frame {}: list {} writes {a:#x}+{n:#x} (program {h:016x}), which its scan did not tell", self.frame + 1, self.sub_seq);
+        }
     }
 
     /// A program's spec on this executor: its stores marked alone, where what they write goes back to
@@ -3140,6 +3155,7 @@ impl Builder {
                 crate::error!("half: alone: a point not made: {e}");
             }
         }
+        super::solo::ended(&mut self.ended);
     }
 
     /// Alone: the game's flip packet (handle, display buffer, mode, argument): the picture to the
@@ -3433,6 +3449,7 @@ impl Builder {
         let n = size.min(256 << 20);
         if self.solo {
             self.acts.writes(base, n);
+            self.planned(p.hash, base, n);
         }
         if self.pages.want_to_write(&mut pages::Game, base, n, &mut self.batch) && self.solo {
             pages::written_back(base, n);

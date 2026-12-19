@@ -171,15 +171,59 @@ pub fn walked(n: u64) {
 /// mark it comes with, in their order.
 static WRITES: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
+/// What each list handed over and not walked to its end may write (`scan`), by its number, in their
+/// order; and the last one scanned.
+static PLANS: Mutex<std::collections::VecDeque<(u64, std::sync::Arc<super::scan::Plan>)>> = Mutex::new(std::collections::VecDeque::new());
+static SCANNED: AtomicU64 = AtomicU64::new(0);
+/// The lists walked to their end before they were scanned.
+static ENDED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// List `n` scanned (in their order, the scan's thread).
+pub fn scanned(n: u64, plan: super::scan::Plan) {
+    {
+        let mut g = PLANS.lock();
+        if !ENDED.lock().remove(&n) {
+            g.push_back((n, std::sync::Arc::new(plan)));
+        }
+        SCANNED.store(n, Release);
+    }
+    moved();
+}
+
+/// The builder has walked these lists to their end, and what they may have written is told (`WRITES`).
+pub fn ended(lists: &mut Vec<u64>) {
+    if lists.is_empty() || super::scan::how() == super::scan::How::Off {
+        lists.clear();
+        return;
+    }
+    let mut g = PLANS.lock();
+    for n in lists.drain(..) {
+        match g.iter().position(|p| p.0 == n) {
+            Some(i) => _ = g.remove(i),
+            None if n > SCANNED.load(Acquire) => _ = ENDED.lock().insert(n),
+            None => {}
+        }
+    }
+}
+
+/// With `DS_HALF_ALONE_SCAN=check`: what list `n` may write, waited for at most a second.
+pub fn plan_of(n: u64) -> Option<std::sync::Arc<super::scan::Plan>> {
+    let t = Instant::now();
+    while SCANNED.load(Acquire) < n && t.elapsed() < Duration::from_secs(1) {
+        std::thread::yield_now();
+    }
+    PLANS.lock().iter().find(|p| p.0 == n).map(|p| p.1.clone())
+}
+
 /// The mark after which the last write so far over `ranges` is in guest memory (0: it is).
 fn last_write(writes: &std::collections::VecDeque<(u64, u64, u64)>, ranges: &[(u64, u64)]) -> u64 {
     writes.iter().rev().find(|w| ranges.iter().any(|&(a, n)| w.0 < a + n && a < w.1)).map_or(0, |w| w.2)
 }
 
-/// The game reads what its card may have written in `ranges`: waits until the submissions handed over
-/// so far are walked and the last write of theirs there is in guest memory, at most `limit`. (A list
-/// that itself waits for something later is not waited for: nothing could bring it while the game
-/// stands here. Until 2026-12-19 everything they wrote was waited for: 10-14 ms of a frame's 84 for an
+/// The game reads what its card may have written in `ranges`: waits until those of the submissions
+/// handed over so far that may write there (`scan`) are walked and the last write of theirs there is in
+/// guest memory, at most `limit`. (A list that itself waits for something later is waited for only until
+/// all are walked as far as they go: nothing could bring it while the game stands here. Until 2026-12-19 everything they wrote was waited for: 10-14 ms of a frame's 84 for an
 /// entry of a ring an earlier frame had filled, run 20261219-034140.)
 pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     // (Memory whose results did not go back so far: they do from now on, and what the card holds of
@@ -207,11 +251,18 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     let want = HANDED.load(Acquire);
     let need = std::cell::Cell::new(None);
     let here = || {
-        if WALKED.load(Acquire) < want || SERVED.load(Acquire) < asked {
+        if SERVED.load(Acquire) < asked {
             return false;
         }
+        // (Not all walked: whether one that is not may write there.)
+        if WALKED.load(Acquire) < want {
+            if SCANNED.load(Acquire) < want || PLANS.lock().iter().any(|p| p.0 <= want && ranges.iter().any(|&(a, n)| p.1.writes(a, n))) {
+                return false;
+            }
+        }
         let arrived = ARRIVED.load(Acquire);
-        // (Looked up once, with every list walked: what is handed over later is not this read's.)
+        // (Looked up once, with every list that may write there walked: what is handed over later is not
+        // this read's.)
         let n = match need.get() {
             Some(n) => n,
             None if arrived >= SENT.load(Acquire) => 0,
@@ -240,6 +291,8 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     }
     drop(g);
     if CHAINING.load(Relaxed) {
+        // (And the mark its last write there came with.)
+        mark("read needs", need.get().unwrap_or(0), who());
         mark("read goes on", want, who());
     }
     READS[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);

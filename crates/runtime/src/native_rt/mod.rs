@@ -29,6 +29,7 @@ pub mod ww;
 pub mod frame;
 pub mod pages;
 pub mod readcheck;
+pub mod scan;
 pub mod shadow;
 pub mod solo;
 pub mod tape;
