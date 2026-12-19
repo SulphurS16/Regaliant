@@ -733,6 +733,42 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     Ok(zeroed)
 }
 
+/// Parts of a texture's image copied in from guest memory (the frame builder's): the copies recorded after
+/// the work so far, their bytes detiled into the staging ring by the fill thread, the submission waiting
+/// for them. The parts copied: those guest memory maps.
+pub fn fill_parts(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, parts: &[usize]) -> Result<Vec<usize>, String> {
+    let t = map_table(base, plan, parts);
+    let staged: Vec<usize> = if t.whole { parts.to_vec() } else { parts.iter().zip(&t.parts).filter(|x| *x.1).map(|x| *x.0).collect() };
+    let tx = FILL_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<FillJob>();
+        std::thread::Builder::new().name("native-fill".into()).spawn(move || filler(rx)).expect("the native fills' thread");
+        tx
+    });
+    let mut i = 0;
+    while i < staged.len() {
+        let mut j = i + 1;
+        let mut len = (plan.packed(staged[i]) as usize).next_multiple_of(16);
+        while j < staged.len() && len + plan.packed(staged[j]) as usize <= PIECE {
+            len += (plan.packed(staged[j]) as usize).next_multiple_of(16);
+            j += 1;
+        }
+        let idx = &staged[i..j];
+        let (offs, len) = lay_out(plan, idx.iter().copied());
+        let (at, ptr) = ex.staging_block(len as u64)?;
+        let table = map_table(base, plan, idx);
+        // (The write begun before the copy is recorded: no submission of it before its bytes.)
+        let write = ::native::exec::host_writes::begin();
+        let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
+        ex.upload_regions(img, &regions)?;
+        let parts = offs.iter().map(|&(p, off)| (p, off, true)).collect();
+        tx.send(FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, _write: write }).map_err(|_| "the fill thread is gone".to_string())?;
+        add(FILL_BYTES, len as u64);
+        i = j;
+    }
+    add(FILLS, 1);
+    Ok(staged)
+}
+
 /// A texture for the checking thread: its image's key and generation, its memory and layout, its
 /// write tracker's region, the parts its first fill zeroed.
 pub struct Job {

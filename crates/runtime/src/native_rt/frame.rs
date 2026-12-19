@@ -811,7 +811,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1122,6 +1122,16 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 b.ex_said = now;
                 crate::info!("half: frame builder: on the card a frame in the last 30: busy {:.1} ms in {:.1} command buffers; {:.0} full and {:.0} light barriers, {:.0} passes, {:.0} dispatches, {:.0} draws; {:.0} steps between the game's waits, {:.0} of them behind a barrier", d[0] / 1e6, d[1], d[2], d[3], d[4], d[5], d[6], b.steps.n[0] as f64 / 30.0, b.steps.n[1] as f64 / 30.0);
                 b.steps.n = [0; 2];
+                // (`DS_NATIVE_BARRIER_SITES=1`: who asks for the barriers.)
+                let sites = ::native::exec::barrier_sites();
+                if !sites.is_empty() {
+                    let had = std::mem::take(&mut b.sites);
+                    let of = |f: &str, l: u32| had.iter().find(|x| x.0 == f && x.1 == l).map_or(0, |x| x.2);
+                    let mut v: Vec<(String, f64)> = sites.iter().map(|&(f, l, n)| (format!("{}:{l}", f.rsplit(['/', '\\']).next().unwrap_or(f)), (n - of(f, l)) as f64 / 30.0)).filter(|x| x.1 >= 0.5).collect();
+                    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    crate::info!("half: frame builder: full barriers a frame in the last 30 by who asked first: {}", v.iter().take(24).map(|(s, n)| format!("{s} {n:.0}")).collect::<Vec<_>>().join(", "));
+                    b.sites = sites;
+                }
             }
             if solo {
                 let (n, ms, up) = super::solo::reads();
@@ -1427,6 +1437,8 @@ struct Builder {
     /// records than the scan's (`plain`), as of this section.
     memo: Memo,
     is_plain: bool,
+    /// The barriers' askers as last logged (`DS_NATIVE_BARRIER_SITES`).
+    sites: Vec<(&'static str, u32, u64)>,
     /// The steps recorded since the last barrier, and whether barriers go by them (`set_plain`).
     steps: ::native::exec::steps::Steps,
     stepping: bool,
@@ -2061,6 +2073,29 @@ struct TexImage {
     last: u64,
     /// The image whose blocks it holds, and when that was stored in last then (`Imgs::blocks`).
     from: Option<(TKey, u64)>,
+    /// Its memory's parts (a level of a layer each), and of each whether its texels are to be read yet: it
+    /// was not mapped so far, or data arrived there since (`tex::fill_parts`). None: read whole here.
+    plan: Option<Arc<super::tex::Plan>>,
+    need: Vec<bool>,
+}
+
+impl TexImage {
+    /// Texture data arrived in guest [a, a + n).
+    fn arrived(&mut self, a: u64, n: u64) {
+        self.stale = true;
+        if let Some(p) = &self.plan {
+            for (i, x) in self.need.iter_mut().enumerate() {
+                let (o, k) = p.range(i);
+                *x |= a < self.range.0 + o + k && self.range.0 + o < a + n;
+            }
+        }
+    }
+}
+
+/// `DS_HALF_FILL=0`: textures detiled by the builder, whole each time data arrived, as until 2026-12-19.
+fn fill_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_FILL").ok().as_deref() != Some("0"))
 }
 
 /// What a T# (and a view's dimension) was given: the texture's image, the view's slot and heap
@@ -2545,7 +2580,7 @@ impl Reg<'_> {
                 None => {
                     let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: image_layers, levels, ty3d: false, cube })?;
                     TEX_COUNTS[0].fetch_add(1, Relaxed);
-                    tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: false, gpu_frame: None, asked: frame, last: frame, from: None })
+                    tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: false, gpu_frame: None, asked: frame, last: frame, from: None, plan: None, need: Vec::new() })
                 }
             };
             let m = tex.images[i].as_mut().ok_or("its image")?;
@@ -2599,7 +2634,49 @@ impl Reg<'_> {
             }
         }
         let mut at = have;
-        if !over && (all || resident < was) {
+        // (From guest memory: the parts that are to be read yet, by the fill thread. On the builder's own a
+        // texture was read whole whenever a level had streamed in, 2 ms each and ~4 of a courtyard frame's,
+        // with single draws of 6, run 20261219-224238.)
+        let plan = match have.and_then(|i| tex.images[i].as_ref()) {
+            Some(m) => m.plan.clone(),
+            None if gpu_frame.is_none() && fill_on() => super::tex::Plan::of(&crate::gpu::images::ImageKey { base: ts.base, format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube }, &ts).ok().filter(|p| p.size == size).map(Arc::new),
+            None => None,
+        };
+        let by_parts = plan.filter(|_| gpu_frame.is_none() && !over && (all || resident < was));
+        if let Some(plan) = by_parts {
+            let i = match have {
+                Some(i) => i,
+                None => {
+                    if !(0..plan.parts()).any(|p| { let (o, k) = plan.range(p); crate::gpu::cp::guest_readable(ts.base + o, k) }) {
+                        return Err("its memory".into());
+                    }
+                    let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
+                    TEX_COUNTS[0].fetch_add(1, Relaxed);
+                    TEX_COUNTS[1].fetch_add(size, Relaxed);
+                    let need = vec![true; plan.parts()];
+                    tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame: None, asked: frame, last: frame, from: None, plan: Some(plan.clone()), need })
+                }
+            };
+            at = Some(i);
+            let Some(m) = tex.images[i].as_mut() else { return Err("its image".into()) };
+            if m.gpu_frame.is_some() || m.from.is_some() {
+                m.need.fill(true);
+            }
+            let want: Vec<usize> = (0..plan.parts()).filter(|&p| m.need[p] && plan.level_layer(p).0 >= resident).collect();
+            if !want.is_empty() {
+                let got = super::tex::fill_parts(ex, &m.img, ts.base, &plan, &want)?;
+                for &p in &got {
+                    m.need[p] = false;
+                    tex.bytes += plan.packed(p);
+                }
+                if all {
+                    TEX_ARRIVED.fetch_add(have.is_some() as u64, Relaxed);
+                } else {
+                    TEX_REFRESHED.fetch_add(1, Relaxed);
+                }
+            }
+            (m.stale, m.from, m.fresh, m.gpu_frame) = (false, None, resident, None);
+        } else if !over && (all || resident < was) {
             let copy;
             let mut none = false;
             let whole = gpu_frame.is_none() && crate::gpu::cp::guest_readable(ts.base, size);
@@ -2637,7 +2714,7 @@ impl Reg<'_> {
                         let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
                         TEX_COUNTS[0].fetch_add(1, Relaxed);
                         TEX_COUNTS[1].fetch_add(size, Relaxed);
-                        let i = tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame, asked: frame, last: frame, from: None });
+                        let i = tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame, asked: frame, last: frame, from: None, plan: None, need: Vec::new() });
                         at = Some(i);
                         i
                     }
@@ -4406,8 +4483,12 @@ impl Builder {
         }
         for x in self.tex.images.iter_mut().flatten() {
             let (b, n) = x.range;
-            if arrived.iter().any(|&(a, m)| a < b + n && b < a + m) {
-                x.stale = true;
+            let mut any = false;
+            for &(a, m) in arrived.iter().filter(|&&(a, m)| a < b + n && b < a + m) {
+                x.arrived(a, m);
+                any = true;
+            }
+            if any {
                 self.imgs.moved(b);
             }
         }
