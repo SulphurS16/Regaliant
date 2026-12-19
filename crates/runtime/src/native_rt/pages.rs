@@ -547,10 +547,45 @@ impl State {
         }
     }
 
+    /// The thread that looks ahead at what was asked for (`ask`: a moment, guest memory from and to), the
+    /// moments so far `now`: each window not looked at since its moment.
+    fn asked(&self, mem: &mut impl Memory, list: &[(u32, u64, u64)], now: u32) {
+        let t = std::time::Instant::now();
+        let mut stats = Stats::default();
+        self.begin_anew(mem, &mut stats);
+        for &(m, a, b) in list {
+            let Some((x, y)) = self.clip(a, b.saturating_sub(a)) else { continue };
+            let (mut w, w1) = ((x / PAGE) as usize / WINDOW, ((y - 1) / PAGE) as usize / WINDOW + 1);
+            let due = |w: usize| self.looked[w].load(Ordering::SeqCst) < m;
+            while w < w1 {
+                if !due(w) {
+                    w += 1;
+                    continue;
+                }
+                let k = w;
+                while w < w1 && due(w) {
+                    // (Named: a look ahead says nothing of a window no command has.)
+                    if self.looked[w].load(Ordering::Relaxed) == 0 {
+                        let _ = self.looked[w].compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+                    }
+                    w += 1;
+                }
+                self.look(mem, (k, w), &due, now, true, &mut stats);
+            }
+        }
+        self.count(t, &stats);
+    }
+
+    fn count(&self, t: std::time::Instant, stats: &Stats) {
+        for (x, y) in self.ahead.iter().zip([1, t.elapsed().as_nanos() as u64, stats.looks, stats.windows, stats.written, stats.own, stats.own_same]) {
+            x.fetch_add(y, Ordering::Relaxed);
+        }
+    }
+
     /// One round of the thread that looks ahead, for all the engine has handed over by moment `now`
     /// (read before this): what it gave out begins anew, then every window the last frames' commands
-    /// named is looked at.
-    fn round(&self, mem: &mut impl Memory, now: u32) {
+    /// named is looked at. False where it stopped for what was asked for meanwhile.
+    fn round(&self, mem: &mut impl Memory, now: u32) -> bool {
         let t = std::time::Instant::now();
         let mut stats = Stats::default();
         self.begin_anew(mem, &mut stats);
@@ -558,15 +593,19 @@ impl State {
             let named = self.named[w].load(Ordering::Relaxed);
             named != 0 && named.saturating_add(NAMED) >= now && self.looked[w].load(Ordering::SeqCst) < now
         };
+        let mut whole = true;
         for w in (0..self.looked.len()).step_by(CHUNK) {
             let e = (w + CHUNK).min(self.looked.len());
             if (w..e).any(due) {
                 self.look(mem, (w, e), &due, now, true, &mut stats);
             }
+            if ASKS.load(Ordering::Relaxed) {
+                whole = false;
+                break;
+            }
         }
-        for (x, y) in self.ahead.iter().zip([1, t.elapsed().as_nanos() as u64, stats.looks, stats.windows, stats.written, stats.own, stats.own_same]) {
-            x.fetch_add(y, Ordering::Relaxed);
-        }
+        self.count(t, &stats);
+        whole
     }
 }
 
@@ -1665,23 +1704,52 @@ impl Memory for Ahead {
     }
 }
 
-/// Alone: the thread that looks ahead of the builder (`State::round`), a round each time the engine
-/// has handed something over since the last. `DS_HALF_ALONE_LOOKS=0`: none, the builder looks itself.
-pub fn look_ahead(s: Arc<State>) {
-    if std::env::var("DS_HALF_ALONE_LOOKS").ok().as_deref() == Some("0") {
+/// What the scan asks the thread that looks ahead to look at (`ask`), and whether there is any.
+static ASKED: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+static ASKS: AtomicBool = AtomicBool::new(false);
+
+/// Alone: a list handed over at a moment reads or writes these ranges of guest memory (the moment, from,
+/// to): looked at before the builder comes to it. `list` is emptied.
+pub fn ask(list: &mut Vec<(u32, u64, u64)>) {
+    if list.is_empty() {
         return;
     }
+    ASKED.lock().append(list);
+    ASKS.store(true, Ordering::Release);
+    super::solo::wake_looker();
+}
+
+/// Alone: the thread that looks ahead of the builder: at what the scan finds the lists to name (`ask`).
+/// `DS_HALF_ALONE_LOOKS=rounds`: and between that, each time the engine has handed something over, at
+/// every window the last frames named (`State::round`), as it was until 2026-12-19: 13 rounds of 2.6 ms a
+/// courtyard frame, and still the builder came to a list first and looked itself, 2.3 ms a frame (run
+/// 20261219-083630). `0`: none, the builder looks itself.
+pub fn look_ahead(s: Arc<State>) {
+    let how = std::env::var("DS_HALF_ALONE_LOOKS").ok();
+    if how.as_deref() == Some("0") {
+        return;
+    }
+    let rounds = how.as_deref() == Some("rounds");
     let t = std::thread::Builder::new().name("native-look".into()).spawn(move || {
         crate::thread::pin_native();
         let mut last = 0;
+        let mut list = Vec::new();
         while !crate::gpu::shutting_down() {
+            if ASKS.swap(false, Ordering::AcqRel) {
+                std::mem::swap(&mut *ASKED.lock(), &mut list);
+                // (The moments so far, read before the looks: what was asked was handed over by then.)
+                s.asked(&mut Ahead, &list, super::solo::moments());
+                list.clear();
+                continue;
+            }
             let now = super::solo::moments();
-            if now == last {
+            if now == last || !rounds {
                 std::thread::park_timeout(std::time::Duration::from_millis(50));
                 continue;
             }
-            last = now;
-            s.round(&mut Ahead, now);
+            if s.round(&mut Ahead, now) {
+                last = now;
+            }
         }
     });
     if let Ok(t) = t {

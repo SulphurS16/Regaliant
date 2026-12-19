@@ -19,7 +19,7 @@
 //! labels, presenting, every frame.
 
 use super::pages::{self, Pages};
-use super::scan::{Ask, Cmd, Ready, Stage, TAG};
+use super::scan::{Ask, Cmd, Part, Ready, Stage, TAG};
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
 use ::native::record::{Registry, View, Writer};
@@ -411,10 +411,9 @@ impl Cursor {
 /// What a stream's commands refer to, apart from them (`scan::Stream`).
 struct Room<'a> {
     words: &'a mut Vec<u32>,
-    ranges: &'a [(usize, u64, u64)],
-    gpu: &'a [(u64, u32)],
     asks: &'a [Ask],
-    spans: &'a [(u64, u32)],
+    spans: &'a [(u64, u32, u32)],
+    read: &'a [u32],
     seq: u64,
 }
 
@@ -778,6 +777,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         let _ = super::BUDGET.set(ex.gpu.budget());
         super::exec::marks_on(&mut ex);
     }
+    let _ = super::scan::PLACES.set(ex.places());
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
@@ -890,7 +890,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     {
                         let _p = Prof::new(0);
                         // (Beside the current renderer made ready here, the engine held meanwhile.)
-                        let stream = stream.unwrap_or_else(|| b.scan.list(q, &s).1);
+                        let stream = stream.unwrap_or_else(|| b.scan.list(q, &s, moment).1);
                         b.submit_cursor(q, Cursor::new(stream, drawing, b.frame, b.sub_seq, moment));
                         // (Nothing found left for after the engine goes on.)
                         b.flush_uploads();
@@ -1110,7 +1110,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 let a = b.pages.state();
                 let d = [0, 1, 2, 3, 4, 5, 6].map(|i| a.ahead[i].swap(0, Relaxed) as f64 / 30.0);
                 let s = super::scan::STATS.each_ref().map(|x| x.swap(0, Relaxed));
-                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables' pages since", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0);
+                crate::info!("half: alone: a frame in the last 30: {:.0} records gathered ahead by the scan, {:.0} left to the builder, {:.0} written again by it: results had come to their tables since; its stretches' ranges {:.0} read, {:.0} written, {:.0} of the card's pages", s[6] as f64 / 30.0, s[7] as f64 / 30.0, std::mem::take(&mut b.again) as f64 / 30.0, s[8] as f64 / 30.0, s[9] as f64 / 30.0, s[10] as f64 / 30.0);
                 let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
                 crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
@@ -2803,8 +2803,10 @@ impl Builder {
             }
         }
         let mut stream = std::mem::take(&mut cur.stream);
-        let super::scan::Stream { cmds, words, ranges, gpu, asks, spans, seq } = &mut *stream;
-        let mut room = Room { words, ranges, gpu, asks, spans, seq: *seq };
+        let super::scan::Stream { cmds, words, reads, writes, claims, asks, spans, read, seq } = &mut *stream;
+        let mut room = Room { words, asks, spans, read, seq: *seq };
+        // (What the stretches walked now write.)
+        let mut wrote: Vec<(u32, u32)> = Vec::new();
         let done = loop {
             let Some(cmd) = cmds.get(cur.at) else { break true };
             cur.at += 1;
@@ -2818,6 +2820,11 @@ impl Builder {
                 }
             }
             match cmd {
+                Cmd::Memory(m) if self.drawing => {
+                    let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
+                    self.memory(&reads[part(m.reads)], &writes[part(m.writes)], &claims[part(m.claims)]);
+                    wrote.push(m.writes);
+                }
                 Cmd::Draw { vs, ps, plan } if self.drawing => {
                     let t = self.cost.is_some().then(ticks);
                     self.draw(vs, ps.as_ref(), plan, &mut room);
@@ -2828,9 +2835,6 @@ impl Builder {
                 }
                 Cmd::Dispatch { cs, groups, wave64, local, rsrc2 } if self.drawing => {
                     let t = self.cost.is_some().then(ticks);
-                    if let Groups::Indirect(a) = groups {
-                        self.upload(*a, 12);
-                    }
                     self.dispatch(cs, *groups, (*wave64, *local, *rsrc2), &mut room);
                     self.costs(t);
                 }
@@ -2887,6 +2891,14 @@ impl Builder {
                 _ => {}
             }
         };
+        // (With the next point's mark, all of it recorded by then: the list goes to the card in pieces.)
+        if self.solo {
+            for x in wrote {
+                for &(_, _, a, n) in &writes[x.0 as usize..(x.0 + x.1) as usize] {
+                    self.acts.writes(a, n);
+                }
+            }
+        }
         self.drawing = drawing;
         if done {
             stream.done();
@@ -2894,6 +2906,27 @@ impl Builder {
             cur.stream = stream;
         }
         done
+    }
+
+    /// A stretch of a list begins (`scan`): the card's pages its commands need there, what they write the
+    /// GPU's from now on, what they read brought over.
+    fn memory(&mut self, reads: &[(u64, u64)], writes: &[(&'static Prog, u32, u64, u64)], claims: &[(u64, u64)]) {
+        let _p = Prof::new(11);
+        for &(a, b) in claims {
+            let _ = self.ex.mirror.claim(&self.ex.gpu, a, b - a);
+        }
+        for &(p, r, a, n) in writes {
+            self.writes_range(p, r as usize, a, n);
+        }
+        for &(a, b) in reads {
+            let mut a = a;
+            while a < b {
+                let n = (b - a).min(256 << 20);
+                self.upload(a, n);
+                a += n;
+            }
+        }
+        self.flush_uploads();
     }
 
     /// `half cost`: the command just walked, begun at `t`.
@@ -3289,7 +3322,7 @@ impl Builder {
         // (The scan's, where no check wants more of it and its tables stand as it read them.)
         if let Some(r) = s.ready.as_ref().filter(|_| self.plain()) {
             let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
-            if room.spans[part(r.spans)].iter().any(|&(a, n)| !pages::unchanged(a, n as u64, room.seq)) {
+            if room.spans[part(r.spans)].iter().any(|&(a, n, at)| !pages::unchanged(a, n as u64, room.seq) && (at == u32::MAX || !super::scan::stands(a, &room.read[at as usize..at as usize + n as usize / 4]))) {
                 self.again += 1;
             } else {
                 let _p = Prof::new(1);
@@ -3360,8 +3393,11 @@ impl Builder {
             }
             self.got = got;
         }
-        let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
-        self.placed(s.p, s.w, rec, &room.ranges[part(r.ranges)], &room.gpu[part(r.gpu)])
+        // (Its memory was seen to at its stretch's begin.)
+        if !r.placed {
+            self.ex.place(s.w, &s.p.plan, rec).ok()?;
+        }
+        Some(classes_sig(&s.p.layout, rec))
     }
 
     fn record_into(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &mut Vec<u32>, srcs: &mut ::native::record::Sources) -> Option<u64> {
@@ -3503,6 +3539,9 @@ impl Builder {
             // (What it writes the GPU's from now on.)
             if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
                 let _pm = Prof::new(13);
+                if self.solo {
+                    self.acts.writes(base, size.min(256 << 20));
+                }
                 self.writes_range(p, r, base, size);
             } else {
                 self.upload(base, size);
@@ -3550,7 +3589,6 @@ impl Builder {
     fn writes_range(&mut self, p: &'static Prog, r: usize, base: u64, size: u64) {
         let n = size.min(256 << 20);
         if self.solo {
-            self.acts.writes(base, n);
             self.planned(p.hash, base, n);
         }
         if self.pages.want_to_write(&mut pages::Game, base, n, &mut self.batch) && self.solo {
@@ -4783,9 +4821,6 @@ impl Builder {
             LATER.fetch_add(1, Relaxed);
             return;
         }
-        if let Some((a, n)) = plan.indices {
-            self.upload(a, n);
-        }
         // (At a shot: an indirect draw's arguments as the builder's GPU holds them before this
         // draw takes its reads, beside the CPU's, and whether the builder's GPU wrote them.)
         if let (true, ::native::exec::DrawArgs::Indirect { args, max, stride, .. }) = (self.shot.is_some() && self.shot_args < 24, plan.args) {
@@ -4797,10 +4832,6 @@ impl Builder {
             let gw: Option<Vec<u32>> = g.map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
             crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; {}", vs.hash, self.pages.said(args));
         }
-        for &(a, n) in &plan.reads {
-            self.upload(a, n);
-        }
-        self.flush_uploads();
         let Some(Some(pipe)) = self.pipes.get(&pkey) else {
             LEFT[2].fetch_add(1, Relaxed);
             COUNTS[2].fetch_add(1, Relaxed);

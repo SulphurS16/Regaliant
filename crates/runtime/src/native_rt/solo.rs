@@ -85,6 +85,7 @@ static CHAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 pub fn chain(frames: u64) {
     *CHAIN.lock() = (frames + 1, Vec::with_capacity(1 << 16));
+    NAMED.lock().clear();
     CHAINING.store(true, Release);
 }
 
@@ -145,9 +146,7 @@ static MOMENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// A moment, now.
 pub fn moment() -> u32 {
     let m = MOMENTS.fetch_add(1, SeqCst) + 1;
-    if let Some(t) = LOOKER.get() {
-        t.unpark();
-    }
+    wake_looker();
     m
 }
 
@@ -156,6 +155,12 @@ static LOOKER: OnceLock<std::thread::Thread> = OnceLock::new();
 
 pub fn looker(t: std::thread::Thread) {
     let _ = LOOKER.set(t);
+}
+
+pub fn wake_looker() {
+    if let Some(t) = LOOKER.get() {
+        t.unpark();
+    }
 }
 
 /// The moments so far.
@@ -194,6 +199,9 @@ static ENDED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collectio
 
 /// List `n` scanned (in their order, the scan's thread).
 pub fn scanned(n: u64, plan: super::scan::Plan) {
+    if CHAINING.load(Relaxed) {
+        NAMED.lock().push((n, plan.names.clone(), plan.vague));
+    }
     {
         let mut g = PLANS.lock();
         if !ENDED.lock().remove(&n) {
@@ -222,7 +230,7 @@ pub fn ended(lists: &mut Vec<u64>) {
 
 /// The moment a wait of list `n` on guest address `a` had been released by, where the scan found it so.
 pub fn released_by(n: u64, a: u64) -> Option<u32> {
-    PLANS.lock().iter().find(|p| p.0 == n).filter(|p| p.1.met.contains(&a)).map(|p| p.1.moment)
+    PLANS.lock().iter().find(|p| p.0 == n).and_then(|p| p.1.met.iter().rev().find(|m| m.0 == a).map(|m| m.1))
 }
 
 /// With `DS_HALF_ALONE_SCAN=check`: what list `n` may write, waited for at most a second.
@@ -318,29 +326,73 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     Some(here())
 }
 
+/// While the chain is recorded: what each list scanned names (`Plan::names`, and whether others too).
+static NAMED: Mutex<Vec<(u64, Vec<u32>, bool)>> = Mutex::new(Vec::new());
+
+/// For the log, while the chain is recorded: what is freed, and the lists of the chain so far that name it,
+/// by how (`scan::By`).
+fn say_freed(want: u64, ranges: &[(u64, u64)]) {
+    let g = NAMED.lock();
+    let mut by: Vec<String> = Vec::new();
+    for (n, names, vague) in g.iter() {
+        let mut c = [0u32; 8];
+        for &m in names {
+            if ranges.iter().any(|&(a, k)| (m >> 8) as u64 >= a >> 20 && ((m >> 8) as u64) < (a + k) >> 20) {
+                c[(m & 7) as usize] += 1;
+            }
+        }
+        if c != [0; 8] || *vague {
+            by.push(format!("{n}:{}{}", c.iter().zip(["?", "tables", "read", "written", "images", "targets", "effects", "?"]).filter(|x| *x.0 > 0).map(|(k, w)| format!(" {k} {w}")).collect::<String>(), if *vague { " vague" } else { "" }));
+        }
+    }
+    let mib: u64 = ranges.iter().map(|r| r.1 >> 20).sum();
+    crate::info!("half: alone: free at list {want}: {mib} MiB in {} runs from {:#x}; the lists since {} that name it (MiBs): {}", ranges.len(), ranges[0].0, g.first().map_or(0, |x| x.0), by.join("; "));
+}
+
 /// The engine's waits before it frees frame memory, and their microseconds.
 static FREES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The engine is about to free a frame's memory (`engine::arena_free_hook`): waits until the builder
-/// has read what the submissions handed over so far name. It keeps two sets and frees one at each
-/// frame's start, with the last draw of the frame before handed over some ten submissions earlier:
-/// the console's card is through with that by then, the builder was not always (run 20261219-030030).
-pub fn before_free() {
-    if !on() {
+/// The engine is about to free a frame's memory, these ranges of it (`engine::arena_free_hook`): waits
+/// until no list handed over so far and not walked to its end names any of it (`scan`), and the last of
+/// the card's results there is in guest memory. The engine keeps two sets of it and frees one at each
+/// frame's start: the console's card is through with that by then, the builder was not always (run
+/// 20261219-030030). (Until 2026-12-19 it waited until everything handed over was walked: 12 ms of a
+/// courtyard frame's 35 in which the engine did not go on with the next one.)
+pub fn before_free(ranges: &[(u64, u64)]) {
+    if !on() || ranges.is_empty() {
         return;
     }
     let want = HANDED.load(Acquire);
-    if WALKED.load(Acquire) >= want {
+    let need = std::cell::Cell::new(None);
+    let here = || {
+        if WALKED.load(Acquire) < want && (super::scan::how() == super::scan::How::Off || SCANNED.load(Acquire) < want || PLANS.lock().iter().any(|p| p.0 <= want && p.1.names(ranges))) {
+            return false;
+        }
+        let arrived = ARRIVED.load(Acquire);
+        let n = match need.get() {
+            Some(n) => n,
+            None if arrived >= SENT.load(Acquire) => 0,
+            None => last_write(&WRITES.lock(), ranges),
+        };
+        need.set(Some(n));
+        arrived >= n
+    };
+    if here() {
         return;
     }
     let t = Instant::now();
-    mark("free waits", want, 0);
+    if CHAINING.load(Relaxed) {
+        mark("free waits", want, PLANS.lock().iter().filter(|p| p.0 <= want && p.1.names(ranges)).map(|p| p.0).max().unwrap_or(0));
+    }
     let mut g = GATE.lock();
-    while WALKED.load(Acquire) < want && t.elapsed() < Duration::from_secs(10) && !crate::gpu::shutting_down() {
+    while !here() && t.elapsed() < Duration::from_secs(10) && !crate::gpu::shutting_down() {
         MOVED.wait_for(&mut g, Duration::from_millis(2));
     }
     drop(g);
-    mark("free goes on", want, 0);
+    mark("free goes on", want, need.get().unwrap_or(0));
+    if CHAINING.load(Relaxed) {
+        say_freed(want, ranges);
+    }
     FREES[0].fetch_add(1, Relaxed);
     FREES[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
 }
