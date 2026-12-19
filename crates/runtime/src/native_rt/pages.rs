@@ -630,6 +630,35 @@ impl Pages {
     pub fn want(&mut self, mem: &mut impl Memory, a: u64, n: u64, out: &mut Copies) {
         let Some((a, b)) = self.clip(a, n) else { return };
         let (p0, p1) = (a / PAGE, b.div_ceil(PAGE));
+        self.looks(mem, p0, p1);
+        // (Nothing needed, the common answer.)
+        if self.s.any_needed(p0, p1) {
+            self.take(mem, p0, p1, out);
+        }
+    }
+
+    /// A command reads and writes guest [a, a + n): `want` and `wrote` in one, whose answer it gives. The
+    /// pages that become the GPU's go to the card once, as their words are kept; of those that are, the
+    /// CPU's words are told by when the GPU wrote there before.
+    pub fn want_to_write(&mut self, mem: &mut impl Memory, a: u64, n: u64, out: &mut Copies) -> bool {
+        let Some((x, y)) = self.clip(a, n) else { return false };
+        let (p0, p1) = (x / PAGE, y.div_ceil(PAGE));
+        self.looks(mem, p0, p1);
+        let first = self.marks(a, n, p0, p1);
+        if first {
+            self.take_over(mem, p0, p1);
+        }
+        if self.s.any_needed(p0, p1) {
+            self.take(mem, p0, p1, out);
+        }
+        if first {
+            self.written(p0, p1);
+        }
+        first
+    }
+
+    /// The windows of pages [p0, p1) not looked at for this moment yet looked at.
+    fn looks(&mut self, mem: &mut impl Memory, p0: u64, p1: u64) {
         let (mut w, w1) = (p0 as usize / WINDOW, (p1 as usize - 1) / WINDOW + 1);
         let key = (w as u32, w1 as u32);
         let many = w1 - w >= 8;
@@ -660,10 +689,6 @@ impl Pages {
                 }
                 self.seen.insert(key, sub);
             }
-        }
-        // (Nothing needed, the common answer.)
-        if self.s.any_needed(p0, p1) {
-            self.take(mem, p0, p1, out);
         }
     }
 
@@ -726,44 +751,70 @@ impl Pages {
         self.list = list;
     }
 
-    /// A command of the builder's writes (or may write) guest [a, a + n) on the card, where what the
-    /// card lacked of it is already (`want`). The pages that become the GPU's with it go to the card
-    /// once more as their words are kept now, before the command: laid ready (`found`).
+    /// A command of the builder's writes (or may write) guest [a, a + n) on the card. The pages that
+    /// become the GPU's with it go to the card as their words are kept now, before the command: laid
+    /// ready (`found`). Of those that are the GPU's already `want` gives what the card lacks.
     /// Whether it is the range's first write of the frame, or since memory was given out again.
     pub fn wrote(&mut self, mem: &mut impl Memory, a: u64, n: u64) -> bool {
+        let Some((x, y)) = self.clip(a, n) else { return false };
+        let (p0, p1) = (x / PAGE, y.div_ceil(PAGE));
+        if !self.marks(a, n, p0, p1) {
+            return false;
+        }
+        self.take_over(mem, p0, p1);
+        self.written(p0, p1);
+        true
+    }
+
+    /// Range [a, a + n), pages [p0, p1), marked in this frame: whether it was not yet, or some of it was
+    /// given out again since.
+    fn marks(&mut self, a: u64, n: u64, p0: u64, p1: u64) -> bool {
         let anew = self.s.anew.load(Ordering::SeqCst);
         let was = self.marked.insert((a, n), anew);
         if was == Some(anew) {
             return false;
         }
-        let Some((a, b)) = self.clip(a, n) else { return false };
-        let (p0, p1) = (a / PAGE, b.div_ceil(PAGE));
-        // (Marked in this frame, and none of it given out again since.)
-        if was.is_some() {
-            let mut all = true;
+        let mut all = was.is_some();
+        if all {
             words(p0, p1, |w, m| all &= self.s.own[w].load(Ordering::SeqCst) & m == m);
-            if all {
-                return false;
-            }
         }
+        !all
+    }
+
+    /// Those of pages [p0, p1) that are not the GPU's yet become so: their words kept as they stand, and
+    /// on their way to the card.
+    fn take_over(&mut self, mem: &mut impl Memory, p0: u64, p1: u64) {
         let bytes = &mut self.stats.bytes;
         let s = &self.s;
         runs(|w| !s.own[w].load(Ordering::SeqCst), p0, p1, |x, y| {
+            // (No longer needed before they are read, as in `take`; again where nothing is mapped.)
+            words(x, y, |w, m| {
+                s.need[w].fetch_and(!m, Ordering::SeqCst);
+            });
+            let mut kept = 0;
             mem.keep(x, y, &mut |p, w| {
+                kept += 1;
                 *bytes += PAGE;
                 s.lay(p, 0, w)
-            })
+            });
+            if kept < y - x {
+                s.need_all(x, y);
+            }
         });
         words(p0, p1, |w, m| {
             s.own[w].fetch_or(m, Ordering::SeqCst);
         });
+    }
+
+    /// The GPU writes in pages [p0, p1) in this frame.
+    fn written(&self, p0: u64, p1: u64) {
+        let s = &self.s;
         for g in &s.gpu[p0 as usize / PIECE..=(p1 as usize - 1) / PIECE] {
             g.store(self.frame + 1, Ordering::Relaxed);
         }
         for x in &s.last[p0 as usize..(p1 as usize)] {
             x.store(self.frame + 1, Ordering::Relaxed);
         }
-        true
     }
 
     /// Whether the builder's GPU wrote in a 64 KiB piece of guest [a, a + n) in this frame, or in an
@@ -2226,7 +2277,13 @@ mod tests {
                     };
                     let mut out = Copies::default();
                     busy(&mut s, &v, &mut x);
-                    v.want(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
+                    // (What it writes marked at once, as a program's, or only after.)
+                    let first = x.below(2) == 0;
+                    if first {
+                        v.want_to_write(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
+                    } else {
+                        v.want(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
+                    }
                     busy(&mut s, &v, &mut x);
                     v.found(&mut out);
                     s.copy(&mut out);
@@ -2240,9 +2297,11 @@ mod tests {
                         asked += 1;
                         assert_eq!(s.card.get(&at), Some(t), "seed {seed} step {step}: page {} word {}", at.0, at.1);
                     }
-                    if x.below(2) == 0 {
+                    if first || x.below(2) == 0 {
                         busy(&mut s, &v, &mut x);
-                        v.wrote(&mut s.m, SPAN_BASE + 4 * a, 4 * n);
+                        if !first {
+                            v.wrote(&mut s.m, SPAN_BASE + 4 * a, 4 * n);
+                        }
                         busy(&mut s, &v, &mut x);
                         v.found(&mut out);
                         s.copy(&mut out);

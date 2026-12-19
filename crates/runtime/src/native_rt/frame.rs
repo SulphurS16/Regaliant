@@ -747,7 +747,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: false, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), arena: 0, large: HashMap::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), stacks: HashMap::default(), cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, queues: HashMap::default(), progs: HashMap::default(), pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), pages: Pages::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.pages.state());
     }
@@ -1357,6 +1357,14 @@ struct Builder {
     pages: Pages,
     /// What goes to the card before the next command (`upload`).
     batch: pages::Copies,
+    /// What the last draw shares with one of the same state, and the room of the commands' records and
+    /// of their sources, kept from one to the next.
+    same: Option<Box<Same>>,
+    recs: [Vec<u32>; 2],
+    srcs: ::native::record::Sources,
+    /// Of a program and its images' classes (`classes_sig`), the hash of the classes its pipeline is
+    /// made with.
+    made_with: HashMap<(u64, u64), u64>,
     /// `DS_HALF_DRAW_OWNCHECK`: the buffers the shot's frame's programs wrote, in their order.
     own_list: Vec<(u64, usize, u64, u64)>,
     /// `DS_HALF_DRAW_WATCHMEM`: the watched words as floats after the last frame, and the jumps met.
@@ -1393,17 +1401,48 @@ struct Reg<'a> {
     miss: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
 }
 
-/// Alone: guest memory as the records read it, what is behind the card noted (`Builder::fetch`).
-struct Noted<'a>(&'a std::cell::RefCell<Vec<(u64, u64)>>);
+/// Guest memory as the records read it; alone what is behind the card noted (`Builder::fetch`).
+struct Noted<'a>(Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>);
 
 impl ::native::record::Memory for Noted<'_> {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
-        if pages::behind(addr, n) {
-            self.0.borrow_mut().push((addr, n));
+        if let Some(m) = self.0.filter(|_| pages::behind(addr, n)) {
+            m.borrow_mut().push((addr, n));
         }
         Guest.read(addr, out)
     }
+
+    fn direct(&mut self, addr: u64, n: u64) -> bool {
+        (self.0.is_none() || !pages::behind(addr, n)) && shadow::guest_mapped(addr, n)
+    }
+}
+
+/// A stage's user words.
+#[derive(Clone, Copy)]
+struct User([u32; 32], usize);
+
+impl std::ops::Deref for User {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.0[..self.1]
+    }
+}
+
+/// What draws in a row share while their state's registers stay as they are (`Builder::draw`): most of
+/// a frame's, ~5,600 of them, differ from the one before in their tables and indices alone.
+struct Same {
+    /// The register file and its context registers' version, the primitive type, the pixel program's
+    /// exports, whether a stage writes memory and whether indices are read: what `st` was made from.
+    of: (u64, u64, u32, Option<u32>, bool, bool),
+    st: std::sync::Arc<super::draws::PlanState>,
+    /// Its targets, and the frame, the images made so far and their last writers then (`Imgs::epoch`,
+    /// `Imgs::moves`).
+    targets: Targets,
+    at: (u64, u64, u64),
+    /// The last pipeline's key and what it was made from besides: the programs, their images' classes
+    /// (`classes_sig`) and the start instance's register.
+    key: Option<((u64, u64, u64, u64, Option<u16>), (u64, u64, u64))>,
 }
 
 /// A texture's memory is behind the card: not made from it now (`Reg::miss`).
@@ -1558,8 +1597,10 @@ struct Imgs {
     /// DB_STENCIL_CLEAR) and the metadata bytes a layer takes (0: the whole image's at once).
     depth_metas: HashMap<u64, (TKey, [u32; 2], u64)>,
     /// The image written last at each address: a depth target and a colour image of its texels
-    /// (compute writes a depth buffer through an R32 storage view) are kept in step by copies.
+    /// (compute writes a depth buffer through an R32 storage view) are kept in step by copies. And how
+    /// often that changed so far.
     written: HashMap<u64, TKey>,
+    moves: u64,
     /// Images made and stencil planes learnt so far: a T# found to name none of them still names
     /// none while this stays the same.
     epoch: u64,
@@ -1727,6 +1768,13 @@ impl Imgs {
         }
     }
 
+    /// Image `k` the one written last at its address.
+    fn last(&mut self, k: TKey) {
+        if self.written.insert(k.0, k) != Some(k) {
+            self.moves += 1;
+        }
+    }
+
     /// An image used in `frame`.
     fn touch(&mut self, k: TKey, frame: u64) {
         if let Some(x) = self.targets.get_mut(&k) {
@@ -1822,6 +1870,23 @@ fn classes_of(layout: &rdna::translate::native::Layout, rec: &[u32]) -> Vec<(usi
             Some((h.resource, c))
         })
         .collect()
+}
+
+/// `classes_of` as one number, 0 where the program binds no image: the same for the same classes.
+fn classes_sig(layout: &rdna::translate::native::Layout, rec: &[u32]) -> u64 {
+    use rdna::translate::native::HandleKind as H;
+    let mut s = 0u64;
+    for h in &layout.handles {
+        let idx = |k: usize| rec.get(h.at as usize + k).copied().unwrap_or(0);
+        let c = match h.kind {
+            H::Sampler => continue,
+            H::Sampled { .. } | H::Sampled3dOr2d { .. } => class_of_index(false, idx(0)),
+            H::Storage { .. } | H::StorageMips { .. } => class_of_index(true, idx(0)),
+            H::Table { .. } => (0..::native::record::TABLE_LEN as usize).filter(|&k| idx(k) != 0).find_map(|k| class_of_index(false, idx(k))),
+        };
+        s = (s.rotate_left(7) ^ (8 * h.resource as u64 + c.map_or(0, |c| 1 + c as u64) + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    s
 }
 
 fn classes_hash(c: &[(usize, rdna::translate::NumClass)]) -> u64 {
@@ -2473,11 +2538,11 @@ impl Reg<'_> {
                         ALIAS_COPIES[1].fetch_add(1, Relaxed);
                     }
                 }
-                imgs.written.insert(ts.base, key);
+                imgs.last(key);
             }
         }
         if view.storage {
-            imgs.written.insert(ts.base, key);
+            imgs.last(key);
         }
         let (img, _, _) = imgs.targets.get(&key)?;
         let have = img.desc.levels.max(1);
@@ -2966,7 +3031,7 @@ impl Builder {
         self.labels.insert(a, (v, self.frame, n));
     }
 
-    fn stage(&mut self, kind: u8, regs: &Regs) -> Option<(&'static Prog, &'static Writer<'static>, u64, Vec<u32>)> {
+    fn stage(&mut self, kind: u8, regs: &Regs) -> Option<(&'static Prog, &'static Writer<'static>, u64, User)> {
         let (pgm, rsrc2_reg, user_reg, user_max) = shadow::stage_regs(kind);
         let lo = regs.get(Space::Sh, pgm) as u64;
         let hi = regs.get(Space::Sh, pgm + 1) as u64;
@@ -2975,7 +3040,11 @@ impl Builder {
             return None;
         }
         let nuser = shadow::user_count(kind, regs.get(Space::Sh, rsrc2_reg));
-        let user: Vec<u32> = (0..(nuser as usize).min(user_max).min(32)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
+        let mut user = User([0; 32], (nuser as usize).min(user_max).min(32));
+        match regs.sh.get(user_reg as usize..user_reg as usize + user.1) {
+            Some(w) => user.0[..user.1].copy_from_slice(w),
+            None => (0..user.1).for_each(|k| user.0[k] = regs.get(Space::Sh, user_reg + k as u32)),
+        }
         let e = self.progs.entry((addr, kind, nuser)).or_insert_with(|| match shadow::read_and_make(kind, addr, nuser) {
             Ok((p, _)) => Some(shadow::keep(Box::new(p))),
             Err(e) => {
@@ -3148,11 +3217,45 @@ impl Builder {
         self.batch.clear();
     }
 
+    /// The classes of the images the record binds that its pipeline is made for (`classes_of`): alone
+    /// the form the preparation made, which takes whatever kind of image comes, as the current renderer
+    /// begins with: the exact one was made on the spot, the title's first frame 54 s of it at every
+    /// start, run 20261219-040857.
+    fn classes(&self, p: &'static Prog, rec: &[u32]) -> Vec<(usize, rdna::translate::NumClass)> {
+        let c = classes_of(&p.layout, rec);
+        if self.solo { super::exec::general_of(p, &c) } else { c }
+    }
+
+    /// Their hash, worked out once for a program and the classes `sig` stands for.
+    fn classes_made(&mut self, p: &'static Prog, rec: &[u32], sig: u64) -> u64 {
+        if let Some(&h) = self.made_with.get(&(p.hash, sig)) {
+            return h;
+        }
+        let h = classes_hash(&self.classes(p, rec));
+        self.made_with.insert((p.hash, sig), h);
+        h
+    }
+
     /// The program's record written (its images given heap indices, its buffers' memory on the
-    /// card) and the classes of the images it binds.
-    fn record(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32]) -> Option<(Vec<u32>, Vec<(usize, rdna::translate::NumClass)>)> {
+    /// card) into the room `slot` keeps for it, the caller's to give back; and the classes of the
+    /// images it binds (`classes_sig`).
+    fn record(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], slot: usize) -> Option<(Vec<u32>, u64)> {
+        let mut rec = std::mem::take(&mut self.recs[slot]);
+        let mut srcs = std::mem::take(&mut self.srcs);
+        let sig = self.record_into(p, w, code, user, &mut rec, &mut srcs);
+        self.srcs = srcs;
+        match sig {
+            Some(s) => Some((rec, s)),
+            None => {
+                self.recs[slot] = rec;
+                None
+            }
+        }
+    }
+
+    fn record_into(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &mut Vec<u32>, srcs: &mut ::native::record::Sources) -> Option<u64> {
         let _p = Prof::new(1);
-        let mut rec = vec![0u32; w.dwords()];
+        rec.resize(w.dwords(), 0);
         // (Continuous: the traces at the shots' frames only, not in every frame.)
         let trace_now = !CONTINUOUS.load(Relaxed) || self.shot.is_some() || self.listed;
         self.force_trace |= self.listed;
@@ -3164,7 +3267,9 @@ impl Builder {
         let mut trace = Vec::new();
         // (What the command reads and writes comes with its record: asked for apart, each of its
         // pointer chains was read up to four times more, ~25 of a frame's ~140 ms.)
-        let mut srcs = ::native::record::Sources::default();
+        // (Its scalar loads' places only for the checks: what the CPU gathered is in the record, and the
+        // card reads none of it there.)
+        srcs.lean = !tracing && self.writers.is_none();
         let r = {
             let _p = Prof::new(10);
             let miss = std::cell::RefCell::new(Vec::new());
@@ -3172,7 +3277,7 @@ impl Builder {
             loop {
                 let solo = self.solo;
                 let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&self.pages, self.frame)), miss: solo.then_some(&miss) };
-                let r = if solo { w.write_ex(user, code, &mut Noted(&miss), &mut reg, &mut rec, Some(&mut srcs)) } else { w.write_ex(user, code, &mut Guest, &mut reg, &mut rec, Some(&mut srcs)) };
+                let r = w.write_ex(user, code, &mut Noted(solo.then_some(&miss)), &mut reg, rec, Some(srcs));
                 let list = std::mem::take(&mut *miss.borrow_mut());
                 tries += 1;
                 // (Pointers behind pointers: once for each step of a chain at most.)
@@ -3181,8 +3286,6 @@ impl Builder {
                 }
                 self.fetch(&list);
                 trace.clear();
-                srcs = ::native::record::Sources::default();
-                rec.fill(0);
             }
         };
         // (`DS_HALF_DRAW_ZEROWATCH`: this program writes the watched image through a storage view.)
@@ -3270,7 +3373,7 @@ impl Builder {
             }
         }
         let pb = Prof::new(11);
-        for &(_, base, size) in &srcs.ranges {
+        for &(r, base, size) in &srcs.ranges {
             // (Its pages claimed whole, the CPU's readable or not: a write through a device address
             // into a page never claimed faults, as GPU-only memory, a target's metadata, has none
             // uploaded.)
@@ -3279,13 +3382,16 @@ impl Builder {
                 let n = size.min(256 << 20).min(m.base + m.size - base);
                 let _ = m.claim(g, base, n);
             }
-            self.upload(base, size);
+            // (What it writes the GPU's from now on.)
+            if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
+                let _pm = Prof::new(13);
+                self.writes_range(p, r, base, size);
+            } else {
+                self.upload(base, size);
+            }
         }
         drop(pb);
         let ps = Prof::new(12);
-        for &(_, addr, dwords) in &srcs.loads {
-            self.upload(addr, 4 * dwords as u64);
-        }
         // (And the loads the program reads on the GPU itself, data-only ones: left out, the card
         // kept what an earlier take brought. The index culling's job blocks, which the engine
         // writes again each frame, were an earlier frame's: a draw slot got another mesh than its
@@ -3296,9 +3402,6 @@ impl Builder {
         self.flush_uploads();
         drop(ps);
         if *K_READCHECK.get() {
-            for &(_, addr, dwords) in &srcs.loads {
-                self.reads.note(&self.pages, p.hash, self.sub_seq, addr, dwords, false);
-            }
             for &(addr, dwords) in &srcs.gpu {
                 self.reads.note(&self.pages, p.hash, self.sub_seq, addr, dwords, false);
             }
@@ -3318,44 +3421,40 @@ impl Builder {
                 }
             }
         }
-        // (Its written buffers' memory the GPU's from now on.)
-        let pm = Prof::new(13);
-        for &(r, base, size) in &srcs.ranges {
-            if size > 0 && p.plan.resources.get(r).is_some_and(|x| x.written) {
-                if self.solo {
-                    self.acts.writes(base, size.min(256 << 20));
-                }
-                if self.pages.wrote(&mut pages::Game, base, size.min(256 << 20)) && self.solo {
-                    let n = size.min(256 << 20);
-                    pages::written_back(base, n);
-                    // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame
-                    // memory, a new one each time, never.)
-                    if n > 64 << 10 && crate::engine::owner(base) != self.arena {
-                        let (k, last) = self.large.entry((base, n)).or_insert((0, u64::MAX));
-                        if *last != self.frame {
-                            *last = self.frame;
-                            *k += 1;
-                            if *k == 1 || *k == pages::FIRST_FRAMES {
-                                pages::back_for_now(base, n, *k == 1);
-                            }
-                        }
+        let sig = classes_sig(&p.layout, rec);
+        let _pp = Prof::new(14);
+        self.ex.place(w, &p.plan, rec).ok()?;
+        Some(sig)
+    }
+
+    /// The program reads and writes guest [base, base + size) through its resource `r`: what the card
+    /// lacks there goes to it first, the memory is the GPU's from now on.
+    fn writes_range(&mut self, p: &'static Prog, r: usize, base: u64, size: u64) {
+        let n = size.min(256 << 20);
+        if self.solo {
+            self.acts.writes(base, n);
+        }
+        if self.pages.want_to_write(&mut pages::Game, base, n, &mut self.batch) && self.solo {
+            pages::written_back(base, n);
+            // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame memory, a new
+            // one each time, never.)
+            if n > 64 << 10 && crate::engine::owner(base) != self.arena {
+                let (k, last) = self.large.entry((base, n)).or_insert((0, u64::MAX));
+                if *last != self.frame {
+                    *last = self.frame;
+                    *k += 1;
+                    if *k == 1 || *k == pages::FIRST_FRAMES {
+                        pages::back_for_now(base, n, *k == 1);
                     }
-                    if let Some(w) = &mut self.writers {
-                        w.insert((base, size, p.hash), (self.frame, self.pages.at()));
-                    }
-                }
-                if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
-                    self.own_list.push((p.hash, r, base, size));
                 }
             }
+            if let Some(w) = &mut self.writers {
+                w.insert((base, size, p.hash), (self.frame, self.pages.at()));
+            }
         }
-        // (The pages that became the GPU's just now, before the command writes there.)
-        self.flush_uploads();
-        drop(pm);
-        let classes = classes_of(&p.layout, &rec);
-        let _pp = Prof::new(14);
-        self.ex.place(w, &p.plan, &mut rec).ok()?;
-        Some((rec, classes))
+        if ((self.shot.is_some() && *K_OWNCHECK.get()) || K_WATCHJUMP.get().is_some()) && self.own_seen.insert((p.hash, base, size)) {
+            self.own_list.push((p.hash, r, base, size));
+        }
     }
 
     /// A draw's target: the image at its address with this size and enough layers for the slices
@@ -3414,7 +3513,7 @@ impl Builder {
                 }
             }
         }
-        self.imgs.written.insert(key.base, id);
+        self.imgs.last(id);
         let vk_ = (id, key.format.as_raw(), mip, slice);
         if let Some(&v) = self.views.get(&vk_) {
             return Some(v);
@@ -4301,20 +4400,24 @@ impl Builder {
         self.watch_due.clear();
         self.watch_trace.clear();
         self.zero_hit = false;
-        let Some((rec, classes)) = self.record(p, w, code, &user) else {
+        let Some((rec, sig)) = self.record(p, w, code, &user, 0) else {
             LEFT[3].fetch_add(1, Relaxed);
             COUNTS[3].fetch_add(1, Relaxed);
             return;
         };
-        // (Alone the form the preparation made, which takes whatever kind of image comes, as the
-        // current renderer begins with: the exact one was made on the spot, the title's first frame
-        // 54 s of it at every start, run 20261219-040857.)
-        let classes = if self.solo { super::exec::general_of(p, &classes) } else { classes };
-        let key = (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, classes_hash(&classes));
+        self.dispatch_recorded(p, w, code, &user, &rec, sig, groups, (wave64, local, rsrc2), job_at);
+        self.recs[0] = rec;
+    }
+
+    /// `dispatch` once its record is written.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_recorded(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &[u32], sig: u64, groups: Groups, (wave64, local, rsrc2): (bool, [u32; 3], u32), job_at: u64) {
+        let key = (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, self.classes_made(p, rec, sig));
         // (A pipeline it lacks built now, the engine waiting: a frame without one of its passes
         // leaves wrong values in what the GPU carries to the next frames. `DS_HALF_DRAW_LATER=1`
         // builds it after the frame instead.)
         if !later() && !self.cpipes.contains_key(&key) {
+            let classes = self.classes(p, rec);
             let spec = self.marks(super::exec::cs_spec(p, wave64, local, rsrc2, &classes, false, self.ex.gpu.partitioned));
             let t = std::time::Instant::now();
             let made = match self.ex.pipe(p.hash, &p.insts, &p.plan, &spec) {
@@ -4350,6 +4453,7 @@ impl Builder {
         }
         if !self.cpipes.contains_key(&key) {
             if !self.todo_c.iter().any(|t| t.0 == key) {
+                let classes = self.classes(p, rec);
                 let spec = self.marks(super::exec::cs_spec(p, wave64, local, rsrc2, &classes, false, self.ex.gpu.partitioned));
                 self.todo_c.push((key, p, spec));
             }
@@ -4387,7 +4491,7 @@ impl Builder {
         // SAFETY: the pipeline stays in `cpipes` while the dispatch is recorded.
         let dispatched = {
             let _p = Prof::new(5);
-            self.ex.dispatch(unsafe { &*pipe }, &rec, groups)
+            self.ex.dispatch(unsafe { &*pipe }, rec, groups)
         };
         match dispatched {
             Ok(()) => {
@@ -4405,7 +4509,7 @@ impl Builder {
                     }
                 }
                 if word_probe().is_some() && self.shot.is_some() {
-                    let wr: Vec<(u64, u64)> = w.buffer_ranges(&user, code, &mut Guest).into_iter().filter(|(r, _, _)| p.plan.resources.get(*r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
+                    let wr: Vec<(u64, u64)> = w.buffer_ranges(user, code, &mut Guest).into_iter().filter(|(r, _, _)| p.plan.resources.get(*r).is_some_and(|x| x.written)).map(|(_, b, n)| (b, n)).collect();
                     let hash = p.hash;
                     self.word_check(&|| format!("dispatch cs {hash:016x} groups {groups:?}, writing {wr:x?}"));
                 }
@@ -4439,9 +4543,16 @@ impl Builder {
         let ps = self.stage(1, regs);
         self.now_prog = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash));
         let writes = vs.writes || ps.as_ref().is_some_and(|p| p.0.writes);
+        // (The state of the draw before where its registers are those.)
+        let of = (regs.id, regs.ctx_ver, regs.get(Space::Uconfig, 0x242), ps.as_ref().map(|p| p.0.mrt), writes, super::draws::draw_indexed(cmd).unwrap_or(false));
+        let mut same = self.same.take().filter(|s| s.of == of);
         let planned = {
             let _p = Prof::new(7);
-            super::draws::plan(regs, ds, cmd, ps.as_ref().map(|p| p.0.mrt), writes)
+            match &same {
+                Some(s) => Ok(s.st.clone()),
+                None => super::draws::plan_state(regs, of.3, writes, of.5).map(std::sync::Arc::new),
+            }
+            .and_then(|st| super::draws::plan_args(regs, ds, cmd, st))
         };
         let plan = match planned {
             Ok(p) => p,
@@ -4453,7 +4564,7 @@ impl Builder {
             }
         };
         // (Diagnosis: the colour registers of draws with a pixel program and no colour target.)
-        if ps.is_some() && plan.colors.iter().all(|c| c.is_none()) {
+        if same.is_none() && ps.is_some() && plan.colors.iter().all(|c| c.is_none()) {
             let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
             let t = (r(0x28808), r(0x28238), r(0x2823C), r(0x28714), ps.as_ref().map_or(0, |p| p.0.mrt), r(0x28C60 + 0x10));
             static SEEN: Mutex<Vec<(u32, u32, u32, u32, u32, u32)>> = Mutex::new(Vec::new());
@@ -4463,50 +4574,13 @@ impl Builder {
                 crate::info!("half: frame builder: a draw with a pixel program and no colour target: CB_COLOR_CONTROL {:08x} CB_TARGET_MASK {:08x} CB_SHADER_MASK {:08x} SPI_SHADER_COL_FORMAT {:08x} exports {:x} CB_COLOR0_INFO {:08x}", t.0, t.1, t.2, t.3, t.4, t.5);
             }
         }
-        // Its targets (the slices of one address the draw writes: that image's layers at least).
-        let need = |base: u64| plan.colors.iter().flatten().filter(|c| c.key.base == base).map(|c| c.slice + 1).max().unwrap_or(1);
-        let mut colors = [None; 8];
-        for (i, c) in plan.colors.iter().enumerate() {
-            if let Some(s) = c {
-                colors[i] = self.target(&s.key, s.mip, s.slice, need(s.key.base));
-                if s.meta != 0 {
-                    if let Some(id) = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4)) {
-                        self.imgs.metas.insert(s.meta, (id, s.clear));
-                    }
-                }
-            }
-        }
-        let depth = plan.depth.as_ref().and_then(|(s, w)| self.target(&s.key, s.mip, s.slice, s.slice + 1).map(|v| (v, *w)));
-        if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.stencil != 0) {
-            let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
-            if let Some(id) = id {
-                if self.imgs.stencil_of.insert(s.stencil, id) != Some(id) {
-                    self.imgs.epoch += 1;
-                }
-            }
-        }
-        // (Its HTILE: a fill of zeros there clears it to its clear values, as the current renderer's
-        // `fast_clear` takes it; a layered target's layers each by their own metadata. Without it
-        // the depth carried every frame's draws, run 20261218-065422.)
-        if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.meta != 0) {
-            let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
-            if let Some(id) = id {
-                let layered = crate::gpu::images::ImageKey { layers: id.4.max(2), ..s.key };
-                let per = if id.4 > 1 || s.key.layers > 1 { crate::gpu::images::meta_layer_bytes(&layered).unwrap_or(0) } else { 0 };
-                self.imgs.depth_metas.insert(s.meta, (id, s.clear, per));
-            }
-        }
-        let ds_clear = plan.ds_clear.map(|(d, st, z, sv)| {
-            let mut a = vk::ImageAspectFlags::empty();
-            if d {
-                a |= vk::ImageAspectFlags::DEPTH;
-            }
-            if st {
-                a |= vk::ImageAspectFlags::STENCIL;
-            }
-            (a, z, sv)
-        });
-        let targets = Targets { colors, depth, extent: plan.extent, ds_clear };
+        let images = (self.frame, self.imgs.epoch, self.imgs.moves);
+        let targets = match same.as_ref().filter(|s| s.at == images) {
+            Some(s) => s.targets,
+            None => self.draw_targets(&plan),
+        };
+        // (As they are once its targets are found: what its records change is the next draw's to see.)
+        let images = (self.frame, self.imgs.epoch, self.imgs.moves);
         // (Diagnosis: a draw into the traced address's colour target, its whole target list.)
         if let Some(&t) = trace_bases().first() {
             if plan.colors.iter().flatten().any(|c| c.key.base == t) {
@@ -4538,7 +4612,7 @@ impl Builder {
         self.watch_due.clear();
         self.watch_trace.clear();
         self.zero_hit = false;
-        let Some((vrec, vclasses)) = self.record(vs, vw, vcode, &vuser) else {
+        let Some((vrec, vsig)) = self.record(vs, vw, vcode, &vuser, 0) else {
             LEFT[3].fetch_add(1, Relaxed);
             COUNTS[2].fetch_add(1, Relaxed);
             return;
@@ -4546,37 +4620,47 @@ impl Builder {
         // (`DS_HALF_DRAW_TRACE`: a draw into a traced address's colour target, its pixel program's
         // record traced whole, once a frame.)
         self.force_trace = trace_bases().iter().any(|t| plan.colors.iter().flatten().any(|c| c.key.base == *t));
-        let (prec, pclasses) = match &ps {
-            Some((p, w, code, user)) => match self.record(p, w, *code, user) {
+        let (prec, psig) = match &ps {
+            Some((p, w, code, user)) => match self.record(p, w, *code, user, 1) {
                 Some((r, c)) => (Some(r), c),
                 None => {
                     LEFT[3].fetch_add(1, Relaxed);
                     COUNTS[2].fetch_add(1, Relaxed);
+                    self.recs[0] = vrec;
                     return;
                 }
             },
-            None => (None, Vec::new()),
+            None => (None, 0),
         };
         self.force_trace = false;
-        // (Alone its stages' prepared forms, as a dispatch's.)
-        let (vclasses, pclasses) = match &ps {
-            _ if !self.solo => (vclasses, pclasses),
-            Some(p) => (super::exec::general_of(vs, &vclasses), super::exec::general_of(p.0, &pclasses)),
-            None => (super::exec::general_of(vs, &vclasses), pclasses),
-        };
         // Its pipeline, by what its specs and its description are made of. (The specs worked out for
         // a pipeline it lacks alone: formatted as text for the key, they were ~50 of a frame's ~140
         // ms.)
-        let dkey = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (classes_hash(&vclasses), classes_hash(&pclasses), &plan.ps, plan.vs_wave64, plan.base_instance, &plan.desc).hash(&mut h);
-            h.finish()
+        let from = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash), vsig, psig, plan.base_instance);
+        let pkey = match same.as_ref().and_then(|s| s.key).filter(|k| k.0 == from) {
+            Some(k) => k.1,
+            None => {
+                use std::hash::{Hash, Hasher};
+                let v = self.classes_made(vs, &vrec, vsig);
+                let p = match (&ps, &prec) {
+                    (Some(p), Some(r)) => self.classes_made(p.0, r, psig),
+                    _ => classes_hash(&[]),
+                };
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (v, p, &plan.ps, plan.vs_wave64, plan.base_instance, &plan.desc).hash(&mut h);
+                (from.0, from.1, h.finish())
+            }
         };
-        let pkey = (vs.hash, ps.as_ref().map_or(0, |p| p.0.hash), dkey);
+        // (For the next draw.)
+        match &mut same {
+            Some(s) => (s.targets, s.at, s.key) = (targets, images, Some((from, pkey))),
+            None => same = Some(Box::new(Same { of, st: plan.st.clone(), targets, at: images, key: Some((from, pkey)) })),
+        }
+        self.same = same;
         let (partitioned, solo) = (self.ex.gpu.partitioned, self.solo);
-        let specs = || {
-            let (v, p) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), &vclasses, &pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, partitioned);
+        let classes = |b: &Builder| (b.classes(vs, &vrec), ps.as_ref().zip(prec.as_ref()).map_or(Vec::new(), |(p, r)| b.classes(p.0, r)));
+        let specs = |(vclasses, pclasses): &(Vec<_>, Vec<_>)| {
+            let (v, p) = super::exec::gfx_specs_of(vs, ps.as_ref().map(|p| p.0), vclasses, pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, partitioned);
             // (Beside the current renderer no written-bit map on this executor: its stores mark
             // nothing.)
             if solo { (v, p) } else { (::native::exec::unmarked(&v), p.map(|p| ::native::exec::unmarked(&p))) }
@@ -4584,7 +4668,8 @@ impl Builder {
         // (A pipeline it lacks built now, as a dispatch's.)
         if !later() && !self.pipes.contains_key(&pkey) {
             let t = std::time::Instant::now();
-            let (vspec, pspec) = specs();
+            let cl = classes(self);
+            let (vspec, pspec) = specs(&cl);
             let psrc = ps.as_ref().map(|p| p.0);
             let made = match self.ex.gfx_pipe(vs.hash, psrc.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, &vspec), psrc.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &plan.desc) {
                 Ok(x) => Some(x),
@@ -4598,12 +4683,12 @@ impl Builder {
             };
             self.built.0 += 1;
             self.built.1 += t.elapsed().as_secs_f64() * 1e3;
-            slow_made(t, || format!("vs {:016x} ps {:016x}, classes {vclasses:?} {pclasses:?}, {:?}", vs.hash, psrc.map_or(0, |p| p.hash), plan.desc));
+            slow_made(t, || format!("vs {:016x} ps {:016x}, classes {:?} {:?}, {:?}", vs.hash, psrc.map_or(0, |p| p.hash), cl.0, cl.1, plan.desc));
             self.pipes.insert(pkey, made);
         }
         if !self.pipes.contains_key(&pkey) {
             if !self.todo_g.iter().any(|t| t.0 == pkey) {
-                let (vspec, pspec) = specs();
+                let (vspec, pspec) = specs(&classes(self));
                 self.todo_g.push((pkey, vs, ps.as_ref().map(|p| p.0), vspec, pspec, plan.desc));
             }
             LATER.fetch_add(1, Relaxed);
@@ -4652,6 +4737,10 @@ impl Builder {
             let _p = Prof::new(4);
             self.ex.draw(unsafe { &*pipe }, &vrec, prec.as_deref(), &targets, &dynamic, plan.args)
         };
+        self.recs[0] = vrec;
+        if let Some(r) = prec {
+            self.recs[1] = r;
+        }
         match drawn {
             Ok(()) => {
                 COUNTS[1].fetch_add(1, Relaxed);
@@ -4729,6 +4818,54 @@ impl Builder {
                 COUNTS[2].fetch_add(1, Relaxed);
             }
         }
+    }
+
+    /// A draw's targets, made where they are not yet, and what it tells of their metadata.
+    fn draw_targets(&mut self, plan: &super::draws::Plan) -> Targets {
+        // (The slices of one address the draw writes: that image's layers at least.)
+        let need = |base: u64| plan.colors.iter().flatten().filter(|c| c.key.base == base).map(|c| c.slice + 1).max().unwrap_or(1);
+        let mut colors = [None; 8];
+        for (i, c) in plan.colors.iter().enumerate() {
+            if let Some(s) = c {
+                colors[i] = self.target(&s.key, s.mip, s.slice, need(s.key.base));
+                if s.meta != 0 {
+                    if let Some(id) = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4)) {
+                        self.imgs.metas.insert(s.meta, (id, s.clear));
+                    }
+                }
+            }
+        }
+        let depth = plan.depth.as_ref().and_then(|(s, w)| self.target(&s.key, s.mip, s.slice, s.slice + 1).map(|v| (v, *w)));
+        if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.stencil != 0) {
+            let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
+            if let Some(id) = id {
+                if self.imgs.stencil_of.insert(s.stencil, id) != Some(id) {
+                    self.imgs.epoch += 1;
+                }
+            }
+        }
+        // (Its HTILE: a fill of zeros there clears it to its clear values, as the current renderer's
+        // `fast_clear` takes it; a layered target's layers each by their own metadata. Without it
+        // the depth carried every frame's draws, run 20261218-065422.)
+        if let Some((s, _)) = plan.depth.as_ref().filter(|(s, _)| s.meta != 0) {
+            let id = self.imgs.by_base.get(&s.key.base).and_then(|ks| ks.iter().copied().filter(|k| k.1 == s.key.format.as_raw() && k.2 == s.key.width && k.3 == s.key.height).max_by_key(|k| k.4));
+            if let Some(id) = id {
+                let layered = crate::gpu::images::ImageKey { layers: id.4.max(2), ..s.key };
+                let per = if id.4 > 1 || s.key.layers > 1 { crate::gpu::images::meta_layer_bytes(&layered).unwrap_or(0) } else { 0 };
+                self.imgs.depth_metas.insert(s.meta, (id, s.clear, per));
+            }
+        }
+        let ds_clear = plan.ds_clear.map(|(d, st, z, sv)| {
+            let mut a = vk::ImageAspectFlags::empty();
+            if d {
+                a |= vk::ImageAspectFlags::DEPTH;
+            }
+            if st {
+                a |= vk::ImageAspectFlags::STENCIL;
+            }
+            (a, z, sv)
+        });
+        Targets { colors, depth, extent: plan.extent, ds_clear }
     }
 
     /// A burst frame's HDR target, its raw range (`pictures`' line without the picture).
