@@ -4956,6 +4956,16 @@ fn walk_core_on() -> bool {
 }
 
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
+    // (`DS_HALF_ALONE=1`: the new renderer's, alone.)
+    if super::solo::on() {
+        let order = SUBMIT_ORDER.lock();
+        let s = agc::tape::snapshot(buffers, &mut |a, out| Guest.read(a, out));
+        super::tape::gaps(&s);
+        let n = super::frame::submit_alone(queue, &std::sync::Arc::new(s));
+        drop(order);
+        super::solo::throttle(n);
+        return;
+    }
     if walk_thread() {
         let tx = WALK_TX.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<(u64, u32)>, u64, u64)>(WALK_QUEUE);

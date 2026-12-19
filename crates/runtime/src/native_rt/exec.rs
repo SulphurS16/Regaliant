@@ -6093,6 +6093,9 @@ fn read_skipped(ranges: &[(u64, u64)]) -> bool {
 }
 
 pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    if super::solo::on() {
+        return super::solo::wait_writes(ranges, limit);
+    }
     // (`DS_NATIVE_ALONE_READ_SKIP=<hex size>[/<hex size>]`, a test: reads of exactly those sizes
     // in all, from any of the title's readers, not waited for, as a read given up on.)
     if read_skipped(ranges) {
@@ -6286,6 +6289,8 @@ enum GuestDone {
     /// Exact write-backs: the gather's ring and heads (their mapped addresses) and the gather's
     /// number: the records up to its head written to guest memory, then marked consumed.
     Gather(usize, usize, u64),
+    /// The new renderer alone: everything up to its mark is in guest memory (`solo::arrived`).
+    Solo(u64),
 }
 
 /// The flips' latency through the port, microseconds, each flip's [all, the walk's part, the
@@ -6378,6 +6383,7 @@ fn guest_kind(a: &GuestDone) -> usize {
         GuestDone::SubEnd(..) => 7,
         GuestDone::Written(..) => 8,
         GuestDone::Gather(..) => 9,
+        GuestDone::Solo(..) => 7,
     }
 }
 static ALONE_BLOCK_LOG: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
@@ -6420,6 +6426,92 @@ fn guest_saw_lost(v: u64, how: &str) {
     if !GUEST_SAW_LOST.swap(true, Ordering::Relaxed) {
         crate::warn!("native exec: alone mode's guest thread: the device lost at timeline value {v} ({how})");
     }
+}
+
+/// Alone mode's exact write-backs (`DS_NATIVE_ALONE_EXACT`) on `ex`: its written-bit map and the
+/// gathers' ring made, the modules marking their stores from here on.
+pub(super) fn marks_on(ex: &mut Exec) {
+    if alone() && alone_default("DS_NATIVE_ALONE_EXACT") {
+        // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
+        // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
+        // (`=later`: the large ring for `native coherent`.)
+        // (With imports the gather stores most pages straight into guest memory: the ring as usual.
+        // Without them, the switch's or the device's, the large ring.)
+        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !(alone_default("DS_NATIVE_ALONE_IMPORTS") && ex.gpu.ext_host.is_some()) || super::solo::on();
+        // (`DS_NATIVE_WB_RING=<records>`, a test: the ring's size, rounded up to a power of two.)
+        let ring = std::env::var("DS_NATIVE_WB_RING").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if all { 2 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS });
+        if ring != ::native::exec::WB_RING_RECORDS {
+            crate::info!("native exec: alone mode: the write-backs' gather ring of {} records (DS_NATIVE_WB_RING)", ring.max(1024).next_power_of_two());
+        }
+        match ex.enable_marks(ring, MARKS_BASE) {
+            Ok(()) => {
+                ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
+                if let Some(g) = ex.wbg.as_ref() {
+                    WANTED.store(g.wanted.ptr as usize, Ordering::Relaxed);
+                }
+                EXACT_ON.store(true, Ordering::Relaxed);
+                crate::info!("native exec: alone mode: the write-backs' gather ring in {} host memory", if ::native::exec::WB_RING_CACHED.load(Ordering::Relaxed) { "cached" } else { "uncached (write-combined)" });
+                if exact_all() {
+                    if let Some(g) = ex.wbg.as_ref() {
+                        let bytes = (rdna::kernels::MARK_SPAN_BYTES / 4096 / 8) as usize;
+                        unsafe { std::ptr::write_bytes(g.wanted.ptr, 0xFF, bytes) };
+                    }
+                    crate::info!("native exec: alone mode: exact write-backs of every page of the window (`DS_NATIVE_ALONE_EXACT_ALL`)");
+                }
+                crate::info!("native exec: alone mode: exact write-backs: the written-bit map over [{MARKS_BASE:#x}, +{} GiB) made", rdna::kernels::MARK_SPAN_BYTES >> 30);
+            }
+            Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
+        }
+    }
+}
+
+/// What the new renderer alone (`solo`) has the guest thread do once its card passed a point: the
+/// title's labels, clock stamps, interrupts and flips, small copies in guest memory, the texture
+/// statistics, and its own mark.
+pub(super) enum Done {
+    Write(u64, Vec<u32>),
+    Clock(u64),
+    Eop(u32),
+    Commit(u64),
+    Copy(u64, u64, u64),
+    Lod(u64, bool),
+    Mark(u64),
+}
+
+/// The new renderer alone: its work so far submitted, and `acts` made in order once the card has
+/// done it: with `gather` after the words its programs wrote since the last, and the ranges its
+/// copies wrote (`ranges`) after them, are in guest memory.
+pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, gather: bool, ranges: &[(u64, u64)]) -> Result<(), String> {
+    static M: AtomicU64 = AtomicU64::new(0);
+    let wbs = if ranges.is_empty() { Vec::new() } else { ex.wb_copy_many(ranges)? };
+    let gathers = if gather { ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
+    ex.flush()?;
+    let (dev, sem, v) = ex.timeline_info();
+    let mut out: Vec<GuestDone> = Vec::with_capacity(acts.len() + 2);
+    out.extend(gathers.into_iter().map(|(ring, heads, k)| GuestDone::Gather(ring, heads, k)));
+    if !wbs.is_empty() {
+        ex.wb_assign(v);
+        let (base, rel) = ex.wb_info();
+        out.push(GuestDone::WriteBacks(base, wbs, rel, v));
+    }
+    out.extend(acts.into_iter().map(|a| match a {
+        Done::Write(a, d) => GuestDone::Write(a, d),
+        Done::Clock(a) => GuestDone::Clock(a),
+        Done::Eop(c) => GuestDone::Eop(c),
+        Done::Commit(t) => GuestDone::Commit(t, [0; 5]),
+        Done::Copy(s, d, n) => GuestDone::Copy(s, d, n),
+        Done::Lod(b, reset) => GuestDone::Lod(b, reset, None),
+        Done::Mark(n) => GuestDone::Solo(n),
+    }));
+    guest_send(dev, sem, v, out, M.fetch_add(1, Ordering::Relaxed) + 1);
+    Ok(())
+}
+
+/// The new renderer alone, once a frame: what the gathers list for the current renderer's order side,
+/// which does not run, let go.
+pub(super) fn solo_tidy() {
+    GATHER_LANDED.lock().clear();
+    GATHER_LANDED_FIRST.store(u64::MAX, Ordering::Release);
 }
 
 /// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
@@ -6489,6 +6581,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
                             GuestDone::Written(v) => format!("{} written ranges told to main", v.len()),
                             GuestDone::Gather(..) => "the gathered dwords".to_string(),
+                            GuestDone::Solo(n) => format!("the new renderer's mark {n}"),
                         }).collect();
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}; the counter {counter}; waited {:.3} ms", what.join(", "), waited.as_secs_f64() * 1e3);
                     }
@@ -6516,6 +6609,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
                             GuestDone::Gather(ptr, heads, k) => wb_apply(ptr, heads, k, m),
+                            GuestDone::Solo(n) => super::solo::arrived(n),
                             GuestDone::SubEnd(q, n) => {
                                 {
                                     let mut d = ALONE_DONE.lock();
@@ -26322,6 +26416,18 @@ fn native_log(s: &str) {
     crate::warn!("{s}");
 }
 
+/// The new renderer alone: what this module's own start switches on for the whole process, before
+/// the device is made (the write watch, the device whose pipelines the store keeps, the log).
+pub(super) fn solo_start() {
+    let _ = ::native::gpu::LOG.set(native_log);
+    super::ww::enable(SPAN_BASE, SPAN_END);
+    ::native::store::set_device_for_store();
+    // (Every page its programs write comes back to guest memory, `exact_all`: with none wanted the
+    // game read culling masks nothing had filled and drew all it had, ~100,000 draws a frame, run
+    // 20261219-015618.)
+    COHERENT.store(true, Ordering::Relaxed);
+}
+
 fn run(rx: Receiver<Msg>) {
     let _ = ::native::gpu::LOG.set(native_log);
     ww_tax_start();
@@ -26446,38 +26552,7 @@ fn run(rx: Receiver<Msg>) {
     // (Alone mode's exact write-backs: the written-bit map, then the modules mark their stores.)
     // (Opt-in while the gathers are made coarser: one at every effect held the boot to ~1 flip in
     // 1.4 s, run -150849, NATIVE-FINDINGS.md.)
-    if alone() && alone_default("DS_NATIVE_ALONE_EXACT") {
-        // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
-        // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
-        // (`=later`: the large ring for `native coherent`.)
-        // (With imports the gather stores most pages straight into guest memory: the ring as usual.
-        // Without them, the switch's or the device's, the large ring.)
-        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !(alone_default("DS_NATIVE_ALONE_IMPORTS") && ex.gpu.ext_host.is_some());
-        // (`DS_NATIVE_WB_RING=<records>`, a test: the ring's size, rounded up to a power of two.)
-        let ring = std::env::var("DS_NATIVE_WB_RING").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if all { 2 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS });
-        if ring != ::native::exec::WB_RING_RECORDS {
-            crate::info!("native exec: alone mode: the write-backs' gather ring of {} records (DS_NATIVE_WB_RING)", ring.max(1024).next_power_of_two());
-        }
-        match ex.enable_marks(ring, MARKS_BASE) {
-            Ok(()) => {
-                ::native::record::MARKS_BASE.store(MARKS_BASE, Ordering::Relaxed);
-                if let Some(g) = ex.wbg.as_ref() {
-                    WANTED.store(g.wanted.ptr as usize, Ordering::Relaxed);
-                }
-                EXACT_ON.store(true, Ordering::Relaxed);
-                crate::info!("native exec: alone mode: the write-backs' gather ring in {} host memory", if ::native::exec::WB_RING_CACHED.load(Ordering::Relaxed) { "cached" } else { "uncached (write-combined)" });
-                if exact_all() {
-                    if let Some(g) = ex.wbg.as_ref() {
-                        let bytes = (rdna::kernels::MARK_SPAN_BYTES / 4096 / 8) as usize;
-                        unsafe { std::ptr::write_bytes(g.wanted.ptr, 0xFF, bytes) };
-                    }
-                    crate::info!("native exec: alone mode: exact write-backs of every page of the window (`DS_NATIVE_ALONE_EXACT_ALL`)");
-                }
-                crate::info!("native exec: alone mode: exact write-backs: the written-bit map over [{MARKS_BASE:#x}, +{} GiB) made", rdna::kernels::MARK_SPAN_BYTES >> 30);
-            }
-            Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
-        }
-    }
+    marks_on(&mut ex);
     let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), label_hist: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)

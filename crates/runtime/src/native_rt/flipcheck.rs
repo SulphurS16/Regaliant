@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::frame::beside() && std::env::var("DS_HALF_DRAW_FLIPS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| super::frame::beside() && !super::solo::on() && std::env::var("DS_HALF_DRAW_FLIPS").ok().as_deref() == Some("1"))
 }
 
 /// The tiles' side, in pixels of the picture.

@@ -30,6 +30,7 @@ pub mod frame;
 pub mod pages;
 pub mod readcheck;
 pub mod shadow;
+pub mod solo;
 pub mod tape;
 pub mod tex;
 pub mod upscale;
