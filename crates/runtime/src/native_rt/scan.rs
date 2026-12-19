@@ -125,7 +125,7 @@ pub(super) struct Stage {
 /// A stage's record made ahead: where its parts lie in the section (the first and how many).
 #[derive(Clone, Copy)]
 pub(super) struct Ready {
-    /// Its words, the places of images and samplers numbered by their asks (`TAG`).
+    /// Its words, those of its images and samplers for the builder to fill in (`Ask::at`).
     pub rec: (u32, u32),
     pub asks: (u32, u32),
     /// The guest memory it was read from.
@@ -138,14 +138,64 @@ pub(super) struct Ready {
 pub(super) static PLACES: OnceLock<::native::exec::Places> = OnceLock::new();
 
 /// What a record asks the builder for a place of.
-pub(super) enum Ask {
-    Image([u32; 8], View),
-    Sampler([u32; 4], bool),
-    None(View),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum What {
+    Image,
+    Sampler(bool),
+    None,
 }
 
-/// A record's word that stands for the place of ask `word & !TAG`.
-pub(super) const TAG: u32 = 0xFE00_0000;
+/// Such an ask: the T# (an S# and zeros) and the view the program has of it.
+#[derive(Clone, Copy)]
+pub(super) struct Ask {
+    pub t: [u32; 8],
+    pub view: View,
+    pub what: What,
+    /// The view and what it is as one number, and the set of places its answer is kept in by the T# and
+    /// that (`frame::Memo`): worked out here, the builder only looks there.
+    pub kind: u32,
+    pub set: u32,
+    /// The record's word its answer goes into.
+    pub at: u32,
+}
+
+impl Ask {
+    pub(super) fn new(t: [u32; 8], view: View, what: What) -> Ask {
+        let kind = view.dim as u32
+            | (view.class as u32) << 8
+            | (view.depth as u32) << 10
+            | (view.storage as u32) << 11
+            | (view.mips as u32) << 12
+            | match what {
+                What::Image => 1 << 16,
+                What::Sampler(compare) => 2 << 16 | (compare as u32) << 18,
+                What::None => 3 << 16,
+            };
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = kind as u64;
+        for k in 0..4 {
+            h = (h.rotate_left(23) ^ (t[2 * k] as u64 | (t[2 * k + 1] as u64) << 32)).wrapping_mul(K);
+        }
+        Ask { t, view, what, kind, set: (h >> (64 - SETS.trailing_zeros())) as u32, at: u32::MAX }
+    }
+}
+
+/// The sets of places answers are kept in, a power of two (a frame's lists name some thousands of T#s).
+pub(super) const SETS: u32 = 1 << 15;
+
+/// A record's word that stands for the answer of ask `word & !TAG`, until the record is whole.
+const TAG: u32 = 0xFE00_0000;
+
+/// Guest memory a record was read from.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub a: u64,
+    pub n: u32,
+    /// In a page the card writes in, where the words taken from it are in `Body::read` as they stood then
+    /// (else `u32::MAX`), and the chain they lie behind (`Writer::parts`; `u32::MAX`: all of them).
+    pub at: u32,
+    pub chain: u32,
+}
 
 /// A list's command as the builder takes it.
 pub(super) enum Cmd {
@@ -206,9 +256,8 @@ pub(super) struct Body {
     pub(super) writes: Vec<(&'static Prog, u32, u64, u64)>,
     pub(super) claims: Vec<(u64, u64)>,
     pub(super) asks: Vec<Ask>,
-    /// The guest memory the records were read from: address, bytes, and in a page the card writes in where
-    /// its words are in `read` as they stood then (else `u32::MAX`).
-    pub(super) spans: Vec<(u64, u32, u32)>,
+    /// The guest memory the records were read from.
+    pub(super) spans: Vec<Span>,
     pub(super) read: Vec<u32>,
     /// The landings done before any of them was read (`pages::landings`).
     pub(super) seq: u64,
@@ -460,7 +509,8 @@ fn copied_from(order: u64, frame: u64, a: u64, n: u64) -> Option<u64> {
 /// Guest memory as a record is gathered from it ahead, each span noted: what the card has and guest
 /// memory has not is left.
 struct Own<'a> {
-    spans: &'a mut Vec<(u64, u32, u32)>,
+    w: &'a Writer<'static>,
+    spans: &'a mut Vec<Span>,
     read: &'a mut Vec<u32>,
     /// The section's number in order and its frame (`copied_from`), and what was read elsewhere so.
     at: (u64, u64),
@@ -469,23 +519,38 @@ struct Own<'a> {
 }
 
 impl Own<'_> {
-    /// Guest [addr, addr + n), mapped, is read: its words kept where a result of the card's may come.
-    fn note(&mut self, addr: u64, n: u64) {
+    /// Guest [addr, addr + n), mapped, is read, the words `Writer::parts` tells of it (`chain`
+    /// `u32::MAX`: all): kept where a result of the card's may come.
+    fn note(&mut self, addr: u64, n: u64, chain: u32) {
         let mut at = u32::MAX;
         if addr & 3 == 0 && pages::gpus(addr, n) {
             at = self.read.len() as u32;
-            // SAFETY: mapped (the caller's).
-            self.read.extend((0..n / 4).map(|k| unsafe { std::ptr::read_volatile((addr + 4 * k) as *const u32) }));
+            let whole = [(0, n as u32 / 4)];
+            for &(o, d) in if chain == u32::MAX { &whole[..] } else { self.w.parts(chain) } {
+                // SAFETY: mapped (the caller's).
+                self.read.extend((0..d as u64).map(|k| unsafe { std::ptr::read_volatile((addr + o as u64 + 4 * k) as *const u32) }));
+            }
         }
-        self.spans.push((addr, n as u32, at));
+        self.spans.push(Span { a: addr, n: n as u32, at, chain });
     }
 }
 
-/// Whether guest [a, a + 4 * words), read as `words` by the scan, stands so now.
-pub(super) fn stands(a: u64, words: &[u32]) -> bool {
-    let n = 4 * words.len() as u64;
-    // SAFETY: mapped just now.
-    !pages::behind(a, n) && shadow::guest_mapped(a, n) && words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) } == w)
+/// Whether the words a record of `w` took from `s`, as they are in `read`, stand so now. (The words it
+/// took, not the table: one word of a frame's scene constants comes from the card, and ~860 of a courtyard
+/// frame's records were written again for it, none of which has it, run 20261219-222328.)
+pub(super) fn stands(w: &Writer, s: &Span, read: &[u32]) -> bool {
+    let n = s.n as u64;
+    if s.at == u32::MAX || pages::behind(s.a, n) || !shadow::guest_mapped(s.a, n) {
+        return false;
+    }
+    let whole = [(0, s.n / 4)];
+    let mut k = s.at as usize;
+    (if s.chain == u32::MAX { &whole[..] } else { w.parts(s.chain) }).iter().all(|&(o, d)| {
+        let was = &read[k..k + d as usize];
+        k += d as usize;
+        // SAFETY: mapped just now.
+        was.iter().enumerate().all(|(i, &x)| unsafe { std::ptr::read_volatile((s.a + o as u64 + 4 * i as u64) as *const u32) } == x)
+    })
 }
 
 impl Memory for Own<'_> {
@@ -494,7 +559,7 @@ impl Memory for Own<'_> {
         if pages::behind(addr, n) {
             // (The card's copy of what the CPU has: read there.)
             if let Some(from) = copied_from(self.at.0, self.at.1, addr, n).filter(|&a| !pages::behind(a, n) && shadow::guest_mapped(a, n)) {
-                self.note(from, n);
+                self.note(from, n, u32::MAX);
                 self.moved.push((addr, from, n as u32));
                 return shadow::Guest.read(from, out);
             }
@@ -510,15 +575,15 @@ impl Memory for Own<'_> {
             self.left = true;
             return false;
         }
-        self.note(addr, n);
+        self.note(addr, n, u32::MAX);
         shadow::Guest.read(addr, out)
     }
 
-    fn direct(&mut self, addr: u64, n: u64) -> bool {
+    fn direct(&mut self, addr: u64, n: u64, chain: u32) -> bool {
         if pages::behind(addr, n) || !shadow::guest_mapped(addr, n) {
             return false;
         }
-        self.note(addr, n);
+        self.note(addr, n, chain);
         true
     }
 }
@@ -536,15 +601,18 @@ impl Asked<'_> {
     }
 }
 
+/// The view of an ask that has none.
+const NO_VIEW: View = View { dim: rdna::translate::ImageDim::D1, class: rdna::translate::NumClass::Float, depth: false, storage: false, mips: false };
+
 impl Registry for Asked<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
-        Ok(self.ask(Ask::Image(*t, view)))
+        Ok(self.ask(Ask::new(*t, view, What::Image)))
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
-        Ok(self.ask(Ask::Sampler(*s, compare)))
+        Ok(self.ask(Ask::new([s[0], s[1], s[2], s[3], 0, 0, 0, 0], NO_VIEW, What::Sampler(compare))))
     }
     fn none(&mut self, view: View) -> u32 {
-        self.ask(Ask::None(view))
+        self.ask(Ask::new([0; 8], view, What::None))
     }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
         shadow::reg_address(addr, size)
@@ -644,7 +712,7 @@ impl Memory for Tables {
         shadow::Guest.read(addr, out)
     }
 
-    fn direct(&mut self, addr: u64, n: u64) -> bool {
+    fn direct(&mut self, addr: u64, n: u64, _: u32) -> bool {
         !pages::behind(addr, n) && shadow::guest_mapped(addr, n)
     }
 }
@@ -1199,7 +1267,7 @@ impl Maker {
         let n = w.dwords();
         b.words.resize(rec + n, 0);
         self.srcs.lean = true;
-        let mut mem = Own { spans: &mut b.spans, read: &mut b.read, at: (b.order, b.frame), moved: &mut b.moved, left: false };
+        let mut mem = Own { w, spans: &mut b.spans, read: &mut b.read, at: (b.order, b.frame), moved: &mut b.moved, left: false };
         let mut reg = Asked { asks: &mut b.asks, first: asks };
         let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut b.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
         if !ok {
@@ -1209,6 +1277,18 @@ impl Maker {
             b.read.truncate(read);
             b.moved.truncate(moved);
             return None;
+        }
+        // (Where each answer goes.)
+        for h in &p.layout.handles {
+            for at in h.at..h.at + h.dwords {
+                let x = &mut b.words[rec + at as usize];
+                if *x & TAG == TAG {
+                    if let Some(a) = b.asks.get_mut(asks + (*x & !TAG) as usize) {
+                        a.at = at;
+                    }
+                    *x = 0;
+                }
+            }
         }
         // (Its memory the section's.)
         let srcs = std::mem::take(&mut self.srcs);
@@ -1231,14 +1311,12 @@ impl Maker {
             self.reads(b, a, 4 * n as u64);
         }
         self.srcs = srcs;
-        for &(a, n, _) in &b.spans[spans..] {
-            self.names.add(a, a + n as u64, By::Table);
+        for s in &b.spans[spans..] {
+            self.names.add(s.a, s.a + s.n as u64, By::Table);
         }
-        for a in &b.asks[asks..] {
-            if let Ask::Image(t, _) = a {
-                let a = (t[0] as u64 | (t[1] as u64 & 0xFF) << 32) << 8;
-                self.names.add(a, a + 1, By::Image);
-            }
+        for x in b.asks[asks..].iter().filter(|x| x.what == What::Image) {
+            let a = (x.t[0] as u64 | (x.t[1] as u64 & 0xFF) << 32) << 8;
+            self.names.add(a, a + 1, By::Image);
         }
         let places = PLACES.get();
         if let Some(x) = places {

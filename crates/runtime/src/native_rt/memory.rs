@@ -119,7 +119,6 @@ impl Held {
         if !self.pages.want_to_write(&mut Game, a, n, out) || !super::solo::on() {
             return;
         }
-        pages::written_back(a, n);
         if n > pages::BACK_MAX {
             if self.lately.len() >= 4096 {
                 self.lately.pop_front();

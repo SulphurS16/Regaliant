@@ -117,6 +117,9 @@ pub trait Memory {
     }
     /// Pages [p0, p1) begin anew: what the GPU writes there goes back no more, till it is asked for.
     fn no_more_back(&mut self, _p0: u64, _p1: u64) {}
+    /// A program is about to write guest [a, a + n), for the first time in a frame: what of it goes back is
+    /// told (before its pages are the GPU's: whoever reads a page of it meanwhile finds it known).
+    fn goes_back(&mut self, _a: u64, _n: u64) {}
 }
 
 /// What is to go to the card before the next command.
@@ -716,6 +719,7 @@ impl Pages {
         self.looks(mem, p0, p1);
         let first = self.marks(a, n, p0, p1);
         if first {
+            mem.goes_back(a, n);
             self.take_over(mem, p0, p1);
         }
         if self.s.any_needed(p0, p1) {
@@ -1431,6 +1435,14 @@ pub fn written_back(a: u64, n: u64) {
         back_as(0, a, n);
         return;
     }
+    // (And the pages it has a part of, at its ends: others' words are there too. A table of 16 bytes the CPU
+    // had just made, right before such a range, was taken for one only the card had, and the builder stood 1
+    // to 6 ms for it in every second courtyard frame, run 20261219-222328.)
+    for x in [a, a + n] {
+        if x % PAGE != 0 {
+            back_as(0, x & !(PAGE - 1), PAGE);
+        }
+    }
     for (x, m) in crate::cullread::array_ranges() {
         if m != 0 && a < x + m && x < a + n {
             let (lo, hi) = (a.max(x), (a + n).min(x + m));
@@ -1673,6 +1685,12 @@ impl Memory for Game {
                 super::exec::solo_want(SPAN_BASE / PAGE + 64 * w as u64, was, false);
             }
         });
+    }
+
+    fn goes_back(&mut self, a: u64, n: u64) {
+        if super::solo::on() {
+            written_back(a, n);
+        }
     }
 
     fn given(&mut self, out: &mut Vec<(u64, u64)>) {

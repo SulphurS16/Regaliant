@@ -20,7 +20,7 @@
 
 use super::memory;
 use super::pages::{self, Pages};
-use super::scan::{Ask, Cmd, Ready, Stage, TAG};
+use super::scan::{Ask, Cmd, Ready, Stage};
 use super::shadow::{self, Guest, Prog};
 use ::native::exec::{Exec, GfxPipe, Groups, ImageDesc, NImage, Pipe, Targets};
 use ::native::record::{Registry, View, Writer};
@@ -419,7 +419,7 @@ impl Cursor {
 struct Room<'a> {
     words: &'a mut Vec<u32>,
     asks: &'a [Ask],
-    spans: &'a [(u64, u32, u32)],
+    spans: &'a [super::scan::Span],
     read: &'a [u32],
     seq: u64,
     seen: Seen<'a>,
@@ -809,7 +809,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), got: Vec::new(), again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -817,7 +817,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     // never read.)
     {
         use rdna::translate::{ImageDim, NumClass};
-        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None, imgs: None, trace: None, gpu_mem: None, miss: None };
+        let mut reg = Reg { ex: &mut b.ex, zero: &mut b.zero, tex: None, imgs: None, trace: None, gpu_mem: None, miss: None, holds: Holds::Not };
         let _ = reg.sampler(&[0; 4], false);
         for storage in [false, true] {
             for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
@@ -1142,6 +1142,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     let m = memory::STATS.each_ref().map(|x| x.swap(0, Relaxed) as f64 / 30.0);
                     crate::info!("half: alone: memory seen to ahead, a frame in the last 30: {:.2} ms, {:.1} MiB gathered, {:.2} batches without room; {:.1} ranges only the builder knew of, {:.2} of them with parts of later sections', {:.2} of those written; {:.2} stops behind a section", m[0] / 1e6, m[1] / 1048576.0, m[2], m[3], m[4], m[5], m[6]);
                 }
+                let m = std::mem::take(&mut b.memo.n).map(|x| x as f64 / 30.0);
+                crate::info!("half: alone: images and samplers, a frame in the last 30: {:.0} asked for, {:.0} of them worked out{}", m[0], m[1], if memo_how() == super::scan::How::Check { format!("; checked: {} of {} known ones would be another now", MEMO_CHECKED[1].load(Relaxed), MEMO_CHECKED[0].load(Relaxed)) } else { String::new() });
                 let mv = MOVED.each_ref().map(|x| x.load(Relaxed));
                 if mv != [0; 2] {
                     crate::info!("half: scan check: tables read at their copy's source so far: {} as the card has them, {} not", mv[0], mv[1]);
@@ -1418,8 +1420,10 @@ struct Builder {
     /// records of a section nobody made yet when it is reached.
     scan: super::scan::Scan,
     maker: Option<Box<super::scan::Maker>>,
-    /// The places of a record's asks.
-    got: Vec<u32>,
+    /// The places given to images and samplers (`Memo`), and whether no trace or check wants more of the
+    /// records than the scan's (`plain`), as of this section.
+    memo: Memo,
+    is_plain: bool,
     /// Records the scan had made that the builder wrote again: a result came to a table's page since.
     again: u64,
     /// Pipelines a frame lacked, built after it (not while the engine is held).
@@ -1493,6 +1497,102 @@ struct Reg<'a> {
     gpu_mem: Option<(&'a pages::State, u32, u64)>,
     /// Alone: the spans of guest memory the record read that are `pages::behind` the card.
     miss: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
+    /// How long the last place given holds.
+    holds: Holds,
+}
+
+/// How long a place given to an image or sampler holds while nothing changes at its address (`Memo`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Holds {
+    /// It has to be worked out at each use.
+    Not,
+    /// For the rest of the frame: one that could not be made.
+    Frame,
+    /// For some frames: its view and texture are told at times that they are used (`sweep`).
+    Frames,
+    Always,
+}
+
+/// `DS_HALF_PLACES=check`: each place known from before worked out again as well, and compared; `0`: each
+/// worked out at each use, as until 2026-12-19.
+fn memo_how() -> super::scan::How {
+    static H: OnceLock<super::scan::How> = OnceLock::new();
+    *H.get_or_init(|| match std::env::var("DS_HALF_PLACES").ok().as_deref() {
+        Some("0") => super::scan::How::Off,
+        Some("check") => super::scan::How::Check,
+        _ => super::scan::How::On,
+    })
+}
+/// With the check: the places known that were compared, and those that came out other.
+static MEMO_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A place in the heap that the image or sampler of an ask was given: good for that T# and kind of view up
+/// to frame `until`, while nothing changed at its address (`Imgs::cell`, its version then) and the engine
+/// made no target (`Memo::all`).
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Place {
+    t: [u32; 8],
+    kind: u32,
+    i: u32,
+    until: u32,
+    cell: u32,
+    ver: u32,
+    all: u32,
+}
+
+/// The places given, two to a set (`scan::Ask::set`). Each image of each record was found anew through the
+/// tables of T#s, textures, views and the GPU's images: 11 of the 24 ms the builder worked in a courtyard
+/// frame (run 20261219-100501).
+struct Memo {
+    places: Vec<Place>,
+    all: u32,
+    /// The targets the engine had made when last asked.
+    made: u64,
+    /// The asks since the last log line, and those worked out.
+    n: [u64; 2],
+}
+
+impl Memo {
+    fn new() -> Memo {
+        Memo { places: vec![Place { t: [0; 8], kind: 0, i: 0, until: 0, cell: 0, ver: 0, all: 0 }; 2 * super::scan::SETS as usize], all: 1, made: 0, n: [0; 2] }
+    }
+
+    /// The engine has made `n` targets so far: one more may lie at any address.
+    fn targets(&mut self, n: u64) {
+        if self.made != n {
+            self.made = n;
+            self.all += 1;
+        }
+    }
+
+    fn known(&self, a: &Ask, frame: u32, vers: &[u32]) -> Option<u32> {
+        let k = 2 * a.set as usize;
+        self.places[k..k + 2].iter().find(|p| p.kind == a.kind && p.t == a.t && p.until >= frame && p.all == self.all && vers[p.cell as usize] == p.ver).map(|p| p.i)
+    }
+
+    /// Ask `a` was given place `i` in `frame`, which `holds`; its address' cell and that one's version now.
+    fn keep(&mut self, a: &Ask, i: u32, holds: Holds, frame: u32, cell: u32, ver: u32) {
+        let until = match holds {
+            Holds::Not => return,
+            Holds::Frame => frame,
+            // (Up to three frames on, a quarter of them due in each.)
+            Holds::Frames => frame + 3 - (frame.wrapping_add(a.set) & 3),
+            Holds::Always => u32::MAX,
+        };
+        let k = 2 * a.set as usize;
+        let set = &mut self.places[k..k + 2];
+        let all = self.all;
+        // (In its own one's place, or the one that holds the shorter.)
+        let w = match set.iter().position(|p| p.kind == a.kind && p.t == a.t) {
+            Some(w) => w,
+            None => {
+                let left = |p: &Place| if p.kind == 0 || p.all != all { 0 } else { p.until };
+                (left(&set[1]) < left(&set[0])) as usize
+            }
+        };
+        set[w] = Place { t: a.t, kind: a.kind, i, until, cell, ver, all };
+    }
 }
 
 /// Guest memory as the records read it; alone what is behind the card noted (`Builder::fetch`).
@@ -1507,7 +1607,7 @@ impl ::native::record::Memory for Noted<'_> {
         Guest.read(addr, out)
     }
 
-    fn direct(&mut self, addr: u64, n: u64) -> bool {
+    fn direct(&mut self, addr: u64, n: u64, _: u32) -> bool {
         (self.0.is_none() || !pages::behind(addr, n)) && shadow::guest_mapped(addr, n)
     }
 }
@@ -1715,6 +1815,11 @@ struct Imgs {
     /// Memory of images the GPU wrote where a file's texture lies now (with the targets the engine had
     /// made by then): read as that texture until the GPU writes there again or a newer target is made.
     gone: HashMap<u64, u64>,
+    /// Each address a T# named so far has a cell, whose version rises as what a T# of that address is given
+    /// may change (`Memo`): an image or stencil plane there, which one was written last, a file's texture in
+    /// its place, new texels.
+    cells: HashMap<u64, u32>,
+    vers: Vec<u32>,
 }
 
 /// The slices of a target first drawn into slice `need` - 1: all the engine made it with, where that is
@@ -1729,6 +1834,22 @@ fn slices_for(need: u32, made: Option<u32>) -> u32 {
 }
 
 impl Imgs {
+    /// The cell of address `base`.
+    fn cell(&mut self, base: u64) -> u32 {
+        let Imgs { cells, vers, .. } = self;
+        *cells.entry(base).or_insert_with(|| {
+            vers.push(0);
+            vers.len() as u32 - 1
+        })
+    }
+
+    /// What T#s of address `base` were given may be another now.
+    fn moved(&mut self, base: u64) {
+        if let Some(&c) = self.cells.get(&base) {
+            self.vers[c as usize] += 1;
+        }
+    }
+
     /// A new image `k` takes along what the largest image of its kind at that address holds (it is
     /// made again with more slices or levels).
     fn carry(&mut self, ex: &mut Exec, k: TKey, img: &NImage) {
@@ -1810,6 +1931,7 @@ impl Imgs {
                     crate::info!("half: frame builder: a file's texture lies at {base:#x} now, where the GPU wrote an image: read from memory");
                 }
                 self.epoch += 1;
+                self.moved(base);
             }
         }
     }
@@ -1836,10 +1958,13 @@ impl Imgs {
                 crate::warn!("half: frame builder: the image at {:#x} {fmt:?} {}x{}x{} (levels {:#x}) made again over itself", k.0, k.2, k.3, k.4, k.5);
             }
             ex.retire_image(old, Vec::new());
+            let planes: Vec<u64> = self.stencil_of.iter().filter(|x| *x.1 == k).map(|x| *x.0).collect();
+            planes.into_iter().for_each(|a| self.moved(a));
         } else {
             self.by_base.entry(k.0).or_default().push(k);
         }
         self.epoch += 1;
+        self.moved(k.0);
     }
 
     /// Its images' memory, bytes.
@@ -1859,6 +1984,7 @@ impl Imgs {
     fn fill(&mut self, k: TKey) {
         if !self.gone.is_empty() && self.gone.remove(&k.0).is_some() {
             self.epoch += 1;
+            self.moved(k.0);
         }
         if !self.filled.contains(&k) {
             self.filled.insert(k);
@@ -1868,12 +1994,14 @@ impl Imgs {
         }
     }
 
-    /// A program stores in image `k`.
-    fn store(&mut self, k: TKey) {
-        if matches!(vk::Format::from_raw(k.1), vk::Format::R32G32B32A32_UINT | vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_UINT) {
+    /// A program stores in image `k`: whether each time it does is noted.
+    fn store(&mut self, k: TKey) -> bool {
+        let noted = matches!(vk::Format::from_raw(k.1), vk::Format::R32G32B32A32_UINT | vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_UINT);
+        if noted {
             self.stores += 1;
             self.stored.insert(k, self.stores);
         }
+        noted
     }
 
     /// The image of `w` by `h` blocks of `bytes` at `base` that programs stored in last, and when: what a
@@ -1891,6 +2019,7 @@ impl Imgs {
     fn last(&mut self, k: TKey) {
         if self.written.insert(k.0, k) != Some(k) {
             self.moves += 1;
+            self.moved(k.0);
         }
     }
 
@@ -2321,6 +2450,8 @@ impl Reg<'_> {
         n.last = frame;
         im.last = frame;
         self.zero.touch(n.slot, frame);
+        // (One read from the card's memory, or made of a program's blocks, is looked at again each time.)
+        self.holds = if im.gpu_frame.is_none() && im.from.is_none() { Holds::Frames } else { Holds::Not };
         Some(n.i)
     }
 
@@ -2558,7 +2689,8 @@ impl Reg<'_> {
     fn gpu_image(&mut self, t: &[u32; 8], view: View) -> Option<u32> {
         use rdna::translate::{ImageDim, NumClass};
         let frame = self.frame();
-        let Reg { ex, zero, imgs, .. } = self;
+        let Reg { ex, zero, imgs, holds, .. } = self;
+        *holds = Holds::Frames;
         let imgs = imgs.as_deref_mut()?;
         let ts = crate::gpu::desc::Tsharp::decode(t);
         let array = matches!(view.dim, ImageDim::D2Array);
@@ -2677,7 +2809,9 @@ impl Reg<'_> {
         imgs.touch(key, frame);
         if view.storage {
             imgs.fill(key);
-            imgs.store(key);
+            if imgs.store(key) {
+                *holds = Holds::Not;
+            }
         } else {
             imgs.read(key);
         }
@@ -2747,6 +2881,7 @@ impl Registry for Reg<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         use std::borrow::Cow;
         let zeroed = !zero_bases().is_empty() && !view.storage && zero_bases().contains(&crate::gpu::desc::Tsharp::decode(t).base);
+        self.holds = Holds::Not;
         let (i, what): (u32, Cow<'static, str>) = if zeroed {
             (self.zero_view(view), "zeros (DS_HALF_DRAW_ZERO)".into())
         } else if let Some(i) = self.known_texture(t, view) {
@@ -2754,10 +2889,13 @@ impl Registry for Reg<'_> {
         } else if let Some(i) = self.gpu_image(t, view) {
             (i, "the GPU's image".into())
         } else {
+            // (Held from its next use on, `known_texture`.)
+            self.holds = Holds::Not;
             match self.texture(t, view) {
                 Ok(i) => (i, "a texture".into()),
                 Err(e) if e == BEHIND => (self.zero_view(view), BEHIND.into()),
                 Err(e) => {
+                    self.holds = Holds::Frame;
                     TEX_COUNTS[3].fetch_add(1, Relaxed);
                     // (By reason, the textures' addresses too; at a shot each one listed. A reason
                     // met first is logged at once: zeros in an image's place are a fault until
@@ -2793,6 +2931,7 @@ impl Registry for Reg<'_> {
         Ok(i)
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        self.holds = Holds::Always;
         // (Indices 0 and 1 a plain linear sampler, for records' samplers nothing named.)
         if self.zero.sampler == 0 {
             let info = vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).mipmap_mode(vk::SamplerMipmapMode::LINEAR).max_lod(16.0);
@@ -2807,6 +2946,7 @@ impl Registry for Reg<'_> {
         if let Some(&i) = self.zero.samplers.get(&(*s, compare)) {
             return Ok(i);
         }
+        self.holds = Holds::Frame;
         let i = self.zero.next_sampler.max(2);
         if i >= ::native::gpu::HEAP_SAMPLERS_MAX {
             return Ok(self.zero.sampler);
@@ -2845,6 +2985,8 @@ impl Builder {
     fn run_cursor(&mut self, queue: u32, cur: &mut Cursor) -> bool {
         let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
         self.cur_queue = queue;
+        self.is_plain = self.plain();
+        self.memo.targets(crate::half::textures::targets_made());
         if self.solo {
             self.moment = cur.moment;
             if super::scan::how() == super::scan::How::Check {
@@ -2865,6 +3007,8 @@ impl Builder {
                 if self.drawing {
                     self.section(&b, index);
                 }
+                self.is_plain = self.plain();
+                self.memo.targets(crate::half::textures::targets_made());
                 body = Some(b);
                 continue;
             };
@@ -3473,9 +3617,8 @@ impl Builder {
     /// images it binds (`classes_sig`).
     fn record(&mut self, s: &Stage, room: &mut Room, slot: usize) -> Option<(Rec, u64)> {
         // (The scan's, where no check wants more of it and its tables stand as it read them.)
-        if let Some(r) = s.ready.as_ref().filter(|_| self.plain()) {
-            let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
-            if room.spans[part(r.spans)].iter().any(|&(a, n, at)| !pages::unchanged(a, n as u64, room.seq) && (at == u32::MAX || !super::scan::stands(a, &room.read[at as usize..at as usize + n as usize / 4]))) {
+        if let Some(r) = s.ready.as_ref().filter(|_| self.is_plain) {
+            if room.spans[r.spans.0 as usize..(r.spans.0 + r.spans.1) as usize].iter().any(|x| !pages::unchanged(x.a, x.n as u64, room.seq) && !super::scan::stands(s.w, x, room.read)) {
                 self.again += 1;
             } else {
                 let _p = Prof::new(1);
@@ -3509,42 +3652,67 @@ impl Builder {
         CONTINUOUS.load(Relaxed) && self.shot.is_none() && !self.listed && self.writers.is_none() && !*K_READCHECK.get() && !self.watching() && !(!nan_bases().is_empty() && self.frame + 1 == nan_frame())
     }
 
+    /// The place of an image or sampler worked out, and kept while it holds (`Memo`).
+    fn work_out(&mut self, a: &Ask) -> Option<u32> {
+        use super::scan::What;
+        self.memo.n[1] += 1;
+        let miss = std::cell::RefCell::new(Vec::new());
+        let mut tries = 0;
+        loop {
+            let solo = self.solo;
+            let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: None, gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss), holds: Holds::Not };
+            let i = match a.what {
+                What::Image => reg.image(&a.t, a.view).ok()?,
+                What::Sampler(c) => reg.sampler(&[a.t[0], a.t[1], a.t[2], a.t[3]], c).ok()?,
+                What::None => {
+                    reg.holds = Holds::Always;
+                    reg.none(a.view)
+                }
+            };
+            let holds = reg.holds;
+            // (Textures in memory behind the card: fetched, and asked for again.)
+            let list = std::mem::take(&mut *miss.borrow_mut());
+            tries += 1;
+            if !list.is_empty() && tries <= 8 {
+                self.fetch(&list);
+                continue;
+            }
+            if list.is_empty() {
+                let base = if a.what == What::Image { (a.t[0] as u64 | (a.t[1] as u64 & 0xFF) << 32) << 8 } else { 0 };
+                let cell = self.imgs.cell(base);
+                self.memo.keep(a, i, holds, self.frame as u32, cell, self.imgs.vers[cell as usize]);
+            }
+            return Some(i);
+        }
+    }
+
     /// The scan's record: its images and samplers given their places, then as any (`placed`).
     fn record_ready(&mut self, s: &Stage, r: &Ready, room: &mut Room) -> Option<u64> {
         let asks = &room.asks[r.asks.0 as usize..(r.asks.0 + r.asks.1) as usize];
         let rec = &mut room.words[r.rec.0 as usize..(r.rec.0 + r.rec.1) as usize];
         if !asks.is_empty() {
             let _p = Prof::new(10);
-            let mut got = std::mem::take(&mut self.got);
-            let miss = std::cell::RefCell::new(Vec::new());
-            let mut tries = 0;
-            loop {
-                got.clear();
-                let solo = self.solo;
-                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: None, gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss) };
-                for a in asks {
-                    got.push(match a {
-                        Ask::Image(t, v) => reg.image(t, *v).ok()?,
-                        Ask::Sampler(s, c) => reg.sampler(s, *c).ok()?,
-                        Ask::None(v) => reg.none(*v),
-                    });
-                }
-                // (Textures in memory behind the card: fetched, and asked for again.)
-                let list = std::mem::take(&mut *miss.borrow_mut());
-                tries += 1;
-                if list.is_empty() || tries > 8 {
-                    break;
-                }
-                self.fetch(&list);
-            }
-            for h in &s.p.layout.handles {
-                for w in &mut rec[h.at as usize..(h.at + h.dwords) as usize] {
-                    if *w & TAG == TAG {
-                        *w = got.get((*w & !TAG) as usize).copied().unwrap_or(0);
+            self.memo.n[0] += asks.len() as u64;
+            let frame = self.frame as u32;
+            for a in asks {
+                let i = match self.memo.known(a, frame, &self.imgs.vers).filter(|_| memo_how() != super::scan::How::Off) {
+                    Some(i) => {
+                        if memo_how() == super::scan::How::Check {
+                            let now = self.work_out(a)?;
+                            MEMO_CHECKED[0].fetch_add(1, Relaxed);
+                            if now != i && MEMO_CHECKED[1].fetch_add(1, Relaxed) < 40 {
+                                let t = crate::gpu::desc::Tsharp::decode(&a.t);
+                                crate::warn!("half: places check: frame {}: {:?} {:?} of {:#x} {}x{}x{} fmt {} type {} was given {i}, worked out again {now}", self.frame + 1, a.what, a.view, t.base, t.width, t.height, t.depth, t.format, t.ty);
+                            }
+                        }
+                        i
                     }
+                    None => self.work_out(a)?,
+                };
+                if let Some(w) = rec.get_mut(a.at as usize) {
+                    *w = i;
                 }
             }
-            self.got = got;
         }
         // (Its memory was seen to as its section began.)
         if !r.placed {
@@ -3576,7 +3744,7 @@ impl Builder {
             let mut tries = 0;
             loop {
                 let solo = self.solo;
-                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss) };
+                let mut reg = Reg { ex: &mut self.ex, zero: &mut self.zero, tex: Some(&mut self.tex), imgs: Some(&mut self.imgs), trace: tracing.then_some(&mut trace), gpu_mem: Some((&*self.mem.state, self.ended_frames, self.frame)), miss: solo.then_some(&miss), holds: Holds::Not };
                 let r = w.write_ex(user, code, &mut Noted(solo.then_some(&miss)), &mut reg, rec, Some(srcs));
                 let list = std::mem::take(&mut *miss.borrow_mut());
                 tries += 1;
@@ -4170,6 +4338,7 @@ impl Builder {
             let (b, n) = x.range;
             if arrived.iter().any(|&(a, m)| a < b + n && b < a + m) {
                 x.stale = true;
+                self.imgs.moved(b);
             }
         }
     }
@@ -5104,6 +5273,7 @@ impl Builder {
             if let Some(id) = id {
                 if self.imgs.stencil_of.insert(s.stencil, id) != Some(id) {
                     self.imgs.epoch += 1;
+                    self.imgs.moved(s.stencil);
                 }
             }
         }

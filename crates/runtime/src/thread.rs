@@ -248,9 +248,22 @@ pub static NATIVE_OTHERS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 /// The walk's core (`walk_core`) while it has one: its logical CPUs; 0 none.
 static WALK_CORE: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_PLACES=<name>:<hex mask>[+<name>:<mask>...]` (a trial of where the native threads run): the
+/// logical CPUs of those whose name begins so, the first that fits.
+fn places() -> &'static [(String, u64)] {
+    static P: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_PLACES").unwrap_or_default();
+        v.split('+').filter_map(|x| x.split_once(':')).filter_map(|(n, m)| Some((n.trim().to_string(), u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok()?))).collect()
+    })
+}
+
 /// A native thread's CPUs: the native threads' (`native_mask`, 0 all), or with the walk on a core
 /// of its own (`core`) that core for the walk's thread and the others' without it.
 fn placed(name: &str, core: u64) -> u64 {
+    if let Some(m) = places().iter().find(|p| name.starts_with(p.0.as_str())) {
+        return m.1;
+    }
     if core == 0 {
         return native_mask();
     }
