@@ -1609,6 +1609,10 @@ struct Imgs {
     /// often that changed so far.
     written: HashMap<u64, TKey>,
     moves: u64,
+    /// The images of 8 or 16 bytes a texel, whole numbers, that programs stored in: when each last was, in
+    /// their order (`blocks`).
+    stored: HashMap<TKey, u64>,
+    stores: u64,
     /// Images made and stencil planes learnt so far: a T# found to name none of them still names
     /// none while this stays the same.
     epoch: u64,
@@ -1776,6 +1780,25 @@ impl Imgs {
         }
     }
 
+    /// A program stores in image `k`.
+    fn store(&mut self, k: TKey) {
+        if matches!(vk::Format::from_raw(k.1), vk::Format::R32G32B32A32_UINT | vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_UINT) {
+            self.stores += 1;
+            self.stored.insert(k, self.stores);
+        }
+    }
+
+    /// The image of `w` by `h` blocks of `bytes` at `base` that programs stored in last, and when: what a
+    /// block-compressed texture there holds, written block by block (the player's face, which the game
+    /// puts together on the card: made from guest memory, where no block ever came, it was garbage,
+    /// runs 20261219-040453 and -071721). Not once a file's texture lies there.
+    fn blocks(&self, base: u64, w: u32, h: u32, bytes: u32) -> Option<(TKey, u64)> {
+        if self.is_gone(base) {
+            return None;
+        }
+        self.by_base.get(&base)?.iter().filter(|k| k.2 == w && k.3 == h && k.5 & VOLUME == 0 && crate::gpu::images::texel_bytes(vk::Format::from_raw(k.1)) == bytes).filter_map(|k| self.stored.get(k).map(|&n| (*k, n))).max_by_key(|x| x.1)
+    }
+
     /// Image `k` the one written last at its address.
     fn last(&mut self, k: TKey) {
         if self.written.insert(k.0, k) != Some(k) {
@@ -1813,6 +1836,8 @@ struct TexImage {
     /// The last frame `gpu_frame` was worked out in, and the last one a record named it in.
     asked: u64,
     last: u64,
+    /// The image whose blocks it holds, and when that was stored in last then (`Imgs::blocks`).
+    from: Option<(TKey, u64)>,
 }
 
 /// What a T# (and a view's dimension) was given: the texture's image, the view's slot and heap
@@ -1838,6 +1863,25 @@ struct Texes {
     /// The places in `images` of textures given up.
     spare: Vec<usize>,
     bytes: u64,
+}
+
+impl Texes {
+    /// A new texture's image kept: its place.
+    fn put(&mut self, m: TexImage) -> usize {
+        let ident = m.ident;
+        let i = match self.spare.pop() {
+            Some(i) => {
+                self.images[i] = Some(m);
+                i
+            }
+            None => {
+                self.images.push(Some(m));
+                self.images.len() - 1
+            }
+        };
+        self.by_id.insert(ident, i);
+        i
+    }
 }
 
 /// A format's own class: its view's numeric type, the heap part its index goes in.
@@ -2183,7 +2227,7 @@ impl Reg<'_> {
         let tex = self.tex.as_deref_mut()?;
         let n = tex.index.get_mut(&(*t, view.dim as u8)).filter(|n| n.epoch == epoch)?;
         let im = tex.images[n.img].as_mut()?;
-        if im.stale || im.gpu_frame.is_some_and(|f| f != frame) {
+        if im.stale || im.gpu_frame.is_some_and(|f| f != frame) || im.from.is_some_and(|(k, n)| self.imgs.as_deref().is_some_and(|m| m.stored.get(&k) != Some(&n))) {
             return None;
         }
         n.last = frame;
@@ -2222,7 +2266,7 @@ impl Reg<'_> {
         }
         let frame = self.frame();
         let epoch = (self.imgs.as_deref().map_or(0, |m| m.epoch), crate::half::textures::targets_made());
-        let Reg { ex, zero, tex, gpu_mem, miss, .. } = self;
+        let Reg { ex, zero, tex, gpu_mem, miss, imgs, .. } = self;
         let Some(tex) = tex.as_deref_mut() else { return Err("no textures".into()) };
         let ts = crate::gpu::desc::Tsharp::decode(t);
         if ts.base == 0 {
@@ -2268,6 +2312,37 @@ impl Reg<'_> {
         }
         let ident = (ts.base, ts.format, ts.width, ts.height, layers, ts.ty, ts.sw_mode, levels);
         let have = tex.by_id.get(&ident).copied().filter(|&i| tex.images[i].is_some());
+        // (Its blocks a program's, in the image it stored them in.)
+        let from = imgs.as_deref().filter(|_| block).and_then(|m| m.blocks(ts.base, ts.width.div_ceil(4), ts.height.div_ceil(4), 1 << el));
+        if let Some((k, n)) = from {
+            let i = match have {
+                Some(i) => i,
+                None => {
+                    let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: image_layers, levels, ty3d: false, cube })?;
+                    TEX_COUNTS[0].fetch_add(1, Relaxed);
+                    tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: false, gpu_frame: None, asked: frame, last: frame, from: None })
+                }
+            };
+            let m = tex.images[i].as_mut().ok_or("its image")?;
+            if m.from != from || m.stale {
+                let src = imgs.as_deref().and_then(|m| m.targets.get(&k)).ok_or("the image its blocks are in")?;
+                ex.copy_blocks(&src.0, &m.img, levels.min(k.5 & (VOLUME - 1)).max(1), image_layers.min(k.4).max(1))?;
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 32 {
+                    crate::info!("half: frame builder: the texture at {:#x} {format:?} {}x{}x{image_layers}, {levels} levels: its blocks from the image of {}x{}x{}, {} levels, a program stored them in", ts.base, ts.width, ts.height, k.2, k.3, k.4, k.5);
+                }
+                (m.from, m.stale, m.fresh, m.gpu_frame) = (Some((k, n)), false, 0, None);
+            }
+            let m = tex.images[i].as_mut().ok_or("its image")?;
+            (m.asked, m.last) = (frame, frame);
+            let clamp = (ts.min_lod >> 8).min(levels - 1);
+            let base = ts.base_level.max(clamp).min(levels - 1);
+            let count = (ts.last_level.max(base) - base + 1).min(levels - base);
+            let want = Shown { image: m.img.image, format, ty: vt, aspect: vk::ImageAspectFlags::COLOR, storage: false, mips: false, sel: ts.dst_sel, base_level: base, levels: count, base_layer: first, layers: count_layers };
+            let (h, slot) = zero.show(ex, &m.img, want, native_class(format), frame)?;
+            tex.index.insert((*t, view.dim as u8), Named { img: i, slot, i: h, last: frame, epoch });
+            return Ok(h);
+        }
         // (Memory the GPU wrote, through buffers: the texels in the builder's GPU window, not guest
         // memory's stale ones, read again in each frame that reads the texture. Asked once a frame.)
         // (Written by the builder's GPU in this frame, or earlier and still held by the current
@@ -2286,7 +2361,7 @@ impl Reg<'_> {
         // from memory as it stood, a texture whose finer levels came later was sampled black there:
         // the courtyard's trees, ground and player, run 20261218-092419.)
         let (all, was) = match have.and_then(|i| tex.images[i].as_ref()) {
-            Some(m) => (m.stale || m.gpu_frame != gpu_frame, m.fresh),
+            Some(m) => (m.stale || m.gpu_frame != gpu_frame || m.from.is_some(), m.fresh),
             None => (true, levels),
         };
         // (One larger than the budget read in a frame that read nothing before it; past the budget
@@ -2335,20 +2410,9 @@ impl Reg<'_> {
                     Some(i) => i,
                     None => {
                         let img = ex.make_image(&ImageDesc { format, width: ts.width, height: ts.height, layers: if ty3d { layers } else { image_layers }, levels, ty3d, cube })?;
-                        let m = Some(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame, asked: frame, last: frame });
                         TEX_COUNTS[0].fetch_add(1, Relaxed);
                         TEX_COUNTS[1].fetch_add(size, Relaxed);
-                        let i = match tex.spare.pop() {
-                            Some(i) => {
-                                tex.images[i] = m;
-                                i
-                            }
-                            None => {
-                                tex.images.push(m);
-                                tex.images.len() - 1
-                            }
-                        };
-                        tex.by_id.insert(ident, i);
+                        let i = tex.put(TexImage { img, ident, fresh: levels, range: (ts.base, size), stale: true, gpu_frame, asked: frame, last: frame, from: None });
                         at = Some(i);
                         i
                     }
@@ -2377,6 +2441,7 @@ impl Reg<'_> {
                     TEX_REFRESHED.fetch_add(1, Relaxed);
                 }
                 m.stale = false;
+                m.from = None;
                 m.fresh = resident;
                 m.gpu_frame = gpu_frame;
             }
@@ -2524,6 +2589,7 @@ impl Reg<'_> {
         imgs.touch(key, frame);
         if view.storage {
             imgs.fill(key);
+            imgs.store(key);
         } else {
             imgs.read(key);
         }
