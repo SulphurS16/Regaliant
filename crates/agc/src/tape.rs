@@ -6,16 +6,21 @@
 //! submission names ranges of its buffers, a call names another range, the patch functions name a
 //! command by the address its writer returned, and a conditional block is counted in dwords.
 //!
-//! When a range is submitted, its commands are copied into a [`Snapshot`] (with the ranges it calls
-//! and jumps to, and the values the title keeps in its own memory for some commands), and the
-//! renderer takes the snapshot instead of reading the buffer back. The game may then write the
-//! buffer again at once.
+//! When a range is submitted, its commands go into a [`Snapshot`] (with the ranges it calls and
+//! jumps to), and the renderer takes the snapshot instead of reading the buffer back. They are not
+//! copied: what a segment holds by then is shared with the snapshot and never changed again, a later
+//! patch of it makes a copy of its own. The game may then write the buffer again at once.
 //!
 //! Lists live in segments: the commands written one after another into one piece of memory. A
 //! writer that starts elsewhere starts a segment there, which ends any older one it writes over.
+//!
+//! The engine's job threads write some 60,000 commands a frame through here, and the job that sets a
+//! frame's pace is among them: nothing here is shared between threads but a segment's own lock and,
+//! when a segment begins, the index. (With one counter for all of them a command took 172 ns with
+//! eight threads writing and 19 with one, 2026-12-20.)
 
 use parking_lot::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -29,7 +34,7 @@ pub enum Space {
     Config,
 }
 
-/// Words of an entry: a span of its list's pool.
+/// Words of an entry: a span of its run's pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: u32,
@@ -47,12 +52,11 @@ impl Span {
 pub enum Op {
     /// Registers from `reg` on set to the words, one each. `filled`: the title writes the values
     /// into the command after the call (a range reserved without values), so they are taken from
-    /// the command when the list is copied for a submission. `index`: the `*_INDEX` form.
+    /// the command once the list is submitted. `index`: the `*_INDEX` form.
     Set { space: Space, reg: u32, words: Span, filled: bool, index: bool },
     /// {register, value} pairs the title keeps in its own memory at `addr` (its `Set*Indirect`
-    /// calls): the snapshot copies them into the words (`2 * n`), as the command processor reads
-    /// them where the console runs the command.
-    Pairs { space: Space, addr: u64, n: u32, words: Span },
+    /// calls), `n` of them, as the command processor reads them where the console runs the command.
+    Pairs { space: Space, n: u32, addr: u64 },
     /// The context registers back to their cleared values.
     ClearState,
     IndexBase(u64),
@@ -61,12 +65,12 @@ pub enum Op {
     /// A base for indirect arguments: 1 draws, 2 dispatches.
     Base { index: u32, addr: u64 },
     Dispatch { groups: [u32; 3], initiator: u32 },
-    /// An indirect dispatch: its arguments at `addr` (compute queues name them), else at the
+    /// An indirect dispatch: its arguments at `addr` (compute queues name them: `own`), else at the
     /// dispatch base plus `offset`.
-    DispatchIndirect { addr: Option<u64>, offset: u32, initiator: u32 },
-    /// A direct draw of `count` vertices or indices; `index`: the index buffer and its size the
-    /// draw sets itself (its indexed form with an address).
-    Draw { kind: u32, count: u32, offset: u32, initiator: u32, index: Option<(u64, u32)> },
+    DispatchIndirect { own: bool, offset: u32, addr: u64, initiator: u32 },
+    /// A direct draw of `count` vertices or indices; its words the index buffer (low, high) and its
+    /// size where the draw sets them itself (its indexed form with an address), else none.
+    Draw { kind: u8, count: u32, offset: u32, initiator: u32, words: Span },
     /// An indirect draw, with the words the executor reads it from (offset, ..., initiator).
     DrawIndirect { kind: u32, words: Span },
     /// Another range of commands run here (`chain`: and nothing after it in this one).
@@ -81,16 +85,32 @@ pub enum Op {
     Nop,
 }
 
+/// The port's own operations a submission is asked about by themselves: the flip and the branch.
+pub const FLIP: u32 = 1;
+pub const BRANCH: u32 = 8;
+
 impl Op {
     fn span_mut(&mut self) -> Option<&mut Span> {
         match self {
-            Op::Set { words, .. } | Op::Pairs { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(words),
+            Op::Set { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(words),
             _ => None,
         }
     }
     pub fn span(&self) -> Option<Span> {
         match self {
-            Op::Set { words, .. } | Op::Pairs { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(*words),
+            Op::Set { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(*words),
+            _ => None,
+        }
+    }
+    /// Found in a run without going through all of it (`Run::noted`).
+    fn noted(&self) -> bool {
+        matches!(self, Op::Call { .. } | Op::Private { op: FLIP | BRANCH, .. })
+    }
+    /// Its words are values the title keeps in its own memory: where, and how many (its command at `at`).
+    pub fn titles(&self, at: u64) -> Option<(u64, u32)> {
+        match *self {
+            Op::Pairs { addr, n, .. } => Some((addr, 2 * n)),
+            Op::Set { filled: true, words, .. } => Some((at + 8, words.len)),
             _ => None,
         }
     }
@@ -121,26 +141,177 @@ pub fn set_on(v: bool) {
     ON.store(v as u8, Ordering::Relaxed);
 }
 
+/// Counters for the status report: entries put, segments begun, puts that went the slow way,
+/// patches, patches that found no entry, patches that went the slow way, patches of commands a
+/// submission had taken already (the run copied first where one still holds it).
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn count(i: usize) {
+    COUNTS[i].fetch_add(1, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// This thread's entries put and patches since it last told `COUNTS`.
+    static TALLY: [Cell<u32>; 2] = const { [const { Cell::new(0) }; 2] };
+}
+
+/// `count` of the two that every command raises: told every 1,024.
+fn tally(i: usize, of: usize) {
+    const EACH: u32 = 1024;
+    TALLY.with(|t| {
+        let n = t[i].get() + 1;
+        if n < EACH {
+            t[i].set(n);
+        } else {
+            t[i].set(0);
+            COUNTS[of].fetch_add(EACH as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Room for a run's entries and words, by size, and how much of each is kept: what a run outgrew or left is
+/// the next one's, so that none begins with fresh pages of the system's.
+const ROOMS: [(usize, usize, usize); 5] = [(64, 128, 512), (256, 512, 256), (1024, 2048, 128), (4096, 8192, 64), (16384, 32768, 16)];
+type Room = (Vec<Entry>, Vec<u32>);
+static SPARE: [Mutex<Vec<Room>>; ROOMS.len()] = [const { Mutex::new(Vec::new()) }; ROOMS.len()];
+
+fn room(entries: usize, words: usize) -> Room {
+    match ROOMS.iter().position(|r| r.0 >= entries && r.1 >= words) {
+        Some(k) => SPARE[k].lock().pop().unwrap_or_else(|| (Vec::with_capacity(ROOMS[k].0), Vec::with_capacity(ROOMS[k].1))),
+        None => (Vec::with_capacity(entries.next_power_of_two()), Vec::with_capacity(words.next_power_of_two())),
+    }
+}
+
+fn give_back((mut e, mut w): Room) {
+    let Some(k) = ROOMS.iter().position(|r| r.0 == e.capacity() && r.1 == w.capacity()) else { return };
+    e.clear();
+    w.clear();
+    let mut g = SPARE[k].lock();
+    if g.len() < ROOMS[k].2 {
+        g.push((e, w));
+    }
+}
+
+/// Commands written one after another, and the words they hold.
+#[derive(Default, Debug)]
+struct Run {
+    entries: Vec<Entry>,
+    pool: Vec<u32>,
+    /// Those of them a submission asks for by themselves (`Op::noted`).
+    noted: Vec<u32>,
+}
+
+impl Run {
+    #[inline]
+    fn push(&mut self, mut e: Entry, words: &[u32]) {
+        if self.entries.len() == self.entries.capacity() || self.pool.capacity() - self.pool.len() < words.len() {
+            self.grow(words.len());
+        }
+        if let Some(sp) = e.op.span_mut() {
+            *sp = self.keep(words);
+        }
+        if e.op.noted() {
+            self.noted.push(self.entries.len() as u32);
+        }
+        self.entries.push(e);
+    }
+
+    /// `words` in the pool. (The common sizes inline, without the library's copy of any size.)
+    #[inline]
+    fn keep(&mut self, words: &[u32]) -> Span {
+        let sp = Span { start: self.pool.len() as u32, len: words.len() as u32 };
+        match *words {
+            [] => {}
+            [a] => self.pool.push(a),
+            [a, b] => self.pool.extend_from_slice(&[a, b]),
+            [a, b, c, d] => self.pool.extend_from_slice(&[a, b, c, d]),
+            _ => self.pool.extend_from_slice(words),
+        }
+        sp
+    }
+
+    /// Room for one more entry and `words` more words, with the next size of it.
+    #[cold]
+    fn grow(&mut self, words: usize) {
+        let (n, k) = (self.entries.len(), self.pool.len());
+        let (mut e, mut w) = room(if n == self.entries.capacity() { n + 1 } else { n }, k + words);
+        e.extend_from_slice(&self.entries);
+        w.extend_from_slice(&self.pool);
+        give_back((std::mem::replace(&mut self.entries, e), std::mem::replace(&mut self.pool, w)));
+    }
+
+    fn words(&self, e: &Entry) -> &[u32] {
+        e.op.span().map_or(&[], |s| s.of(&self.pool))
+    }
+}
+
+impl Clone for Run {
+    fn clone(&self) -> Run {
+        let (mut e, mut w) = room(self.entries.len(), self.pool.len());
+        e.extend_from_slice(&self.entries);
+        w.extend_from_slice(&self.pool);
+        Run { entries: e, pool: w, noted: self.noted.clone() }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        give_back((std::mem::take(&mut self.entries), std::mem::take(&mut self.pool)));
+    }
+}
+
 struct Seg {
     start: u64,
     /// The first address past the last entry.
     end: u64,
-    entries: Vec<Entry>,
-    pool: Vec<u32>,
+    /// The commands submissions took, run by run, and how many of each still stand (one at least).
+    taken: Vec<(Arc<Run>, usize)>,
+    /// Those since.
+    open: Run,
 }
 
 impl Seg {
-    fn find(&self, at: u64) -> Option<usize> {
-        self.entries.binary_search_by_key(&at, |e| e.at).ok()
+    /// The entry at `at`: its run (`taken.len()`: the open one) and its place there.
+    fn find(&self, at: u64) -> Option<(usize, usize)> {
+        let o = &self.open.entries;
+        if o.first().is_some_and(|f| at >= f.at) {
+            // (Nearly every patch names one of the last few.)
+            let from = o.len().saturating_sub(8);
+            if at >= o[from].at {
+                return o[from..].iter().position(|e| e.at == at).map(|k| (self.taken.len(), from + k));
+            }
+            return o[..from].binary_search_by_key(&at, |e| e.at).ok().map(|k| (self.taken.len(), k));
+        }
+        let p = self.taken.partition_point(|(r, _)| r.entries[0].at <= at).checked_sub(1)?;
+        let (r, n) = &self.taken[p];
+        r.entries[..*n].binary_search_by_key(&at, |e| e.at).ok().map(|k| (p, k))
     }
+
+    /// The run `part` to change: one a submission still holds is copied first.
+    fn run(&mut self, part: usize) -> &mut Run {
+        if part == self.taken.len() {
+            return &mut self.open;
+        }
+        count(6);
+        Arc::make_mut(&mut self.taken[part].0)
+    }
+
     /// Entries at `at` and past it go: another writer wrote over them.
     fn cut(&mut self, at: u64) {
-        let k = self.entries.partition_point(|e| e.at < at);
-        self.entries.truncate(k);
-        self.end = self.entries.last().map_or(self.start, |e| e.end()).min(at);
-        if self.end < self.start {
-            self.end = self.start;
+        let k = self.open.entries.partition_point(|e| e.at < at);
+        self.open.entries.truncate(k);
+        self.open.noted.retain(|&i| (i as usize) < k);
+        if k == 0 {
+            while let Some((r, n)) = self.taken.last_mut() {
+                *n = r.entries[..*n].partition_point(|e| e.at < at);
+                if *n > 0 {
+                    break;
+                }
+                self.taken.pop();
+            }
         }
+        let last = self.open.entries.last().or_else(|| self.taken.last().map(|(r, n)| &r.entries[*n - 1]));
+        self.end = last.map_or(self.start, |e| e.end()).min(at).max(self.start);
     }
 }
 
@@ -148,10 +319,6 @@ type SegRef = Arc<Mutex<Seg>>;
 
 /// The segments by their first address; disjoint.
 static INDEX: Mutex<BTreeMap<u64, SegRef>> = Mutex::new(BTreeMap::new());
-
-/// Counters for the status report: entries put, segments begun, puts that went the slow way,
-/// patches, patches that found no entry, patches that went the slow way.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 struct Cur {
     cb: u64,
@@ -166,20 +333,14 @@ thread_local! {
 
 /// Puts a command the writer for the command buffer object `cb` wrote at `at` (`dwords` long),
 /// its words (if its kind has any) given apart.
-pub fn put(cb: u64, at: u64, dwords: u32, mut op: Op, words: &[u32]) {
+#[inline]
+pub fn put(cb: u64, at: u64, dwords: u32, op: Op, words: &[u32]) {
     if at == 0 || dwords == 0 {
         return;
     }
-    COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    let end = at + 4 * dwords as u64;
-    let push = |s: &mut Seg, op: &mut Op| {
-        if let Some(sp) = op.span_mut() {
-            *sp = Span { start: s.pool.len() as u32, len: words.len() as u32 };
-            s.pool.extend_from_slice(words);
-        }
-        s.entries.push(Entry { at, dwords, op: *op });
-        s.end = end;
-    };
+    tally(0, 0);
+    let e = Entry { at, dwords, op };
+    let end = e.end();
     let fast = CUR.with(|c| {
         let c = c.borrow();
         let Some(cur) = c.as_ref() else { return false };
@@ -190,13 +351,20 @@ pub fn put(cb: u64, at: u64, dwords: u32, mut op: Op, words: &[u32]) {
         if s.end != at {
             return false;
         }
-        push(&mut s, &mut op);
+        s.open.push(e, words);
+        s.end = end;
         true
     });
-    if fast {
-        return;
+    if !fast {
+        put_elsewhere(cb, e, words);
     }
-    COUNTS[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `put` where the thread did not write last.
+#[cold]
+fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
+    let (at, end) = (e.at, e.end());
+    count(2);
     let mut index = INDEX.lock();
     // (A continuation of a segment another thread or object began, or this one's past its limit.)
     let prev = index.range(..=at).next_back().map(|(_, s)| s.clone());
@@ -223,15 +391,16 @@ pub fn put(cb: u64, at: u64, dwords: u32, mut op: Op, words: &[u32]) {
     let limit = index.range(at + 1..).next().map_or(u64::MAX, |(&k, _)| k);
     {
         let mut s = seg.lock();
-        push(&mut s, &mut op);
+        s.open.push(e, words);
+        s.end = end;
     }
     drop(index);
     CUR.with(|c| *c.borrow_mut() = Some(Cur { cb, seg, limit }));
 }
 
 fn new_seg(index: &mut BTreeMap<u64, SegRef>, at: u64) -> SegRef {
-    COUNTS[1].fetch_add(1, Ordering::Relaxed);
-    let s = Arc::new(Mutex::new(Seg { start: at, end: at, entries: Vec::new(), pool: Vec::new() }));
+    count(1);
+    let s = Arc::new(Mutex::new(Seg { start: at, end: at, taken: Vec::new(), open: Run::default() }));
     index.insert(at, s.clone());
     s
 }
@@ -239,7 +408,7 @@ fn new_seg(index: &mut BTreeMap<u64, SegRef>, at: u64) -> SegRef {
 /// Changes the command at `at` (a patch function names it by the address its writer returned):
 /// `f` gets the entry and its words. False when no command is kept there.
 pub fn patch(at: u64, f: impl FnOnce(&mut Entry, &mut [u32])) -> bool {
-    COUNTS[3].fetch_add(1, Ordering::Relaxed);
+    tally(1, 3);
     // (Nearly every patch names a command this thread has just written, in its segment: the
     // indexed draws merged into one command patch its count once a draw, ~200 million in a boot.)
     let mut f = Some(f);
@@ -250,37 +419,32 @@ pub fn patch(at: u64, f: impl FnOnce(&mut Entry, &mut [u32])) -> bool {
         if at < s.start || at >= s.end {
             return false;
         }
-        let k = match s.entries.last() {
-            Some(e) if e.at == at => s.entries.len() - 1,
-            _ => match s.find(at) {
-                Some(k) => k,
-                None => return false,
-            },
-        };
-        apply_patch(&mut s, k, f.take().unwrap());
+        let Some((p, k)) = s.find(at) else { return false };
+        apply_patch(s.run(p), k, f.take().unwrap());
         true
     });
     if done {
         return true;
     }
-    COUNTS[5].fetch_add(1, Ordering::Relaxed);
-    let seg = {
-        let index = INDEX.lock();
-        index.range(..=at).next_back().map(|(_, s)| s.clone())
-    };
-    if let Some(seg) = seg {
+    count(5);
+    if let Some(seg) = seg_at(at) {
         let mut s = seg.lock();
-        if let Some(k) = s.find(at) {
-            apply_patch(&mut s, k, f.take().unwrap());
+        if let Some((p, k)) = s.find(at) {
+            apply_patch(s.run(p), k, f.take().unwrap());
             return true;
         }
     }
-    COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    count(4);
     false
 }
 
-fn apply_patch(s: &mut Seg, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
-    let Seg { entries, pool, .. } = s;
+/// The segment that begins last at or before `at`.
+fn seg_at(at: u64) -> Option<SegRef> {
+    INDEX.lock().range(..=at).next_back().map(|(_, s)| s.clone())
+}
+
+fn apply_patch(r: &mut Run, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
+    let Run { entries, pool, .. } = r;
     let e = &mut entries[k];
     let words: &mut [u32] = match e.op.span() {
         Some(sp) => pool.get_mut(sp.start as usize..(sp.start + sp.len) as usize).unwrap_or(&mut []),
@@ -291,21 +455,30 @@ fn apply_patch(s: &mut Seg, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
 
 /// Replaces the command at `at` with `op` and its words (`dwords` its new length: a draw that grows
 /// in place into one of several). False when none is kept there.
-pub fn replace(at: u64, dwords: u32, mut op: Op, words: &[u32]) -> bool {
-    let seg = {
-        let index = INDEX.lock();
-        index.range(..=at).next_back().map(|(_, s)| s.clone())
-    };
-    let Some(seg) = seg else { return false };
+pub fn replace(at: u64, dwords: u32, op: Op, words: &[u32]) -> bool {
+    let mine = CUR.with(|c| c.borrow().as_ref().map(|c| c.seg.clone())).filter(|s| {
+        let s = s.lock();
+        at >= s.start && at < s.end
+    });
+    let Some(seg) = mine.or_else(|| seg_at(at)) else { return false };
     let mut s = seg.lock();
-    let Some(k) = s.find(at) else { return false };
-    if let Some(sp) = op.span_mut() {
-        *sp = Span { start: s.pool.len() as u32, len: words.len() as u32 };
-        s.pool.extend_from_slice(words);
+    let Some((p, k)) = s.find(at) else { return false };
+    let last = p == s.taken.len() && k + 1 == s.open.entries.len() || p + 1 == s.taken.len() && s.open.entries.is_empty() && k + 1 == s.taken[p].1;
+    let r = s.run(p);
+    if r.pool.capacity() - r.pool.len() < words.len() {
+        r.grow(words.len());
     }
-    s.entries[k] = Entry { at, dwords, op };
-    if k + 1 == s.entries.len() {
-        s.end = at + 4 * dwords as u64;
+    let mut e = Entry { at, dwords, op };
+    if let Some(sp) = e.op.span_mut() {
+        *sp = r.keep(words);
+    }
+    if e.op.noted() && !r.noted.contains(&(k as u32)) {
+        r.noted.push(k as u32);
+        r.noted.sort_unstable();
+    }
+    r.entries[k] = e;
+    if last {
+        s.end = e.end();
     }
     true
 }
@@ -313,7 +486,35 @@ pub fn replace(at: u64, dwords: u32, mut op: Op, words: &[u32]) -> bool {
 /// For the status report.
 pub fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Ordering::Relaxed);
-    format!("{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none), {} segments now", c(0), c(1), c(2), c(3), c(5), c(4), INDEX.lock().len())
+    let of = |r: &Run| r.entries.capacity() * size_of::<Entry>() + 4 * r.pool.capacity();
+    let segs: Vec<SegRef> = INDEX.lock().values().cloned().collect();
+    let bytes: usize = segs
+        .iter()
+        .map(|s| {
+            let s = s.lock();
+            of(&s.open) + s.taken.iter().map(|r| of(&r.0)).sum::<usize>()
+        })
+        .sum();
+    format!(
+        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments now with {:.1} MiB",
+        c(0),
+        c(1),
+        c(2),
+        c(3),
+        c(5),
+        c(4),
+        c(6),
+        segs.len(),
+        bytes as f64 / (1 << 20) as f64
+    )
+}
+
+/// A stretch of a run.
+#[derive(Debug)]
+struct Part {
+    run: Arc<Run>,
+    from: usize,
+    to: usize,
 }
 
 /// A range of commands as submitted.
@@ -321,26 +522,86 @@ pub fn status() -> String {
 pub struct List {
     pub addr: u64,
     pub dwords: u32,
-    pub entries: Vec<Entry>,
-    pub pool: Vec<u32>,
+    parts: Vec<Part>,
+    /// The values the title keeps in its own memory (`Op::titles`), in the commands' order, where the
+    /// snapshot was to read them.
+    values: Vec<Span>,
+    pool: Vec<u32>,
     /// Dwords of the range no kept command covers.
     pub gaps: u32,
 }
 
 impl List {
-    pub fn words(&self, e: &Entry) -> &[u32] {
-        e.op.span().map_or(&[], |s| s.of(&self.pool))
+    pub fn len(&self) -> usize {
+        self.parts.iter().map(|p| p.to - p.from).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Its commands in order, each with its words: the title's own values where the snapshot read them
+    /// (`snapshot`), else none for pairs and what the reserved registers were given (`commands`).
+    pub fn iter(&self) -> Iter<'_> {
+        Iter { list: self, next: 0, run: None, entries: [].iter(), value: 0 }
+    }
+
+    /// The command at `at`, as `iter` gives it.
+    pub fn at(&self, at: u64) -> Option<(&Entry, &[u32])> {
+        self.iter().find(|x| x.0.at >= at).filter(|x| x.0.at == at)
+    }
+
+    /// Those it calls, branches or flips with.
+    fn noted(&self) -> impl Iterator<Item = (&Entry, &[u32])> {
+        self.parts.iter().flat_map(|p| {
+            let of = p.run.noted.iter().map(|&i| i as usize).filter(|i| (p.from..p.to).contains(i));
+            of.map(|i| (&p.run.entries[i], p.run.words(&p.run.entries[i])))
+        })
     }
 }
 
-/// A submission's commands, copied when it was submitted: its ranges' lists, and those of every
+/// A list's commands (`List::iter`).
+#[derive(Clone)]
+pub struct Iter<'a> {
+    list: &'a List,
+    /// The next stretch, the run gone through and what is left of it, and the title's values so far.
+    next: usize,
+    run: Option<&'a Run>,
+    entries: std::slice::Iter<'a, Entry>,
+    value: usize,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = (&'a Entry, &'a [u32]);
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a Entry, &'a [u32])> {
+        loop {
+            if let (Some(e), Some(r)) = (self.entries.next(), self.run) {
+                if !self.list.values.is_empty() && e.op.titles(e.at).is_some() {
+                    let sp = self.list.values.get(self.value).copied().unwrap_or_default();
+                    self.value += 1;
+                    return Some((e, sp.of(&self.list.pool)));
+                }
+                return Some((e, r.words(e)));
+            }
+            let p = self.list.parts.get(self.next)?;
+            self.next += 1;
+            (self.run, self.entries) = (Some(&*p.run), p.run.entries[p.from..p.to].iter());
+        }
+    }
+}
+
+/// A submission's commands as they were when it was submitted: its ranges' lists, and those of every
 /// range they call, jump or branch to.
 #[derive(Default, Debug)]
 pub struct Snapshot {
     pub lists: Vec<List>,
     pub top: Vec<usize>,
     by: HashMap<(u64, u32), usize>,
-    /// Values read from the title's memory that could not be: (address, words).
+    /// The values the title keeps in its own memory were read (`snapshot`).
+    pub valued: bool,
+    /// Those of them that could not be: (address, words).
     pub unread: Vec<(u64, u32)>,
 }
 
@@ -349,29 +610,56 @@ impl Snapshot {
     pub fn list(&self, addr: u64, dwords: u32) -> Option<&List> {
         self.by.get(&(addr, dwords)).map(|&i| &self.lists[i])
     }
+
+    /// One of its lists flips.
+    pub fn flips(&self) -> bool {
+        self.lists.iter().any(|l| l.noted().any(|x| matches!(x.0.op, Op::Private { op: FLIP, .. })))
+    }
 }
 
 /// How deep calls are followed (the command processor's limit is lower).
 const DEPTH: u32 = 8;
 
-/// Copies the submitted ranges' commands; `read` reads the title's memory for the values some
-/// commands keep there (`Op::Pairs`, filled `Op::Set`), false where it can't.
+/// The submitted ranges' commands; `read` reads the title's memory for the values some commands keep
+/// there (`Op::titles`), false where it can't.
 pub fn snapshot(ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Snapshot {
+    let mut s = commands(ranges);
+    s.valued = true;
+    let Snapshot { lists, unread, .. } = &mut s;
+    for l in lists {
+        let (mut pool, mut values) = (Vec::<u32>::new(), Vec::new());
+        for p in &l.parts {
+            for (a, n) in p.run.entries[p.from..p.to].iter().filter_map(|e| e.op.titles(e.at)) {
+                let start = pool.len();
+                pool.resize(start + n as usize, 0);
+                if n > 0 && !read(a, &mut pool[start..]) {
+                    unread.push((a, n));
+                }
+                values.push(Span { start: start as u32, len: n });
+            }
+        }
+        (l.pool, l.values) = (pool, values);
+    }
+    s
+}
+
+/// The submitted ranges' commands, without the values the title keeps in its own memory: whoever goes
+/// through them reads those itself, before the submission is done with.
+pub fn commands(ranges: &[(u64, u32)]) -> Snapshot {
     let mut s = Snapshot::default();
     for &(a, n) in ranges {
-        let i = collect(&mut s, a, n, 0, read);
+        let i = collect(&mut s, a, n, 0);
         s.top.push(i);
     }
     s
 }
 
-fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> usize {
+fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32) -> usize {
     if let Some(&i) = s.by.get(&(addr, dwords)) {
         return i;
     }
     let i = s.lists.len();
     s.by.insert((addr, dwords), i);
-    s.lists.push(List { addr, dwords, ..Default::default() });
     let end = addr + 4 * dwords as u64;
     let segs: Vec<SegRef> = {
         let index = INDEX.lock();
@@ -380,63 +668,49 @@ fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32, read: &mut dyn 
     };
     let mut list = List { addr, dwords, ..Default::default() };
     let mut covered = 0u64;
-    let mut calls = Vec::new();
     for seg in segs {
-        let g = seg.lock();
-        let from = g.entries.partition_point(|e| e.at < addr);
-        for e in &g.entries[from..] {
-            if e.at >= end {
+        let mut g = seg.lock();
+        // (What it holds so far is shared from here on, the next command begins a new run.)
+        if !g.open.entries.is_empty() {
+            let r = std::mem::take(&mut g.open);
+            let n = r.entries.len();
+            g.taken.push((Arc::new(r), n));
+        }
+        let first = g.taken.partition_point(|(r, n)| r.entries[*n - 1].at < addr);
+        for (r, n) in &g.taken[first..] {
+            let v = &r.entries[..*n];
+            if v[0].at >= end {
                 break;
             }
-            let mut e = *e;
-            if let Some(sp) = e.op.span() {
-                let start = list.pool.len() as u32;
-                list.pool.extend_from_slice(sp.of(&g.pool));
-                *e.op.span_mut().unwrap() = Span { start, len: sp.len };
+            let from = if v[0].at >= addr { 0 } else { v.partition_point(|e| e.at < addr) };
+            let to = if v[*n - 1].at < end { *n } else { v.partition_point(|e| e.at < end) };
+            if from < to {
+                covered += (v[to - 1].end().min(end) - v[from].at) / 4;
+                list.parts.push(Part { run: r.clone(), from, to });
             }
-            covered += e.dwords.min(((end - e.at) / 4) as u32) as u64;
-            match e.op {
-                Op::Call { addr: a, dwords: n, .. } if depth < DEPTH => calls.push((a, n)),
-                // (The branch's two targets: [.., b1 lo, b1 hi, size1 | cp << 28, b2 lo, b2 hi, size2 | cp << 28].)
-                Op::Private { op: 8, words } if words.len >= 13 && depth < DEPTH => {
-                    let w = words.of(&list.pool);
-                    for k in [7usize, 10] {
-                        let a = w[k] as u64 | (w[k + 1] as u64) << 32;
-                        let n = w[k + 2] & 0xF_FFFF;
-                        if a != 0 && n != 0 {
-                            calls.push((a, n));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            list.entries.push(e);
         }
     }
-    // Values the title keeps in its memory, read as the command processor would read them.
-    for e in list.entries.iter_mut() {
-        match &mut e.op {
-            Op::Pairs { addr: a, n, words, .. } => {
-                let start = list.pool.len() as u32;
-                list.pool.resize(list.pool.len() + 2 * *n as usize, 0);
-                if *n > 0 && !read(*a, &mut list.pool[start as usize..]) {
-                    s.unread.push((*a, 2 * *n));
-                }
-                *words = Span { start, len: 2 * *n };
-            }
-            Op::Set { filled: true, words, .. } => {
-                let (start, len) = (words.start as usize, words.len as usize);
-                if len > 0 && !read(e.at + 8, &mut list.pool[start..start + len]) {
-                    s.unread.push((e.at + 8, len as u32));
+    list.gaps = (dwords as u64).saturating_sub(covered) as u32;
+    let mut calls = Vec::new();
+    for (e, w) in list.noted().filter(|_| depth < DEPTH) {
+        match e.op {
+            Op::Call { addr: a, dwords: n, .. } => calls.push((a, n)),
+            // (The branch's two targets: [.., b1 lo, b1 hi, size1 | cp << 28, b2 lo, b2 hi, size2 | cp << 28].)
+            Op::Private { op: BRANCH, .. } if w.len() >= 13 => {
+                for k in [7usize, 10] {
+                    let a = w[k] as u64 | (w[k + 1] as u64) << 32;
+                    let n = w[k + 2] & 0xF_FFFF;
+                    if a != 0 && n != 0 {
+                        calls.push((a, n));
+                    }
                 }
             }
             _ => {}
         }
     }
-    list.gaps = (dwords as u64).saturating_sub(covered) as u32;
-    s.lists[i] = list;
+    s.lists.push(list);
     for (a, n) in calls {
-        collect(s, a, n, depth + 1, read);
+        collect(s, a, n, depth + 1);
     }
     i
 }
@@ -455,6 +729,10 @@ mod tests {
         false
     }
 
+    fn words(l: &List) -> Vec<Vec<u32>> {
+        l.iter().map(|x| x.1.to_vec()).collect()
+    }
+
     #[test]
     fn commands_come_back_in_order_with_their_words() {
         let base = 0x7000_0000_0000u64;
@@ -463,14 +741,16 @@ mod tests {
         put(1, base + 32, 2, Op::Effect { op: 0x46, words: Span::default() }, &[0x407]);
         let s = snapshot(&[(base, 10)], &mut none);
         let l = &s.lists[s.top[0]];
-        assert_eq!(l.entries.len(), 3);
+        let v: Vec<_> = l.iter().collect();
+        assert_eq!((l.len(), v.len()), (3, 3));
         assert_eq!(l.gaps, 0);
-        assert_eq!(l.words(&l.entries[0]), &[7]);
-        assert!(matches!(l.entries[1].op, Op::Dispatch { groups: [4, 1, 1], .. }));
-        assert_eq!(l.words(&l.entries[2]), &[0x407]);
+        assert_eq!(v[0].1, &[7]);
+        assert!(matches!(v[1].0.op, Op::Dispatch { groups: [4, 1, 1], .. }));
+        assert_eq!(v[2].1, &[0x407]);
+        assert_eq!((l.at(base + 32), l.at(base + 4)), (Some(v[2]), None));
         // A part of the range only.
         let s = snapshot(&[(base + 12, 5)], &mut none);
-        assert_eq!(s.lists[s.top[0]].entries.len(), 1);
+        assert_eq!(s.lists[s.top[0]].len(), 1);
     }
 
     #[test]
@@ -482,8 +762,7 @@ mod tests {
         put(2, base, 2, Op::Effect { op: 0x46, words: Span::default() }, &[9]);
         let s = snapshot(&[(base, 6)], &mut none);
         let l = &s.lists[s.top[0]];
-        assert_eq!(l.entries.len(), 1);
-        assert_eq!(l.words(&l.entries[0]), &[9]);
+        assert_eq!(words(l), [vec![9]]);
         assert_eq!(l.gaps, 4);
     }
 
@@ -499,7 +778,7 @@ mod tests {
         assert!(!patch(base + 4, |_, _| {}));
         let s = snapshot(&[(base, 7)], &mut none);
         let l = &s.lists[s.top[0]];
-        assert_eq!(&l.words(&l.entries[0])[1..3], &[0x1000, 0x10]);
+        assert_eq!(&words(l)[0][1..3], &[0x1000, 0x10]);
     }
 
     #[test]
@@ -507,7 +786,7 @@ mod tests {
         let (base, other) = (0x7003_0000_0000u64, 0x7003_1000_0000u64);
         put(4, other, 3, regs(), &[5]);
         put(5, base, 4, Op::Call { addr: other, dwords: 3, chain: false }, &[]);
-        put(5, base + 16, 4, Op::Pairs { space: Space::Context, addr: 0x1234_0000, n: 2, words: Span::default() }, &[]);
+        put(5, base + 16, 4, Op::Pairs { space: Space::Context, addr: 0x1234_0000, n: 2 }, &[]);
         put(5, base + 32, 4, Op::Set { space: Space::Sh, reg: 0x4c, words: Span::default(), filled: true, index: false }, &[0, 0]);
         let mut read = |a: u64, out: &mut [u32]| {
             for (k, w) in out.iter_mut().enumerate() {
@@ -517,11 +796,12 @@ mod tests {
         };
         let s = snapshot(&[(base, 12)], &mut read);
         let l = &s.lists[s.top[0]];
-        assert_eq!(l.entries.len(), 3);
-        assert_eq!(l.words(&l.entries[1]), &[0x1234_0000, 0x1234_0001, 0x1234_0002, 0x1234_0003]);
-        assert_eq!(l.words(&l.entries[2]), &[(base + 40) as u32, (base + 40) as u32 + 1]);
-        let called = s.list(other, 3).expect("the called range");
-        assert_eq!(called.words(&called.entries[0]), &[5]);
+        assert_eq!(words(l), [vec![], vec![0x1234_0000, 0x1234_0001, 0x1234_0002, 0x1234_0003], vec![(base + 40) as u32, (base + 40) as u32 + 1]]);
+        assert_eq!(words(s.list(other, 3).expect("the called range")), [vec![5]]);
+        // Without the title's values: what the commands hold themselves.
+        let s = commands(&[(base, 12)]);
+        assert_eq!(words(&s.lists[s.top[0]]), [vec![], vec![], vec![0, 0]]);
+        assert_eq!(words(s.list(other, 3).expect("the called range")), [vec![5]]);
     }
 
     #[test]
@@ -532,9 +812,114 @@ mod tests {
         put(6, base + 40, 2, Op::Nop, &[]);
         let s = snapshot(&[(base, 12)], &mut none);
         let l = &s.lists[s.top[0]];
-        assert_eq!(l.entries.len(), 2);
-        assert_eq!(l.entries[0].dwords, 10);
-        assert_eq!(l.words(&l.entries[0]).len(), 9);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.iter().next().unwrap().0.dwords, 10);
+        assert_eq!(words(l)[0].len(), 9);
         assert_eq!(l.gaps, 0);
+    }
+
+    /// What a submission took stays as it was: the engine goes on behind it, patches it, writes it again.
+    #[test]
+    fn a_submission_keeps_what_it_took() {
+        let base = 0x7005_0000_0000u64;
+        put(7, base, 3, regs(), &[1]);
+        put(7, base + 12, 3, regs(), &[2]);
+        let first = snapshot(&[(base, 6)], &mut none);
+        // Behind it, in the same buffer.
+        put(7, base + 24, 3, regs(), &[3]);
+        assert!(patch(base + 12, |_, w| w[0] = 20));
+        assert!(patch(base + 24, |_, w| w[0] = 30));
+        let all = snapshot(&[(base, 9)], &mut none);
+        assert_eq!(words(&first.lists[0]), [[1], [2]]);
+        assert_eq!(words(&all.lists[0]), [[1], [20], [30]]);
+        assert_eq!((all.lists[0].gaps, all.lists[0].len()), (0, 3));
+        // A part that begins in the first stretch and ends in the second.
+        assert_eq!(words(&snapshot(&[(base + 12, 6)], &mut none).lists[0]), [[20], [30]]);
+        // Written over from the middle on.
+        put(8, base + 12, 3, regs(), &[4]);
+        assert_eq!(words(&snapshot(&[(base, 9)], &mut none).lists[0]), [[1], [4]]);
+        assert_eq!(words(&all.lists[0]), [[1], [20], [30]]);
+        assert!(!patch(base + 24, |_, _| {}));
+        // And from its start.
+        put(8, base, 3, regs(), &[5]);
+        assert_eq!(words(&snapshot(&[(base, 3)], &mut none).lists[0]), [[5]]);
+        assert_eq!(words(&first.lists[0]), [[1], [2]]);
+    }
+
+    /// A list longer than its room, several times over, with words of every size.
+    #[test]
+    fn a_list_outgrows_its_room() {
+        let base = 0x7006_0000_0000u64;
+        let mut at = base;
+        let of = |k: u32| (0..(k * 7) % 23).map(|i| k ^ i).collect::<Vec<u32>>();
+        for k in 0..20_000u32 {
+            let w = of(k);
+            put(9, at, 2 + w.len() as u32, regs(), &w);
+            if k % 5 == 0 && !w.is_empty() {
+                assert!(patch(at, |_, w| w[0] = !w[0]));
+            }
+            at += 8 + 4 * w.len() as u64;
+        }
+        let s = snapshot(&[(base, ((at - base) / 4) as u32)], &mut none);
+        let l = &s.lists[0];
+        assert_eq!((l.len(), l.gaps), (20_000, 0));
+        for (k, (_, w)) in (0u32..).zip(l.iter()) {
+            let mut x = of(k);
+            if k % 5 == 0 && !x.is_empty() {
+                x[0] = !x[0];
+            }
+            assert_eq!(w, x, "command {k}");
+        }
+    }
+
+    /// Flips and branches are found without going through the list; a range named by two is taken once.
+    #[test]
+    fn what_a_submission_asks_for_by_itself() {
+        let (base, a, b) = (0x7007_0000_0000u64, 0x7007_1000_0000u64, 0x7007_2000_0000u64);
+        put(10, a, 3, regs(), &[1]);
+        put(11, b, 5, Op::Private { op: FLIP, words: Span::default() }, &[0, 1]);
+        for k in 0..100 {
+            put(12, base + 12 * k, 3, regs(), &[k as u32]);
+        }
+        let x = base + 1200;
+        let w = [0, 0, 0, 0, 0, 0, 0, a as u32, (a >> 32) as u32, 3, b as u32, (b >> 32) as u32, 5];
+        put(12, x, 16, Op::Private { op: BRANCH, words: Span::default() }, &w);
+        put(12, x + 64, 4, Op::Call { addr: a, dwords: 3, chain: false }, &[]);
+        let s = commands(&[(base, 320)]);
+        assert_eq!(s.lists.len(), 3);
+        assert!(s.flips() && s.list(a, 3).is_some() && s.list(b, 5).is_some());
+        assert!(!commands(&[(base, 300)]).flips());
+    }
+
+    /// A draw that grows after a submission took it: the submission's stays, the next has the grown one.
+    #[test]
+    fn a_submitted_draw_grows() {
+        let base = 0x7008_0000_0000u64;
+        put(13, base, 5, Op::DrawIndirect { kind: 0x25, words: Span::default() }, &[0, 0, 0, 0]);
+        let s = commands(&[(base, 5)]);
+        assert!(replace(base, 10, Op::DrawIndirect { kind: 0x38, words: Span::default() }, &[0, 0, 0, 0, 2, 0, 0, 20, 0]));
+        put(13, base + 40, 3, regs(), &[6]);
+        assert_eq!(words(&commands(&[(base, 13)]).lists[0]), [vec![0, 0, 0, 0, 2, 0, 0, 20, 0], vec![6]]);
+        assert_eq!(words(&s.lists[0]), [[0, 0, 0, 0]]);
+    }
+
+    /// Threads write lists of their own at the same time, over and over in the same places.
+    #[test]
+    fn threads_write_side_by_side() {
+        std::thread::scope(|s| {
+            for t in 0..6u64 {
+                s.spawn(move || {
+                    let base = 0x7010_0000_0000 + t * 0x1_0000_0000;
+                    for r in 0..40u32 {
+                        let n = 300 + 50 * (r % 7);
+                        for k in 0..n {
+                            put(100 + t, base + 12 * k as u64, 3, regs(), &[r * 1000 + k]);
+                        }
+                        let s = commands(&[(base, 3 * n)]);
+                        assert!(s.lists[0].iter().map(|x| x.1[0]).eq((0..n).map(|k| r * 1000 + k)), "thread {t}, round {r}");
+                    }
+                });
+            }
+        });
     }
 }

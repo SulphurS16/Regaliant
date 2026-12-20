@@ -4070,7 +4070,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                 if l.is_none() {
                     super::tape::missing(addr, dwords, "walked");
                 }
-                l
+                l.map(|l| l.iter().collect::<Vec<_>>())
             }
             _ => None,
         };
@@ -4090,7 +4090,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
             if super::cmdcheck::on() && ps.list_on {
                 super::cmdcheck::origin(at, words[p.at], p.op);
             }
-            if let Some(l) = kept {
+            if let Some(l) = &kept {
                 super::tape::compare(&p, at, l, &ds, &mut |a, out| Guest.read(a, out));
             }
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
@@ -4147,7 +4147,7 @@ fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc
         super::tape::DRIVE[1].fetch_add(1, Relaxed);
         let mut next: Option<(u64, u32)> = None;
         let mut cond_end: Option<u64> = None;
-        for e in &cur.entries {
+        for (e, w) in cur.iter() {
             if ps.list_on && cond_end.is_some_and(|c| e.at >= c) {
                 cond_end = None;
                 ps.list.push(PreCmd::Cond(None));
@@ -4155,13 +4155,13 @@ fn pre_walk_list(ps: &mut PreState, queue: u32, s: &agc::tape::Snapshot, l: &agc
             super::tape::DRIVE[0].fetch_add(1, Relaxed);
             let work = inherit && matches!(e.op, agc::tape::Op::Draw { .. } | agc::tape::Op::DrawIndirect { .. } | agc::tape::Op::Dispatch { .. } | agc::tape::Op::DispatchIndirect { .. });
             if inherit {
-                super::tape::inherit_wrote(queue, e, cur);
+                super::tape::inherit_wrote(queue, e, w);
             }
             if work {
                 pm4::log_reads(true);
             }
-            let cmd = super::tape::apply(e, cur, &mut regs, &mut ds);
-            let flow = pre_command(ps, queue, &mut regs, &mut ds, cmd, e.at, e.dwords, &mut cond_end, sub, (0, false, cur.words(e)));
+            let cmd = super::tape::apply(e, w, &mut regs, &mut ds);
+            let flow = pre_command(ps, queue, &mut regs, &mut ds, cmd, e.at, e.dwords, &mut cond_end, sub, (0, false, w));
             if work {
                 let reads = pm4::take_reads();
                 pm4::log_reads(false);
@@ -4962,7 +4962,9 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     // (`DS_HALF_ALONE=1`: the new renderer's, alone.)
     if super::solo::on() {
         let order = SUBMIT_ORDER.lock();
-        let s = agc::tape::snapshot(buffers, &mut |a, out| Guest.read(a, out));
+        // (The values the title keeps in its own memory are the scan's to read, `tape::values`: this thread of
+        // the engine's is the one its frames wait for.)
+        let s = if super::scan::how() == super::scan::How::Check { agc::tape::snapshot(buffers, &mut |a, out| Guest.read(a, out)) } else { agc::tape::commands(buffers) };
         super::tape::gaps(&s);
         let n = super::frame::submit_alone(queue, &std::sync::Arc::new(s));
         drop(order);

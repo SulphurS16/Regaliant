@@ -483,14 +483,13 @@ fn list_marked(s: &Snapshot, queue: u32) -> bool {
     static WANT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     static N: AtomicU64 = AtomicU64::new(0);
     let Some(want) = WANT.get_or_init(|| std::env::var("DS_HALF_DRAW_LISTOF").ok().filter(|v| !v.is_empty()).map(String::into_bytes)) else { return false };
-    let marked = |l: &List| l.entries.iter().any(|e| matches!(e.op, Op::Private { op: 2 | 3 | 4 | 5 | 6, .. }) && l.words(e).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().windows(want.len()).any(|w| w == &want[..]));
+    let marked = |l: &List| l.iter().any(|(e, w)| matches!(e.op, Op::Private { op: 2 | 3 | 4 | 5 | 6, .. }) && w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>().windows(want.len()).any(|w| w == &want[..]));
     if N.load(Relaxed) >= 3 || !s.lists.iter().any(marked) || N.fetch_add(1, Relaxed) >= 3 {
         return false;
     }
     for (k, l) in s.lists.iter().enumerate() {
-        crate::info!("half: frame builder: list: queue {queue:#x}, list {k} of {}, {} commands", s.lists.len(), l.entries.len());
-        for e in &l.entries {
-            let w = l.words(e);
+        crate::info!("half: frame builder: list: queue {queue:#x}, list {k} of {}, {} commands", s.lists.len(), l.len());
+        for (e, w) in l.iter() {
             let w = &w[..w.len().min(12)];
             match e.op {
                 Op::Set { space, reg, .. } => crate::info!("half: frame builder: list:   {space:?} {reg:#x} <- {w:x?}"),
@@ -508,7 +507,7 @@ fn list_marked(s: &Snapshot, queue: u32) -> bool {
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 pub(super) fn has_flip(s: &Snapshot) -> bool {
-    s.lists.iter().any(|l| l.entries.iter().any(|e| matches!(e.op, Op::Private { op: 1, .. })))
+    s.flips()
 }
 
 /// `DS_HALF_ALONE=1`: a submission handed to the builder (in the engine's thread, which goes on at
@@ -1180,7 +1179,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                     crate::info!("half: scan check: tables read at their copy's source so far: {} as the card has them, {} not", mv[0], mv[1]);
                 }
                 let c = super::scan::CHECKED.each_ref().map(|x| x.swap(0, Relaxed));
-                crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told", c[0], c[1]) } else { String::new() });
+                crate::info!("half: alone: lists scanned for what they write, a frame in the last 30: {:.1} in {:.2} ms, {:.0} ranges; in all 30 may write anything: {} for a table behind the card, {} for a wait the CPU had not released, {} for a branch{}", s[0] as f64 / 30.0, s[1] as f64 / 30e6, s[2] as f64 / 30.0, s[3], s[4], s[5], if c[0] > 0 { format!("; checked: {} ranges written, {} of them not told; so far {} commands with values in the game's memory, {} of them others by then", c[0], c[1], super::tape::VALUES[0].load(Relaxed), super::tape::VALUES[1].load(Relaxed)) } else { String::new() });
                 let w = [0, 1, 2, 3, 4].map(|i| pages::BACK_WHY[i].swap(0, Relaxed));
                 if w.iter().sum::<u64>() > 0 {
                     crate::info!("half: alone: in the last 30 frames these pages began to go back: {} of small written ranges, {} of the arrays the game reads, {} the CPU wrote words in, {} it was told to have written in, {} asked for", w[0], w[1], w[2], w[3], w[4]);

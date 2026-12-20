@@ -142,6 +142,30 @@ pub static DRAW_RUNS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// them, and the packets that hold more than one.
 pub static DRAW_RUN_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// One more of `DRAW_RUN_COUNTS`, told every 1,024 of a thread's. (The engine's job threads all draw: one
+/// counter that each of them raises at each draw cost more than keeping the draw, `agc::tape`.)
+fn count_run(i: usize) {
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+    const EACH: u32 = 1024;
+    thread_local! {
+        static MINE: [Cell<u32>; 3] = const { [const { Cell::new(0) }; 3] };
+    }
+    MINE.with(|m| {
+        let n = m[i].get() + 1;
+        if n < EACH {
+            m[i].set(n);
+            return;
+        }
+        m[i].set(0);
+        let before = DRAW_RUN_COUNTS[i].fetch_add(EACH as u64, Ordering::Relaxed);
+        if i == 0 && before >> 20 != (before + EACH as u64) >> 20 {
+            let c = |i: usize| DRAW_RUN_COUNTS[i].load(Ordering::Relaxed);
+            crate::info!("agc: indexed indirect draws so far {}: {} of them one more record of the packet before, {} packets of several", c(0), c(1), c(2));
+        }
+    });
+}
+
 fn draw_runs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match DRAW_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -156,7 +180,6 @@ fn draw_runs_on() -> bool {
 /// draws of one material and mesh (eboot+0xad92f0, +0xad8bc0). A packet of one draw grows into a
 /// DRAW_INDEX_INDIRECT_MULTI in place, by the 5 dwords behind it.
 fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
-    use std::sync::atomic::Ordering;
     const ONE: u32 = pm4_hdr(op::DRAW_INDEX_INDIRECT, 4, DCB);
     const MANY: u32 = pm4_hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB);
     let at = |o: u64| unsafe { std::ptr::read_volatile((cb + o) as *const u64) };
@@ -182,7 +205,7 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
                         *c = n + 1;
                     }
                 });
-                DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                count_run(1);
                 return Some(p);
             }
         }
@@ -207,8 +230,8 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
                 }
             }
             if q == up {
-                DRAW_RUN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-                DRAW_RUN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                count_run(1);
+                count_run(2);
             }
             return Some(p);
         }
@@ -554,7 +577,7 @@ fn set_reg(cb: u64, compute: bool, opcode: u32, r: u64) -> u64 {
 }
 
 fn set_regs_indirect(cb: u64, compute: bool, opcode: u32, regs: u64, n: u32) -> u64 {
-    let pairs = Op::Pairs { space: tape_space(opcode), addr: lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32), n, words: Span::default() };
+    let pairs = Op::Pairs { space: tape_space(opcode), addr: lo(regs) as u64 | ((hi(regs) as u64 & 0xFFFF) << 32), n };
     emit_op(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n], pairs, &[])
 }
 
@@ -563,12 +586,18 @@ unsafe fn set_regs_direct(cb: u64, compute: bool, opcode: u32, regs: *const u32,
     if n == 0 || regs.is_null() {
         return 0;
     }
-    let mut v = Vec::with_capacity(3 * n as usize);
-    for i in 0..n as usize {
+    let (mut few, mut many) = ([0u32; 3 * 16], Vec::new());
+    let v: &mut [u32] = if n <= 16 {
+        &mut few[..3 * n as usize]
+    } else {
+        many.resize(3 * n as usize, 0);
+        &mut many
+    };
+    for (i, w) in v.chunks_exact_mut(3).enumerate() {
         let (off, val) = unsafe { (*regs.add(2 * i), *regs.add(2 * i + 1)) };
-        v.extend_from_slice(&[hdr(opcode, 2, compute), off & 0xFFFF, val]);
+        w.copy_from_slice(&[hdr(opcode, 2, compute), off & 0xFFFF, val]);
     }
-    let p = emit(cb, &v);
+    let p = emit(cb, v);
     if p != 0 && tape::on() {
         for (i, c) in v.chunks(3).enumerate() {
             tape::put(cb, p + 12 * i as u64, 3, Op::Set { space: tape_space(opcode), reg: c[1], words: Span::default(), filled: false, index: false }, &c[2..]);
@@ -583,14 +612,20 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
     if n == 0 || n > 0x3FF0 {
         return 0;
     }
-    let mut v = vec![hdr(opcode, 1 + n, compute), offset & 0xFFFF];
-    if values.is_null() {
-        v.resize(2 + n as usize, 0);
+    // (A draw's or dispatch's user words most of the time, 32 at most: without the heap.)
+    let (mut few, mut many) = ([0u32; 34], Vec::new());
+    let v: &mut [u32] = if n <= 32 {
+        &mut few[..2 + n as usize]
     } else {
-        v.extend_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
+        many.resize(2 + n as usize, 0);
+        &mut many
+    };
+    (v[0], v[1]) = (hdr(opcode, 1 + n, compute), offset & 0xFFFF);
+    if !values.is_null() {
+        v[2..].copy_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
     }
     let set = Op::Set { space: tape_space(opcode), reg: offset & 0xFFFF, words: Span::default(), filled: values.is_null(), index: false };
-    emit_op(cb, &v, set, &v[2..])
+    emit_op(cb, v, set, &v[2..])
 }
 
 /// `words[at..]` = `v`, as far as the kept command has words.
@@ -757,19 +792,19 @@ sysv! {
     fn sceAgcDcbDrawIndex(cb: u64, count: u32, addr: u64, modifier: u64) -> u64 {
         draw_trace("DrawIndex", count);
         let init = draw_initiator(modifier, 0);
-        let draw = Op::Draw { kind: op::DRAW_INDEX_2, count, offset: 0, initiator: init, index: Some((lo(addr) as u64 | ((hi(addr) as u64 & 0xFFFF) << 32), count.max(1))) };
-        emit_op(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), count.max(1), lo(addr), hi(addr), count, init], draw, &[])
+        let draw = Op::Draw { kind: op::DRAW_INDEX_2 as u8, count, offset: 0, initiator: init, words: Span::default() };
+        emit_op(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), count.max(1), lo(addr), hi(addr), count, init], draw, &[lo(addr), hi(addr) & 0xFFFF, count.max(1)])
     }
     fn sceAgcDcbDrawIndexGetSize() -> u64 { 24 }
     fn sceAgcDcbDrawIndexAuto(cb: u64, count: u32, modifier: u64) -> u64 {
         let init = draw_initiator(modifier, 2);
-        emit_op(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, init], Op::Draw { kind: op::DRAW_INDEX_AUTO, count, offset: 0, initiator: init, index: None }, &[])
+        emit_op(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, init], Op::Draw { kind: op::DRAW_INDEX_AUTO as u8, count, offset: 0, initiator: init, words: Span::default() }, &[])
     }
     fn sceAgcDcbDrawIndexAutoGetSize() -> u64 { 12 }
     fn sceAgcDcbDrawIndexOffset(cb: u64, offset: u32, count: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexOffset", count);
         let init = draw_initiator(modifier, 0);
-        emit_op(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, init], Op::Draw { kind: op::DRAW_INDEX_OFFSET_2, count, offset, initiator: init, index: None }, &[])
+        emit_op(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, init], Op::Draw { kind: op::DRAW_INDEX_OFFSET_2 as u8, count, offset, initiator: init, words: Span::default() }, &[])
     }
     fn sceAgcDcbDrawIndexOffsetGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndexMultiInstanced(cb: u64, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64) -> u64 {
@@ -786,11 +821,7 @@ sysv! {
     fn sceAgcDcbDrawIndexIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         indirect_trace("DrawIndexIndirect", offset);
         let init = draw_initiator(modifier, 0);
-        let n = DRAW_RUN_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n % (1 << 20) == (1 << 20) - 1 {
-            let c = |i: usize| DRAW_RUN_COUNTS[i].load(std::sync::atomic::Ordering::Relaxed);
-            crate::info!("agc: indexed indirect draws so far {}: {} of them one more record of the packet before, {} packets of several", n + 1, c(1), c(2));
-        }
+        count_run(0);
         if cb != 0 && draw_runs_on() {
             if let Some(p) = extend_draw(cb, offset, init) {
                 return p;
@@ -829,14 +860,14 @@ sysv! {
     fn sceAgcCbDispatchGetSize() -> u64 { 20 }
     fn sceAgcDcbDispatchIndirect(cb: u64, offset: u32, flags: u32) -> u64 {
         let init = dispatch_initiator(flags);
-        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, init], Op::DispatchIndirect { addr: None, offset, initiator: init }, &[])
+        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, init], Op::DispatchIndirect { own: false, offset, addr: 0, initiator: init }, &[])
     }
     fn sceAgcDcbDispatchIndirectGetSize() -> u64 { 12 }
     /// Compute queues take the argument address in the packet.
     fn sceAgcAcbDispatchIndirect(cb: u64, args: u64, modifier: u32) -> u64 {
         let init = dispatch_initiator(modifier);
         let at = lo(args) as u64 | ((hi(args) as u64 & 0xFFFF) << 32);
-        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), init], Op::DispatchIndirect { addr: Some(at), offset: 0, initiator: init }, &[])
+        emit_op(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), init], Op::DispatchIndirect { own: true, offset: 0, addr: at, initiator: init }, &[])
     }
     fn sceAgcAcbDispatchIndirectGetSize() -> u64 { 16 }
 

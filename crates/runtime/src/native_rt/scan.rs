@@ -46,7 +46,7 @@ use super::shadow::{self, Prog};
 use ::native::exec::Groups;
 use ::native::pm4::{op, Command, DrawState, Regs, Space, Words};
 use ::native::record::{Memory, Registry, Sources, View, Writer};
-use agc::tape::{List, Op, Snapshot};
+use agc::tape::{Op, Snapshot};
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -1005,28 +1005,34 @@ impl Scan {
         let mut out: Vec<(u64, u64)> = Vec::new();
         let mut unsure = 0usize;
         let mut tops = s.top.iter();
-        let mut stack: Vec<(&List, usize)> = Vec::new();
+        let mut stack: Vec<agc::tape::Iter> = Vec::new();
         let mut chains = 0u32;
         loop {
             let Some(top) = stack.last_mut() else {
                 match tops.next() {
                     Some(&t) => {
-                        stack.push((&s.lists[t], 0));
+                        stack.push(s.lists[t].iter());
                         continue;
                     }
                     None => break,
                 }
             };
-            let l = top.0;
-            let Some(e) = l.entries.get(top.1) else {
+            let Some((e, w)) = top.next() else {
                 stack.pop();
                 continue;
             };
-            top.1 += 1;
             if matches!(e.op, Op::Nop) {
                 continue;
             }
-            match super::tape::apply(e, l, &mut regs, &mut ds) {
+            let w = if s.valued {
+                if how() == How::Check && n != 0 {
+                    super::tape::values_check(e, w);
+                }
+                w
+            } else {
+                super::tape::values(e, w)
+            };
+            match super::tape::apply(e, w, &mut regs, &mut ds) {
                 Some(Command::Dispatch { groups, initiator }) => {
                     if b.moves > 0 && !self.moves_next(&regs) {
                         self.cut(st, &told, &mut b, unsure == 2);
@@ -1086,7 +1092,7 @@ impl Scan {
                     }
                     if let Some(x) = shadow::branch_pick(&args).and_then(|(a, n)| s.list(a, n)) {
                         if stack.len() <= 4 {
-                            stack.push((x, 0));
+                            stack.push(x.iter());
                         }
                     }
                 }
@@ -1105,10 +1111,10 @@ impl Scan {
                         if chain && chains < 65536 {
                             chains += 1;
                             if let Some(t) = stack.last_mut() {
-                                *t = (x, 0);
+                                *t = x.iter();
                             }
                         } else if !chain && stack.len() <= 4 {
-                            stack.push((x, 0));
+                            stack.push(x.iter());
                         }
                     }
                 }

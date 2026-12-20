@@ -8,7 +8,7 @@
 //! it fills into reserved register ranges (both copied at the submission), indirect arguments,
 //! labels and conditions (read when the work runs, as before).
 
-use agc::tape::{Entry, List, Op, Snapshot, Space as TSpace};
+use agc::tape::{Entry, Op, Snapshot, Space as TSpace};
 use native::pm4::{self, Command, DrawState, GroupSrc, Packet, Regs, Space, Words, VGT_INDEX_TYPE};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -21,10 +21,42 @@ fn space(s: TSpace) -> Space {
     }
 }
 
-/// A kept command applied as `pm4::apply` applies its packet: registers into `regs`, draw state
-/// into `ds`, and the command it asks of the executor.
-pub fn apply(e: &Entry, l: &List, regs: &mut Regs, ds: &mut DrawState) -> Option<Command> {
-    let w = l.words(e);
+/// The words of a command of a submission taken without the values the title keeps in its own memory
+/// (`agc::tape::commands`; `w` what it holds itself): those read there now. The memory a submission names
+/// stands until the card is through with it, for this as for the records made of it.
+pub fn values<'a>(e: &Entry, w: &'a [u32]) -> &'a [u32] {
+    let Some((a, n)) = e.op.titles(e.at) else { return w };
+    if n == 0 {
+        return &[];
+    }
+    if a & 3 == 0 && super::shadow::guest_mapped(a, 4 * n as u64) {
+        // SAFETY: readable memory of the game's, its words its own to change.
+        return unsafe { std::slice::from_raw_parts(a as *const u32, n as usize) };
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Relaxed) < 10 {
+        crate::warn!("half: tape: {n} words a submission's command keeps in the title's memory at {a:#x} could not be read");
+    }
+    w
+}
+
+/// With `DS_HALF_ALONE_SCAN=check`: the title's values as its submission found them (`w`) and as the scan of it
+/// does: how many commands had some, and of how many they were others.
+pub static VALUES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn values_check(e: &Entry, w: &[u32]) {
+    let Some((a, n)) = e.op.titles(e.at) else { return };
+    VALUES[0].fetch_add(1, Relaxed);
+    let now = values(e, &[]);
+    if now != w && VALUES[1].fetch_add(1, Relaxed) < 20 {
+        let first = now.iter().zip(w).position(|(x, y)| x != y);
+        crate::warn!("half: tape: the {n} words at {a:#x} of a command at {:#x} ({:?}) were others when it was submitted, from word {first:?} on", e.at, e.op);
+    }
+}
+
+/// A kept command (`w`: its words) applied as `pm4::apply` applies its packet: registers into `regs`, draw
+/// state into `ds`, and the command it asks of the executor.
+pub fn apply(e: &Entry, w: &[u32], regs: &mut Regs, ds: &mut DrawState) -> Option<Command> {
     match e.op {
         Op::Set { space: s, reg, index, .. } => {
             let sp = space(s);
@@ -85,13 +117,13 @@ pub fn apply(e: &Entry, l: &List, regs: &mut Regs, ds: &mut DrawState) -> Option
             None
         }
         Op::Dispatch { groups, initiator } => Some(Command::Dispatch { groups, initiator }),
-        Op::DispatchIndirect { addr, offset, initiator } => Some(Command::DispatchIndirect { addr: addr.unwrap_or(ds.bases[2].wrapping_add(offset as u64)), initiator }),
-        Op::Draw { kind, count, offset, initiator, index } => {
-            if let Some((base, size)) = index {
-                ds.index_base = base;
+        Op::DispatchIndirect { own, offset, addr, initiator } => Some(Command::DispatchIndirect { addr: if own { addr } else { ds.bases[2].wrapping_add(offset as u64) }, initiator }),
+        Op::Draw { kind, count, offset, initiator, .. } => {
+            if let [lo, hi, size] = *w {
+                ds.index_base = lo as u64 | (hi as u64) << 32;
                 ds.index_size = size;
             }
-            Some(Command::Draw { kind, count, offset, initiator })
+            Some(Command::Draw { kind: kind as u32, count, offset, initiator })
         }
         // (The count and stride fields as `pm4::apply` takes them from the payload.)
         Op::DrawIndirect { kind, .. } => match kind {
@@ -187,8 +219,7 @@ fn packet_done(p: &Packet, ds: &DrawState, read: &mut dyn FnMut(u64, &mut [u32])
 }
 
 /// The kept command `e`, as `apply` would apply it on `ds`.
-fn entry_done(e: &Entry, l: &List, ds: &DrawState) -> Done {
-    let w = l.words(e);
+fn entry_done(e: &Entry, w: &[u32], ds: &DrawState) -> Done {
     let mut d = Done { regs: Vec::new(), ds: *ds, cmd: None };
     match e.op {
         Op::Set { space: s, reg, .. } => {
@@ -214,19 +245,19 @@ fn entry_done(e: &Entry, l: &List, ds: &DrawState) -> Done {
                 static SCRATCH: std::cell::RefCell<Regs> = std::cell::RefCell::new(Regs::default());
             }
             SCRATCH.with(|r| {
-                d.cmd = apply(e, l, &mut r.borrow_mut(), &mut d.ds);
+                d.cmd = apply(e, w, &mut r.borrow_mut(), &mut d.ds);
             });
         }
     }
     d
 }
 
-/// `DS_TAPE=check`: the reader's packet `p`, at `at` in the range `l` holds, against the kept
-/// command there.
-pub fn compare(p: &Packet, at: u64, l: &List, ds: &DrawState, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) {
+/// `DS_TAPE=check`: the reader's packet `p`, at `at` in the range whose kept commands are `l` (each with its
+/// words), against the one there.
+pub fn compare(p: &Packet, at: u64, l: &[(&Entry, &[u32])], ds: &DrawState, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) {
     CHECK[0].fetch_add(1, Relaxed);
-    let k = l.entries.partition_point(|e| e.at < at);
-    let Some(e) = l.entries.get(k).filter(|e| e.at == at) else {
+    let k = l.partition_point(|x| x.0.at < at);
+    let Some(&(e, w)) = l.get(k).filter(|x| x.0.at == at) else {
         CHECK[3].fetch_add(1, Relaxed);
         note(p, at, "no kept command there", String::new());
         return;
@@ -237,7 +268,7 @@ pub fn compare(p: &Packet, at: u64, l: &List, ds: &DrawState, read: &mut dyn FnM
         note(p, at, "a kept command of another length", format!("{} dwords kept, {dwords} in the buffer: {:?}", e.dwords, e.op));
         return;
     }
-    let (a, b) = (packet_done(p, ds, read), entry_done(e, l, ds));
+    let (a, b) = (packet_done(p, ds, read), entry_done(e, w, ds));
     if a == b {
         CHECK[1].fetch_add(1, Relaxed);
     } else {
@@ -362,8 +393,8 @@ pub fn inherit_range(queue: u32) {
     });
 }
 
-/// The kept command `e` sets these registers on `queue`.
-pub fn inherit_wrote(queue: u32, e: &Entry, l: &List) {
+/// The kept command `e` (`words`: its own) sets these registers on `queue`.
+pub fn inherit_wrote(queue: u32, e: &Entry, words: &[u32]) {
     INHERIT.with(|i| {
         let mut i = i.borrow_mut();
         let w = i.written.entry(queue).or_insert_with(bits);
@@ -375,18 +406,18 @@ pub fn inherit_wrote(queue: u32, e: &Entry, l: &List) {
         };
         match e.op {
             Op::Set { space: s, reg, .. } => {
-                for k in 0..l.words(e).len() as u32 {
+                for k in 0..words.len() as u32 {
                     mark(space(s), reg + k);
                 }
             }
             Op::Pairs { space: s, n, .. } => {
-                for p in l.words(e).chunks_exact(2).take(n as usize) {
+                for p in words.chunks_exact(2).take(n as usize) {
                     mark(space(s), p[0] & 0xFFFF);
                 }
             }
             // (A clear sets every context register; a context put back from its stack too.)
             Op::ClearState => w[1].iter_mut().for_each(|x| *x = !0),
-            Op::Private { op: 12, .. } if matches!(l.words(e).first(), Some(0 | 2 | 3)) => w[1].iter_mut().for_each(|x| *x = !0),
+            Op::Private { op: 12, .. } if matches!(words.first(), Some(0 | 2 | 3)) => w[1].iter_mut().for_each(|x| *x = !0),
             _ => {}
         }
     });
