@@ -168,6 +168,7 @@ fn ticks_per_us() -> u64 {
 /// This worker found nothing to run: starts its streak, or once the streak
 /// is `job_idle` us old sleeps (or watches).
 fn nothing_found() {
+    crate::engine::free_later();
     let budget = crate::gpu::tune::job_idle();
     if budget == 0 || !READY.load(Ordering::Relaxed) {
         return;

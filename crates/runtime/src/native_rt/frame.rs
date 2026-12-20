@@ -139,6 +139,10 @@ static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1"
 /// `half cost <frames>`: the walk's time in the next frames' draws and dispatches by program, in the log.
 static K_COST: Knob<u32> = Knob::new("DS_HALF_DRAW_COST", |v| v.trim().parse().unwrap_or(0));
 /// `half draws 1`: the next frame's draws by kind (targets, depth state) in the log.
+/// `half steps <frames>`: the next frames' commands in the order walked, list by list, each step with the
+/// memory and images it touches, and the CPU's words copied before each section, into the run's
+/// `half-steps.txt`.
+static K_STEPS: Knob<u32> = Knob::new("DS_HALF_DRAW_STEPS", |v| v.trim().parse().unwrap_or(0));
 static K_DRAWS: Knob<bool> = Knob::new("DS_HALF_DRAW_DRAWS", |v| v.trim() == "1");
 static K_WATCHJUMP: Knob<Option<f32>> = Knob::new("DS_HALF_DRAW_WATCHJUMP", |v| v.trim().parse().ok());
 
@@ -169,6 +173,7 @@ pub fn set_switch(name: &str, value: &str) -> Result<(), String> {
         "COST" => _ = K_COST.set(value),
         "CHAIN" => _ = K_CHAIN.set(value),
         "DRAWS" => _ = K_DRAWS.set(value),
+        "STEPS" => _ = K_STEPS.set(value),
         "WAITAT" => _ = K_WAITAT.set(value),
         "CMPMEM" => _ = K_CMPMEM.set(value),
         _ => return Err(format!("no switch '{name}' of the frame builder to set while it runs")),
@@ -826,7 +831,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], drawn: HashMap::default(), quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), told: None, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], drawn: HashMap::default(), quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1157,11 +1162,12 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 let d: Vec<f64> = r.iter().zip(b.returned).map(|(x, y)| (x - y) as f64 / 30.0).collect();
                 b.returned = r;
                 let (fr, fms) = super::solo::frees();
+                let kept = crate::engine::kept_frees();
                 let f = [0, 1].map(|i| FETCHED[i].swap(0, Relaxed));
                 if f[0] > 0 {
                     crate::info!("half: alone: in the last 30 frames guest memory fetched from the card {} times, {} pages", f[0], f[1]);
                 }
-                crate::info!("half: alone: a frame in the last 30: {:.0} pages of results back in guest memory ({:.0} KiB of them written), {:.0} lost (the ring full); in all 30 the engine waited {fr} times before it freed a frame's memory, {fms:.0} ms", d[0], d[1] / 256.0, d[2]);
+                crate::info!("half: alone: a frame in the last 30: {:.0} pages of results back in guest memory ({:.0} KiB of them written), {:.0} lost (the ring full); in all 30 the engine waited {fr} times before it freed a frame's memory, {fms:.0} ms; {} frees put off so far, {:.1} ms each, {} not, at most {} MiB taken meanwhile", d[0], d[1] / 256.0, d[2], kept.0, kept.2, kept.1, kept.3);
             }
             if solo {
                 let a = b.mem.state.clone();
@@ -1344,6 +1350,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         }
         b.build_later();
         b.cost_end();
+        b.steps_end();
         drop(between);
     }
 }
@@ -1380,6 +1387,8 @@ struct Builder {
     /// time (`ticks`) and a pipeline's first one; the programs of the command walked now.
     cost: Option<(u32, u32, HashMap<(u64, u64), (u64, u64)>)>,
     now_prog: (u64, u64),
+    /// `half steps`: the frames left and what was written so far.
+    told: Option<(u32, String)>,
     /// A profile of this frame on the card is under way (`half gprof 1`), and the executor's counts
     /// as last logged.
     gprof: bool,
@@ -3182,6 +3191,16 @@ impl Builder {
             // (A step begins: whether it has to wait for those before it.)
             let part = |x: (u32, u32)| x.0 as usize..(x.0 + x.1) as usize;
             let touched = |s: &super::scan::Step| ::native::exec::steps::Touched { reads: &touch[part(s.reads)], writes: &touch[part(s.writes)], seen: &images[part(s.seen)], drawn: &images[part(s.drawn)] };
+            if let Some((_, text)) = &mut self.told {
+                use std::fmt::Write;
+                for s in steps[cur.step..].iter().take_while(|s| s.cmd as usize <= cur.at) {
+                    let t = touched(s);
+                    let hex = |v: &[(u64, u64)]| v.iter().map(|r| format!("{:x}+{:x}", r.0, r.1 - r.0)).collect::<Vec<_>>().join(" ");
+                    let im = |v: &[u64]| v.iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ");
+                    let _ = writeln!(text, "S {} {queue:x} {} waits {} unknown {} | r {} | w {} | seen {} | drawn {}", cur.sub, cur.next - 1, s.waits as u8, s.unknown as u8, hex(t.reads), hex(t.writes), im(t.seen), im(t.drawn));
+                }
+                let _ = writeln!(text, "C {} {}", cur.sub, cmd.said());
+            }
             while let Some(s) = steps.get(cur.step).filter(|s| s.cmd as usize <= cur.at) {
                 cur.step += 1;
                 if self.stepping && self.drawing && self.steps.next(&touched(s), s.waits, s.unknown) {
@@ -3346,6 +3365,10 @@ impl Builder {
     fn staged(&mut self, index: u64) {
         let _p = Prof::new(2);
         for b in self.mem.batches(index) {
+            if let (Some((_, text)), false) = (&mut self.told, b.copies.is_empty()) {
+                use std::fmt::Write;
+                let _ = writeln!(text, "U {} | {}", self.cur_sub, b.copies.iter().map(|c| format!("{:x}+{:x}", c.1, c.2)).collect::<Vec<_>>().join(" "));
+            }
             if !b.copies.is_empty() {
                 COUNTS[4].fetch_add(b.copies.iter().map(|c| c.2).sum(), Relaxed);
                 self.copy_staged(&b.copies);
@@ -3405,6 +3428,29 @@ impl Builder {
         if let (Some(t), Some((_, _, by))) = (t, &mut self.cost) {
             let e = by.entry(self.now_prog).or_insert((0, 0));
             *e = (e.0 + 1, e.1 + ticks().wrapping_sub(t));
+        }
+    }
+
+    /// `half steps` at a frame's end.
+    fn steps_end(&mut self) {
+        if let Some((left, _)) = &mut self.told {
+            *left -= 1;
+            if *left > 0 {
+                return;
+            }
+        }
+        match self.told.take() {
+            Some((_, text)) => {
+                let done = crate::run_dir().is_some_and(|d| std::fs::write(d.join("half-steps.txt"), text).is_ok());
+                crate::info!("half: frame builder: the frames' steps {}", if done { "written" } else { "NOT written" });
+            }
+            None => {
+                let n = *K_STEPS.get();
+                if n > 0 {
+                    K_STEPS.set("");
+                    self.told = Some((n, String::new()));
+                }
+            }
         }
     }
 
@@ -4290,7 +4336,7 @@ impl Builder {
                 };
                 if !vals.is_empty() {
                     self.claim(a, 4 * vals.len() as u64);
-                    super::solo::mark("label", a, self.sub_seq);
+                    super::solo::mark("label", a, self.cur_sub);
                     if self.put_words(a, vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
@@ -4342,6 +4388,7 @@ impl Builder {
                     let vals = if no_incr { &p[p.len() - 1..] } else { &p[3..] };
                     let a = a64(w(1), w(2));
                     self.claim(a, 4 * vals.len() as u64);
+                    super::solo::mark("label", a, self.cur_sub);
                     if self.put_words(a, vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }

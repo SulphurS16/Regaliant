@@ -856,55 +856,163 @@ pub extern "sysv64" fn arena_free_hook(regs: *const u64, _arg: u32) {
     }
     let Some(i) = (0..64u64).find(|&i| mask >> i & 1 != 0 && rd64(arena + 0x528 + 8 * i) == Some(tag)) else { return };
     ARENA_FREES[0].fetch_add(1, Ordering::Relaxed);
-    let head = arena + 0x518;
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut g = rd64(head).unwrap_or(0);
-    let mut gn = 0;
-    let mut mibs = 0u64;
-    let mut run = (0u64, 0u64);
-    while g != head && g != 0 && gn < 64 {
-        gn += 1;
-        let used = g + 0x10;
-        let mut d = rd64(used).unwrap_or(0);
-        let mut dn = 0;
-        while d != used && d != 0 && dn < 64 {
-            dn += 1;
-            let (Some(base), Some(b0), Some(b1)) = (rd64(d + 0x10), rd64(d + 0x28 + 16 * i), rd64(d + 0x30 + 16 * i)) else { break };
-            for u in 0..120u64 {
-                if (if u < 64 { b0 >> u & 1 } else { b1 >> (u - 64) & 1 }) == 0 {
-                    continue;
-                }
-                let s = base + u * unit;
-                // (The new renderer's frame builder: whatever the card or the CPU left there is dead.
-                // Most of the frame allocators' callers do not come by the engine's allocate.)
-                if run.0 + run.1 == s {
-                    run.1 += unit;
-                } else {
-                    runs.push(run);
-                    run = (s, unit);
-                }
-                for m in (s >> 20)..((s + unit) >> 20) {
-                    if m < MIB_ENTRIES {
-                        let p = unsafe { t.add(m as usize) };
-                        let e = unsafe { std::ptr::read_volatile(p) };
-                        unsafe { std::ptr::write_volatile(p, ((e >> 32) + 1) << 32) };
-                        mibs += 1;
-                    }
-                }
+    let blocks = arena_blocks(arena);
+    let (mut runs, mut run): (Vec<(u64, u64)>, _) = (Vec::new(), (0u64, 0u64));
+    // (The arena's units, those in use, and the tag's.)
+    let mut units = [0u32; 3];
+    let bits = |a: u64| rd64(a).unwrap_or(0) as u128 | (rd64(a + 8).unwrap_or(0) as u128) << 64;
+    for &(d, base) in &blocks {
+        let b = bits(d + 0x28 + 16 * i) & ((1 << 120) - 1);
+        units[0] += 120;
+        units[1] += (bits(d + 0x18) & ((1 << 120) - 1)).count_ones();
+        units[2] += b.count_ones();
+        for s in (0..120u64).filter(|&u| b >> u & 1 != 0).map(|u| base + u * unit) {
+            // (The new renderer's frame builder: whatever the card or the CPU left there is dead.
+            // Most of the frame allocators' callers do not come by the engine's allocate.)
+            if run.0 + run.1 == s {
+                run.1 += unit;
+            } else {
+                runs.push(run);
+                run = (s, unit);
             }
-            d = rd64(d).unwrap_or(0);
         }
-        g = rd64(g).unwrap_or(0);
     }
     runs.push(run);
     runs.retain(|r| r.1 > 0);
-    // (The new renderer alone reads what the lists handed over name before it goes.)
-    crate::native_rt::solo::before_free(&runs);
+    // (The new renderer alone reads what the lists handed over name before it goes: the engine goes on meanwhile
+    // where it can, `free_later`.)
+    if tag >> 32 != KEPT >> 32 {
+        if keep_for_later(arena, i, mask, &blocks, &runs, units) {
+            return;
+        }
+        crate::native_rt::solo::before_free(&runs);
+    }
+    let mut mibs = 0u64;
+    for m in runs.iter().flat_map(|r| r.0 >> 20..(r.0 + r.1) >> 20).filter(|&m| m < MIB_ENTRIES) {
+        // SAFETY: an entry of the table (`alloc_table_init`).
+        unsafe {
+            let p = t.add(m as usize);
+            std::ptr::write_volatile(p, ((std::ptr::read_volatile(p) >> 32) + 1) << 32);
+        }
+        mibs += 1;
+    }
     for (a, n) in runs {
         crate::native_rt::pages::freed(a, n);
     }
     crate::native_rt::pages::freed_by(tag, mibs);
     ARENA_FREES[1].fetch_add(mibs, Ordering::Relaxed);
+}
+
+/// The arena's blocks with units in use: their descriptors and where each begins (`arena_units`).
+fn arena_blocks(arena: u64) -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    let list = |head: u64, f: &mut dyn FnMut(u64)| {
+        let mut x = rd64(head).unwrap_or(0);
+        for _ in 0..64 {
+            if x == head || x == 0 {
+                break;
+            }
+            f(x);
+            x = rd64(x).unwrap_or(0);
+        }
+    };
+    list(arena + 0x518, &mut |g| list(g + 0x10, &mut |d| v.extend(rd64(d + 0x10).map(|base| (d, base)))));
+    v
+}
+
+/// Tags of the port's own, for units the engine freed while the renderer still needed them.
+const KEPT: u64 = 0xD5F5_EE00_0000_0000;
+
+/// Units of a frame's that the engine is through with and the renderer not yet: under a tag of the port's own
+/// (`KEPT`) until that is over, then freed by the engine's own function.
+struct Kept {
+    arena: u64,
+    tag: u64,
+    hold: crate::native_rt::solo::Hold,
+    since: std::time::Instant,
+    /// The arena's units in use then.
+    used: u32,
+}
+
+static KEPT_NOW: parking_lot::Mutex<Vec<Kept>> = parking_lot::Mutex::new(Vec::new());
+/// How many there are, asked by every idle worker.
+static KEPT_N: AtomicU64 = AtomicU64::new(0);
+/// Frees put off; those the engine waited for (no room, or too many at once); microseconds until they were made;
+/// the most units the engine took in the meantime.
+static KEPT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `DS_HALF_FREE=wait`: the engine waits at each free until nothing names the memory, as until 2026-12-20.
+fn free_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HALF_FREE").ok().as_deref() == Some("wait"))
+}
+
+/// The engine frees the units of the tag in column `i` of its arena (the lock held, `arena_free_hook`), which lists
+/// handed over may still name: where there is room for the engine to go on without them (`units`: all, those in
+/// use, the tag's), they change over to a tag of the port's own. The engine's free then finds none, and they are
+/// freed once nothing names them (`free_later`). (It stood here 2.4 ms of a courtyard frame's 22, with the
+/// arena's lock, and the next frame with it: run 20261220-050218.)
+fn keep_for_later(arena: u64, i: u64, mask: u64, blocks: &[(u64, u64)], runs: &[(u64, u64)], units: [u32; 3]) -> bool {
+    if runs.is_empty() || !crate::native_rt::solo::on() || free_waits() || BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    // (What the engine takes until then has to fit the blocks it has: a new one is 120 MiB mapped and unmapped.)
+    let room = units[0].saturating_sub(units[1]);
+    let mut g = KEPT_NOW.lock();
+    if room < 64 || g.len() >= 4 || mask.count_ones() > 48 {
+        KEPT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let Some(hold) = crate::native_rt::solo::Hold::of(runs) else { return false };
+    let n = KEPT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let (j, tag) = ((!mask).trailing_zeros() as u64, KEPT | (n & 0xFFFF_FFFF));
+    // SAFETY: the arena's own words, its lock held: each block's bits of column `i` to the empty column `j`.
+    unsafe {
+        let w = |a: u64, v: u64| std::ptr::write_volatile(a as *mut u64, v);
+        for &(d, _) in blocks {
+            for k in [0, 8] {
+                w(d + 0x28 + 16 * j + k, rd64(d + 0x28 + 16 * i + k).unwrap_or(0));
+                w(d + 0x28 + 16 * i + k, 0);
+            }
+        }
+        w(arena + 0x528 + 8 * j, tag);
+        w(arena + 0x728, mask | 1 << j);
+    }
+    if n < 4 || n % 4096 == 0 {
+        crate::info!("engine map: a frame's {} MiB kept for lists not read yet, the engine goes on: {} units of the arena's {} in use; {} frees kept so far, {} waited for", units[2], units[1], units[0], n + 1, KEPT_STATS[1].load(Ordering::Relaxed));
+    }
+    g.push(Kept { arena, tag, hold, since: std::time::Instant::now(), used: units[1] });
+    KEPT_N.store(g.len() as u64, Ordering::Release);
+    true
+}
+
+/// On a worker of the engine's without work: a free it was spared (`keep_for_later`) is made where nothing names the
+/// memory any more.
+pub fn free_later() {
+    if KEPT_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let due = {
+        let Some(mut g) = KEPT_NOW.try_lock() else { return };
+        let Some(i) = g.iter_mut().position(|k| k.hold.over()) else { return };
+        let k = g.remove(i);
+        KEPT_N.store(g.len() as u64, Ordering::Release);
+        k
+    };
+    let used = arena_blocks(due.arena).iter().map(|b| ((rd64(b.0 + 0x18).unwrap_or(0) as u128 | (rd64(b.0 + 0x20).unwrap_or(0) as u128) << 64) & ((1 << 120) - 1)).count_ones()).sum::<u32>();
+    KEPT_STATS[2].fetch_add(due.since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    KEPT_STATS[3].fetch_max(used.saturating_sub(due.used) as u64, Ordering::Relaxed);
+    // SAFETY: the engine's own "remove tag" (the arena, the tag): it frees the tag's units under the arena's lock
+    // and takes the tag out of its table, as it does at each frame's end on one of these threads.
+    unsafe { crate::hle::call_guest(BASE.load(Ordering::Relaxed) + 0x7fe1b0, &[due.arena, due.tag]) };
+    crate::native_rt::solo::freed_late(due.since);
+}
+
+/// For the log: frees put off so far, those waited for, the mean time until they were made (ms), the most units the
+/// engine took meanwhile.
+pub fn kept_frees() -> (u64, u64, f64, u64) {
+    let c = |i: usize| KEPT_STATS[i].load(Ordering::Relaxed);
+    (c(0), c(1), c(2) as f64 / 1e3 / c(0).max(1) as f64, c(3))
 }
 
 /// The GPU arena's allocator ID (the byte at its object's +0x30; 0 until
