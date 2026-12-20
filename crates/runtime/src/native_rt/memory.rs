@@ -61,7 +61,7 @@ impl Held {
         };
         self.pages.moment(&mut Game, b.moment);
         step(0);
-        let list: Vec<(u64, u64)> = b.writes.iter().map(|w| (w.2, w.3)).collect();
+        let list: Vec<(u64, u64, u64)> = b.writes.iter().map(|w| (w.0.hash, w.2, w.3)).collect();
         let mut first: Vec<usize> = Vec::with_capacity(list.len());
         self.pages.want_to_write_all(&mut Game, &list, out, &mut |i| first.push(i));
         if super::solo::on() {
@@ -72,7 +72,7 @@ impl Held {
         }
         step(1);
         for &(a, n) in &b.effects {
-            self.pages.want_to_write(&mut Game, a, n, out);
+            self.pages.want_to_write(&mut Game, 0, a, n, out);
         }
         step(2);
         for &(a, e) in &b.reads {
@@ -122,7 +122,7 @@ impl Held {
 
     /// A program writes guest [a, a + n) through one of its resources, what it reads of it there too.
     pub fn write(&mut self, by: (u64, u32), a: u64, n: u64, out: &mut Copies) {
-        if self.pages.want_to_write(&mut Game, a, n, out) && super::solo::on() {
+        if self.pages.want_to_write(&mut Game, by.0, a, n, out) && super::solo::on() {
             self.wrote(by, a, n);
         }
     }
@@ -142,7 +142,7 @@ impl Held {
         }
         // (A large range's first frames, `pages::FIRST_FRAMES`; the engine's frame memory, a new one each
         // time, never.)
-        if n > 64 << 10 && crate::engine::owner(a) != self.arena {
+        if n > 64 << 10 && crate::engine::owner(a) != self.arena && !pages::cards_alone(by.0) {
             let now = self.pages.frame();
             let (k, last) = self.large.entry((a, n)).or_insert((0, u32::MAX));
             if *last != now {

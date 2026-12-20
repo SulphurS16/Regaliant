@@ -138,9 +138,9 @@ pub trait Memory {
     }
     /// Pages [p0, p1) begin anew: what the GPU writes there goes back no more, till it is asked for.
     fn no_more_back(&mut self, _p0: u64, _p1: u64) {}
-    /// A program is about to write guest [a, a + n), for the first time in a frame: what of it goes back is
-    /// told (before its pages are the GPU's: whoever reads a page of it meanwhile finds it known).
-    fn goes_back(&mut self, _a: u64, _n: u64) {}
+    /// Program `by` (0: not known) is about to write guest [a, a + n), for the first time in a frame: what of it
+    /// goes back is told (before its pages are the GPU's: whoever reads a page of it meanwhile finds it known).
+    fn goes_back(&mut self, _by: u64, _a: u64, _n: u64) {}
 }
 
 /// What is to go to the card before the next command.
@@ -785,26 +785,26 @@ impl Pages {
     /// A command reads and writes guest [a, a + n): `want` and `wrote` in one, whose answer it gives. The
     /// pages that become the GPU's go to the card once, as their words are kept; of those that are, the
     /// CPU's words are told by when the GPU wrote there before.
-    pub fn want_to_write(&mut self, mem: &mut impl Memory, a: u64, n: u64, out: &mut Copies) -> bool {
+    pub fn want_to_write(&mut self, mem: &mut impl Memory, by: u64, a: u64, n: u64, out: &mut Copies) -> bool {
         let mut first = false;
-        self.want_to_write_all(mem, &[(a, n)], out, &mut |_| first = true);
+        self.want_to_write_all(mem, &[(by, a, n)], out, &mut |_| first = true);
         first
     }
 
-    /// `want_to_write` of each of `list` (address, bytes), the pages that become the GPU's taken over
+    /// `want_to_write` of each of `list` (the program that writes or 0, address, bytes), the pages that become the GPU's taken over
     /// together (`Memory::keep_many`): `first` is told the number in the list of each range that is the
     /// frame's first there. (One after the other they were 3 to 5 ms of a courtyard frame in three sections
     /// the builder stood waiting for, 720 pages, run 20261219-234213.)
-    pub fn want_to_write_all(&mut self, mem: &mut impl Memory, list: &[(u64, u64)], out: &mut Copies, first: &mut dyn FnMut(usize)) {
+    pub fn want_to_write_all(&mut self, mem: &mut impl Memory, list: &[(u64, u64, u64)], out: &mut Copies, first: &mut dyn FnMut(usize)) {
         let (mut runs_over, mut bare): (Vec<(u64, u64)>, Vec<(u64, u64)>) = Default::default();
         let mut then: Vec<(u64, u64, bool)> = Vec::with_capacity(list.len());
-        for (i, &(a, n)) in list.iter().enumerate() {
+        for (i, &(by, a, n)) in list.iter().enumerate() {
             let Some((x, y)) = self.clip(a, n) else { continue };
             let (p0, p1) = (x / PAGE, y.div_ceil(PAGE));
             self.looks(mem, p0, p1);
             let new = self.marks(a, n, p0, p1);
             if new {
-                mem.goes_back(a, n);
+                mem.goes_back(by, a, n);
                 let whole = if mem.one_use(a) { (x.div_ceil(PAGE), y / PAGE) } else { (0, 0) };
                 self.take_over(p0, p1, whole, &mut runs_over, &mut bare);
                 first(i);
@@ -1602,10 +1602,25 @@ fn back_as(why: usize, a: u64, n: u64) {
     }
 }
 
-/// A program may write guest [a, a + n): what of it goes back by the rule (`BACK_MAX`, and the parts
-/// over the arrays the game reads, `cullread::array_ranges`).
-pub fn written_back(a: u64, n: u64) {
-    if n <= BACK_MAX {
+/// The programs whose results are the card's alone: the characters' skin and cloth bent (the game's
+/// `deformers/*`), made anew from the pose each frame, 720 of the 2,150 pages that went back in a courtyard
+/// frame and half a millisecond of the card in the frame's first lists, which the engine waits for (run
+/// 20261220-025045). The released renderer holds their memory against any touch of the CPU's since 2026-12-09
+/// (`hold_prog`) and met none in play.
+const CARDS_ALONE: [u64; 3] = [0x7378_180a_550a_36aa, 0xb4e6_5aa1_682c_5b9b, 0xbd5f_7d3e_544b_34cb];
+
+/// Whether what program `by` writes is the card's alone. `DS_HALF_DEFORMED=back`: it goes back as any.
+pub fn cards_alone(by: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    CARDS_ALONE.contains(&by) && *ON.get_or_init(|| std::env::var("DS_HALF_DEFORMED").ok().as_deref() != Some("back"))
+}
+
+/// Program `by` may write guest [a, a + n): what of it goes back by the rule (`BACK_MAX`, and the parts
+/// over the arrays the game reads, `cullread::array_ranges`; nothing of what is the card's alone, but the pages
+/// it shares at its ends).
+pub fn written_back(by: u64, a: u64, n: u64) {
+    let alone = cards_alone(by);
+    if n <= BACK_MAX && !alone {
         if match small_back() {
             0 => false,
             1 => !frame_memory(a),
@@ -1622,6 +1637,9 @@ pub fn written_back(a: u64, n: u64) {
         if x % PAGE != 0 {
             back_as(0, x & !(PAGE - 1), PAGE);
         }
+    }
+    if alone {
+        return;
     }
     for (x, m) in crate::cullread::array_ranges() {
         if m != 0 && a < x + m && x < a + n {
@@ -2028,9 +2046,9 @@ impl Memory for Game {
         });
     }
 
-    fn goes_back(&mut self, a: u64, n: u64) {
+    fn goes_back(&mut self, by: u64, a: u64, n: u64) {
         if super::solo::on() {
-            written_back(a, n);
+            written_back(by, a, n);
         }
     }
 
@@ -2593,7 +2611,7 @@ mod tests {
         want(&mut v, &mut m, at(100), 8 * PAGE);
         let mut take = |v: &mut Pages, m: &mut Fake, a: u64, n: u64| {
             let mut out = Copies::default();
-            v.want_to_write(m, a, n, &mut out);
+            v.want_to_write(m, 0, a, n, &mut out);
             v.found(&mut out);
             let mut all: Vec<(u64, u64)> = out.kept.iter().map(|x| (x.0, 4 * x.3 as u64)).chain(out.runs.iter().copied()).collect();
             all.sort_unstable();
@@ -2947,11 +2965,11 @@ mod tests {
                     // (What it writes marked at once, as a program's, or only after.)
                     let first = x.below(2) == 0;
                     if first && x.below(2) == 0 {
-                        v.want_to_write(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
+                        v.want_to_write(&mut s.m, 0, SPAN_BASE + 4 * a, 4 * n, &mut out);
                     } else if first {
                         // (As several ranges that touch or overlap, taken over together, as a section's.)
                         let cut = a + x.below(n);
-                        let l = [(a, cut - a + x.below(3000).min(a + n - cut)), (cut, a + n - cut), (a + n - 1, 1)].map(|(a, n)| (SPAN_BASE + 4 * a, 4 * n));
+                        let l = [(a, cut - a + x.below(3000).min(a + n - cut)), (cut, a + n - cut), (a + n - 1, 1)].map(|(a, n)| (0, SPAN_BASE + 4 * a, 4 * n));
                         v.want_to_write_all(&mut s.m, &l, &mut out, &mut |_| ());
                     } else {
                         v.want(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
