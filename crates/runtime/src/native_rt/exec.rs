@@ -9668,7 +9668,7 @@ static ITEM_RUNS_X: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// stores past the buffer's records dropped, the GPU's time not; NATIVE-FINDINGS.md 2026-12-05).
 /// A size that is not whole groups runs its last group's lanes past it, as in main's renderer, and
 /// is logged; an indirect one's arguments are read as groups (not converted yet), logged too.
-fn thread_groups(hash: u64, groups: Groups, local: [u32; 3], initiator: u32) -> Groups {
+pub(super) fn thread_groups(hash: u64, groups: Groups, local: [u32; 3], initiator: u32) -> Groups {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static N: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, [u32; 3], u8)>>> = parking_lot::Mutex::new(None);

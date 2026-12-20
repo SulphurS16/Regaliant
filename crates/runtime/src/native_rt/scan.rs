@@ -1128,7 +1128,11 @@ impl Scan {
                 b.stages = b.stages.max(STAGES);
             }
         }
-        b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local: shadow::dispatch_local(regs), rsrc2: regs.get(Space::Sh, 0x213) });
+        let local = shadow::dispatch_local(regs);
+        // (Its sizes in threads, where the initiator says so: taken for groups until 2026-12-20, the engine's fills
+        // ran 64 times too many, 1.15 of the card's 16 ms in a courtyard frame, run 20261220-024151.)
+        let groups = if initiator & (1 << 5) != 0 { super::exec::thread_groups(cs.p.hash, groups, local, initiator) } else { groups };
+        b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local, rsrc2: regs.get(Space::Sh, 0x213) });
     }
 
     fn draw(&mut self, regs: &Regs, ds: &DrawState, c: &Command, b: &mut Body) {

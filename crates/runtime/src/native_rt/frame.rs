@@ -5266,6 +5266,14 @@ impl Builder {
                 let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
                 let stride = (v.stride as u64).max(4);
                 let n = (g[0] as u64 * 64 * stride).min(v.num_records as u64 * stride.max(1));
+                // (With the card's profile: what each fills, and the images and metadata there.)
+                if self.gprof {
+                    let (b, e) = (v.base, v.base + n);
+                    let name = |a: u64| crate::half::textures::named(a).unwrap_or_default();
+                    let t: Vec<String> = self.imgs.targets.keys().filter(|k| k.0 >= b && k.0 < e).map(|k| format!("{:#x} {:?} {}x{}x{} '{}'", k.0, vk::Format::from_raw(k.1), k.2, k.3, k.4, name(k.0))).collect();
+                    let m: Vec<String> = self.imgs.metas.iter().filter(|x| *x.0 >= b && *x.0 < e).map(|(m, (k, _))| format!("{m:#x} of {:#x} '{}'", k.0, name(k.0))).chain(self.imgs.depth_metas.iter().filter(|x| *x.0 >= b && *x.0 < e).map(|(m, (k, ..))| format!("{m:#x} of depth {:#x} '{}'", k.0, name(k.0)))).collect();
+                    crate::info!("half: frame builder: profile: list {} fills {b:#x}+{n:#x} with {:x?} (stride {stride}, {g:?} groups); targets there: {}; metadata: {}; its allocator {:#x}", self.cur_sub, &user[4..8], t.join(", "), m.join(", "), crate::engine::owner(b));
+                }
                 self.fills(v.base, v.base + n, user[4..8].iter().all(|&x| x == 0));
             }
         }
