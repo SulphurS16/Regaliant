@@ -6458,7 +6458,7 @@ fn alone_dma_log(what: &str, dst: u64, bytes: u64, src: u64) {
     }
 }
 
-static GUEST_TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>, u64)>>> = OnceLock::new();
+static GUEST_TX: [OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>, u64)>>>; 2] = [const { OnceLock::new() }; 2];
 
 /// The guest thread saw the device lost: the executor gives its account at its next op, and its
 /// wait for room in the flip queue ends. (Both losses of 2026-12-07 were seen by the guest thread
@@ -6545,7 +6545,33 @@ pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, moves: Vec<super::pages:
         let (base, rel) = ex.wb_info();
         out.push(GuestDone::WriteBacks(base, wbs, rel, v));
     }
-    out.extend(acts.into_iter().map(|a| match a {
+    out.extend(acts.into_iter().map(guest_done));
+    guest_send(dev, sem, v, out, M.fetch_add(1, Ordering::Relaxed) + 1, false);
+    Ok(())
+}
+
+/// `solo_send` of what was recorded beside the first queue's work (`Exec::begin_aside`), which ends with it: its
+/// acts on a guest thread of their own, once the second queue has done it, whatever the first is at.
+pub(super) fn solo_send_aside(ex: &mut Exec, acts: Vec<Done>, moves: Vec<super::pages::Moved>, ranges: &[(u64, u64)]) -> Result<(), String> {
+    let wbs = if ranges.is_empty() { Ok(Vec::new()) } else { ex.wb_copy_many(ranges) };
+    let ring = wbs.as_ref().is_ok_and(|w| !w.is_empty()).then(|| ex.wb_info());
+    // (Assigned before the ring is put away with the rest of it.)
+    ex.wb_assign(ex.aside_next());
+    let (dev, sem, v) = ex.end_aside()?;
+    let mut out: Vec<GuestDone> = Vec::with_capacity(acts.len() + 2);
+    if !moves.is_empty() {
+        out.push(GuestDone::Moves(moves));
+    }
+    if let (Some((base, rel)), Ok(w)) = (ring, wbs) {
+        out.push(GuestDone::WriteBacks(base, w, rel, v));
+    }
+    out.extend(acts.into_iter().map(guest_done));
+    guest_send(dev, sem, v, out, 0, true);
+    Ok(())
+}
+
+fn guest_done(a: Done) -> GuestDone {
+    match a {
         Done::Write(a, d) => GuestDone::Write(a, d),
         Done::Words(a, w, two) => GuestDone::Words(a, w, two),
         Done::Clock(a) => GuestDone::Clock(a),
@@ -6554,9 +6580,7 @@ pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, moves: Vec<super::pages:
         Done::Copy(s, d, n) => GuestDone::Copy(s, d, n),
         Done::Lod(b, reset) => GuestDone::Lod(b, reset, None),
         Done::Mark(n) => GuestDone::Solo(n),
-    }));
-    guest_send(dev, sem, v, out, M.fetch_add(1, Ordering::Relaxed) + 1);
-    Ok(())
+    }
 }
 
 /// The new renderer alone, once a frame: what the gathers list for the current renderer's order side,
@@ -6568,12 +6592,12 @@ pub(super) fn solo_tidy() -> Vec<u64> {
 }
 
 /// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
-/// semaphore reaches its value.
-fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>, m: u64) {
-    let tx = GUEST_TX.get_or_init(|| {
+/// semaphore reaches its value. `aside`: the second queue's, with a timeline and a thread of their own.
+fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>, m: u64, aside: bool) {
+    let tx = GUEST_TX[aside as usize].get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<GuestDone>, u64)>();
         std::thread::Builder::new()
-            .name("native-guest".into())
+            .name(if aside { "native-guest2".into() } else { "native-guest".into() })
             .spawn(move || {
                 crate::thread::pin_native();
                 let mut tr = Instant::now();
@@ -6619,7 +6643,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     let waited = tw.elapsed();
-                    super::solo::mark("card passed", v, waited.as_nanos() as u64);
+                    super::solo::mark(if aside { "aside passed" } else { "card passed" }, v, waited.as_nanos() as u64);
                     let seen = super::shadow::hand_clock_ns();
                     let ta = Instant::now();
                     let mut by_kind = [0u64; 10];
@@ -6789,8 +6813,10 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             crate::info!("native exec: alone mode: the guest thread took {:.1} ms over the effects of timeline value {v} (ms: {}), after {:.1} ms waiting for the GPU to pass it", applied.as_secs_f64() * 1e3, what.join(", "), waited.as_secs_f64() * 1e3);
                         }
                     }
-                    GUEST_V_DONE.fetch_max(v, Ordering::Release);
-                    GUEST_M_DONE.fetch_max(m, Ordering::Release);
+                    if !aside {
+                        GUEST_V_DONE.fetch_max(v, Ordering::Release);
+                        GUEST_M_DONE.fetch_max(m, Ordering::Release);
+                    }
                     tr = Instant::now();
                 }
             })
@@ -22483,7 +22509,7 @@ impl Lister {
             crate::info!("native exec: alone mode: {} guest effects after timeline value {v} (flip {})", acts.len(), self.flips);
         }
         LAST_SENT_V.fetch_max(v, Ordering::Release);
-        guest_send(dev, sem, v, acts, self.m_seen);
+        guest_send(dev, sem, v, acts, self.m_seen, false);
         Ok(())
     }
 

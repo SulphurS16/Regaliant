@@ -132,6 +132,8 @@ pub(super) struct Ready {
     pub spans: (u32, u32),
     /// Its addresses are the card's (`PLACES` was there).
     pub placed: bool,
+    /// It binds a table of images, whose class is that of its first entry with one: told by the finished record.
+    pub tabled: bool,
 }
 
 /// Where the card has guest memory, once the builder's executor is made.
@@ -176,6 +178,15 @@ impl Ask {
         }
         Ask { t, view, what, kind, set: (h >> (64 - SETS.trailing_zeros())) as u32 }
     }
+}
+
+/// A T# as far as a view goes by it (`Tsharp::decode`): without the fraction of its LOD clamp (MIN_LOD, 4.8 fixed
+/// point in the second word's bits 8 to 19), of its sixth word the levels alone, its last two left out. The engine
+/// hands the card's 256 counters of what is sampled round among its textures, each T# with another number in every
+/// frame, and a texture that streams in has another fraction. (115 images of a courtyard frame were worked out anew
+/// for that, 0.7 ms of the builder's, run 20261220-063539.)
+pub(super) fn as_viewed(t: &[u32; 8]) -> [u32; 8] {
+    [t[0], t[1] & !0xFF00, t[2], t[3], t[4], t[5] & 0xF0, 0, 0]
 }
 
 /// The sets of places answers are kept in, a power of two (a frame's lists name some thousands of T#s).
@@ -589,6 +600,11 @@ const COPY: u64 = 0x9bd4_e2b8_2140_4a17;
 /// The engine's fill on the card: each thread stores its user data s4-s7 through the V# in s0-s3 at its index.
 const FILL: u64 = 0xd5c6_4cac_c06f_6307;
 
+/// The engine's own copy or fill.
+pub(super) fn is_mover(p: &Prog) -> bool {
+    matches!(p.hash, COPY | FILL)
+}
+
 /// `DS_HALF_MOVES=0`: the engine's copies and fills by its own programs, as until 2026-12-20; `check`: by those,
 /// and what each left on the card compared with what it is taken to do (`frame::Builder::moved_check`).
 pub(super) fn moves() -> How {
@@ -732,7 +748,7 @@ const NO_VIEW: View = View { dim: rdna::translate::ImageDim::D1, class: rdna::tr
 
 impl Registry for Asked<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
-        Ok(self.ask(Ask::new(*t, view, What::Image)))
+        Ok(self.ask(Ask::new(as_viewed(t), view, What::Image)))
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
         Ok(self.ask(Ask::new([s[0], s[1], s[2], s[3], 0, 0, 0, 0], NO_VIEW, What::Sampler(compare))))
@@ -1687,12 +1703,9 @@ impl Maker {
     }
 
     /// The stage's record gathered ahead (`Ready`), or None where the builder has to: a table the card has
-    /// and guest memory has not, one not readable now, a program that binds tables of images.
+    /// and guest memory has not, or one not readable now.
     fn ready(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], b: &mut Body) -> Option<Ready> {
         use rdna::translate::native::HandleKind;
-        if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
-            return None;
-        }
         let (rec, uses, spans, read, moved) = (b.words.len(), b.uses.len(), b.spans.len(), b.read.len(), b.moved.len());
         let n = w.dwords();
         b.words.resize(rec + n, 0);
@@ -1780,7 +1793,7 @@ impl Maker {
             });
         }
         let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
-        Some(Ready { rec: of(rec, rec + n), uses: of(uses, b.uses.len()), spans: of(spans, b.spans.len()), placed: places.is_some() })
+        Some(Ready { rec: of(rec, rec + n), uses: of(uses, b.uses.len()), spans: of(spans, b.spans.len()), placed: places.is_some(), tabled: p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) })
     }
 }
 

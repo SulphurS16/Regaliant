@@ -228,11 +228,34 @@ fn moved() {
     MOVED.notify_all();
 }
 
-/// Everything up to the builder's mark `n` is in guest memory (the guest thread).
+/// The marks that came before ones sent earlier (`Acts::send_aside`), and how many ever did.
+static EARLY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static EARLIER: AtomicU64 = AtomicU64::new(0);
+
+/// What the builder sent with mark `n` is in guest memory (a guest thread): `ARRIVED` the last mark up to which
+/// all is.
 pub fn arrived(n: u64) {
-    ARRIVED.fetch_max(n, AcqRel);
+    {
+        let mut g = EARLY.lock();
+        let mut k = ARRIVED.load(Acquire);
+        if n == k + 1 {
+            k = n;
+            while g.remove(&(k + 1)) {
+                k += 1;
+            }
+            ARRIVED.store(k, Release);
+        } else if n > k {
+            g.insert(n);
+            EARLIER.fetch_add(1, AcqRel);
+        }
+    }
     mark("arrived", n, 0);
     moved();
+}
+
+/// What was sent with mark `n` is in guest memory.
+fn there(n: u64) -> bool {
+    ARRIVED.load(Acquire) >= n || EARLY.lock().contains(&n)
 }
 
 /// The builder has walked the submissions up to number `n` as far as it can.
@@ -360,7 +383,7 @@ pub fn wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
             None => last_write(&WRITES.lock(), ranges),
         };
         need.set(Some(n));
-        arrived >= n
+        arrived >= n || there(n)
     };
     if here() {
         return None;
@@ -453,7 +476,7 @@ impl Hold {
     /// Nothing names them any more, and all the card's results there are in guest memory.
     pub fn over(&mut self) -> bool {
         // (Asked over and over by every idle worker: looked into only once the line has moved.)
-        let now = [WALKED.load(Acquire), SCANNED.load(Acquire), OVER.load(Acquire), ARRIVED.load(Acquire)];
+        let now = [WALKED.load(Acquire), SCANNED.load(Acquire), OVER.load(Acquire), ARRIVED.load(Acquire) + EARLIER.load(Acquire)];
         if std::mem::replace(&mut self.seen, now) == now {
             return false;
         }
@@ -468,7 +491,7 @@ impl Hold {
             None => last_write(&WRITES.lock(), &self.ranges),
         };
         self.need = Some(n);
-        arrived >= n
+        arrived >= n || there(n)
     }
 }
 
@@ -606,6 +629,16 @@ impl Acts {
         if self.list.is_empty() && !self.wrote && self.moves.is_empty() {
             return Ok(());
         }
+        self.send_to(ex, false)
+    }
+
+    /// The same of what was recorded beside the first queue's work, which ends here (`Exec::end_aside`): its
+    /// results come by `ranges` alone.
+    pub fn send_aside(&mut self, ex: &mut Exec) -> Result<(), String> {
+        self.send_to(ex, true)
+    }
+
+    fn send_to(&mut self, ex: &mut Exec, aside: bool) -> Result<(), String> {
         let n = SENT.load(Acquire) + 1;
         let mut list = std::mem::take(&mut self.list);
         list.push(Done::Mark(n));
@@ -628,7 +661,8 @@ impl Acts {
             g.extend(self.spans.drain().map(|(a, b)| (a, a.saturating_add(b), n)));
         }
         SENT.store(n, Release);
-        let r = super::exec::solo_send(ex, list, std::mem::take(&mut self.moves), std::mem::take(&mut self.wrote), &joined);
+        let (moves, wrote) = (std::mem::take(&mut self.moves), std::mem::take(&mut self.wrote));
+        let r = if aside { super::exec::solo_send_aside(ex, list, moves, &joined) } else { super::exec::solo_send(ex, list, moves, wrote, &joined) };
         if r.is_err() {
             arrived(n);
         }
@@ -725,6 +759,20 @@ mod tests {
         }
         ended(&mut (1..=5).map(|n| at + n).collect());
         assert!(PLANS.lock().iter().all(|p| p.0 <= at || p.0 > at + 5));
+    }
+
+    /// Marks come in any order (two guest threads): each is there once it came, `ARRIVED` the last up to which all are.
+    #[test]
+    fn marks_in_any_order() {
+        let at = ARRIVED.load(Acquire);
+        for (n, then) in [(2, 0), (4, 0), (1, 2), (5, 2), (3, 5), (6, 6)] {
+            assert!(!there(at + n), "mark {n} before it came");
+            arrived(at + n);
+            assert_eq!(ARRIVED.load(Acquire), at + then, "after mark {n}");
+            assert!(there(at + n));
+        }
+        assert!(EARLY.lock().iter().all(|&n| n > at + 6));
+        assert!(!there(at + 7));
     }
 
     /// A read waits for the last write over what it reads, not for what came after it elsewhere.

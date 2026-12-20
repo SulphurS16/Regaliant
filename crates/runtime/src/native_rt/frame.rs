@@ -139,6 +139,13 @@ static K_GPROF: Knob<bool> = Knob::new("DS_HALF_DRAW_GPROF", |v| v.trim() == "1"
 /// `half cost <frames>`: the walk's time in the next frames' draws and dispatches by program, in the log.
 static K_COST: Knob<u32> = Knob::new("DS_HALF_DRAW_COST", |v| v.trim().parse().unwrap_or(0));
 /// `half draws 1`: the next frame's draws by kind (targets, depth state) in the log.
+/// With `half cost`: the places worked out (`Builder::work_out`), by what each came out as: how many, their time.
+static WORKED: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+/// What the last image asked for came out as (`Reg::image`), where `half cost` wants it.
+static CAME_OUT: Mutex<String> = Mutex::new(String::new());
+static WHY_NOT: Mutex<String> = Mutex::new(String::new());
+static COSTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `half steps <frames>`: the next frames' commands in the order walked, list by list, each step with the
 /// memory and images it touches, and the CPU's words copied before each section, into the run's
 /// `half-steps.txt`.
@@ -761,6 +768,23 @@ fn nothing_asked() -> bool {
     K_WAITAT.get().is_empty() && trace_bases().is_empty() && K_TRACE_PROG.get().is_empty() && precheck_progs().is_empty() && nan_bases().is_empty() && nan_watch().is_empty() && zero_watch().is_none() && K_WATCHJUMP.get().is_none() && !later() && !stencil_off() && !equal_ge()
 }
 
+/// `DS_HALF_ASIDE`: the first work of a frame beside the end of the frame before (`Builder::begin_aside`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsideHow {
+    Off,
+    /// A trial of what it brings, by the list that wrote the engine's first label last frame, without asking
+    /// whether it may (`DS_HALF_ASIDE=try`).
+    Try,
+}
+
+fn aside_how() -> AsideHow {
+    static H: OnceLock<AsideHow> = OnceLock::new();
+    *H.get_or_init(|| match std::env::var("DS_HALF_ASIDE").ok().as_deref() {
+        Some("try") => AsideHow::Try,
+        _ => AsideHow::Off,
+    })
+}
+
 /// Draws and dispatches left for a later frame, their pipeline built after this one.
 static LATER: AtomicU64 = AtomicU64::new(0);
 
@@ -779,6 +803,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     }
     if solo {
         super::exec::solo_start();
+        ::native::gpu::WANT_ASIDE.store(aside_how() != AsideHow::Off, Relaxed);
     }
     let mut gpu = match ::native::gpu::Gpu::new() {
         Ok(g) => g,
@@ -831,7 +856,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), told: None, ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], drawn: HashMap::default(), quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), told: None, rec_cost: HashMap::default(), tight_from: 0, aside: false, acts_apart: Default::default(),aside_due: false, put_off: Vec::new(), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], drawn: HashMap::default(), quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1389,6 +1414,18 @@ struct Builder {
     now_prog: (u64, u64),
     /// `half steps`: the frames left and what was written so far.
     told: Option<(u32, String)>,
+    /// With `half cost`, by program: records as the scan had made them, made again for a result that came to a
+    /// table, made here altogether: how many of each and their time.
+    rec_cost: HashMap<(u64, u64), [(u64, u64); 3]>,
+    /// The frame the heap was found tight at, or at ease again (`sweep`).
+    tight_from: u64,
+    /// What is recorded now goes beside the first queue's work (`begin_aside`); that one's acts meanwhile.
+    aside: bool,
+    acts_apart: super::solo::Acts,
+    /// The last of the labels it is for was just written.
+    aside_due: bool,
+    /// Copies of its list left for the first queue, whose source it reads instead.
+    put_off: Vec<super::scan::Move>,
     /// A profile of this frame on the card is under way (`half gprof 1`), and the executor's counts
     /// as last logged.
     gprof: bool,
@@ -1571,7 +1608,7 @@ enum Holds {
     Not,
     /// For the rest of the frame: one that could not be made.
     Frame,
-    /// For some frames: its view and texture are told at times that they are used (`sweep`).
+    /// For some dozen frames: its view and texture are told at times that they are used (`sweep`).
     Frames,
     Always,
 }
@@ -1614,11 +1651,13 @@ struct Memo {
     made: u64,
     /// The asks since the last log line, and those worked out.
     n: [u64; 2],
+    /// Views unused for some frames are given back (`Builder::sweep`): places hold for fewer.
+    short: bool,
 }
 
 impl Memo {
     fn new() -> Memo {
-        Memo { places: vec![Place { t: [0; 8], kind: 0, i: 0, until: 0, cell: 0, ver: 0, all: 0 }; 2 * super::scan::SETS as usize], all: 1, made: 0, n: [0; 2] }
+        Memo { places: vec![Place { t: [0; 8], kind: 0, i: 0, until: 0, cell: 0, ver: 0, all: 0 }; 2 * super::scan::SETS as usize], all: 1, made: 0, n: [0; 2], short: false }
     }
 
     /// The engine has made `n` targets so far: one more may lie at any address.
@@ -1639,8 +1678,9 @@ impl Memo {
         let until = match holds {
             Holds::Not => return,
             Holds::Frame => frame,
-            // (Up to three frames on, a quarter of them due in each.)
-            Holds::Frames => frame + 3 - (frame.wrapping_add(a.set) & 3),
+            // (32 to 63 frames on, a part of them due in each; while the heap is tight up to three.)
+            Holds::Frames if self.short => frame + 3 - (frame.wrapping_add(a.set) & 3),
+            Holds::Frames => frame + 63 - (frame.wrapping_add(a.set) & 31),
             Holds::Always => u32::MAX,
         };
         let k = 2 * a.set as usize;
@@ -2553,6 +2593,18 @@ impl Reg<'_> {
         let frame = self.frame();
         let epoch = (self.imgs.as_deref()?.epoch, crate::half::textures::targets_made());
         let tex = self.tex.as_deref_mut()?;
+        if COSTING.load(Relaxed) {
+            let n = tex.index.get(&(*t, view.dim as u8));
+            let im = n.and_then(|n| tex.images[n.img].as_ref());
+            *WHY_NOT.lock() = match (n, im) {
+                (None, _) => "not known".into(),
+                (Some(n), _) if n.epoch != epoch => "known before another image came".into(),
+                (_, Some(im)) if im.stale => "its data came anew".into(),
+                (_, Some(im)) if im.gpu_frame.is_some() => "the card writes it".into(),
+                (_, Some(_)) => "its blocks stored again".into(),
+                _ => "its image gone".into(),
+            };
+        }
         let n = tex.index.get_mut(&(*t, view.dim as u8)).filter(|n| n.epoch == epoch)?;
         let im = tex.images[n.img].as_mut()?;
         if im.stale || im.gpu_frame.is_some_and(|f| f != frame) || im.from.is_some_and(|(k, n)| self.imgs.as_deref().is_some_and(|m| m.stored.get(&k) != Some(&n))) {
@@ -3033,12 +3085,13 @@ impl Reg<'_> {
 impl Registry for Reg<'_> {
     fn image(&mut self, t: &[u32; 8], view: View) -> Result<u32, String> {
         use std::borrow::Cow;
+        let t = &super::scan::as_viewed(t);
         let zeroed = !zero_bases().is_empty() && !view.storage && zero_bases().contains(&crate::gpu::desc::Tsharp::decode(t).base);
         self.holds = Holds::Not;
         let (i, what): (u32, Cow<'static, str>) = if zeroed {
             (self.zero_view(view), "zeros (DS_HALF_DRAW_ZERO)".into())
         } else if let Some(i) = self.known_texture(t, view) {
-            (i, "a texture".into())
+            (i, "a texture known".into())
         } else if let Some(i) = self.gpu_image(t, view) {
             (i, "the GPU's image".into())
         } else {
@@ -3077,6 +3130,10 @@ impl Registry for Reg<'_> {
                 }
             }
         };
+        if COSTING.load(Relaxed) {
+            let why = if what == "a texture" { format!(" ({})", WHY_NOT.lock()) } else { String::new() };
+            *CAME_OUT.lock() = format!("{what}{why}, holds {:?}", self.holds);
+        }
         if let Some(tr) = self.trace.as_deref_mut() {
             let ts = crate::gpu::desc::Tsharp::decode(t);
             tr.push((ts.base, view.storage, format!("{:#x} {}x{}x{} fmt {} type {} level {}..{} of {} slice {} {:?}{}{}{} -> {i}: {what}", ts.base, ts.width, ts.height, ts.depth, ts.format, ts.ty, ts.base_level, ts.last_level, ts.max_mip + 1, ts.base_array, view.dim, if view.storage { " storage" } else { "" }, if view.depth { " depth" } else { "" }, if view.mips { " mips" } else { "" })));
@@ -3161,6 +3218,9 @@ impl Builder {
                 let b = self.maker.as_mut().map(|m| s.take(m)).unwrap_or_default();
                 self.mem.need(0);
                 let index = s.index;
+                if self.drawing && aside_how() == AsideHow::Try && self.quick && queue == u32::MAX && !self.aside && b.cmds.iter().any(|c| matches!(c, Cmd::Move(m) if m.to == 0x11_2d30_0000)) && self.ex.aside_ready() {
+                    self.begin_aside();
+                }
                 super::solo::mark("in", index, cur.sub);
                 super::solo::delay(super::solo::Stage::Builder);
                 if self.drawing {
@@ -3175,9 +3235,17 @@ impl Builder {
             let Some(cmd) = cmds.get(cur.at) else {
                 // (What it wrote comes with the next point's mark: the list goes to the card in pieces.)
                 if self.solo && self.drawing {
-                    for &(_, _, a, n) in writes.iter() {
+                    for &(p, _, a, n) in writes.iter() {
                         self.acts.writes(a, n);
+                        // (Beside the first queue's work a program's results come back by their ranges.)
+                        if self.aside && !super::scan::is_mover(p) {
+                            let acts = &mut self.acts;
+                            pages::parts_back(&(0, a, n, 0), &mut |part, _| acts.range(part.1, part.2));
+                        }
                     }
+                }
+                if std::mem::take(&mut self.aside_due) {
+                    self.end_aside();
                 }
                 if let Some(b) = body.take() {
                     b.done();
@@ -3307,9 +3375,46 @@ impl Builder {
                 crate::info!("half: frame builder: {:.2} ms in list {}, section {} of {}, command {}: {what}; textures so far {} made, {} again, {} bytes this frame", t.elapsed().as_secs_f64() * 1e3, cur.sub, cur.next - 1, cur.stream.len(), cur.at - 1, x(0), x(1), self.tex.bytes);
             }
         };
+        self.end_aside();
         self.drawing = drawing;
         cur.body = body;
         done
+    }
+
+    /// What is recorded from here to `end_aside` goes beside what the card has before it, its results and labels
+    /// to the game as soon as it is through.
+    fn begin_aside(&mut self) {
+        self.point();
+        self.submit_now();
+        match self.ex.begin_aside() {
+            Ok(()) => {
+                self.aside = true;
+                std::mem::swap(&mut self.acts, &mut self.acts_apart);
+                self.steps.clear();
+                super::solo::mark("aside begins", self.cur_sub, 0);
+            }
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("half: frame builder: nothing beside the first queue: {e}");
+                }
+            }
+        }
+    }
+
+    fn end_aside(&mut self) {
+        if !std::mem::take(&mut self.aside) {
+            return;
+        }
+        if let Err(e) = self.acts.send_aside(&mut self.ex) {
+            crate::error!("half: alone: what went beside the first queue's work was not sent: {e}");
+        }
+        std::mem::swap(&mut self.acts, &mut self.acts_apart);
+        self.steps.clear();
+        super::solo::mark("aside ends", self.cur_sub, 0);
+        for m in std::mem::take(&mut self.put_off) {
+            self.moves(&m);
+        }
     }
 
     /// The section walked from here on: whether its records' tables stand as they were read, for all of them at
@@ -3467,6 +3572,7 @@ impl Builder {
             if n > 0 {
                 K_COST.set("");
                 self.cost = Some((n, n, HashMap::default()));
+                COSTING.store(true, Relaxed);
             }
             return;
         };
@@ -3479,13 +3585,25 @@ impl Builder {
             let (k, n, t) = of.fold((0, 0, 0), |a, x| (a.0 + 1, a.1 + x.1 .0, a.2 + x.1 .1));
             crate::info!("half: frame builder: cost: a frame's {what}: {:.0} of {k} programs, {:.2} ms", n as f64 / f, ms(t));
         }
+        COSTING.store(false, Relaxed);
+        let mut g: Vec<_> = std::mem::take(&mut *WORKED.lock()).into_iter().collect();
+        g.sort_by_key(|x| std::cmp::Reverse(x.1 .1));
+        for (what, (n, t)) in g.iter().take(40) {
+            crate::info!("half: frame builder: cost:   places worked out: {:.2} ms in {:.0} a frame, {:.1} us each: {what}", ms(*t), *n as f64 / f, ms(*t) * f * 1e3 / *n as f64);
+        }
         let of = |h: u64| super::scan::named(h).map_or(String::new(), |(p, w)| {
             use rdna::analysis::ResKind as K;
             let c = |k: K| p.plan.resources.iter().filter(|r| r.kind == k).count();
             format!("{} loads, {} buffers, {} globals ({} written), {} images, {} tables, {} samplers, {} dwords", p.plan.loads.len(), c(K::Buffer), c(K::Global), p.plan.resources.iter().filter(|r| r.written && matches!(r.kind, K::Buffer | K::Global)).count(), c(K::Image), c(K::ImageTable), c(K::Sampler), w.dwords())
         });
+        let recs = std::mem::take(&mut self.rec_cost);
         for ((a, b), (n, t)) in v.iter().take(70) {
             let each = ms(*t) * f * 1e3 / (*n).max(1) as f64;
+            if each >= 5.0 {
+                let r = recs.get(&(*a, *b)).copied().unwrap_or_default();
+                let x = |k: usize| format!("{:.1} a frame, {:.1} us each", r[k].0 as f64 / f, ms(r[k].1) * f * 1e3 / r[k].0.max(1) as f64);
+                crate::info!("half: frame builder: cost:   vs {a:016x} ps or cs {b:016x}: records there {}; made again {}; made here {}", x(0), x(1), x(2));
+            }
             if *a != 0 {
                 crate::info!("half: frame builder: cost:   {:.2} ms in {:.0} draws, {each:.1} us each: vs {a:016x} ({}) ps {b:016x} ({})", ms(*t), *n as f64 / f, of(*a), of(*b));
             } else {
@@ -3680,7 +3798,7 @@ impl Builder {
     /// A program's spec on this executor: its stores marked alone, where what they write goes back to
     /// guest memory; beside the current renderer unmarked, without a written-bit map.
     fn marks(&self, s: rdna::translate::Spec) -> rdna::translate::Spec {
-        if self.solo { s } else { ::native::exec::unmarked(&s) }
+        if self.solo && !self.aside { s } else { ::native::exec::unmarked(&s) }
     }
 
     /// Alone: what the card holds of the pages at these spans whose results did not go back so far
@@ -3859,6 +3977,18 @@ impl Builder {
     /// card) into the room `slot` keeps for it, the caller's to give back; and the classes of the
     /// images it binds (`classes_sig`).
     fn record(&mut self, s: &Stage, room: &mut Room, slot: usize) -> Option<(Rec, u64)> {
+        if COSTING.load(Relaxed) {
+            let (t, again) = (ticks(), self.again);
+            let r = self.record_now(s, room, slot);
+            let k = if matches!(r, Some((Rec::There(..), _))) { 0 } else if self.again != again { 1 } else { 2 };
+            let e = &mut self.rec_cost.entry(self.now_prog).or_default()[k];
+            *e = (e.0 + 1, e.1 + ticks().wrapping_sub(t));
+            return r;
+        }
+        self.record_now(s, room, slot)
+    }
+
+    fn record_now(&mut self, s: &Stage, room: &mut Room, slot: usize) -> Option<(Rec, u64)> {
         // (The scan's, where no check wants more of it and its tables stand as it read them.)
         if let Some(r) = s.ready.as_ref().filter(|_| self.is_plain) {
             if !self.fresh && room.spans[r.spans.0 as usize..(r.spans.0 + r.spans.1) as usize].iter().any(|x| !pages::unchanged(x.a, x.n as u64, room.seq) && !super::scan::stands(s.w, x, room.read)) {
@@ -3944,6 +4074,20 @@ impl Builder {
 
     /// The place of an image or sampler worked out, and kept while it holds (`Memo`).
     fn work_out(&mut self, a: &Ask) -> Option<u32> {
+        if COSTING.load(Relaxed) {
+            let t = ticks();
+            CAME_OUT.lock().clear();
+            let r = self.work_out_now(a);
+            let t = ticks().wrapping_sub(t);
+            let mut g = WORKED.lock();
+            let e = g.entry(format!("{:?} {}{}", a.what, if a.view.storage { "storage " } else { "" }, CAME_OUT.lock())).or_insert((0, 0));
+            *e = (e.0 + 1, e.1 + t);
+            return r;
+        }
+        self.work_out_now(a)
+    }
+
+    fn work_out_now(&mut self, a: &Ask) -> Option<u32> {
         use super::scan::What;
         self.memo.n[1] += 1;
         let miss = std::cell::RefCell::new(Vec::new());
@@ -4025,9 +4169,17 @@ impl Builder {
                 }
             }
         }
+        if r.tabled {
+            sig = classes_sig(&s.p.layout, rec);
+        }
         // (Its memory was seen to as its section began.)
         if !r.placed {
             self.ex.place(s.w, &s.p.plan, rec).ok()?;
+        }
+        if self.aside {
+            for m in &self.put_off {
+                self.ex.places().redirect(s.w, &s.p.plan, rec, m.to, m.n, m.from);
+            }
         }
         if memo_how() == super::scan::How::Check {
             MEMO_CHECKED[0].fetch_add(1, Relaxed);
@@ -4395,6 +4547,9 @@ impl Builder {
                     for (k, &v) in vals.iter().enumerate() {
                         self.label_put((a & !3) + 4 * k as u64, v);
                     }
+                    if aside_how() == AsideHow::Try {
+                        self.aside_due |= self.aside && a == 0x10_16ff_f220;
+                    }
                     if self.shot.is_some() && self.shot_writes < 48 {
                         self.shot_writes += 1;
                         crate::info!("half: frame builder: shot label: queue {:#x} WRITE_DATA {a:#x} <- {vals:x?} (control {c:#x})", self.cur_queue);
@@ -4542,6 +4697,9 @@ impl Builder {
                 return;
             }
         };
+        // (All of them in their order too, for a list's account pass by pass.)
+        let text: String = std::iter::once("kind,program,groups,ns,list\n".to_string()).chain(marks.iter().map(|m| format!("{},{:016x},{},{},{}\n", ::native::exec::GK_NAMES[m.0 as usize], m.1, m.2, m.3, m.4))).collect();
+        let _ = crate::run_dir().map(|d| std::fs::write(d.join("half-gprof.csv"), text));
         let mut by: HashMap<(u8, u64), (u64, u32)> = HashMap::default();
         let mut kinds: std::collections::BTreeMap<u8, (u64, u32)> = Default::default();
         for &(k, h, _, ns, _) in &marks {
@@ -4700,7 +4858,13 @@ impl Builder {
                 crate::warn!("half: frame builder: a part of the heap has under an eighth of its indices left at frame {}: views unused for 8 frames given back", self.frame);
             }
         }
-        let before = self.frame.saturating_sub(if tight { 8 } else { VIEW_FRAMES });
+        // (Every place worked out again from here on, so that what is in use is told of within the 8 frames.)
+        if tight != self.memo.short {
+            self.memo.short = tight;
+            self.memo.all += 1;
+            self.tight_from = self.frame;
+        }
+        let before = self.frame.saturating_sub(if tight && self.frame > self.tight_from + 10 { 8 } else { VIEW_FRAMES });
         self.tex.index.retain(|_, n| n.last >= before);
         self.tex.failed.retain(|_, f| f.1 >= before);
         self.zero.give_back(&mut self.ex, |s| s.last < before);
@@ -5249,6 +5413,10 @@ impl Builder {
         if self.lost {
             return;
         }
+        if self.aside && m.n == 0xc70 {
+            self.put_off.push(*m);
+            return;
+        }
         let later = if self.stepping { self.ex.move_later(m.from, m.to, m.n, m.value) } else { Ok(false) };
         let done = match later {
             Ok(false) => {
@@ -5296,7 +5464,7 @@ impl Builder {
         };
         let near: Near = (p.hash, sig, how);
         let at = ((p.hash ^ sig.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
-        match self.near[at] {
+        match self.near[at].filter(|_| !self.aside) {
             Some((k, pipe)) if k == near => {
                 let done = {
                     let _p = Prof::new(5);
@@ -5317,7 +5485,7 @@ impl Builder {
                 self.dispatch_recorded(p, s.w, s.code, &user, rec.words(room), sig, groups, how, 0);
                 // (The fill kernel's clear images too, there.)
                 let key = self.pipe_key(p, rec.words(room), sig, how);
-                if let Some(Some(pipe)) = self.cpipes.get(&key).filter(|_| p.hash != FILL_KERNEL) {
+                if let Some(Some(pipe)) = self.cpipes.get(&key).filter(|_| p.hash != FILL_KERNEL && !self.aside) {
                     self.near[at] = Some((near, &**pipe));
                 }
             }
@@ -5328,7 +5496,8 @@ impl Builder {
     /// What a dispatch's pipeline is kept by: its program, waves, group and registers, and the classes of the
     /// images its record binds.
     fn pipe_key(&mut self, p: &'static Prog, rec: &[u32], sig: u64, (wave64, local, rsrc2): (bool, [u32; 3], u32)) -> (u64, u64, u32, u64) {
-        (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, self.classes_made(p, rec, sig))
+        // (Beside the first queue's work without written marks: pipelines of their own.)
+        (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33 | (self.aside as u64) << 63, rsrc2, self.classes_made(p, rec, sig))
     }
 
     /// A draw (`n` 2) or dispatch (3) the executor refused, said the first times.
