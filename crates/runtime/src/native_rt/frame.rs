@@ -427,7 +427,7 @@ impl Cursor {
 struct Room<'a> {
     words: &'a mut Vec<u32>,
     asks: &'a [Ask],
-    uses: &'a [(u32, u32)],
+    uses: &'a [super::scan::Use],
     spans: &'a [super::scan::Span],
     read: &'a [u32],
     seq: u64,
@@ -824,7 +824,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], drawn: HashMap::default(), quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1452,13 +1452,15 @@ struct Builder {
     /// The programs' pipelines, each where it stays, and the last ones used by `Near`.
     cpipes: HashMap<(u64, u64, u32, u64), Option<Box<Pipe>>>,
     near: Vec<Option<(Near, *const Pipe)>>,
+    /// The draws' pipelines used so far by what they are found by and their state's second of `PlanState::keys`.
+    drawn: HashMap<(Drawn, u64), *const GfxPipe>,
     /// Nothing but the picture is asked of this section (`set_plain`): no trace, probe or check.
     quick: bool,
     /// No result of the card's came to the tables of the section's records since they were read (asked once,
     /// as it begins); and the places of its images and samplers found so far, each with `Imgs::stamp` then and
     /// one (0: none yet).
     fresh: bool,
-    placed: Vec<(u64, u32)>,
+    placed: Vec<Placed>,
     /// `COUNTS` since they were last told (`counted`).
     n: [u64; 8],
     /// The lists gone through here (beside the current renderer; alone its own thread does), and the
@@ -1676,15 +1678,28 @@ impl std::ops::Deref for User {
 /// What draws in a row share while their state's registers stay as they are (`Builder::draw`): most of
 /// a frame's, ~5,600 of them, differ from the one before in their tables and indices alone.
 struct Same {
-    /// Their state, one and the same (`scan::Scan::state`).
-    st: std::sync::Arc<super::draws::PlanState>,
+    /// Their state (`PlanState::keys`, the first).
+    st: u64,
     /// Its targets, and the frame, the images made so far and their last writers then (`Imgs::epoch`,
     /// `Imgs::moves`).
     targets: Targets,
     at: (u64, u64, u64),
     /// The last pipeline and what it was made from besides: the programs, their images' classes
     /// (`classes_sig`) and the start instance's register.
-    pipe: Option<((u64, u64, u64, u64, Option<u16>), *const GfxPipe)>,
+    pipe: Option<(Drawn, *const GfxPipe)>,
+}
+
+/// What a draw's pipeline is found by besides its state: the programs, their images' classes
+/// (`classes_sig`) and the start instance's register.
+type Drawn = (u64, u64, u64, u64, Option<u16>);
+
+/// The place of one of a section's images: `Imgs::stamp` when it was found and one (0: not yet), the place, and
+/// the class of what is there (`class_of_index`: one and the class, 0 for none).
+#[derive(Clone, Copy, Default)]
+struct Placed {
+    stamp: u64,
+    i: u32,
+    class: u32,
 }
 
 /// What a dispatch's pipeline is found by (`Builder::near`): its program, the classes of the images it binds
@@ -2233,9 +2248,14 @@ fn classes_sig(layout: &rdna::translate::native::Layout, rec: &[u32]) -> u64 {
             H::Storage { .. } | H::StorageMips { .. } => class_of_index(true, idx(0)),
             H::Table { .. } => (0..::native::record::TABLE_LEN as usize).filter(|&k| idx(k) != 0).find_map(|k| class_of_index(false, idx(k))),
         };
-        s = (s.rotate_left(7) ^ (8 * h.resource as u64 + c.map_or(0, |c| 1 + c as u64) + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        s = class_put(s, h.resource as u32, c.map_or(0, |c| 1 + c as u32));
     }
     s
+}
+
+/// One more image's class in `classes_sig`: the program's resource it is, and one and its class (0: none).
+fn class_put(s: u64, resource: u32, class: u32) -> u64 {
+    (s.rotate_left(7) ^ (8 * resource as u64 + class as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 fn classes_hash(c: &[(usize, rdna::translate::NumClass)]) -> u64 {
@@ -3267,7 +3287,7 @@ impl Builder {
     fn section_on(&mut self, b: &super::scan::Body) {
         self.fresh = b.pages.iter().all(|&(a, e)| pages::unchanged(a, e - a, b.seq));
         self.placed.clear();
-        self.placed.resize(b.asks.len(), (0, 0));
+        self.placed.resize(b.asks.len(), Placed::default());
     }
 
     /// `n` told to `COUNTS`.
@@ -3901,12 +3921,10 @@ impl Builder {
 
     /// The place of the section's ask `k`: found for it already, while nothing moved since; known; or worked
     /// out.
-    fn place_of(&mut self, k: usize, a: &Ask) -> Option<u32> {
+    fn place_of(&mut self, k: usize, a: &Ask) -> Option<Placed> {
         let how = memo_how();
-        if let Some(&(stamp, i)) = self.placed.get(k).filter(|_| how == super::scan::How::On) {
-            if stamp == self.imgs.stamp + 1 {
-                return Some(i);
-            }
+        if let Some(p) = self.placed.get(k).filter(|p| p.stamp == self.imgs.stamp + 1 && how == super::scan::How::On) {
+            return Some(*p);
         }
         let i = match self.memo.known(a, self.frame as u32, &self.imgs.vers).filter(|_| how != super::scan::How::Off) {
             Some(i) => {
@@ -3922,24 +3940,31 @@ impl Builder {
             }
             None => self.work_out(a)?,
         };
+        let class = if a.what == super::scan::What::Image || a.what == super::scan::What::None { class_of_index(a.view.storage, i).map_or(0, |c| 1 + c as u32) } else { 0 };
         // (What working it out moved is before it.)
-        if let Some(p) = self.placed.get_mut(k) {
-            *p = (self.imgs.stamp + 1, i);
+        let p = Placed { stamp: self.imgs.stamp + 1, i, class };
+        if let Some(x) = self.placed.get_mut(k) {
+            *x = p;
         }
-        Some(i)
+        Some(p)
     }
 
     /// The scan's record: its images and samplers given their places, then as any (`placed`).
     fn record_ready(&mut self, s: &Stage, r: &Ready, room: &mut Room) -> Option<u64> {
         let uses = &room.uses[r.uses.0 as usize..(r.uses.0 + r.uses.1) as usize];
         let rec = &mut room.words[r.rec.0 as usize..(r.rec.0 + r.rec.1) as usize];
+        // (The classes of its images with their places, as `classes_sig` tells them.)
+        let mut sig = 0u64;
         if !uses.is_empty() {
             let _p = Prof::new(10);
             self.memo.n[0] += uses.len() as u64;
-            for &(k, at) in uses {
-                let i = self.place_of(k as usize, room.asks.get(k as usize)?)?;
-                if let Some(w) = rec.get_mut(at as usize) {
-                    *w = i;
+            for u in uses {
+                let p = self.place_of(u.ask as usize, room.asks.get(u.ask as usize)?)?;
+                if let Some(w) = rec.get_mut(u.at as usize) {
+                    *w = p.i;
+                }
+                if u.res != 0 {
+                    sig = class_put(sig, u.res - 1, p.class);
                 }
             }
         }
@@ -3947,7 +3972,14 @@ impl Builder {
         if !r.placed {
             self.ex.place(s.w, &s.p.plan, rec).ok()?;
         }
-        Some(classes_sig(&s.p.layout, rec))
+        if memo_how() == super::scan::How::Check {
+            MEMO_CHECKED[0].fetch_add(1, Relaxed);
+            let now = classes_sig(&s.p.layout, rec);
+            if now != sig && MEMO_CHECKED[1].fetch_add(1, Relaxed) < 40 {
+                crate::warn!("half: places check: frame {}: program {:016x}: the classes of its images {sig:016x}, worked out from its record {now:016x}", self.frame + 1, s.p.hash);
+            }
+        }
+        Some(sig)
     }
 
     fn record_into(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &mut Vec<u32>, srcs: &mut ::native::record::Sources, seen: Seen) -> Option<u64> {
@@ -4239,15 +4271,16 @@ impl Builder {
                 }
                 let a = a64(w(2) & !3, w(3));
                 let data = a64(w(4), w(5));
-                let vals: Vec<u32> = match data_sel {
-                    1 => vec![data as u32],
-                    2 => vec![data as u32, (data >> 32) as u32],
-                    _ => Vec::new(),
+                let both = [data as u32, (data >> 32) as u32];
+                let vals = match data_sel {
+                    1 => &both[..1],
+                    2 => &both[..],
+                    _ => &[],
                 };
                 if !vals.is_empty() {
                     self.claim(a, 4 * vals.len() as u64);
                     super::solo::mark("label", a, self.sub_seq);
-                    if self.put_words(a, &vals).is_ok() {
+                    if self.put_words(a, vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
@@ -4260,7 +4293,7 @@ impl Builder {
                 }
                 if self.solo {
                     if !vals.is_empty() {
-                        self.acts.write(a, &vals);
+                        self.acts.write(a, vals);
                     } else if matches!(data_sel, 3 | 4) {
                         self.acts.clock(a);
                     }
@@ -4295,10 +4328,10 @@ impl Builder {
                 let dst = (c >> 8) & 0xF;
                 let no_incr = (c >> 16) & 1 != 0;
                 if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
-                    let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    let vals = if no_incr { &p[p.len() - 1..] } else { &p[3..] };
                     let a = a64(w(1), w(2));
                     self.claim(a, 4 * vals.len() as u64);
-                    if self.put_words(a, &vals).is_ok() {
+                    if self.put_words(a, vals).is_ok() {
                         wrote = Some((a, 4 * vals.len() as u64));
                     }
                     for (k, &v) in vals.iter().enumerate() {
@@ -4309,7 +4342,7 @@ impl Builder {
                         crate::info!("half: frame builder: shot label: queue {:#x} WRITE_DATA {a:#x} <- {vals:x?} (control {c:#x})", self.cur_queue);
                     }
                     if self.solo {
-                        self.acts.write(a, &vals);
+                        self.acts.write(a, vals);
                     }
                 }
             }
@@ -5314,7 +5347,7 @@ impl Builder {
         // (What it shares with the draw before where their state is one.)
         let mut same = self.same.take();
         let images = |b: &Builder| (b.frame, b.imgs.epoch, b.imgs.moves);
-        let one = same.as_ref().is_some_and(|s| Arc::ptr_eq(&s.st, &plan.st));
+        let one = same.as_ref().is_some_and(|s| s.st == plan.st.keys().0);
         if !one || same.as_ref().is_none_or(|s| s.at != images(self)) {
             let targets = self.draw_targets(plan);
             // (As they are once its targets are found: what its records change is the next draw's to see.)
@@ -5322,11 +5355,11 @@ impl Builder {
             match &mut same {
                 Some(s) => {
                     if !one {
-                        (s.st, s.pipe) = (plan.st.clone(), None);
+                        (s.st, s.pipe) = (plan.st.keys().0, None);
                     }
                     (s.targets, s.at) = (targets, at);
                 }
-                None => same = Some(Box::new(Same { st: plan.st.clone(), targets, at, pipe: None })),
+                None => same = Some(Box::new(Same { st: plan.st.keys().0, targets, at, pipe: None })),
             }
         }
         if let Some(s) = same.as_mut().filter(|_| !self.lost) {
@@ -5354,7 +5387,15 @@ impl Builder {
         let pipe = match same.pipe.filter(|p| p.0 == from) {
             Some(p) => p.1,
             None => {
-                let Some(p) = self.draw_pipe((vs, vwords, vsig), f.zip(pwords).map(|(p, r)| (p.p, r, psig)), plan) else { return };
+                let key = (from, plan.st.keys().1);
+                let p = match self.drawn.get(&key) {
+                    Some(&p) => p,
+                    None => {
+                        let Some(p) = self.draw_pipe((vs, vwords, vsig), f.zip(pwords).map(|(p, r)| (p.p, r, psig)), plan) else { return };
+                        self.drawn.insert(key, p);
+                        p
+                    }
+                };
                 same.pipe = Some((from, p));
                 p
             }
@@ -5453,7 +5494,7 @@ impl Builder {
             return self.draw_quick(v, f, plan, room);
         }
         // (What it shares with the draw before where their state is one.)
-        let mut same = self.same.take().filter(|s| Arc::ptr_eq(&s.st, &plan.st));
+        let mut same = self.same.take().filter(|s| s.st == plan.st.keys().0);
         let images = (self.frame, self.imgs.epoch, self.imgs.moves);
         let targets = match same.as_ref().filter(|s| s.at == images) {
             Some(s) => s.targets,
@@ -5525,7 +5566,7 @@ impl Builder {
         let kept = pipe.map(|p| (from, p));
         match &mut same {
             Some(s) => (s.targets, s.at, s.pipe) = (targets, images, kept),
-            None => same = Some(Box::new(Same { st: plan.st.clone(), targets, at: images, pipe: kept })),
+            None => same = Some(Box::new(Same { st: plan.st.keys().0, targets, at: images, pipe: kept })),
         }
         self.same = same;
         let Some(pipe) = pipe else { return };

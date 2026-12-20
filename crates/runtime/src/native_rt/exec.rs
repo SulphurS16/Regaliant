@@ -6307,6 +6307,8 @@ pub(super) struct GuestOp {
 /// What the guest thread does once the GPU has passed a value (`Run::guest`).
 enum GuestDone {
     Write(u64, Vec<u32>),
+    /// One word or two.
+    Words(u64, [u32; 2], bool),
     Clock(u64),
     Eop(u32),
     /// A flip's ticket, and when the title handed its submission over, the pre-walk and the
@@ -6413,7 +6415,7 @@ static GUEST_APPLY_NS: AtomicU64 = AtomicU64::new(0);
 /// A guest effect's kind, for the guest thread's slow batches' lines.
 fn guest_kind(a: &GuestDone) -> usize {
     match a {
-        GuestDone::Write(..) => 0,
+        GuestDone::Write(..) | GuestDone::Words(..) => 0,
         GuestDone::Clock(..) => 1,
         GuestDone::Eop(..) => 2,
         GuestDone::Commit(..) => 3,
@@ -6510,6 +6512,7 @@ pub(super) fn marks_on(ex: &mut Exec) {
 /// statistics, and its own mark.
 pub(super) enum Done {
     Write(u64, Vec<u32>),
+    Words(u64, [u32; 2], bool),
     Clock(u64),
     Eop(u32),
     Commit(u64),
@@ -6536,6 +6539,7 @@ pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, gather: bool, ranges: &[
     }
     out.extend(acts.into_iter().map(|a| match a {
         Done::Write(a, d) => GuestDone::Write(a, d),
+        Done::Words(a, w, two) => GuestDone::Words(a, w, two),
         Done::Clock(a) => GuestDone::Clock(a),
         Done::Eop(c) => GuestDone::Eop(c),
         Done::Commit(t) => GuestDone::Commit(t, [0; 5]),
@@ -6614,6 +6618,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     if n < 30 || super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                         let what: Vec<String> = acts.iter().map(|a| match a {
                             GuestDone::Write(addr, d) => format!("write {addr:#x} {d:x?}"),
+                            GuestDone::Words(addr, w, two) => format!("write {addr:#x} {:x?}", &w[..1 + *two as usize]),
                             GuestDone::Clock(addr) => format!("timestamp {addr:#x}"),
                             GuestDone::Eop(c) => format!("interrupt {c:#x}"),
                             GuestDone::Commit(t, _) => format!("flip commit {t}"),
@@ -6629,15 +6634,17 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     }
                     for a in acts {
                         let (k, t1) = (guest_kind(&a), Instant::now());
-                        match a {
-                            GuestDone::Write(addr, data) => {
-                                if wb_turn_on() {
-                                    wb_turn_count(2, addr, &data);
-                                }
-                                super::ww::zero_clear(addr, data.len() as u64 * 4, super::ww::ZC_GUEST);
-                                super::solo::mark("label there", addr, data.first().copied().unwrap_or(0) as u64);
-                                crate::gpu::cp::native_guest_write(addr, &data)
+                        let label = |addr: u64, data: &[u32]| {
+                            if wb_turn_on() {
+                                wb_turn_count(2, addr, data);
                             }
+                            super::ww::zero_clear(addr, data.len() as u64 * 4, super::ww::ZC_GUEST);
+                            super::solo::mark("label there", addr, data.first().copied().unwrap_or(0) as u64);
+                            crate::gpu::cp::native_guest_write(addr, data)
+                        };
+                        match a {
+                            GuestDone::Write(addr, data) => label(addr, &data),
+                            GuestDone::Words(addr, w, two) => label(addr, &w[..1 + two as usize]),
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
                             GuestDone::Commit(t, hand) => {

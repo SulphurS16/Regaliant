@@ -99,6 +99,37 @@ pub struct PlanState {
     pub vs_wave64: bool,
     /// A DB_RENDER_CONTROL clear: (depth, stencil, their values).
     pub ds_clear: Option<(bool, bool, f32, u32)>,
+    /// Its numbers (`keys`), once somebody has asked for them.
+    keys: OnceLock<(u64, u64)>,
+}
+
+impl PlanState {
+    /// All of it as one number, and what of it chooses the pipeline as another: two states with one number are
+    /// one state (64 bits of SipHash; a run has some thousands). Worked out by whoever asks first, a helper: by
+    /// the scan's thread, which all others wait behind, it was 1.2 ms of a frame (runs 20261220-013542 to
+    /// -014140).
+    pub fn keys(&self) -> (u64, u64) {
+        *self.keys.get_or_init(|| self.hashed())
+    }
+
+    fn hashed(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let new = std::collections::hash_map::DefaultHasher::new;
+        let mut h = new();
+        (&self.ps, self.vs_wave64, &self.desc).hash(&mut h);
+        let pipe = h.finish();
+        let (d, mut h) = (&self.dynamic, new());
+        (pipe, &self.colors, &self.depth, self.extent).hash(&mut h);
+        self.ds_clear.map(|c| (c.0, c.1, c.2.to_bits(), c.3)).hash(&mut h);
+        let v = &d.viewport;
+        [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits).hash(&mut h);
+        (d.scissor.offset.x, d.scissor.offset.y, d.scissor.extent.width, d.scissor.extent.height).hash(&mut h);
+        (d.cull.as_raw(), d.front.as_raw(), d.topology.as_raw(), d.restart, d.z_test, d.z_write, d.z_op.as_raw(), d.s_test).hash(&mut h);
+        d.stencil.map(|s| [s.0.as_raw() as u32, s.1.as_raw() as u32, s.2.as_raw() as u32, s.3.as_raw() as u32, s.4, s.5, s.6]).hash(&mut h);
+        d.bias.map(|b| [b.0, b.1, b.2].map(f32::to_bits)).hash(&mut h);
+        d.blend_constants.map(f32::to_bits).hash(&mut h);
+        (h.finish(), pipe)
+    }
 }
 
 /// Two draws' states alike bit for bit (the dynamic state's floats by their bits).
@@ -386,7 +417,7 @@ pub fn plan_state(regs: &Regs, ps_exports: Option<u32>, writes_memory: bool, ind
     }
     let ps = PsState { inputs, input_addr: r(0x286D0), mrt: mrt_spec, early: r(0x2880C) & (1 << 12) != 0, early_ok: early_ok(&r), wave64: (in_control >> 15) & 1 == 0 };
     let vs_wave64 = (r(0x28B54) >> 22) & 1 == 0;
-    Ok(PlanState { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, ds_clear })
+    Ok(PlanState { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, ds_clear, keys: OnceLock::new() })
 }
 
 /// `plan`'s part of the draw's own over its state: its arguments and the bytes they read.
@@ -477,4 +508,106 @@ pub fn plan_args(regs: &Regs, ds: &DrawState, cmd: &Command, st: Arc<PlanState>)
         (DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance: 0, index_bytes }, Some((index, count as u64 * bytes)))
     };
     Ok(Plan { st, args, indices, reads: Vec::new(), base_instance: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> PlanState {
+        let key = ImageKey { base: 0x10_0000, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let c = Surface { key, mip: 0, slice: 0, meta: 0, clear: [0; 2], stencil: 0 };
+        let op = (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS, 0, 0, 0);
+        PlanState {
+            desc: GfxDesc { colors: [vk::Format::UNDEFINED; 8], depth: vk::Format::UNDEFINED, blend: [0; 8], masks: [0; 8], topology_class: 2, depth_clamp: false, rect: false },
+            dynamic: DynState {
+                viewport: vk::Viewport::default(),
+                scissor: vk::Rect2D::default(),
+                cull: vk::CullModeFlags::NONE,
+                front: vk::FrontFace::CLOCKWISE,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                restart: false,
+                z_test: false,
+                z_write: false,
+                z_op: vk::CompareOp::ALWAYS,
+                s_test: false,
+                stencil: [op; 2],
+                bias: None,
+                blend_constants: [0.0; 4],
+            },
+            colors: [Some(c), None, None, None, None, None, None, None],
+            depth: None,
+            extent: (64, 64),
+            ps: PsState { inputs: vec![(0, false, None)], input_addr: 2, mrt: [(0, 0); 8], early: false, early_ok: true, wave64: false },
+            vs_wave64: false,
+            ds_clear: None,
+            keys: OnceLock::new(),
+        }
+    }
+
+    /// Every part of a state counts for its number, and what chooses the pipeline for that one.
+    #[test]
+    fn a_state_by_its_number() {
+        let of = |f: &dyn Fn(&mut PlanState)| {
+            let mut s = state();
+            f(&mut s);
+            s
+        };
+        let same = of(&|_| ());
+        assert!(same.keys().0 != same.keys().1);
+        assert_eq!(of(&|_| ()).keys(), same.keys());
+        // (What the pipeline is made with, then what it takes from the draw.)
+        let baked: Vec<Box<dyn Fn(&mut PlanState)>> = vec![
+            Box::new(|s| s.desc.colors[7] = vk::Format::R8_UNORM),
+            Box::new(|s| s.desc.depth = vk::Format::D32_SFLOAT),
+            Box::new(|s| s.desc.blend[3] = 1),
+            Box::new(|s| s.desc.masks[0] = 15),
+            Box::new(|s| s.desc.topology_class = 1),
+            Box::new(|s| s.desc.depth_clamp = true),
+            Box::new(|s| s.desc.rect = true),
+            Box::new(|s| s.ps.inputs[0].2 = Some(1)),
+            Box::new(|s| s.ps.input_addr = 3),
+            Box::new(|s| s.ps.mrt[5].1 = 1),
+            Box::new(|s| s.ps.early = true),
+            Box::new(|s| s.ps.early_ok = false),
+            Box::new(|s| s.ps.wave64 = true),
+            Box::new(|s| s.vs_wave64 = true),
+        ];
+        let taken: Vec<Box<dyn Fn(&mut PlanState)>> = vec![
+            Box::new(|s| s.colors[0].as_mut().unwrap().slice = 1),
+            Box::new(|s| s.colors[0].as_mut().unwrap().clear[1] = 1),
+            Box::new(|s| s.colors.swap(0, 1)),
+            Box::new(|s| s.depth = s.colors[0].map(|c| (c, false))),
+            Box::new(|s| s.depth = s.colors[0].map(|c| (c, true))),
+            Box::new(|s| s.extent.1 = 65),
+            Box::new(|s| s.ds_clear = Some((true, false, 0.0, 0))),
+            Box::new(|s| s.ds_clear = Some((true, false, 1.0, 0))),
+            Box::new(|s| s.dynamic.viewport.y = -0.0),
+            Box::new(|s| s.dynamic.viewport.max_depth = 1.0),
+            Box::new(|s| s.dynamic.scissor.offset.x = -1),
+            Box::new(|s| s.dynamic.scissor.extent.height = 1),
+            Box::new(|s| s.dynamic.cull = vk::CullModeFlags::BACK),
+            Box::new(|s| s.dynamic.front = vk::FrontFace::COUNTER_CLOCKWISE),
+            Box::new(|s| s.dynamic.topology = vk::PrimitiveTopology::TRIANGLE_STRIP),
+            Box::new(|s| s.dynamic.restart = true),
+            Box::new(|s| s.dynamic.z_test = true),
+            Box::new(|s| s.dynamic.z_write = true),
+            Box::new(|s| s.dynamic.z_op = vk::CompareOp::LESS),
+            Box::new(|s| s.dynamic.s_test = true),
+            Box::new(|s| s.dynamic.stencil[0].4 = 1),
+            Box::new(|s| s.dynamic.stencil[1].6 = 1),
+            Box::new(|s| s.dynamic.stencil[1].3 = vk::CompareOp::NEVER),
+            Box::new(|s| s.dynamic.bias = Some((0.0, 0.0, 0.0))),
+            Box::new(|s| s.dynamic.bias = Some((0.0, 0.0, 1.0))),
+            Box::new(|s| s.dynamic.blend_constants[3] = 1.0),
+        ];
+        let mut seen = vec![same.keys().0];
+        for (k, f) in baked.iter().chain(&taken).enumerate() {
+            let s = of(&**f);
+            assert!(!seen.contains(&s.keys().0), "change {k} does not show");
+            assert!(!state_same(&s, &same), "change {k} is none");
+            assert_eq!(s.keys().1 != same.keys().1, k < baked.len(), "change {k} and the pipeline");
+            seen.push(s.keys().0);
+        }
+    }
 }

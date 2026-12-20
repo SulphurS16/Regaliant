@@ -445,7 +445,11 @@ pub struct Acts {
 
 impl Acts {
     pub fn write(&mut self, a: u64, vals: &[u32]) {
-        self.list.push(Done::Write(a, vals.to_vec()));
+        self.list.push(match *vals {
+            [x] => Done::Words(a, [x, 0], false),
+            [x, y] => Done::Words(a, [x, y], true),
+            _ => Done::Write(a, vals.to_vec()),
+        });
     }
     pub fn clock(&mut self, a: u64) {
         self.list.push(Done::Clock(a));

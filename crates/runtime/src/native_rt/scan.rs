@@ -181,6 +181,16 @@ impl Ask {
 /// The sets of places answers are kept in, a power of two (a frame's lists name some thousands of T#s).
 pub(super) const SETS: u32 = 1 << 15;
 
+/// A record's word for an image or sampler: which of its section's (`Body::asks`), the word, and the program's
+/// resource it is, plus one, where the class of the image there counts for the pipeline (`frame::classes_sig`;
+/// else 0).
+#[derive(Clone, Copy)]
+pub(super) struct Use {
+    pub ask: u32,
+    pub at: u32,
+    pub res: u32,
+}
+
 /// A record's word that stands for the answer of ask `word & !TAG`, until the record is whole.
 const TAG: u32 = 0xFE00_0000;
 
@@ -272,9 +282,9 @@ pub(super) struct Body {
     pub(super) writes: Vec<(&'static Prog, u32, u64, u64)>,
     pub(super) claims: Vec<(u64, u64)>,
     /// The images and samplers its records name, each once, and for each record the words they go into
-    /// (`Ready::uses`: the one's number here, the word in the record).
+    /// (`Ready::uses`).
     pub(super) asks: Vec<Ask>,
-    pub(super) uses: Vec<(u32, u32)>,
+    pub(super) uses: Vec<Use>,
     /// The guest memory the records were read from, and the pages it lies in (from and to, in order).
     pub(super) spans: Vec<Span>,
     pub(super) pages: Vec<(u64, u64)>,
@@ -441,6 +451,16 @@ pub(super) fn wait_for(there: impl Fn() -> bool) {
     }
 }
 
+/// The threads that wait for a section to be walked.
+static WALKERS: AtomicU64 = AtomicU64::new(0);
+
+/// `wait_for`, where a section's walk is among what is waited for.
+pub(super) fn wait_walked(there: impl Fn() -> bool) {
+    WALKERS.fetch_add(1, SeqCst);
+    wait_for(there);
+    WALKERS.fetch_sub(1, SeqCst);
+}
+
 /// Something a thread may wait for (`wait_for`) is so now, its store done.
 pub(super) fn wake() {
     if WAITING.load(SeqCst) != 0 {
@@ -490,9 +510,13 @@ impl Section {
         std::mem::take(&mut *self.body.lock())
     }
 
-    /// The builder is through it.
+    /// The builder is through it. (Whoever waits for one to be walked is woken, not those that wait for records
+    /// or memory: each of some 530 sections a frame woke them all.)
     pub(super) fn through(&self) {
-        self.reach(WALKED);
+        self.state.store(WALKED, SeqCst);
+        if WALKERS.load(SeqCst) != 0 {
+            wake();
+        }
     }
 
     pub(super) fn walked(&self) -> bool {
@@ -1362,6 +1386,8 @@ impl Maker {
                             self.stage(ps, b, &mut unsure);
                         }
                         let Ok(p) = plan else { continue };
+                        // (Its numbers, for the builder.)
+                        let _ = p.st.keys();
                         self.step.draw(p);
                         if let Some((a, n)) = p.indices {
                             self.reads(b, a, n.min(256 << 20));
@@ -1487,7 +1513,8 @@ impl Maker {
                 };
                 *x = 0;
                 let (k, new) = self.told.ask(a, &mut b.asks);
-                b.uses.push((k, at));
+                let classed = at == h.at && !matches!(h.kind, HandleKind::Sampler);
+                b.uses.push(Use { ask: k, at, res: if classed { h.resource as u32 + 1 } else { 0 } });
                 if a.what == What::Image && self.told.to_step(k) {
                     let base = (a.t[0] as u64 | (a.t[1] as u64 & 0xFF) << 32) << 8;
                     if new {

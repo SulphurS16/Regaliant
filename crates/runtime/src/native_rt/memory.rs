@@ -409,7 +409,7 @@ impl Shared {
         STATS[0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         if alone {
             STATS[6].fetch_add(1, Relaxed);
-            scan::wait_for(|| s.walked() || self.needed.load(SeqCst) > s.index || crate::gpu::shutting_down());
+            scan::wait_walked(|| s.walked() || self.needed.load(SeqCst) > s.index || crate::gpu::shutting_down());
         }
     }
 
