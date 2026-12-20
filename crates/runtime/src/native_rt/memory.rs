@@ -61,8 +61,14 @@ impl Held {
         };
         self.pages.moment(&mut Game, b.moment);
         step(0);
-        for &(p, r, a, n) in &b.writes {
-            self.write((p.hash, r), a, n, out);
+        let list: Vec<(u64, u64)> = b.writes.iter().map(|w| (w.2, w.3)).collect();
+        let mut first: Vec<usize> = Vec::with_capacity(list.len());
+        self.pages.want_to_write_all(&mut Game, &list, out, &mut |i| first.push(i));
+        if super::solo::on() {
+            for i in first {
+                let (p, r, a, n) = b.writes[i];
+                self.wrote((p.hash, r), a, n);
+            }
         }
         step(1);
         for &(a, n) in &b.effects {
@@ -116,9 +122,14 @@ impl Held {
 
     /// A program writes guest [a, a + n) through one of its resources, what it reads of it there too.
     pub fn write(&mut self, by: (u64, u32), a: u64, n: u64, out: &mut Copies) {
-        if !self.pages.want_to_write(&mut Game, a, n, out) || !super::solo::on() {
-            return;
+        if self.pages.want_to_write(&mut Game, a, n, out) && super::solo::on() {
+            self.wrote(by, a, n);
         }
+    }
+
+    /// Alone: a range a program writes for the first time in a frame: what of it goes back besides the rule
+    /// (`pages::written_back`).
+    fn wrote(&mut self, by: (u64, u32), a: u64, n: u64) {
         if n > pages::BACK_MAX {
             if self.lately.len() >= 4096 {
                 self.lately.pop_front();
@@ -312,15 +323,24 @@ impl Ring {
             (k.0, w.as_ptr() as *const u8, 4 * w.len() as u64)
         });
         let mut list: Vec<(u64, u64, u64)> = Vec::with_capacity(out.runs.len() + out.kept.len());
+        let mut copies: Vec<(usize, usize, usize)> = Vec::with_capacity(out.runs.len() + out.kept.len());
         for (a, src, n) in runs.chain(kept) {
             let Some(at) = self.room(n, free) else {
                 self.head = from;
                 return None;
             };
-            // SAFETY: readable memory of the game's (`Pages::take`), or words of `out`; the ring's
-            // bytes ours until the card has copied them (`free`).
-            unsafe { std::ptr::copy_nonoverlapping(src, self.part.ptr.add(at as usize), n as usize) };
+            copies.push((src as usize, self.part.ptr as usize + at as usize, n as usize));
             list.push((self.part.at + at, a, n));
+        }
+        // SAFETY: readable memory of the game's (`Pages::take`), or words of `out`; the ring's bytes ours
+        // until the card has copied them (`free`), each copy's its own.
+        let copy = |&(src, dst, n): &(usize, usize, usize)| unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
+        // (Many of them on the worker pool, by their number: nearly all are pages or less.)
+        const GROUP: usize = 32;
+        if copies.len() >= 3 * GROUP && copies.iter().map(|c| c.2).sum::<usize>() >= 512 << 10 {
+            crate::gpu::pool::for_each(copies.len().div_ceil(GROUP), &|g| copies[g * GROUP..((g + 1) * GROUP).min(copies.len())].iter().for_each(copy));
+        } else {
+            copies.iter().for_each(copy);
         }
         Some(list)
     }

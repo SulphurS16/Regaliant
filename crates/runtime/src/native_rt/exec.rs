@@ -5856,19 +5856,74 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         return;
     }
     let rec_dw = rdna::kernels::WB_GATHER_RECORD_DWORDS as usize;
-    let (mut pages, mut dwords) = (0u64, 0u64);
-    let mut slot = consumed;
     let exact = landed_exact();
-    let mut touched: Vec<u64> = Vec::new();
-    while slot != head {
-        let rec = unsafe { hdr.add(rdna::kernels::WB_GATHER_HEADER_DWORDS as usize + (slot & (n - 1)) as usize * rec_dw) };
+    let pages = head.wrapping_sub(consumed) as usize;
+    let at = |i: usize| (ptr as *const u32).wrapping_add(rdna::kernels::WB_GATHER_HEADER_DWORDS as usize + (consumed.wrapping_add(i as u32) & (n - 1)) as usize * rec_dw) as usize;
+    // SAFETY: a record of the ring the gather has written, the guest thread's until it is consumed below.
+    let store = |i: usize| unsafe { wb_page(at(i) as *const u32) };
+    // (Each record is another page: many of them on the worker pool. One after the other they were 9 to 10
+    // ms of a courtyard frame alone, nearly all while the game stood waiting for the label behind them, run
+    // 20261219-233734.)
+    let dwords = if pages >= 2 * WB_GROUP && !wb_turn_on() && wb_together() {
+        let sum = AtomicU64::new(0);
+        crate::gpu::pool::for_each(pages.div_ceil(WB_GROUP), &|g| {
+            let d: u64 = (g * WB_GROUP..((g + 1) * WB_GROUP).min(pages)).map(store).sum();
+            sum.fetch_add(d, Ordering::Relaxed);
+        });
+        sum.into_inner()
+    } else {
+        (0..pages).map(store).sum()
+    };
+    // SAFETY: as above.
+    let mut touched: Vec<u64> = if exact { (0..pages).map(|i| (MARKS_BASE >> 12) + unsafe { std::ptr::read_volatile(at(i) as *const u32) } as u64).collect() } else { Vec::new() };
+    let pages = pages as u64;
+    unsafe { std::ptr::write_volatile(hdr.add(1), head) };
+    wb_landed(ptr, heads, k, m, exact, n, rec_dw, &mut touched);
+    if !touched.is_empty() {
+        let mut g = GATHER_LANDED.lock();
+        g.push((m, touched));
+        GATHER_LANDED_FIRST.fetch_min(m, Ordering::Release);
+    }
+    WB_APPLIED[0].fetch_add(pages, Ordering::Relaxed);
+    WB_APPLIED[1].fetch_add(dwords, Ordering::Relaxed);
+    let dropped = unsafe { std::ptr::read_volatile(hdr.add(2)) } as u64;
+    let before = WB_APPLIED[2].swap(dropped, Ordering::Relaxed);
+    // (Gathers that dropped pages, the first 60: their marks were cleared, those GPU writes never
+    // reach guest memory. Drops at the level's start came with the fault family's casts,
+    // NATIVE-FINDINGS.md 2026-12-04.)
+    if dropped > before {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 60 {
+            crate::warn!("native exec: alone mode: exact write-backs: gather {k} dropped {} pages (the ring of {n} records full; {pages} applied from it now, {} dropped so far): those GPU writes are lost to guest memory", dropped - before, dropped);
+        }
+    }
+    WB_APPLIED[3].store(unsafe { std::ptr::read_volatile(hdr.add(4)) } as u64, Ordering::Relaxed);
+    WB_PEAK.fetch_max(unsafe { std::ptr::read_volatile(hdr.add(6)) } as u64, Ordering::Relaxed);
+}
+
+/// The gathers' pages stored in one go by one thread of the pool (`wb_apply`).
+const WB_GROUP: usize = 24;
+
+/// `DS_NATIVE_WB_TOGETHER=0`: the gathers' pages stored by the guest thread alone, as until 2026-12-20.
+fn wb_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WB_TOGETHER").ok().as_deref() != Some("0"))
+}
+
+/// A record of the gathers' ring: a page and the dwords of it the card wrote, stored into guest memory.
+/// Those dwords' number.
+///
+/// # Safety
+/// `rec` is such a record, whole, and nobody writes it meanwhile.
+unsafe fn wb_page(rec: *const u32) -> u64 {
+    let mut dwords = 0u64;
+    {
         let page = unsafe { std::ptr::read_volatile(rec) } as u64;
         let base = MARKS_BASE + page * 4096;
-        if exact {
-            touched.push(base >> 12);
-        }
         // (Not imported, or it would not have come through the ring: its window wanted.)
-        super::imports::ask_used(base, EXEC_FLIPS.load(Ordering::Relaxed), true);
+        if !super::solo::on() {
+            super::imports::ask_used(base, EXEC_FLIPS.load(Ordering::Relaxed), true);
+        }
         // (Stored straight from the ring, in cached memory (`Gpu::buffer_cached`: read uncached
         // it took 1-3.6 s a gather at the boot's and the level's start, NATIVE-FINDINGS.md
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
@@ -5908,10 +5963,14 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         if hi > lo {
             crate::gpu::cp::native_guest_invalidate(base + 4 * lo as u64, 4 * (hi - lo) as u64);
         }
-        pages += 1;
-        slot = slot.wrapping_add(1);
     }
-    unsafe { std::ptr::write_volatile(hdr.add(1), head) };
+    dwords
+}
+
+/// The pages gather `k` stored straight into imported guest memory, into `touched`.
+#[allow(clippy::too_many_arguments)]
+fn wb_landed(ptr: usize, heads: usize, k: u64, m: u64, exact: bool, n: u32, rec_dw: usize, touched: &mut Vec<u64>) {
+    let hdr = ptr as *mut u32;
     // (`landed_exact`: the pages it stored straight into imported guest memory, from its landed
     // list up to its head after this gather. Those had been missed: the fault family's casts in 1
     // of 3 boots, run -014023.)
@@ -5944,26 +6003,6 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
         }
         g[i].1 = lh;
     }
-    if !touched.is_empty() {
-        let mut g = GATHER_LANDED.lock();
-        g.push((m, touched));
-        GATHER_LANDED_FIRST.fetch_min(m, Ordering::Release);
-    }
-    WB_APPLIED[0].fetch_add(pages, Ordering::Relaxed);
-    WB_APPLIED[1].fetch_add(dwords, Ordering::Relaxed);
-    let dropped = unsafe { std::ptr::read_volatile(hdr.add(2)) } as u64;
-    let before = WB_APPLIED[2].swap(dropped, Ordering::Relaxed);
-    // (Gathers that dropped pages, the first 60: their marks were cleared, those GPU writes never
-    // reach guest memory. Drops at the level's start came with the fault family's casts,
-    // NATIVE-FINDINGS.md 2026-12-04.)
-    if dropped > before {
-        static N: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 60 {
-            crate::warn!("native exec: alone mode: exact write-backs: gather {k} dropped {} pages (the ring of {n} records full; {pages} applied from it now, {} dropped so far): those GPU writes are lost to guest memory", dropped - before, dropped);
-        }
-    }
-    WB_APPLIED[3].store(unsafe { std::ptr::read_volatile(hdr.add(4)) } as u64, Ordering::Relaxed);
-    WB_PEAK.fetch_max(unsafe { std::ptr::read_volatile(hdr.add(6)) } as u64, Ordering::Relaxed);
 }
 
 /// `DS_NATIVE_WB_TURN=1` (diagnosis): the write-backs' dwords that turn a guest 0 into 1 counted

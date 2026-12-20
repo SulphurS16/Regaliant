@@ -95,6 +95,14 @@ pub trait Memory {
     /// The words of pages [p0, p1) kept as they are now, where they are not kept already: each such
     /// page's to `f`.
     fn keep(&mut self, p0: u64, p1: u64, f: &mut dyn FnMut(u64, &[u32]));
+    /// `keep` of many runs of pages: each page that could be read, with its words for the card.
+    fn keep_many(&mut self, runs: &[(u64, u64)]) -> Vec<(u64, Box<Laid>)> {
+        let mut v = Vec::new();
+        for &(p0, p1) in runs {
+            self.keep(p0, p1, &mut |p, w| v.push((p, Laid::whole(w))));
+        }
+        v
+    }
     /// The frames the current renderer is through: every result of theirs is in guest memory.
     fn committed(&self) -> u32;
     /// The blocks of guest memory the engine's allocate gave out since they were last asked for
@@ -175,6 +183,20 @@ pub struct Laid {
 
 /// Their room, used again: ~900 a frame.
 static LAID: Mutex<Vec<Box<Laid>>> = Mutex::new(Vec::new());
+
+impl Laid {
+    fn room() -> Box<Laid> {
+        LAID.lock().pop().unwrap_or_else(|| Box::new(Laid { words: [0; 1024], set: [0; 16] }))
+    }
+
+    /// All words of a page.
+    fn whole(w: &[u32]) -> Box<Laid> {
+        let mut l = Laid::room();
+        l.words.copy_from_slice(w);
+        l.set = [u64::MAX; 16];
+        l
+    }
+}
 
 /// What the takes did, for the log.
 #[derive(Default, Clone, Copy)]
@@ -415,13 +437,27 @@ impl State {
     fn lay(&self, p: u64, k: usize, w: &[u32]) {
         let mut g = self.ready.lock();
         let l = g.entry(p).or_insert_with(|| {
-            let mut l = LAID.lock().pop().unwrap_or_else(|| Box::new(Laid { words: [0; 1024], set: [0; 16] }));
+            let mut l = Laid::room();
             l.set = [0; 16];
             l
         });
         l.words[k..k + w.len()].copy_from_slice(w);
         words(k as u64, (k + w.len()) as u64, |i, m| l.set[i] |= m);
         self.any.store(true, Ordering::SeqCst);
+    }
+
+    /// Whole pages laid ready for the card.
+    fn lay_whole(&self, pages: Vec<(u64, Box<Laid>)>) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut old = Vec::new();
+        {
+            let mut g = self.ready.lock();
+            old.extend(pages.into_iter().filter_map(|(p, l)| g.insert(p, l)));
+            self.any.store(true, Ordering::SeqCst);
+        }
+        LAID.lock().append(&mut old);
     }
 
     /// The blocks the engine gave out so far begin anew; what one thread has begun the other waits for.
@@ -714,21 +750,53 @@ impl Pages {
     /// pages that become the GPU's go to the card once, as their words are kept; of those that are, the
     /// CPU's words are told by when the GPU wrote there before.
     pub fn want_to_write(&mut self, mem: &mut impl Memory, a: u64, n: u64, out: &mut Copies) -> bool {
-        let Some((x, y)) = self.clip(a, n) else { return false };
-        let (p0, p1) = (x / PAGE, y.div_ceil(PAGE));
-        self.looks(mem, p0, p1);
-        let first = self.marks(a, n, p0, p1);
-        if first {
-            mem.goes_back(a, n);
-            self.take_over(mem, p0, p1);
-        }
-        if self.s.any_needed(p0, p1) {
-            self.take(mem, p0, p1, out);
-        }
-        if first {
-            self.written(p0, p1);
-        }
+        let mut first = false;
+        self.want_to_write_all(mem, &[(a, n)], out, &mut |_| first = true);
         first
+    }
+
+    /// `want_to_write` of each of `list` (address, bytes), the pages that become the GPU's taken over
+    /// together (`Memory::keep_many`): `first` is told the number in the list of each range that is the
+    /// frame's first there. (One after the other they were 3 to 5 ms of a courtyard frame in three sections
+    /// the builder stood waiting for, 720 pages, run 20261219-234213.)
+    pub fn want_to_write_all(&mut self, mem: &mut impl Memory, list: &[(u64, u64)], out: &mut Copies, first: &mut dyn FnMut(usize)) {
+        let mut runs_over: Vec<(u64, u64)> = Vec::new();
+        let mut then: Vec<(u64, u64, bool)> = Vec::with_capacity(list.len());
+        for (i, &(a, n)) in list.iter().enumerate() {
+            let Some((x, y)) = self.clip(a, n) else { continue };
+            let (p0, p1) = (x / PAGE, y.div_ceil(PAGE));
+            self.looks(mem, p0, p1);
+            let new = self.marks(a, n, p0, p1);
+            if new {
+                mem.goes_back(a, n);
+                self.take_over(p0, p1, &mut runs_over);
+                first(i);
+            }
+            then.push((p0, p1, new));
+        }
+        if !runs_over.is_empty() {
+            let pages: u64 = runs_over.iter().map(|r| r.1 - r.0).sum();
+            let laid = mem.keep_many(&runs_over);
+            let kept = laid.len() as u64;
+            self.stats.kept += kept;
+            self.stats.bytes += kept * PAGE;
+            // (Again where nothing was mapped.)
+            if kept < pages {
+                let have: HashSet<u64> = laid.iter().map(|l| l.0).collect();
+                for p in runs_over.iter().flat_map(|r| r.0..r.1).filter(|p| !have.contains(p)) {
+                    self.s.need_all(p, p + 1);
+                }
+            }
+            self.s.lay_whole(laid);
+        }
+        for (p0, p1, new) in then {
+            if self.s.any_needed(p0, p1) {
+                self.take(mem, p0, p1, out);
+            }
+            if new {
+                self.written(p0, p1);
+            }
+        }
     }
 
     /// The windows of pages [p0, p1) not looked at for this moment yet looked at.
@@ -835,7 +903,14 @@ impl Pages {
         if !self.marks(a, n, p0, p1) {
             return false;
         }
-        self.take_over(mem, p0, p1);
+        let mut over = Vec::new();
+        self.take_over(p0, p1, &mut over);
+        let laid = mem.keep_many(&over);
+        let have: HashSet<u64> = laid.iter().map(|l| l.0).collect();
+        for p in over.iter().flat_map(|r| r.0..r.1).filter(|p| !have.contains(p)) {
+            self.s.need_all(p, p + 1);
+        }
+        self.s.lay_whole(laid);
         self.written(p0, p1);
         true
     }
@@ -855,26 +930,17 @@ impl Pages {
         !all
     }
 
-    /// Those of pages [p0, p1) that are not the GPU's yet become so: their words kept as they stand, and
-    /// on their way to the card.
-    fn take_over(&mut self, mem: &mut impl Memory, p0: u64, p1: u64) {
-        let (bytes, all) = (&mut self.stats.bytes, &mut self.stats.kept);
+    /// Those of pages [p0, p1) that are not the GPU's yet become so, into `over`: their words are to be kept
+    /// as they stand, and to go to the card. (The thread that looks ahead may find one written before that:
+    /// not kept yet, it is needed again, and compared then.)
+    fn take_over(&mut self, p0: u64, p1: u64, over: &mut Vec<(u64, u64)>) {
         let s = &self.s;
         runs(|w| !s.own[w].load(Ordering::SeqCst), p0, p1, |x, y| {
-            // (No longer needed before they are read, as in `take`; again where nothing is mapped.)
+            // (No longer needed before they are read, as in `take`.)
             words(x, y, |w, m| {
                 s.need[w].fetch_and(!m, Ordering::SeqCst);
             });
-            let mut kept = 0;
-            mem.keep(x, y, &mut |p, w| {
-                kept += 1;
-                *bytes += PAGE;
-                s.lay(p, 0, w)
-            });
-            *all += kept;
-            if kept < y - x {
-                s.need_all(x, y);
-            }
+            over.push((x, y));
         });
         words(p0, p1, |w, m| {
             s.own[w].fetch_or(m, Ordering::SeqCst);
@@ -1614,6 +1680,37 @@ fn page_now(p: u64) -> [u32; 1024] {
     unsafe { std::ptr::read_volatile((p * PAGE) as *const [u32; 1024]) }
 }
 
+/// How many of these pages of the span the process has in memory (a diagnosis): the others the system makes at
+/// their first touch.
+fn resident(pages: &[u64]) -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    let mut v: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = pages.iter().map(|&p| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: (SPAN_BASE + p * PAGE) as *mut _, ..unsafe { std::mem::zeroed() } }).collect();
+    // SAFETY: a question about this process' own pages, the list as long as told.
+    let ok = unsafe { K32QueryWorkingSetEx(windows_sys::Win32::System::Threading::GetCurrentProcess(), v.as_mut_ptr() as *mut _, (v.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) };
+    if ok == 0 {
+        return usize::MAX;
+    }
+    // SAFETY: filled in by the call.
+    v.iter().filter(|x| unsafe { x.VirtualAttributes.Flags } & 1 != 0).count()
+}
+
+/// The words of page `p` of the span, mapped, kept as they are now, and for the card.
+fn keep_page(p: u64) -> Box<Laid> {
+    let b = SPAN_BASE / PAGE + p;
+    // (Words kept from before it became the GPU's count for nothing.)
+    let mut m = shard(b).lock();
+    let mut w = Kept::of(&page_now(b));
+    let l = Laid::whole(&w.words);
+    // (The system tells of a page nobody had touched as written once this has read it: a mark of ours, as a
+    // landing's. Taken for the CPU's, the buffers only the card writes went back from then on, 26,000 pages a
+    // frame in the title, run 20261219-060853.)
+    w.landed = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
+    if m.insert(b, w).is_none() {
+        KEPT_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+    l
+}
+
 /// The game's memory itself.
 pub struct Game;
 
@@ -1644,29 +1741,52 @@ impl Memory for Game {
     }
 
     fn keep(&mut self, p0: u64, p1: u64, f: &mut dyn FnMut(u64, &[u32])) {
-        let b = SPAN_BASE / PAGE;
         let mut p = p0;
         while p < p1 {
             let (e, readable) = self.run(SPAN_BASE + p * PAGE);
             let e = (e.max(SPAN_BASE) - SPAN_BASE).div_ceil(PAGE).clamp(p + 1, p1);
             if readable {
                 for q in p..e {
-                    // (Words kept from before it became the GPU's count for nothing.)
-                    let mut m = shard(b + q).lock();
-                    let mut w = Kept::of(&page_now(b + q));
-                    f(q, &w.words);
-                    // (The system tells of a page nobody had touched as written once this has read it:
-                    // a mark of ours, as a landing's. Taken for the CPU's, the buffers only the card
-                    // writes went back from then on, 26,000 pages a frame in the title, run
-                    // 20261219-060853.)
-                    w.landed = LANDINGS.fetch_add(1, Ordering::SeqCst) + 1;
-                    if m.insert(b + q, w).is_none() {
-                        KEPT_PAGES.fetch_add(1, Ordering::Relaxed);
-                    }
+                    f(q, &keep_page(q).words);
                 }
             }
             p = e;
         }
+    }
+
+    fn keep_many(&mut self, runs: &[(u64, u64)]) -> Vec<(u64, Box<Laid>)> {
+        let mut pages = Vec::new();
+        for &(p0, p1) in runs {
+            let mut p = p0;
+            while p < p1 {
+                let (e, readable) = self.run(SPAN_BASE + p * PAGE);
+                let e = (e.max(SPAN_BASE) - SPAN_BASE).div_ceil(PAGE).clamp(p + 1, p1);
+                if readable {
+                    pages.extend(p..e);
+                }
+                p = e;
+            }
+        }
+        // (Few of them here, many on the worker pool.)
+        const GROUP: usize = 16;
+        if pages.len() < 3 * GROUP {
+            return pages.into_iter().map(|p| (p, keep_page(p))).collect();
+        }
+        // (While the chain is recorded: what many at once were.)
+        let said = super::solo::chaining().then(|| (std::time::Instant::now(), resident(&pages)));
+        let out: Vec<Mutex<Vec<(u64, Box<Laid>)>>> = (0..pages.len().div_ceil(GROUP)).map(|_| Mutex::new(Vec::new())).collect();
+        crate::gpu::pool::for_each(out.len(), &|g| {
+            *out[g].lock() = pages[g * GROUP..((g + 1) * GROUP).min(pages.len())].iter().map(|&p| (p, keep_page(p))).collect();
+        });
+        let laid: Vec<(u64, Box<Laid>)> = out.into_iter().flat_map(|v| v.into_inner()).collect();
+        if let Some((t, had)) = said {
+            let us = t.elapsed().as_micros();
+            let zero = laid.iter().filter(|l| l.1.words.iter().all(|&w| w == 0)).count();
+            let t = std::time::Instant::now();
+            let again = pages.iter().fold(0u32, |x, &p| x ^ page_now(SPAN_BASE / PAGE + p)[5]);
+            crate::info!("half: memory: {} pages kept in {us} us, {had} of them resident before, {zero} all zeros; read once more by one thread in {} us ({again:x}); from {:#x}, runs {:x?}", pages.len(), t.elapsed().as_micros(), SPAN_BASE + pages[0] * PAGE, &runs[..runs.len().min(6)]);
+        }
+        laid
     }
 
     fn committed(&self) -> u32 {
@@ -2497,8 +2617,13 @@ mod tests {
                     busy(&mut s, &v, &mut x);
                     // (What it writes marked at once, as a program's, or only after.)
                     let first = x.below(2) == 0;
-                    if first {
+                    if first && x.below(2) == 0 {
                         v.want_to_write(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
+                    } else if first {
+                        // (As several ranges that touch or overlap, taken over together, as a section's.)
+                        let cut = a + x.below(n);
+                        let l = [(a, cut - a + x.below(3000).min(a + n - cut)), (cut, a + n - cut), (a + n - 1, 1)].map(|(a, n)| (SPAN_BASE + 4 * a, 4 * n));
+                        v.want_to_write_all(&mut s.m, &l, &mut out, &mut |_| ());
                     } else {
                         v.want(&mut s.m, SPAN_BASE + 4 * a, 4 * n, &mut out);
                     }

@@ -811,7 +811,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -1387,6 +1387,9 @@ struct Builder {
     /// The words the builder's commands wrote to labels (RELEASE_MEM, WRITE_DATA), by address,
     /// with the frame they wrote them in.
     labels: HashMap<u64, (u32, u64, u64)>,
+    /// The list that wrote each last, and the one walked now (the engine's numbers).
+    label_by: HashMap<u64, u64>,
+    cur_sub: u64,
     /// Waits walked past without judging (`unstick`).
     force_wait: bool,
     /// At a shot: the waits and label writes logged so far, and the queue being walked.
@@ -3069,6 +3072,8 @@ impl Builder {
         let drawing = std::mem::replace(&mut self.drawing, cur.drawing);
         self.cur_queue = queue;
         self.set_plain();
+        // (For the card's profile: the list.)
+        (self.cur_sub, self.ex.gq) = (cur.sub, cur.sub as u32);
         if self.solo {
             self.moment = cur.moment;
             if super::scan::how() == super::scan::How::Check {
@@ -3488,6 +3493,11 @@ impl Builder {
             self.stopped_at = format!("{addr:#x} holds {v:#x}, function {} of {r:#x}; the builder's own {:x?}, arrived {} times", c & 7, self.labels.get(&addr), pages::label_arrived(addr));
         }
         self.released = (met && cpu).then_some(addr);
+        // (While the chain is recorded: what each list waits for, and the list that wrote it last.)
+        if super::solo::chaining() {
+            super::solo::mark("wait of", self.cur_sub, addr);
+            super::solo::mark(if met { "met by" } else { "held by list" }, self.label_by.get(&addr).copied().unwrap_or(0), v);
+        }
         Some(met)
     }
 
@@ -3500,6 +3510,7 @@ impl Builder {
         }
         let n = self.labels.get(&a).map_or(0, |x| x.2) + 1;
         self.labels.insert(a, (v, self.frame, n));
+        self.label_by.insert(a, self.cur_sub);
     }
 
     /// Copies guest [addr, addr+n) to the card's window of it, as it stands now: whole 64 KiB
@@ -4378,6 +4389,27 @@ impl Builder {
         let ms = |ns: u64| ns as f64 / 1e6;
         let all: Vec<String> = kinds.iter().map(|(k, (ns, n))| format!("{} {:.2} ms in {n}", ::native::exec::GK_NAMES[*k as usize], ms(*ns))).collect();
         crate::info!("half: frame builder: profile: frame {} on the card, {} marks: {}", self.frame, marks.len(), all.join(", "));
+        // (List by list, in their order: those of 0.1 ms or more, with the programs most of it goes to.)
+        let mut lists: Vec<(u32, u64, HashMap<(u8, u64), (u64, u32)>)> = Vec::new();
+        for &(k, h, _, ns, l) in &marks {
+            if lists.last().is_none_or(|x| x.0 != l) {
+                lists.push((l, 0, HashMap::default()));
+            }
+            if let Some(x) = lists.last_mut() {
+                // (Not the idle before a command buffer.)
+                if k as usize != 7 {
+                    x.1 += ns;
+                    let e = x.2.entry((k, h)).or_default();
+                    *e = (e.0 + ns, e.1 + 1);
+                }
+            }
+        }
+        for (l, ns, by) in lists.into_iter().filter(|x| x.1 >= 100_000) {
+            let mut v: Vec<_> = by.into_iter().collect();
+            v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            let most: Vec<String> = v.iter().take(6).map(|((k, h), (ns, n))| format!("{:.2} in {n} {}{}", ms(*ns), ::native::exec::GK_NAMES[*k as usize].split(' ').next().unwrap_or(""), if *h != 0 { format!(" {h:016x}") } else { String::new() })).collect();
+            crate::info!("half: frame builder: profile: list {l}: {:.2} ms: {}", ms(ns), most.join(", "));
+        }
         let mut v: Vec<_> = by.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         for ((k, h), (ns, n)) in v.iter().take(40) {
