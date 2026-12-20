@@ -379,7 +379,7 @@ enum Item {
     /// A submission: its registers followed; drawn while a frame is taken, the engine's thread
     /// held until its memory has been taken (the third); alone its moment (`solo::moment`) and its
     /// commands, made ready by the scan's thread.
-    Submission(u32, Arc<Snapshot>, Option<(std::sync::mpsc::SyncSender<()>, Vec<(u64, Vec<u8>)>)>, u32, Option<Box<super::scan::Stream>>),
+    Submission(u32, Arc<Snapshot>, Option<(std::sync::mpsc::SyncSender<()>, Vec<(u64, Vec<u8>)>)>, u32, Option<Arc<super::scan::Stream>>),
     /// The frame's last submission went over.
     End,
     /// Alone: something is asked of it at its next point (`solo::fetches`).
@@ -403,8 +403,10 @@ struct Cursor {
     moment: u32,
     /// Since when it stands at the same wait.
     since: Option<std::time::Instant>,
-    stream: Box<super::scan::Stream>,
+    stream: Arc<super::scan::Stream>,
+    /// The next of its sections, and the one it is in.
     next: usize,
+    now: Option<Arc<super::scan::Section>>,
     body: Option<Box<super::scan::Body>>,
     at: usize,
     /// The next of the section's steps (`scan::Step`).
@@ -414,8 +416,8 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn new(stream: Box<super::scan::Stream>, drawing: bool, frame: u64, sub: u64, moment: u32) -> Cursor {
-        Cursor { sub, late: String::new(), moment, since: None, stream, next: 0, body: None, at: 0, step: 0, drawing, frame }
+    fn new(stream: Arc<super::scan::Stream>, drawing: bool, frame: u64, sub: u64, moment: u32) -> Cursor {
+        Cursor { sub, late: String::new(), moment, since: None, stream, next: 0, now: None, body: None, at: 0, step: 0, drawing, frame }
     }
 
     fn position(&self) -> (usize, usize) {
@@ -520,6 +522,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
         Mutex::new(tx)
     });
     COUNTS[6].fetch_add(1, Relaxed);
+    super::solo::delay(super::solo::Stage::Engine);
     let g = tx.lock();
     let n = super::solo::handed();
     super::solo::mark("handed", n, queue as u64);
@@ -530,7 +533,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
 }
 
 /// Alone: a submission's commands, made ready by the scan's thread, for the builder.
-pub(super) fn commands(queue: u32, snap: Arc<Snapshot>, stream: Box<super::scan::Stream>, moment: u32, flip: bool) {
+pub(super) fn commands(queue: u32, snap: Arc<Snapshot>, stream: Arc<super::scan::Stream>, moment: u32, flip: bool) {
     let Some(tx) = TX.get() else { return };
     let g = tx.lock();
     let _ = g.send(Item::Submission(queue, snap, None, moment, Some(stream)));
@@ -3142,14 +3145,16 @@ impl Builder {
         }
         let done = loop {
             let Some(b) = &mut body else {
-                let Some(s) = cur.stream.sections.get(cur.next) else { break true };
+                let Some(s) = cur.stream.section(cur.next) else { break true };
                 (cur.next, cur.at, cur.step) = (cur.next + 1, 0, 0);
+                cur.now = Some(s.clone());
                 // (The one it needs, should the thread that sees to its memory stand behind another.)
                 self.mem.need(s.index);
                 let b = self.maker.as_mut().map(|m| s.take(m)).unwrap_or_default();
                 self.mem.need(0);
                 let index = s.index;
                 super::solo::mark("in", index, cur.sub);
+                super::solo::delay(super::solo::Stage::Builder);
                 if self.drawing {
                     self.section(&b, index);
                 }
@@ -3169,7 +3174,7 @@ impl Builder {
                 if let Some(b) = body.take() {
                     b.done();
                 }
-                if let Some(s) = cur.stream.sections.get(cur.next - 1) {
+                if let Some(s) = cur.now.take() {
                     super::solo::mark("out", s.index, cur.sub);
                     s.through();
                 }
@@ -3274,7 +3279,7 @@ impl Builder {
             }
             if let Some((t, what)) = long.filter(|l| l.0.elapsed().as_micros() > 300) {
                 let x = |i: usize| TEX_COUNTS[i].load(Relaxed);
-                crate::info!("half: frame builder: {:.2} ms in list {}, section {} of {}, command {}: {what}; textures so far {} made, {} again, {} bytes this frame", t.elapsed().as_secs_f64() * 1e3, cur.sub, cur.next - 1, cur.stream.sections.len(), cur.at - 1, x(0), x(1), self.tex.bytes);
+                crate::info!("half: frame builder: {:.2} ms in list {}, section {} of {}, command {}: {what}; textures so far {} made, {} again, {} bytes this frame", t.elapsed().as_secs_f64() * 1e3, cur.sub, cur.next - 1, cur.stream.len(), cur.at - 1, x(0), x(1), self.tex.bytes);
             }
         };
         self.drawing = drawing;

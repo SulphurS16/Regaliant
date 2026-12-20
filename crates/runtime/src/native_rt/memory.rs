@@ -379,6 +379,7 @@ impl Shared {
         // (Its records first: nobody is kept from the pages meanwhile.)
         s.made(maker);
         let t = std::time::Instant::now();
+        super::solo::delay(super::solo::Stage::Memory);
         let mut out = Copies::default();
         let alone = {
             let b = s.body();

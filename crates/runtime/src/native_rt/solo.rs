@@ -133,6 +133,45 @@ pub fn chain_over() -> bool {
     crate::run_dir().is_some_and(|d| std::fs::write(d.join("half-chain.csv"), text).is_ok())
 }
 
+/// The stages of the line a frame goes through (`delay`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stage {
+    Engine,
+    Scan,
+    Make,
+    Memory,
+    Builder,
+    Record,
+    Guest,
+    Card,
+}
+
+/// `DS_HALF_DELAY=<stage>:<ns>` (a measure): that stage takes so much longer, the engine at each list it hands
+/// over, the recording worker at each list and batch of its, the guest thread at each submission's results, the
+/// others at each section; `card:<bytes>`: so much more filled at each submission. How much longer a frame takes
+/// with it tells how much the frames hang on that stage: the stages wait for each other, and the busiest is not
+/// always the one that counts (2026-12-20).
+pub fn delay(at: Stage) {
+    static D: OnceLock<Option<(Stage, u64)>> = OnceLock::new();
+    let d = D.get_or_init(|| {
+        let v = std::env::var("DS_HALF_DELAY").ok()?;
+        let (s, n) = v.split_once(':')?;
+        use Stage::*;
+        let s = [Engine, Scan, Make, Memory, Builder, Record, Guest, Card].into_iter().find(|x| format!("{x:?}").eq_ignore_ascii_case(s))?;
+        let n = n.trim().parse().ok()?;
+        match s {
+            Record => ::native::exec::DELAY_RECORD.store(n, Relaxed),
+            Card => ::native::exec::DELAY_CARD.store(n, Relaxed),
+            _ => {}
+        }
+        crate::info!("half: alone: a measure: {s:?} slower by {n} (DS_HALF_DELAY)");
+        Some((s, n))
+    });
+    if let Some((_, n)) = d.filter(|d| d.0 == at) {
+        ::native::exec::spend(n);
+    }
+}
+
 /// The last mark sent.
 pub fn sent() -> u64 {
     SENT.load(Acquire)
@@ -366,6 +405,10 @@ static FREES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// frame's start: the console's card is through with that by then, the builder was not always (run
 /// 20261219-030030). (Until 2026-12-19 it waited until everything handed over was walked: 12 ms of a
 /// courtyard frame's 35 in which the engine did not go on with the next one.)
+///
+/// The lists handed over last are waited for until they are scanned, 2.3 ms of a courtyard frame, though none of
+/// them names what is freed there: in the title's frames some do (list 136 of run 20261220-023206 reads a MiB
+/// freed right after it was handed over).
 pub fn before_free(ranges: &[(u64, u64)]) {
     if !on() || ranges.is_empty() {
         return;

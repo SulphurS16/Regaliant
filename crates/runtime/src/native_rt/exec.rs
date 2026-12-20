@@ -6570,6 +6570,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                 crate::thread::pin_native();
                 let mut tr = Instant::now();
                 while let Ok((v, acts, m)) = rx.recv() {
+                    super::solo::delay(super::solo::Stage::Guest);
                     // (The submit timeline: a value's effects that came 0.2 ms or more after the
                     // last were applied, the guest thread without work meanwhile.)
                     let got = tr.elapsed();

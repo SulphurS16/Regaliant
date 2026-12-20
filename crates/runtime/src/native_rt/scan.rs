@@ -48,7 +48,7 @@ use ::native::pm4::{op, Command, DrawState, Regs, Space, Words};
 use ::native::record::{Memory, Registry, Sources, View, Writer};
 use agc::tape::{List, Op, Snapshot};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 type Map<K, V> = crate::gpu::fx::Map<K, V>;
@@ -230,9 +230,47 @@ impl Cmd {
     }
 }
 
-/// A submission's commands in their order, calls and chains followed, in sections.
+/// A submission's commands in their order, calls and chains followed, in sections: there for the builder as
+/// each is cut, so that it begins while the rest is gone through. (Handed over whole, the first of a frame's
+/// longer lists stood for 1.4 ms with nobody at it, run 20261220-021809.)
+#[derive(Default)]
 pub struct Stream {
-    pub(super) sections: Vec<Arc<Section>>,
+    sections: Mutex<Vec<Arc<Section>>>,
+    /// Gone through to its end.
+    whole: AtomicBool,
+}
+
+impl Stream {
+    fn put(&self, s: Arc<Section>) {
+        self.sections.lock().push(s);
+        wake();
+    }
+
+    /// No section comes any more.
+    fn end(&self) {
+        self.whole.store(true, SeqCst);
+        wake();
+    }
+
+    /// Section `k`, waited for while the list is gone through; None where it has no more.
+    pub(super) fn section(&self, k: usize) -> Option<Arc<Section>> {
+        loop {
+            // (Asked before the sections are looked at: all of them are there then.)
+            let whole = self.whole.load(SeqCst);
+            if let Some(s) = self.sections.lock().get(k) {
+                return Some(s.clone());
+            }
+            if whole || crate::gpu::shutting_down() {
+                return None;
+            }
+            wait_for(|| self.whole.load(SeqCst) || self.sections.lock().len() > k || crate::gpu::shutting_down());
+        }
+    }
+
+    /// The sections so far.
+    pub(super) fn len(&self) -> usize {
+        self.sections.lock().len()
+    }
 }
 
 /// The stages of a section, at most.
@@ -911,12 +949,19 @@ pub(super) struct Scan {
 
 impl Scan {
     /// List `n` (0: beside the current renderer), handed over on `queue` at `moment`, gone through.
-    pub(super) fn list(&mut self, n: u64, queue: u32, s: &Snapshot, moment: u32) -> Box<Stream> {
+    /// The whole list at once, for whoever walks it on the same thread.
+    pub(super) fn list(&mut self, n: u64, queue: u32, s: &Snapshot, moment: u32) -> Arc<Stream> {
+        let st = Arc::new(Stream::default());
+        self.list_into(n, queue, s, moment, &st);
+        st
+    }
+
+    /// Its sections into `st` as they are cut.
+    fn list_into(&mut self, n: u64, queue: u32, s: &Snapshot, moment: u32, st: &Stream) {
         start_helpers();
         self.moment = moment;
         let (mut regs, mut ds) = self.queues.remove(&queue).unwrap_or_default();
         let told = Arc::new(Told { n, left: AtomicU32::new(1), sum: Default::default() });
-        let mut st = Box::new(Stream { sections: Vec::new() });
         self.names.begin();
         // (A list waits for what came before it.)
         self.waits = true;
@@ -956,7 +1001,7 @@ impl Scan {
                     self.waits = true;
                     // (What the CPU writes before it releases the wait is the next commands' to see.)
                     if waits {
-                        self.cut(&mut st, &told, &mut b, unsure == 2);
+                        self.cut(st, &told, &mut b, unsure == 2);
                     }
                 }
                 // (The context stack, as the pre-walk keeps it: a pass's pushed and cleared registers come
@@ -1019,10 +1064,11 @@ impl Scan {
                 _ => {}
             }
             if b.stages >= STAGES {
-                self.cut(&mut st, &told, &mut b, unsure == 2);
+                self.cut(st, &told, &mut b, unsure == 2);
             }
         }
-        self.cut(&mut st, &told, &mut b, false);
+        self.cut(st, &told, &mut b, false);
+        st.end();
         b.done();
         self.queues.insert(queue, (regs, ds));
         self.frame += std::mem::take(&mut self.flips) as u64;
@@ -1030,16 +1076,16 @@ impl Scan {
             self.names.add(a, b, By::Write);
         }
         told.add(&mut out, &mut self.names, unsure);
-        st
     }
 
     /// The section so far, `b`, is whole: for the helpers and the builder. The next one behind a wait the
     /// CPU has not released: `unsure`.
-    fn cut(&mut self, st: &mut Stream, told: &Arc<Told>, b: &mut Box<Body>, unsure: bool) {
+    fn cut(&mut self, st: &Stream, told: &Arc<Told>, b: &mut Box<Body>, unsure: bool) {
         if b.cmds.is_empty() {
             (b.moment, b.unsure, b.waits) = (self.moment, unsure, self.waits);
             return;
         }
+        super::solo::delay(super::solo::Stage::Scan);
         let mut body = std::mem::replace(b, Body::new(self.moment, unsure, self.waits));
         self.order += 1;
         (body.order, body.frame) = (self.order, self.frame);
@@ -1049,7 +1095,7 @@ impl Scan {
         told.left.fetch_add(work as u32, AcqRel);
         let index = super::memory::number();
         let s = Arc::new(Section { state: AtomicU8::new(if work { TO_MAKE } else { READY }), body: Mutex::new(body), list: told.clone(), index });
-        st.sections.push(s.clone());
+        st.put(s.clone());
         if work {
             TO_DO.lock().push_back(s.clone());
             MORE.notify_one();
@@ -1356,6 +1402,7 @@ impl Maker {
         {
             let mut g = s.body.lock();
             let b = &mut **g;
+            super::solo::delay(super::solo::Stage::Make);
             b.seq = pages::landings();
             self.once.iter_mut().for_each(|o| o.now += 1);
             self.names.begin();
@@ -1628,13 +1675,15 @@ pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32) {
                 let Some((n, queue, snap, moment)) = next else { return };
                 let t = std::time::Instant::now();
                 let flip = super::frame::has_flip(&snap);
-                let stream = s.list(n, queue, &snap, moment);
+                // (To the builder first: it takes the sections as they come.)
+                let stream = Arc::new(Stream::default());
+                super::frame::commands(queue, snap.clone(), stream.clone(), moment, flip);
+                s.list_into(n, queue, &snap, moment, &stream);
                 STATS[0].fetch_add(1, Relaxed);
                 STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 if flip {
                     super::memory::end_frame();
                 }
-                super::frame::commands(queue, snap, stream, moment, flip);
             }
         });
         Mutex::new(tx)
