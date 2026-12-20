@@ -130,7 +130,8 @@ impl Held {
     /// Alone: a range a program writes for the first time in a frame: what of it goes back besides the rule
     /// (`pages::written_back`).
     fn wrote(&mut self, by: (u64, u32), a: u64, n: u64) {
-        if n > pages::BACK_MAX {
+        pages::whose(by, a, n);
+        if n > pages::BACK_MAX || !pages::all_back(a, n) {
             if self.lately.len() >= 4096 {
                 self.lately.pop_front();
             }

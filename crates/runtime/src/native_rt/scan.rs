@@ -125,9 +125,9 @@ pub(super) struct Stage {
 /// A stage's record made ahead: where its parts lie in the section (the first and how many).
 #[derive(Clone, Copy)]
 pub(super) struct Ready {
-    /// Its words, those of its images and samplers for the builder to fill in (`Ask::at`).
+    /// Its words, those of its images and samplers for the builder to fill in (`Body::uses`).
     pub rec: (u32, u32),
-    pub asks: (u32, u32),
+    pub uses: (u32, u32),
     /// The guest memory it was read from.
     pub spans: (u32, u32),
     /// Its addresses are the card's (`PLACES` was there).
@@ -155,8 +155,6 @@ pub(super) struct Ask {
     /// that (`frame::Memo`): worked out here, the builder only looks there.
     pub kind: u32,
     pub set: u32,
-    /// The record's word its answer goes into.
-    pub at: u32,
 }
 
 impl Ask {
@@ -176,7 +174,7 @@ impl Ask {
         for k in 0..4 {
             h = (h.rotate_left(23) ^ (t[2 * k] as u64 | (t[2 * k + 1] as u64) << 32)).wrapping_mul(K);
         }
-        Ask { t, view, what, kind, set: (h >> (64 - SETS.trailing_zeros())) as u32, at: u32::MAX }
+        Ask { t, view, what, kind, set: (h >> (64 - SETS.trailing_zeros())) as u32 }
     }
 }
 
@@ -273,9 +271,13 @@ pub(super) struct Body {
     pub(super) reads: Vec<(u64, u64)>,
     pub(super) writes: Vec<(&'static Prog, u32, u64, u64)>,
     pub(super) claims: Vec<(u64, u64)>,
+    /// The images and samplers its records name, each once, and for each record the words they go into
+    /// (`Ready::uses`: the one's number here, the word in the record).
     pub(super) asks: Vec<Ask>,
-    /// The guest memory the records were read from.
+    pub(super) uses: Vec<(u32, u32)>,
+    /// The guest memory the records were read from, and the pages it lies in (from and to, in order).
     pub(super) spans: Vec<Span>,
+    pub(super) pages: Vec<(u64, u64)>,
     pub(super) read: Vec<u32>,
     /// The landings done before any of them was read (`pages::landings`).
     pub(super) seq: u64,
@@ -319,7 +321,9 @@ impl Body {
         self.writes.clear();
         self.claims.clear();
         self.asks.clear();
+        self.uses.clear();
         self.spans.clear();
+        self.pages.clear();
         self.read.clear();
         self.effects.clear();
         self.steps.clear();
@@ -618,13 +622,12 @@ impl Memory for Own<'_> {
 /// The registry of a record made ahead: every place asked for noted, its number in the record.
 struct Asked<'a> {
     asks: &'a mut Vec<Ask>,
-    first: usize,
 }
 
 impl Asked<'_> {
     fn ask(&mut self, a: Ask) -> u32 {
         self.asks.push(a);
-        TAG | (self.asks.len() - 1 - self.first) as u32
+        TAG | (self.asks.len() - 1) as u32
     }
 }
 
@@ -1175,6 +1178,65 @@ pub(super) struct Maker {
     /// The ranges for the thread that looks ahead.
     asks: Vec<(u32, u64, u64)>,
     out: Vec<(u64, u64)>,
+    /// What the record it is at asks for, and what the section asked for so far (`Named`).
+    asked: Vec<Ask>,
+    told: Named,
+}
+
+/// What a section has named so far, so that each image and each page of a table is told once.
+struct Named {
+    /// The section's number here; an ask's place by its set: the section, its number in `Body::asks`.
+    now: u32,
+    asks: Vec<(u32, u32)>,
+    /// The step each of `Body::asks` was last told to.
+    steps: Vec<u32>,
+    step: u32,
+    /// The pages of tables told last, by their number.
+    pages: [(u64, u64); 64],
+}
+
+impl Default for Named {
+    fn default() -> Named {
+        Named { now: 0, asks: vec![(0, 0); 1 << 10], steps: Vec::new(), step: 0, pages: [(0, 0); 64] }
+    }
+}
+
+impl Named {
+    /// A section begins.
+    fn begin(&mut self) {
+        self.now += 1;
+        self.steps.clear();
+        self.pages = [(0, 0); 64];
+    }
+
+    /// Ask `a`'s number in `asks`, where it is put if it is new, and whether it is.
+    fn ask(&mut self, a: &Ask, asks: &mut Vec<Ask>) -> (u32, bool) {
+        let n = self.asks.len() - 1;
+        let e = &mut self.asks[a.set as usize & n];
+        if e.0 == self.now && asks.get(e.1 as usize).is_some_and(|b| b.kind == a.kind && b.t == a.t) {
+            return (e.1, false);
+        }
+        let k = asks.len() as u32;
+        asks.push(*a);
+        self.steps.push(0);
+        *e = (self.now, k);
+        (k, true)
+    }
+
+    /// Whether ask `k` is told to this step for the first time.
+    fn to_step(&mut self, k: u32) -> bool {
+        std::mem::replace(&mut self.steps[k as usize], self.step) != self.step
+    }
+
+    /// Guest [a, a + n) was read as a table: its pages into `pages`, where they were not told just before.
+    fn table(&mut self, a: u64, n: u64, pages: &mut Vec<(u64, u64)>) {
+        let x = (a & !4095, a.saturating_add(n + 4095) & !4095);
+        let e = &mut self.pages[(a >> 12) as usize % 64];
+        if *e != x {
+            *e = x;
+            pages.push(x);
+        }
+    }
 }
 
 /// What a step touches as its commands are gone through.
@@ -1273,6 +1335,8 @@ impl Maker {
             b.seq = pages::landings();
             self.once.iter_mut().for_each(|o| o.now += 1);
             self.names.begin();
+            self.told.begin();
+            self.told.step += 1;
             self.step.begin(b.waits);
             let mut cmds = std::mem::take(&mut b.cmds);
             for (k, c) in cmds.iter_mut().enumerate() {
@@ -1280,6 +1344,7 @@ impl Maker {
                     // (One of the game's waits: what follows is another step.)
                     Cmd::Effect { .. } => {
                         self.step.end(b);
+                        self.told.step += 1;
                         self.step.begin(true);
                     }
                     Cmd::Dispatch { cs, groups, .. } => {
@@ -1316,6 +1381,7 @@ impl Maker {
             pages::ask(&mut self.asks);
             join(&mut b.reads, 0);
             join(&mut b.claims, 0);
+            join(&mut b.pages, 0);
             for (s, n) in STATS[8..11].iter().zip([b.reads.len(), b.writes.len(), b.claims.len()]) {
                 s.fetch_add(n as u64, Relaxed);
             }
@@ -1346,7 +1412,7 @@ impl Maker {
     fn ask(&mut self, moment: u32, a: u64, b: u64) {
         if super::solo::on() {
             self.asks.push((moment, a, b));
-            if self.asks.len() >= 64 {
+            if self.asks.len() >= 64 && !pages::helped() {
                 pages::ask(&mut self.asks);
             }
         }
@@ -1393,30 +1459,43 @@ impl Maker {
         if p.layout.handles.iter().any(|h| matches!(h.kind, HandleKind::Table { .. })) {
             return None;
         }
-        let (rec, asks, spans, read, moved) = (b.words.len(), b.asks.len(), b.spans.len(), b.read.len(), b.moved.len());
+        let (rec, uses, spans, read, moved) = (b.words.len(), b.uses.len(), b.spans.len(), b.read.len(), b.moved.len());
         let n = w.dwords();
         b.words.resize(rec + n, 0);
         self.srcs.lean = true;
         let mut mem = Own { w, spans: &mut b.spans, read: &mut b.read, at: (b.order, b.frame), moved: &mut b.moved, left: false };
-        let mut reg = Asked { asks: &mut b.asks, first: asks };
+        self.asked.clear();
+        let mut reg = Asked { asks: &mut self.asked };
         let ok = w.write_ex(user, code, &mut mem, &mut reg, &mut b.words[rec..], Some(&mut self.srcs)).is_ok() && !mem.left;
         if !ok {
             b.words.truncate(rec);
-            b.asks.truncate(asks);
             b.spans.truncate(spans);
             b.read.truncate(read);
             b.moved.truncate(moved);
             return None;
         }
-        // (Where each answer goes.)
+        // (Where each answer goes; the section names each image once, a step too.)
         for h in &p.layout.handles {
             for at in h.at..h.at + h.dwords {
                 let x = &mut b.words[rec + at as usize];
-                if *x & TAG == TAG {
-                    if let Some(a) = b.asks.get_mut(asks + (*x & !TAG) as usize) {
-                        a.at = at;
-                    }
+                if *x & TAG != TAG {
+                    continue;
+                }
+                let Some(a) = self.asked.get((*x & !TAG) as usize) else {
                     *x = 0;
+                    continue;
+                };
+                *x = 0;
+                let (k, new) = self.told.ask(a, &mut b.asks);
+                b.uses.push((k, at));
+                if a.what == What::Image && self.told.to_step(k) {
+                    let base = (a.t[0] as u64 | (a.t[1] as u64 & 0xFF) << 32) << 8;
+                    if new {
+                        self.names.add(base, base + 1, By::Image);
+                    }
+                    if base != 0 {
+                        (if a.view.storage { &mut self.step.drawn } else { &mut self.step.seen }).push(base);
+                    }
                 }
             }
         }
@@ -1454,13 +1533,7 @@ impl Maker {
         self.srcs = srcs;
         for s in &b.spans[spans..] {
             self.names.add(s.a, s.a + s.n as u64, By::Table);
-        }
-        for x in b.asks[asks..].iter().filter(|x| x.what == What::Image) {
-            let a = (x.t[0] as u64 | (x.t[1] as u64 & 0xFF) << 32) << 8;
-            self.names.add(a, a + 1, By::Image);
-            if a != 0 {
-                (if x.view.storage { &mut self.step.drawn } else { &mut self.step.seen }).push(a);
-            }
+            self.told.table(s.a, s.n as u64, &mut b.pages);
         }
         let places = PLACES.get();
         if let Some(x) = places {
@@ -1472,7 +1545,7 @@ impl Maker {
             });
         }
         let of = |from: usize, to: usize| (from as u32, (to - from) as u32);
-        Some(Ready { rec: of(rec, rec + n), asks: of(asks, b.asks.len()), spans: of(spans, b.spans.len()), placed: places.is_some() })
+        Some(Ready { rec: of(rec, rec + n), uses: of(uses, b.uses.len()), spans: of(spans, b.spans.len()), placed: places.is_some() })
     }
 }
 
@@ -1497,13 +1570,13 @@ fn met(a: u64, wide: bool, p: &[u32]) -> bool {
     }
 }
 
-type Handed = (u64, u32, Arc<Snapshot>, u32, bool);
+type Handed = (u64, u32, Arc<Snapshot>, u32);
 static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Handed>>> = OnceLock::new();
 
-/// Alone: submission `n` of `queue` handed over at `moment`, a frame's flip in it or not (the engine's
+/// Alone: submission `n` of `queue` handed over at `moment` (the engine's
 /// thread): gone through by the scan's own thread, in their order, its commands on to the builder
 /// (`frame::commands`), what it may write told as the last of its records is made (`solo::scanned`).
-pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
+pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32) {
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Handed>();
         let _ = std::thread::Builder::new().name("native-scan".into()).spawn(move || {
@@ -1525,8 +1598,9 @@ pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
                         }
                     }
                 };
-                let Some((n, queue, snap, moment, flip)) = next else { return };
+                let Some((n, queue, snap, moment)) = next else { return };
                 let t = std::time::Instant::now();
+                let flip = super::frame::has_flip(&snap);
                 let stream = s.list(n, queue, &snap, moment);
                 STATS[0].fetch_add(1, Relaxed);
                 STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
@@ -1538,7 +1612,7 @@ pub fn hand(n: u64, queue: u32, s: &Arc<Snapshot>, moment: u32, flip: bool) {
         });
         Mutex::new(tx)
     });
-    let _ = tx.lock().send((n, queue, s.clone(), moment, flip));
+    let _ = tx.lock().send((n, queue, s.clone(), moment));
 }
 
 #[cfg(test)]

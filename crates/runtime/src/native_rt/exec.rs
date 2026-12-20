@@ -5960,6 +5960,7 @@ unsafe fn wb_page(rec: *const u32) -> u64 {
             }
         }
         drop(land);
+        super::pages::lands_of(base, dwords);
         if hi > lo {
             crate::gpu::cp::native_guest_invalidate(base + 4 * lo as u64, 4 * (hi - lo) as u64);
         }

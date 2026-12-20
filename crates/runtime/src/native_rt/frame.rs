@@ -233,18 +233,24 @@ pub fn shot(name: &str) {
 /// Where a frame's time goes in the builder (ns): its walk of the submissions, records written,
 /// memory taken (uploads), textures made, draws and dispatches recorded on the executor, the
 /// command processor's effects, draw plans, the frame's end (submit and wait for its GPU), and the
-/// time waiting for the engine's next submission. Logged every 30th frame.
+/// time waiting for the engine's next submission. Timed in the last `PROF_FRAMES` of every 30 and logged
+/// then: some ten readings a command, of all frames they were 0.6 of the 12.6 ms it worked in one (run
+/// 20261220-000225).
 static PROF: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static PROF_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const PROF_FRAMES: u64 = 2;
 const PROF_NAMES: [&str; 21] = ["walk", "records", "uploads", "textures", "draws", "dispatches", "effects", "plans", "end", "waiting", "record writes", "buffers and claims", "sources", "marking", "placing", "copies", "looks", "claims", "submits", "points", "between frames"];
 pub(super) struct Prof(usize, u64);
 impl Prof {
     pub(super) fn new(i: usize) -> Prof {
-        Prof(i, ticks())
+        if PROF_ON.load(Relaxed) { Prof(i, ticks()) } else { Prof(usize::MAX, 0) }
     }
 }
 impl Drop for Prof {
     fn drop(&mut self) {
-        PROF[self.0].fetch_add(ticks().wrapping_sub(self.1), Relaxed);
+        if let Some(p) = PROF.get(self.0) {
+            p.fetch_add(ticks().wrapping_sub(self.1), Relaxed);
+        }
     }
 }
 
@@ -421,6 +427,7 @@ impl Cursor {
 struct Room<'a> {
     words: &'a mut Vec<u32>,
     asks: &'a [Ask],
+    uses: &'a [(u32, u32)],
     spans: &'a [super::scan::Span],
     read: &'a [u32],
     seq: u64,
@@ -498,7 +505,7 @@ fn list_marked(s: &Snapshot, queue: u32) -> bool {
 /// dispatches left out, bytes copied to the card, submissions taken.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-fn has_flip(s: &Snapshot) -> bool {
+pub(super) fn has_flip(s: &Snapshot) -> bool {
     s.lists.iter().any(|l| l.entries.iter().any(|e| matches!(e.op, Op::Private { op: 1, .. })))
 }
 
@@ -517,7 +524,7 @@ pub fn submit_alone(queue: u32, snap: &Arc<Snapshot>) -> u64 {
     let n = super::solo::handed();
     super::solo::mark("handed", n, queue as u64);
     // (Through the scan's thread, which hands its commands on, `commands`.)
-    super::scan::hand(n, queue, snap, super::solo::moment(), has_flip(snap));
+    super::scan::hand(n, queue, snap, super::solo::moment());
     drop(g);
     n
 }
@@ -741,6 +748,12 @@ fn slow_made(t: std::time::Instant, what: impl FnOnce() -> String) {
     }
 }
 
+/// None of the switches that trace, watch or change single commands in every frame is on (those that act at a
+/// shot alone: `Builder::plain`).
+fn nothing_asked() -> bool {
+    K_WAITAT.get().is_empty() && trace_bases().is_empty() && K_TRACE_PROG.get().is_empty() && precheck_progs().is_empty() && nan_bases().is_empty() && nan_watch().is_empty() && zero_watch().is_none() && K_WATCHJUMP.get().is_none() && !later() && !stencil_off() && !equal_ge()
+}
+
 /// Draws and dispatches left for a later frame, their pipeline built after this one.
 static LATER: AtomicU64 = AtomicU64::new(0);
 
@@ -811,7 +824,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
     pages::start();
     let sync = std::env::var("DS_HALF_DRAW_SYNC").ok().as_deref() == Some("1");
-    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
+    let mut b = Builder { ex, solo, acts: Default::default(), show: Default::default(), since: 0, ends: Default::default(), released: None, listing: false, writers: (solo && super::solo::returns() == super::solo::Returns::Check).then(HashMap::default), returned: [0; 3], back_by: Default::default(), stopped_at: String::new(), cmp_last: HashMap::default(), listed: false, gprof: false, cost: None, now_prog: (0, 0), ex_said: [0; 7], gbuf_stencil: std::collections::BTreeMap::new(), nan_last: HashMap::default(), jobs: Vec::new(), word_vals: Vec::new(), zero_last: (u64::MAX, 0), zero_hit: false, probe_vals: Vec::new(), depth_vals: Vec::new(), built: (0, 0.0), fifo: HashMap::default(), labels: HashMap::default(), label_by: HashMap::default(), cur_sub: 0, force_wait: false, shot_waits: 0, shot_writes: 0, shot_args: 0, cur_queue: 0, draws_at_start: 0, prev_draws: 0, watched: HashSet::default(), watch_due: Vec::new(), watch_trace: Vec::new(), drawing: false, burst_left: 0, burst_done: false, shot: None, display: None, traced: HashSet::default(), traced_runs: HashMap::default(), effects: std::collections::BTreeMap::new(), traced_buffers: HashSet::default(), wait_budget: 100_000, readback: Vec::new(), force_trace: false, nan_due: Vec::new(), scan: Default::default(), maker: Some(Default::default()), memo: Memo::new(), is_plain: false, sites: Vec::new(), steps: Default::default(), stepping: false, again: 0, cpipes: HashMap::default(), near: vec![None; 256], quick: false, fresh: false, placed: Vec::new(), n: [0; 8], todo_g: Vec::new(), todo_c: Vec::new(), sync, lost: false, nth: 0, ended: Vec::new(), plan: None, pipes: HashMap::default(), imgs: Imgs::default(), views: HashMap::default(), mem, ring: Default::default(), moment: 0, ended_frames: 0, effects_now: Vec::new(), batch: pages::Copies::default(), same: None, recs: Default::default(), srcs: Default::default(), made_with: HashMap::default(), own_list: Vec::new(), watch_vals: Vec::new(), jumps: 0, own_seen: HashSet::default(), reads: Default::default(), frame_from: 0, said: pages::Stats::default(), sub_seq: 0, zero: Zeros::default(), tex: Texes::default(), frame: 0 };
     if solo {
         pages::look_ahead(b.mem.state.clone());
     }
@@ -862,8 +875,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             let waited = std::time::Instant::now();
             // (Lists that wait for a label the CPU writes: looked at again meanwhile.)
             let got = rx.recv_timeout(std::time::Duration::from_millis(if b.fifo.is_empty() { 100 } else { 2 }));
-            if n > 0 {
-                PROF[9].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
+            if n > 0 && PROF_ON.load(Relaxed) {
+                PROF[9].fetch_add((waited.elapsed().as_nanos() as f64 / ns_a_tick()) as u64, Relaxed);
             }
             match got {
                 Ok(Item::Submission(q, s, ack, moment, stream)) => {
@@ -894,7 +907,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                         b.lay_copies(&copies);
                         a
                     });
-                    let flip = has_flip(&s);
+                    let flip = ack.is_some() && has_flip(&s);
                     // (Its programs traced whole, as at a shot.)
                     b.listed = list_marked(&s, q);
                     b.texture_arrivals();
@@ -971,6 +984,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
         if solo {
             super::solo::mark("frame", b.frame + 1, 0);
             if super::solo::chain_over() {
+                pages::lands_said();
                 crate::info!("half: alone: the chain of the last frames written: half-chain.csv");
             }
             if *K_CHAIN.get() > 0 {
@@ -1111,10 +1125,11 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             }
         }
         // (Every 30th frame: where the frames' time went since.)
+        PROF_ON.store(b.frame % 30 >= 30 - PROF_FRAMES, Relaxed);
         if b.frame % 30 == 0 {
-            let ms = ns_a_tick() / 30.0 / 1e6;
+            let ms = ns_a_tick() / PROF_FRAMES as f64 / 1e6;
             let parts: Vec<String> = PROF.iter().zip(PROF_NAMES).map(|(t, n)| format!("{n} {:.1}", t.swap(0, Relaxed) as f64 * ms)).collect();
-            crate::info!("half: frame builder: a frame's time in the last 30 frames, ms: {}", parts.join(", "));
+            crate::info!("half: frame builder: a frame's time in the last {PROF_FRAMES} frames, ms: {}", parts.join(", "));
             {
                 let s = &b.ex.stats;
                 let now = [s.gpu_busy_ns, s.gpu_timed, s.full_barriers, s.light_barriers, s.passes, s.dispatches, s.draws];
@@ -1173,7 +1188,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
             b.said = m;
             let d = |x: u64, y: u64| (x - y) as f64 / 30.0;
             crate::info!(
-                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} blocks given out again over {:.0} pages of its GPU's; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}; {:.0} pages that became its GPU's, their words kept",
+                "half: frame builder: memory a frame in the last 30: {:.1} MiB copied to the card; {:.0} looks over {:.0} MiB, {:.0} pages found written; {:.0} pages of its GPU's compared word by word, {:.0} with none of the CPU's, {:.0} runs of words that were, {:.0} pages the current renderer was not through with ({} frames of its through, {} of the builder's); {:.1} blocks given out again over {:.0} pages of its GPU's; {:.1} MiB nothing could tell of; {:.1} pages read through the current renderer's holds; {} pages' words kept, {} words of the current renderer's stored in them so far; looks that gave up waiting {}; {:.0} pages that became its GPU's, their words kept, {:.0} of them nobody had written: not copied; {} writes of the CPU's in such pages so far",
                 d(m.bytes, o.bytes) / 1048576.0,
                 d(m.looks, o.looks),
                 d(m.windows, o.windows),
@@ -1192,6 +1207,8 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 pages::LANDED_WORDS.load(Relaxed),
                 super::ww::HALF_GAVE_UP.load(Relaxed),
                 d(m.kept, o.kept),
+                d(m.bare, o.bare),
+                pages::STRAYS.load(Relaxed),
             );
             crate::info!(
                 "half: frame builder: frame {}: {} views in the heap ({} made, {} given back so far), {} T#s named; {} textures held ({} MiB; {} made, {} given up), read from its GPU's memory {} times so far, again after data arrived {}, levels streamed in {}; {} images the GPU writes ({} MiB); {} image reads as zeros so far; {} dispatches drawn and {} left out, draws left out: no program {}, no plan {}, no pipeline {}, no record {} (dispatches' too)",
@@ -1224,6 +1241,7 @@ fn run(rx: std::sync::mpsc::Receiver<Item>) {
                 crate::info!("half: frame builder: frame {}: memory copied: {l}", b.frame);
             }
         }
+        b.counted();
         COUNTS[0].fetch_add(1, Relaxed);
         let built = std::mem::take(&mut b.built);
         crate::info!("half: frame builder: frame {} drawn from {} submissions in {:.0} ms: {} draws so far, {} left out, {} depth clears{}", b.frame, items.len(), t0.elapsed().as_secs_f64() * 1e3, COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed), DEPTH_CLEARS.load(Relaxed), if built.0 > 0 { format!("; {} pipelines built in it ({:.0} ms)", built.0, built.1) } else { String::new() });
@@ -1431,7 +1449,18 @@ struct Builder {
     traced_buffers: HashSet<(u64, usize)>,
     /// The frame's command-processor effects by opcode (0x1_0000 | op: left out).
     effects: std::collections::BTreeMap<u32, u32>,
-    cpipes: HashMap<(u64, u64, u32, u64), Option<Pipe>>,
+    /// The programs' pipelines, each where it stays, and the last ones used by `Near`.
+    cpipes: HashMap<(u64, u64, u32, u64), Option<Box<Pipe>>>,
+    near: Vec<Option<(Near, *const Pipe)>>,
+    /// Nothing but the picture is asked of this section (`set_plain`): no trace, probe or check.
+    quick: bool,
+    /// No result of the card's came to the tables of the section's records since they were read (asked once,
+    /// as it begins); and the places of its images and samplers found so far, each with `Imgs::stamp` then and
+    /// one (0: none yet).
+    fresh: bool,
+    placed: Vec<(u64, u32)>,
+    /// `COUNTS` since they were last told (`counted`).
+    n: [u64; 8],
     /// The lists gone through here (beside the current renderer; alone its own thread does), and the
     /// records of a section nobody made yet when it is reached.
     scan: super::scan::Scan,
@@ -1458,7 +1487,7 @@ struct Builder {
     /// `DS_HALF_ALONE_SCAN=check` what the one being walked may write.
     ended: Vec<u64>,
     plan: Option<Arc<super::scan::Plan>>,
-    pipes: HashMap<(u64, u64, u64), Option<GfxPipe>>,
+    pipes: HashMap<(u64, u64, u64), Option<Box<GfxPipe>>>,
     /// The images the GPU writes (targets and storage images), one per address.
     imgs: Imgs,
     /// Their attachment views by image, format, level and layer.
@@ -1653,10 +1682,14 @@ struct Same {
     /// `Imgs::moves`).
     targets: Targets,
     at: (u64, u64, u64),
-    /// The last pipeline's key and what it was made from besides: the programs, their images' classes
+    /// The last pipeline and what it was made from besides: the programs, their images' classes
     /// (`classes_sig`) and the start instance's register.
-    key: Option<((u64, u64, u64, u64, Option<u16>), (u64, u64, u64))>,
+    pipe: Option<((u64, u64, u64, u64, Option<u16>), *const GfxPipe)>,
 }
+
+/// What a dispatch's pipeline is found by (`Builder::near`): its program, the classes of the images it binds
+/// (`classes_sig`), its waves, group and registers.
+type Near = (u64, u64, (bool, [u32; 3], u32));
 
 /// A texture's memory is behind the card: not made from it now (`Reg::miss`).
 const BEHIND: &str = "its memory is fetched first";
@@ -1841,6 +1874,8 @@ struct Imgs {
     /// its place, new texels.
     cells: HashMap<u64, u32>,
     vers: Vec<u32>,
+    /// How often any of them rose.
+    stamp: u64,
 }
 
 /// The slices of a target first drawn into slice `need` - 1: all the engine made it with, where that is
@@ -1868,6 +1903,7 @@ impl Imgs {
     fn moved(&mut self, base: u64) {
         if let Some(&c) = self.cells.get(&base) {
             self.vers[c as usize] += 1;
+            self.stamp += 1;
         }
     }
 
@@ -3081,6 +3117,9 @@ impl Builder {
             }
         }
         let mut body = cur.body.take();
+        if let Some(b) = &body {
+            self.section_on(b);
+        }
         let done = loop {
             let Some(b) = &mut body else {
                 let Some(s) = cur.stream.sections.get(cur.next) else { break true };
@@ -3095,10 +3134,11 @@ impl Builder {
                     self.section(&b, index);
                 }
                 self.set_plain();
+                self.section_on(&b);
                 body = Some(b);
                 continue;
             };
-            let super::scan::Body { cmds, words, reads, writes, asks, spans, read, seq, steps, touch, images, .. } = &mut **b;
+            let super::scan::Body { cmds, words, reads, writes, asks, uses, spans, read, seq, steps, touch, images, .. } = &mut **b;
             let Some(cmd) = cmds.get(cur.at) else {
                 // (What it wrote comes with the next point's mark: the list goes to the card in pieces.)
                 if self.solo && self.drawing {
@@ -3124,7 +3164,7 @@ impl Builder {
                     self.ex.order();
                 }
             }
-            let mut room = Room { words, asks, spans, read, seq: *seq, seen: Seen { reads, writes } };
+            let mut room = Room { words, asks, uses, spans, read, seq: *seq, seen: Seen { reads, writes } };
             cur.at += 1;
             // (Alone a long list goes to the card in pieces: it works on the first while the rest is
             // walked. The game stands waiting for what the longest ones bring.)
@@ -3149,7 +3189,7 @@ impl Builder {
                     self.costs(t);
                 }
                 Cmd::Dispatch { .. } if self.drawing && !self.compute_now() => {
-                    COUNTS[3].fetch_add(1, Relaxed);
+                    self.n[3] += 1;
                 }
                 Cmd::Dispatch { cs, groups, wave64, local, rsrc2 } if self.drawing => {
                     let t = self.cost.is_some().then(ticks);
@@ -3158,7 +3198,7 @@ impl Builder {
                 }
                 Cmd::Left(draw) if self.drawing => {
                     LEFT[0].fetch_add(1, Relaxed);
-                    COUNTS[if *draw { 2 } else { 3 }].fetch_add(1, Relaxed);
+                    self.n[if *draw { 2 } else { 3 }] += 1;
                 }
                 // (A wait on a label the builder's commands write: the queue waits here until
                 // another queue's commands write it.)
@@ -3220,6 +3260,21 @@ impl Builder {
         self.drawing = drawing;
         cur.body = body;
         done
+    }
+
+    /// The section walked from here on: whether its records' tables stand as they were read, for all of them at
+    /// once (some 90 spans a section, in two dozen pages), and no place of its images found yet.
+    fn section_on(&mut self, b: &super::scan::Body) {
+        self.fresh = b.pages.iter().all(|&(a, e)| pages::unchanged(a, e - a, b.seq));
+        self.placed.clear();
+        self.placed.resize(b.asks.len(), (0, 0));
+    }
+
+    /// `n` told to `COUNTS`.
+    fn counted(&mut self) {
+        for (c, n) in COUNTS.iter().zip(&mut self.n).filter(|x| *x.1 != 0) {
+            c.fetch_add(std::mem::take(n), Relaxed);
+        }
     }
 
     /// A section of a list begins (`scan`): the card's pages its commands need there, and its memory: what
@@ -3598,6 +3653,7 @@ impl Builder {
 
     /// Alone: the work so far to the card, and what the game waits for behind it to the guest thread.
     fn point(&mut self) {
+        self.counted();
         if !self.solo {
             return;
         }
@@ -3728,7 +3784,7 @@ impl Builder {
     fn record(&mut self, s: &Stage, room: &mut Room, slot: usize) -> Option<(Rec, u64)> {
         // (The scan's, where no check wants more of it and its tables stand as it read them.)
         if let Some(r) = s.ready.as_ref().filter(|_| self.is_plain) {
-            if room.spans[r.spans.0 as usize..(r.spans.0 + r.spans.1) as usize].iter().any(|x| !pages::unchanged(x.a, x.n as u64, room.seq) && !super::scan::stands(s.w, x, room.read)) {
+            if !self.fresh && room.spans[r.spans.0 as usize..(r.spans.0 + r.spans.1) as usize].iter().any(|x| !pages::unchanged(x.a, x.n as u64, room.seq) && !super::scan::stands(s.w, x, room.read)) {
                 self.again += 1;
                 // (It may touch other memory than its step told.)
                 if self.stepping {
@@ -3768,6 +3824,7 @@ impl Builder {
     fn set_plain(&mut self) {
         static ON: OnceLock<bool> = OnceLock::new();
         self.is_plain = self.plain();
+        self.quick = self.is_plain && !self.sync && !self.listing && self.jobs.is_empty() && self.traced.is_empty() && nothing_asked();
         self.memo.targets(crate::half::textures::targets_made());
         let stepping = self.is_plain && *ON.get_or_init(|| std::env::var("DS_HALF_STEPS").ok().as_deref() != Some("0"));
         if stepping != self.stepping {
@@ -3842,30 +3899,46 @@ impl Builder {
         }
     }
 
+    /// The place of the section's ask `k`: found for it already, while nothing moved since; known; or worked
+    /// out.
+    fn place_of(&mut self, k: usize, a: &Ask) -> Option<u32> {
+        let how = memo_how();
+        if let Some(&(stamp, i)) = self.placed.get(k).filter(|_| how == super::scan::How::On) {
+            if stamp == self.imgs.stamp + 1 {
+                return Some(i);
+            }
+        }
+        let i = match self.memo.known(a, self.frame as u32, &self.imgs.vers).filter(|_| how != super::scan::How::Off) {
+            Some(i) => {
+                if how == super::scan::How::Check {
+                    let now = self.work_out(a)?;
+                    MEMO_CHECKED[0].fetch_add(1, Relaxed);
+                    if now != i && MEMO_CHECKED[1].fetch_add(1, Relaxed) < 40 {
+                        let t = crate::gpu::desc::Tsharp::decode(&a.t);
+                        crate::warn!("half: places check: frame {}: {:?} {:?} of {:#x} {}x{}x{} fmt {} type {} was given {i}, worked out again {now}", self.frame + 1, a.what, a.view, t.base, t.width, t.height, t.depth, t.format, t.ty);
+                    }
+                }
+                i
+            }
+            None => self.work_out(a)?,
+        };
+        // (What working it out moved is before it.)
+        if let Some(p) = self.placed.get_mut(k) {
+            *p = (self.imgs.stamp + 1, i);
+        }
+        Some(i)
+    }
+
     /// The scan's record: its images and samplers given their places, then as any (`placed`).
     fn record_ready(&mut self, s: &Stage, r: &Ready, room: &mut Room) -> Option<u64> {
-        let asks = &room.asks[r.asks.0 as usize..(r.asks.0 + r.asks.1) as usize];
+        let uses = &room.uses[r.uses.0 as usize..(r.uses.0 + r.uses.1) as usize];
         let rec = &mut room.words[r.rec.0 as usize..(r.rec.0 + r.rec.1) as usize];
-        if !asks.is_empty() {
+        if !uses.is_empty() {
             let _p = Prof::new(10);
-            self.memo.n[0] += asks.len() as u64;
-            let frame = self.frame as u32;
-            for a in asks {
-                let i = match self.memo.known(a, frame, &self.imgs.vers).filter(|_| memo_how() != super::scan::How::Off) {
-                    Some(i) => {
-                        if memo_how() == super::scan::How::Check {
-                            let now = self.work_out(a)?;
-                            MEMO_CHECKED[0].fetch_add(1, Relaxed);
-                            if now != i && MEMO_CHECKED[1].fetch_add(1, Relaxed) < 40 {
-                                let t = crate::gpu::desc::Tsharp::decode(&a.t);
-                                crate::warn!("half: places check: frame {}: {:?} {:?} of {:#x} {}x{}x{} fmt {} type {} was given {i}, worked out again {now}", self.frame + 1, a.what, a.view, t.base, t.width, t.height, t.depth, t.format, t.ty);
-                            }
-                        }
-                        i
-                    }
-                    None => self.work_out(a)?,
-                };
-                if let Some(w) = rec.get_mut(a.at as usize) {
+            self.memo.n[0] += uses.len() as u64;
+            for &(k, at) in uses {
+                let i = self.place_of(k as usize, room.asks.get(k as usize)?)?;
+                if let Some(w) = rec.get_mut(at as usize) {
                     *w = i;
                 }
             }
@@ -4816,7 +4889,7 @@ impl Builder {
     /// screen's frames, read back after every write, came too slowly for the test script, run
     /// 20261218-055012).
     fn watching(&self) -> bool {
-        (COUNTS[1].load(Relaxed) - self.draws_at_start >= 500 || self.prev_draws >= 1000) && nan_watch().iter().any(|b| !self.watched.contains(b))
+        (COUNTS[1].load(Relaxed) + self.n[1] - self.draws_at_start >= 500 || self.prev_draws >= 1000) && nan_watch().iter().any(|b| !self.watched.contains(b))
     }
 
     /// `DS_HALF_DRAW_NANWATCH`: after the command just recorded, the watched addresses it wrote
@@ -4969,7 +5042,7 @@ impl Builder {
                     None
                 }
             };
-            self.cpipes.insert(key, made);
+            self.cpipes.insert(key, made.map(Box::new));
         }
         for (key, r, vh, ph) in built_g {
             let made = match r.and_then(|b| self.ex.gfx_from(b)) {
@@ -4982,7 +5055,7 @@ impl Builder {
                     None
                 }
             };
-            self.pipes.insert(key, made);
+            self.pipes.insert(key, made.map(Box::new));
         }
         crate::info!("half: frame builder: {ng} graphics and {nc} compute pipelines built after the frame on {workers} threads in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -5003,7 +5076,7 @@ impl Builder {
                     None
                 }
             };
-            self.cpipes.insert(key, made);
+            self.cpipes.insert(key, made.map(Box::new));
         }
         for (key, vs, ps, vspec, pspec, desc) in std::mem::take(&mut self.todo_g) {
             let made = self.ex.gfx_pipe(vs.hash, ps.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, &vspec), ps.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &desc);
@@ -5017,7 +5090,7 @@ impl Builder {
                     None
                 }
             };
-            self.pipes.insert(key, made);
+            self.pipes.insert(key, made.map(Box::new));
         }
         if ng + nc > 0 {
             crate::info!("half: frame builder: {ng} graphics and {nc} compute pipelines built after the frame in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
@@ -5025,6 +5098,9 @@ impl Builder {
     }
 
     fn dispatch(&mut self, s: &Stage, groups: Groups, how: (bool, [u32; 3], u32), room: &mut Room) {
+        if self.quick {
+            return self.dispatch_quick(s, groups, how, room);
+        }
         let (p, user) = (s.p, room.user(s));
         self.now_prog = (0, p.hash);
         let mut job_at = 0u64;
@@ -5047,17 +5123,76 @@ impl Builder {
         self.zero_hit = false;
         let Some((rec, sig)) = self.record(s, room, 0) else {
             LEFT[3].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(1, Relaxed);
+            self.n[3] += 1;
             return;
         };
         self.dispatch_recorded(p, s.w, s.code, &user, rec.words(room), sig, groups, how, job_at);
         self.give(rec, 0);
     }
 
+    /// `dispatch` where nothing but the picture is asked for (`quick`): its record, the pipeline the last one
+    /// like it had, and into the executor.
+    fn dispatch_quick(&mut self, s: &Stage, groups: Groups, how: (bool, [u32; 3], u32), room: &mut Room) {
+        let p = s.p;
+        self.now_prog = (0, p.hash);
+        if self.lost {
+            return;
+        }
+        let Some((rec, sig)) = self.record(s, room, 0) else {
+            LEFT[3].fetch_add(1, Relaxed);
+            self.n[3] += 1;
+            return;
+        };
+        let near: Near = (p.hash, sig, how);
+        let at = ((p.hash ^ sig.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        match self.near[at] {
+            Some((k, pipe)) if k == near => {
+                let done = {
+                    let _p = Prof::new(5);
+                    // SAFETY: a pipeline of `cpipes`, where it stays while the builder lives.
+                    self.ex.dispatch(unsafe { &*pipe }, rec.words(room), groups)
+                };
+                match done {
+                    Ok(()) => {
+                        self.n[5] += 1;
+                        self.acts.wrote |= p.writes;
+                        self.ex.checkpoint(p.hash, false);
+                    }
+                    Err(e) => self.not_recorded("dispatch", 3, &e),
+                }
+            }
+            _ => {
+                let user = room.user(s);
+                self.dispatch_recorded(p, s.w, s.code, &user, rec.words(room), sig, groups, how, 0);
+                // (The fill kernel's clear images too, there.)
+                let key = self.pipe_key(p, rec.words(room), sig, how);
+                if let Some(Some(pipe)) = self.cpipes.get(&key).filter(|_| p.hash != FILL_KERNEL) {
+                    self.near[at] = Some((near, &**pipe));
+                }
+            }
+        }
+        self.give(rec, 0);
+    }
+
+    /// What a dispatch's pipeline is kept by: its program, waves, group and registers, and the classes of the
+    /// images its record binds.
+    fn pipe_key(&mut self, p: &'static Prog, rec: &[u32], sig: u64, (wave64, local, rsrc2): (bool, [u32; 3], u32)) -> (u64, u64, u32, u64) {
+        (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, self.classes_made(p, rec, sig))
+    }
+
+    /// A draw (`n` 2) or dispatch (3) the executor refused, said the first times.
+    fn not_recorded(&mut self, what: &str, n: usize, e: &str) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Relaxed) < 8 {
+            crate::warn!("half: frame builder: a {what} not recorded: {e}");
+        }
+        self.n[n] += 1;
+    }
+
     /// `dispatch` once its record is written.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_recorded(&mut self, p: &'static Prog, w: &'static Writer<'static>, code: u64, user: &[u32], rec: &[u32], sig: u64, groups: Groups, (wave64, local, rsrc2): (bool, [u32; 3], u32), job_at: u64) {
-        let key = (p.hash, wave64 as u64 | (local[0] as u64) << 1 | (local[1] as u64) << 17 | (local[2] as u64) << 33, rsrc2, self.classes_made(p, rec, sig));
+        let key = self.pipe_key(p, rec, sig, (wave64, local, rsrc2));
         // (A pipeline it lacks built now, the engine waiting: a frame without one of its passes
         // leaves wrong values in what the GPU carries to the next frames. `DS_HALF_DRAW_LATER=1`
         // builds it after the frame instead.)
@@ -5078,7 +5213,7 @@ impl Builder {
             self.built.0 += 1;
             self.built.1 += t.elapsed().as_secs_f64() * 1e3;
             slow_made(t, || format!("cs {:016x}, group {local:?}, rsrc2 {rsrc2:#x}, wave64 {wave64}, classes {classes:?}", p.hash));
-            self.cpipes.insert(key, made);
+            self.cpipes.insert(key, made.map(Box::new));
         }
         // (`DS_HALF_DRAW_WAITAT=<program>[;...]`, a diagnosis: everything before these dispatches done
         // before they begin; 1 for every dispatch.)
@@ -5129,10 +5264,10 @@ impl Builder {
         }
         let Some(Some(pipe)) = self.cpipes.get(&key) else {
             LEFT[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(1, Relaxed);
+            self.n[3] += 1;
             return;
         };
-        let pipe: *const Pipe = pipe;
+        let pipe: *const Pipe = &**pipe;
         // SAFETY: the pipeline stays in `cpipes` while the dispatch is recorded.
         let dispatched = {
             let _p = Prof::new(5);
@@ -5140,7 +5275,7 @@ impl Builder {
         };
         match dispatched {
             Ok(()) => {
-                COUNTS[5].fetch_add(1, Relaxed);
+                self.n[5] += 1;
                 self.acts.wrote |= p.writes;
                 // (Its name in the card's profile, and its checkpoint where they are on.)
                 self.ex.checkpoint(p.hash, false);
@@ -5169,14 +5304,136 @@ impl Builder {
                     self.zero_check(&format!("cs {:016x} {groups:?}", p.hash));
                 }
             }
-            Err(e) => {
-                static N: AtomicU64 = AtomicU64::new(0);
-                if N.fetch_add(1, Relaxed) < 8 {
-                    crate::warn!("half: frame builder: a dispatch not recorded: {e}");
+            Err(e) => self.not_recorded("dispatch", 3, &e),
+        }
+    }
+
+    /// `draw` where nothing but the picture is asked for (`quick`).
+    fn draw_quick(&mut self, v: &Stage, f: Option<&Stage>, plan: &super::draws::Plan, room: &mut Room) {
+        self.now_prog = (v.p.hash, f.map_or(0, |p| p.p.hash));
+        // (What it shares with the draw before where their state is one.)
+        let mut same = self.same.take();
+        let images = |b: &Builder| (b.frame, b.imgs.epoch, b.imgs.moves);
+        let one = same.as_ref().is_some_and(|s| Arc::ptr_eq(&s.st, &plan.st));
+        if !one || same.as_ref().is_none_or(|s| s.at != images(self)) {
+            let targets = self.draw_targets(plan);
+            // (As they are once its targets are found: what its records change is the next draw's to see.)
+            let at = images(self);
+            match &mut same {
+                Some(s) => {
+                    if !one {
+                        (s.st, s.pipe) = (plan.st.clone(), None);
+                    }
+                    (s.targets, s.at) = (targets, at);
                 }
-                COUNTS[3].fetch_add(1, Relaxed);
+                None => same = Some(Box::new(Same { st: plan.st.clone(), targets, at, pipe: None })),
             }
         }
+        if let Some(s) = same.as_mut().filter(|_| !self.lost) {
+            self.draw_with(s, v, f, plan, room);
+        }
+        self.same = same;
+    }
+
+    /// A draw of `same`'s state and targets: its records, its pipeline, and into the executor.
+    fn draw_with(&mut self, same: &mut Same, v: &Stage, f: Option<&Stage>, plan: &super::draws::Plan, room: &mut Room) {
+        let (vs, ph) = (v.p, f.map_or(0, |p| p.p.hash));
+        let vrec = self.record(v, room, 0);
+        let prec = match (&vrec, f) {
+            (Some(_), Some(p)) => self.record(p, room, 1).map(Some),
+            _ => Some(None),
+        };
+        let (Some((vrec, vsig)), Some(prec)) = (vrec, prec) else {
+            LEFT[3].fetch_add(1, Relaxed);
+            self.n[2] += 1;
+            return;
+        };
+        let (prec, psig) = prec.map_or((None, 0), |(r, c)| (Some(r), c));
+        let (vwords, pwords) = (vrec.words(room), prec.as_ref().map(|r| r.words(room)));
+        let from = (vs.hash, ph, vsig, psig, plan.base_instance);
+        let pipe = match same.pipe.filter(|p| p.0 == from) {
+            Some(p) => p.1,
+            None => {
+                let Some(p) = self.draw_pipe((vs, vwords, vsig), f.zip(pwords).map(|(p, r)| (p.p, r, psig)), plan) else { return };
+                same.pipe = Some((from, p));
+                p
+            }
+        };
+        let drawn = {
+            let _p = Prof::new(4);
+            // SAFETY: a pipeline of `pipes`, where it stays while the builder lives.
+            self.ex.draw(unsafe { &*pipe }, vwords, pwords, &same.targets, &plan.dynamic, plan.args)
+        };
+        self.give(vrec, 0);
+        if let Some(r) = prec {
+            self.give(r, 1);
+        }
+        match drawn {
+            Ok(()) => {
+                self.n[1] += 1;
+                self.acts.wrote |= vs.writes || f.is_some_and(|p| p.p.writes);
+                self.ex.checkpoint(if ph != 0 { ph } else { vs.hash }, true);
+            }
+            Err(e) => self.not_recorded("draw", 2, &e),
+        }
+    }
+
+    /// A draw's pipeline, by its programs, the classes of the images their records bind and its state; one it
+    /// lacks is built now, as a dispatch's. None: the draw is left out. (The specs worked out for a pipeline it
+    /// lacks alone: formatted as text for the key, they were ~50 of a frame's ~140 ms.)
+    fn draw_pipe(&mut self, (vs, vwords, vsig): (&'static Prog, &[u32], u64), f: Option<(&'static Prog, &[u32], u64)>, plan: &super::draws::Plan) -> Option<*const GfxPipe> {
+        let ph = f.map_or(0, |p| p.0.hash);
+        let pkey = {
+            use std::hash::{Hash, Hasher};
+            let v = self.classes_made(vs, vwords, vsig);
+            let p = f.map_or_else(|| classes_hash(&[]), |(p, r, sig)| self.classes_made(p, r, sig));
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (v, p, &plan.ps, plan.vs_wave64, plan.base_instance, &plan.desc).hash(&mut h);
+            (vs.hash, ph, h.finish())
+        };
+        let (partitioned, solo) = (self.ex.gpu.partitioned, self.solo);
+        let classes = |b: &Builder| (b.classes(vs, vwords), f.map_or(Vec::new(), |(p, r, _)| b.classes(p, r)));
+        let specs = |(vclasses, pclasses): &(Vec<_>, Vec<_>)| {
+            let (v, p) = super::exec::gfx_specs_of(vs, f.map(|p| p.0), vclasses, pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, partitioned);
+            // (Beside the current renderer no written-bit map on this executor: its stores mark
+            // nothing.)
+            if solo { (v, p) } else { (::native::exec::unmarked(&v), p.map(|p| ::native::exec::unmarked(&p))) }
+        };
+        if !later() && !self.pipes.contains_key(&pkey) {
+            let t = std::time::Instant::now();
+            let cl = classes(self);
+            let (vspec, pspec) = specs(&cl);
+            let psrc = f.map(|p| p.0);
+            let made = match self.ex.gfx_pipe(vs.hash, ph, (&vs.insts, &vs.plan, &vspec), psrc.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &plan.desc) {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("half: frame builder: no pipeline for vs {:016x} ps {ph:016x}: {e}", vs.hash);
+                    }
+                    None
+                }
+            };
+            self.built.0 += 1;
+            self.built.1 += t.elapsed().as_secs_f64() * 1e3;
+            slow_made(t, || format!("vs {:016x} ps {ph:016x}, classes {:?} {:?}, {:?}", vs.hash, cl.0, cl.1, plan.desc));
+            self.pipes.insert(pkey, made.map(Box::new));
+        }
+        match self.pipes.get(&pkey) {
+            Some(Some(p)) => return Some(&**p),
+            Some(None) => {
+                LEFT[2].fetch_add(1, Relaxed);
+                self.n[2] += 1;
+            }
+            None => {
+                if !self.todo_g.iter().any(|t| t.0 == pkey) {
+                    let (vspec, pspec) = specs(&classes(self));
+                    self.todo_g.push((pkey, vs, f.map(|p| p.0), vspec, pspec, plan.desc));
+                }
+                LATER.fetch_add(1, Relaxed);
+            }
+        }
+        None
     }
 
     fn draw(&mut self, v: &Stage, f: Option<&Stage>, plan: &Result<super::draws::Plan, &'static str>, room: &mut Room) {
@@ -5188,10 +5445,13 @@ impl Builder {
             Err(e) => {
                 *PLAN_REFUSALS.lock().entry(e).or_insert(0) += 1;
                 LEFT[1].fetch_add(1, Relaxed);
-                COUNTS[2].fetch_add(1, Relaxed);
+                self.n[2] += 1;
                 return;
             }
         };
+        if self.quick {
+            return self.draw_quick(v, f, plan, room);
+        }
         // (What it shares with the draw before where their state is one.)
         let mut same = self.same.take().filter(|s| Arc::ptr_eq(&s.st, &plan.st));
         let images = (self.frame, self.imgs.epoch, self.imgs.moves);
@@ -5234,7 +5494,7 @@ impl Builder {
         self.zero_hit = false;
         let Some((vrec, vsig)) = self.record(v, room, 0) else {
             LEFT[3].fetch_add(1, Relaxed);
-            COUNTS[2].fetch_add(1, Relaxed);
+            self.n[2] += 1;
             return;
         };
         // (`DS_HALF_DRAW_TRACE`: a draw into a traced address's colour target, its pixel program's
@@ -5245,7 +5505,7 @@ impl Builder {
                 Some((r, c)) => (Some(r), c),
                 None => {
                     LEFT[3].fetch_add(1, Relaxed);
-                    COUNTS[2].fetch_add(1, Relaxed);
+                    self.n[2] += 1;
                     self.give(vrec, 0);
                     return;
                 }
@@ -5255,67 +5515,20 @@ impl Builder {
         self.force_trace = false;
         let vwords = vrec.words(room);
         let pwords = prec.as_ref().map(|r| r.words(room));
-        // Its pipeline, by what its specs and its description are made of. (The specs worked out for
-        // a pipeline it lacks alone: formatted as text for the key, they were ~50 of a frame's ~140
-        // ms.)
+        // Its pipeline, the last draw's where that is like it.
         let from = (vs.hash, f.map_or(0, |p| p.p.hash), vsig, psig, plan.base_instance);
-        let pkey = match same.as_ref().and_then(|s| s.key).filter(|k| k.0 == from) {
-            Some(k) => k.1,
-            None => {
-                use std::hash::{Hash, Hasher};
-                let v = self.classes_made(vs, vwords, vsig);
-                let p = match (f, pwords) {
-                    (Some(p), Some(r)) => self.classes_made(p.p, r, psig),
-                    _ => classes_hash(&[]),
-                };
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (v, p, &plan.ps, plan.vs_wave64, plan.base_instance, &plan.desc).hash(&mut h);
-                (from.0, from.1, h.finish())
-            }
+        let pipe = match same.as_ref().and_then(|s| s.pipe).filter(|p| p.0 == from) {
+            Some(p) => Some(p.1),
+            None => self.draw_pipe((vs, vwords, vsig), f.zip(pwords).map(|(p, r)| (p.p, r, psig)), plan),
         };
         // (For the next draw.)
+        let kept = pipe.map(|p| (from, p));
         match &mut same {
-            Some(s) => (s.targets, s.at, s.key) = (targets, images, Some((from, pkey))),
-            None => same = Some(Box::new(Same { st: plan.st.clone(), targets, at: images, key: Some((from, pkey)) })),
+            Some(s) => (s.targets, s.at, s.pipe) = (targets, images, kept),
+            None => same = Some(Box::new(Same { st: plan.st.clone(), targets, at: images, pipe: kept })),
         }
         self.same = same;
-        let (partitioned, solo) = (self.ex.gpu.partitioned, self.solo);
-        let classes = |b: &Builder| (b.classes(vs, vwords), f.zip(pwords).map_or(Vec::new(), |(p, r)| b.classes(p.p, r)));
-        let specs = |(vclasses, pclasses): &(Vec<_>, Vec<_>)| {
-            let (v, p) = super::exec::gfx_specs_of(vs, f.map(|p| p.p), vclasses, pclasses, &plan.ps, plan.vs_wave64, plan.base_instance, false, partitioned);
-            // (Beside the current renderer no written-bit map on this executor: its stores mark
-            // nothing.)
-            if solo { (v, p) } else { (::native::exec::unmarked(&v), p.map(|p| ::native::exec::unmarked(&p))) }
-        };
-        // (A pipeline it lacks built now, as a dispatch's.)
-        if !later() && !self.pipes.contains_key(&pkey) {
-            let t = std::time::Instant::now();
-            let cl = classes(self);
-            let (vspec, pspec) = specs(&cl);
-            let psrc = f.map(|p| p.p);
-            let made = match self.ex.gfx_pipe(vs.hash, psrc.map_or(0, |p| p.hash), (&vs.insts, &vs.plan, &vspec), psrc.zip(pspec.as_ref()).map(|(p, s)| (&p.insts[..], &p.plan, s)), &plan.desc) {
-                Ok(x) => Some(x),
-                Err(e) => {
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    if N.fetch_add(1, Relaxed) < 8 {
-                        crate::warn!("half: frame builder: no pipeline for vs {:016x} ps {:016x}: {e}", vs.hash, psrc.map_or(0, |p| p.hash));
-                    }
-                    None
-                }
-            };
-            self.built.0 += 1;
-            self.built.1 += t.elapsed().as_secs_f64() * 1e3;
-            slow_made(t, || format!("vs {:016x} ps {:016x}, classes {:?} {:?}, {:?}", vs.hash, psrc.map_or(0, |p| p.hash), cl.0, cl.1, plan.desc));
-            self.pipes.insert(pkey, made);
-        }
-        if !self.pipes.contains_key(&pkey) {
-            if !self.todo_g.iter().any(|t| t.0 == pkey) {
-                let (vspec, pspec) = specs(&classes(self));
-                self.todo_g.push((pkey, vs, f.map(|p| p.p), vspec, pspec, plan.desc));
-            }
-            LATER.fetch_add(1, Relaxed);
-            return;
-        }
+        let Some(pipe) = pipe else { return };
         // (At a shot: an indirect draw's arguments as the builder's GPU holds them before this
         // draw takes its reads, beside the CPU's, and whether the builder's GPU wrote them.)
         if let (true, ::native::exec::DrawArgs::Indirect { args, max, stride, .. }) = (self.shot.is_some() && self.shot_args < 24, plan.args) {
@@ -5327,13 +5540,7 @@ impl Builder {
             let gw: Option<Vec<u32>> = g.map(|g| g.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
             crate::info!("half: frame builder: shot args: vs {:016x} at {args:#x} ({max} x {stride}): the builder's GPU {gw:x?}, the CPU's {cpu:x?}; {}", vs.hash, self.mem.lock().pages.said(args));
         }
-        let Some(Some(pipe)) = self.pipes.get(&pkey) else {
-            LEFT[2].fetch_add(1, Relaxed);
-            COUNTS[2].fetch_add(1, Relaxed);
-            return;
-        };
-        let pipe: *const GfxPipe = pipe;
-        // SAFETY: the pipeline stays in `pipes` while the draw is recorded.
+        // SAFETY (below): the pipeline stays in `pipes` while the builder lives.
         // (Diagnosis, `DS_HALF_DRAW_EQUAL_GE=1`: the material pass's EQUAL depth test made
         // greater-or-equal, to tell depths that differ slightly from writes that never happen.)
         let mut dynamic = plan.dynamic;
@@ -5358,7 +5565,7 @@ impl Builder {
         }
         match drawn {
             Ok(()) => {
-                COUNTS[1].fetch_add(1, Relaxed);
+                self.n[1] += 1;
                 self.acts.wrote |= writes;
                 let ph = f.map_or(0, |p| p.p.hash);
                 self.ex.checkpoint(if ph != 0 { ph } else { vs.hash }, true);
@@ -5425,13 +5632,7 @@ impl Builder {
                     self.watch_check("draw ps");
                 }
             }
-            Err(e) => {
-                static N: AtomicU64 = AtomicU64::new(0);
-                if N.fetch_add(1, Relaxed) < 8 {
-                    crate::warn!("half: frame builder: a draw not recorded: {e}");
-                }
-                COUNTS[2].fetch_add(1, Relaxed);
-            }
+            Err(e) => self.not_recorded("draw", 2, &e),
         }
     }
 
