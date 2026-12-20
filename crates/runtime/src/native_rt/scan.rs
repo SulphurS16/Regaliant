@@ -209,6 +209,9 @@ pub(super) struct Span {
 pub(super) enum Cmd {
     Draw { vs: Stage, ps: Option<Stage>, plan: Result<draws::Plan, &'static str> },
     Dispatch { cs: Stage, groups: Groups, wave64: bool, local: [u32; 3], rsrc2: u32 },
+    /// A dispatch of the engine's copy or fill, as a copy or fill of the card's own; with `DS_HALF_MOVES=check`
+    /// what the dispatch before it should have done.
+    Move(Move),
     /// A draw (true) or dispatch without a program.
     Left(bool),
     /// `met`: a wait on memory the CPU had released as it was scanned, a moment after that: what the CPU
@@ -217,12 +220,25 @@ pub(super) enum Cmd {
     Private { op: u32, args: Words },
 }
 
+/// Guest [to, to + n) copied from `from`, or filled with `value` (`from` 0), by program `p`, whose resource
+/// `res` it is.
+#[derive(Clone, Copy)]
+pub(super) struct Move {
+    pub p: &'static Prog,
+    pub res: u32,
+    pub from: u64,
+    pub to: u64,
+    pub n: u64,
+    pub value: u32,
+}
+
 impl Cmd {
     /// What it is, for the log.
     pub(super) fn said(&self) -> String {
         match self {
             Cmd::Draw { vs, ps, plan } => format!("a draw of vs {:016x} ps {:016x}, {:?}", vs.p.hash, ps.as_ref().map_or(0, |p| p.p.hash), plan.as_ref().map(|p| p.args)),
             Cmd::Dispatch { cs, groups, .. } => format!("a dispatch of cs {:016x}, {groups:?}", cs.p.hash),
+            Cmd::Move(m) => format!("{:#x} bytes at {:#x} from {:#x}", m.n, m.to, m.from),
             Cmd::Left(_) => "nothing".into(),
             Cmd::Effect { op, payload, .. } => format!("effect {op:#x} {:x?}", &payload[..payload.len().min(6)]),
             Cmd::Private { op, .. } => format!("the port's own {op}"),
@@ -273,8 +289,9 @@ impl Stream {
     }
 }
 
-/// The stages of a section, at most.
+/// The stages of a section, at most, and its copies and fills.
 const STAGES: u32 = 64;
+const MOVES: u32 = 512;
 
 /// The commands between two of the game's waits on the card, or a section's part of them: what they touch,
 /// so that the builder records a barrier only where it is needed (`native::exec::steps`).
@@ -349,6 +366,9 @@ pub(super) struct Body {
     /// Behind a wait the CPU had not released: its tables may not be written yet.
     unsure: bool,
     stages: u32,
+    /// Its copies and fills (`Cmd::Move`). What comes after one is in another section: it may read what that
+    /// copied, its tables looked for at the copy's source (`copied_from`).
+    moves: u32,
 }
 
 /// Sections' room to use again.
@@ -357,7 +377,7 @@ static ROOM: Mutex<Vec<Box<Body>>> = Mutex::new(Vec::new());
 impl Body {
     fn new(moment: u32, unsure: bool, waits: bool) -> Box<Body> {
         let mut b = ROOM.lock().pop().unwrap_or_default();
-        (b.moment, b.unsure, b.stages, b.alone, b.waits) = (moment, unsure, 0, false, waits);
+        (b.moment, b.unsure, b.stages, b.moves, b.alone, b.waits) = (moment, unsure, 0, 0, false, waits);
         b
     }
 
@@ -565,6 +585,20 @@ impl Section {
 /// The engine's copy on the card (eboot+0x914e10, `half::copies`): of what the CPU has just made in the
 /// frame's memory, the materials' parameters (4 MiB a frame) among it.
 const COPY: u64 = 0x9bd4_e2b8_2140_4a17;
+
+/// The engine's fill on the card: each thread stores its user data s4-s7 through the V# in s0-s3 at its index.
+const FILL: u64 = 0xd5c6_4cac_c06f_6307;
+
+/// `DS_HALF_MOVES=0`: the engine's copies and fills by its own programs, as until 2026-12-20; `check`: by those,
+/// and what each left on the card compared with what it is taken to do (`frame::Builder::moved_check`).
+pub(super) fn moves() -> How {
+    static H: OnceLock<How> = OnceLock::new();
+    *H.get_or_init(|| match std::env::var("DS_HALF_MOVES").ok().as_deref() {
+        Some("0") => How::Off,
+        Some("check") => How::Check,
+        _ => How::On,
+    })
+}
 
 /// Such a copy as the lists were gone through: the section it was the last of, the frame, where to, where
 /// from, the bytes.
@@ -945,6 +979,8 @@ pub(super) struct Scan {
     moment: u32,
     /// One of the game's waits on the card came since the last draw or dispatch.
     waits: bool,
+    /// Where the code of the engine's copy and fill lies (`moving`).
+    movers: Vec<u64>,
 }
 
 impl Scan {
@@ -991,9 +1027,24 @@ impl Scan {
                 continue;
             }
             match super::tape::apply(e, l, &mut regs, &mut ds) {
-                Some(Command::Dispatch { groups, initiator }) => self.dispatch(&regs, Groups::Direct(groups), initiator, &mut b),
-                Some(Command::DispatchIndirect { addr, initiator }) => self.dispatch(&regs, Groups::Indirect(addr), initiator, &mut b),
-                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => self.draw(&regs, &ds, &c, &mut b),
+                Some(Command::Dispatch { groups, initiator }) => {
+                    if b.moves > 0 && !self.moves_next(&regs) {
+                        self.cut(st, &told, &mut b, unsure == 2);
+                    }
+                    self.dispatch(&regs, Groups::Direct(groups), initiator, &mut b)
+                }
+                Some(Command::DispatchIndirect { addr, initiator }) => {
+                    if b.moves > 0 {
+                        self.cut(st, &told, &mut b, unsure == 2);
+                    }
+                    self.dispatch(&regs, Groups::Indirect(addr), initiator, &mut b)
+                }
+                Some(c @ (Command::Draw { .. } | Command::DrawIndirect { .. })) => {
+                    if b.moves > 0 {
+                        self.cut(st, &told, &mut b, unsure == 2);
+                    }
+                    self.draw(&regs, &ds, &c, &mut b)
+                }
                 Some(Command::ClearState) => shadow::clear_context(&mut regs),
                 Some(Command::Effect { op, payload }) => {
                     let (waits, met) = self.effect(op, &payload, &mut b, &mut out, &mut unsure);
@@ -1063,7 +1114,7 @@ impl Scan {
                 }
                 _ => {}
             }
-            if b.stages >= STAGES {
+            if b.stages >= STAGES || b.moves >= MOVES {
                 self.cut(st, &told, &mut b, unsure == 2);
             }
         }
@@ -1091,7 +1142,7 @@ impl Scan {
         (body.order, body.frame) = (self.order, self.frame);
         // (Without a stage there is nothing to make: counted, its list was told of only once the builder
         // had walked it, and the game's reads waited for that, 12 ms of a frame's 36, run 20261219-084938.)
-        let work = body.stages > 0;
+        let work = body.stages > 0 || body.moves > 0;
         told.left.fetch_add(work as u32, AcqRel);
         let index = super::memory::number();
         let s = Arc::new(Section { state: AtomicU8::new(if work { TO_MAKE } else { READY }), body: Mutex::new(body), list: told.clone(), index });
@@ -1106,12 +1157,88 @@ impl Scan {
         }
     }
 
+    /// Whether the dispatch these registers make is one of a program that copies or fills (`moving`).
+    fn moves_next(&self, regs: &Regs) -> bool {
+        let (pgm, ..) = shadow::stage_regs(0);
+        let code = (regs.get(Space::Sh, pgm) as u64 | (regs.get(Space::Sh, pgm + 1) as u64 & 0xFF) << 32) << 8;
+        self.movers.contains(&code)
+    }
+
+    /// What a dispatch of the engine's copy (`COPY`: dst[i] = src[i mod period] for each i below a count, a word
+    /// each) or of its fill (`FILL`: the same element at each index) does, where the card's own copy or fill does
+    /// it too: whole words, end to end, inside both buffers, and no copy that goes round its source. `count`: the
+    /// threads it was given, where the initiator gave threads.
+    /// (525 of a courtyard frame's 4,700 dispatches are the copy: a record each in every thread of the line, a
+    /// section each, and 530 of the 1,570 pages a frame that came back from the card were the words it had copied,
+    /// which the CPU has, run 20261220-030717.)
+    fn moving(&self, cs: &Stage, user: &[u32], groups: Groups, count: Option<u64>, unsure: bool) -> Option<Move> {
+        let Groups::Direct([x, 1, 1]) = groups else { return None };
+        if unsure || moves() == How::Off || user.len() < 8 {
+            return None;
+        }
+        let threads = count.unwrap_or(64 * x as u64);
+        let res = cs.p.plan.resources.iter().position(|r| r.written)? as u32;
+        if cs.p.hash == FILL {
+            let e = super::exec::fill_element(&user[..8])?;
+            let value = u32::from_le_bytes(e.texel(4)?.try_into().ok()?);
+            let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
+            let n = threads.min(v.num_records as u64) * e.size as u64;
+            return (n > 0 && (v.base | n) & 3 == 0).then_some(Move { p: cs.p, res, from: 0, to: v.base, n, value });
+        }
+        if user.len() < 12 {
+            return None;
+        }
+        let (src, dst, c) = (crate::gpu::desc::Vsharp::decode(&user[0..4]), crate::gpu::desc::Vsharp::decode(&user[4..8]), crate::gpu::desc::Vsharp::decode(&user[8..12]));
+        let word = |v: &crate::gpu::desc::Vsharp| v.stride == 4 && v.base & 3 == 0 && rdna::format::gfx10(v.format as u16).is_some_and(|f| !f.block && f.components() == 1 && f.bytes() == 4);
+        if !word(&src) || !word(&dst) || src.format != dst.format || pages::behind(c.base, 8) || !shadow::guest_mapped(c.base, 8) {
+            return None;
+        }
+        // SAFETY: mapped memory of the game's (just asked), which it wrote before it handed the list over.
+        let [of, period] = unsafe { std::ptr::read_volatile(c.base as *const [u32; 2]) }.map(u64::from);
+        let n = of.min(threads).min(dst.num_records as u64);
+        let one = src.base != dst.base && n > 0 && period >= n && src.num_records as u64 >= n;
+        one.then_some(Move { p: cs.p, res, from: src.base, to: dst.base, n: 4 * n, value: 0 })
+    }
+
     fn dispatch(&mut self, regs: &Regs, groups: Groups, initiator: u32, b: &mut Body) {
         let Some(cs) = self.stage(0, regs, b) else {
             b.cmds.push(Cmd::Left(false));
             return;
         };
         self.waits = false;
+        let local = shadow::dispatch_local(regs);
+        // (Its sizes in threads, where the initiator says so: taken for groups until 2026-12-20, the engine's fills
+        // ran 64 times too many, 1.15 of the card's 16 ms in a courtyard frame, run 20261220-024151.)
+        let threads = match groups {
+            Groups::Direct([x, 1, 1]) if initiator & (1 << 5) != 0 => Some(x as u64),
+            _ => None,
+        };
+        let groups = if initiator & (1 << 5) != 0 { super::exec::thread_groups(cs.p.hash, groups, local, initiator) } else { groups };
+        if matches!(cs.p.hash, COPY | FILL) && local == [64, 1, 1] {
+            if !self.movers.contains(&cs.code) {
+                self.movers.push(cs.code);
+            }
+            let user = &b.words[cs.user.0 as usize..][..cs.user.1 as usize];
+            let m = self.moving(&cs, user, groups, threads, b.unsure);
+            if let Some(m) = m.filter(|_| moves() == How::Check) {
+                b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local, rsrc2: regs.get(Space::Sh, 0x213) });
+                b.cmds.push(Cmd::Move(m));
+                b.stages = b.stages.max(STAGES);
+                return;
+            }
+            if let Some(m) = m {
+                (b.stages, b.moves) = (b.stages - 1, b.moves + 1);
+                if m.from != 0 {
+                    let mut g = COPIES.write();
+                    if g.len() >= 1024 {
+                        g.pop_front();
+                    }
+                    g.push_back(Copied { order: self.order + 1, frame: self.frame, to: m.to, from: m.from, n: m.n });
+                }
+                b.cmds.push(Cmd::Move(m));
+                return;
+            }
+        }
         if cs.p.hash == COPY {
             let user = b.words[cs.user.0 as usize..][..cs.user.1 as usize].to_vec();
             if super::solo::chaining() {
@@ -1128,10 +1255,6 @@ impl Scan {
                 b.stages = b.stages.max(STAGES);
             }
         }
-        let local = shadow::dispatch_local(regs);
-        // (Its sizes in threads, where the initiator says so: taken for groups until 2026-12-20, the engine's fills
-        // ran 64 times too many, 1.15 of the card's 16 ms in a courtyard frame, run 20261220-024151.)
-        let groups = if initiator & (1 << 5) != 0 { super::exec::thread_groups(cs.p.hash, groups, local, initiator) } else { groups };
         b.cmds.push(Cmd::Dispatch { cs, groups, wave64: initiator & (1 << 15) == 0, local, rsrc2: regs.get(Space::Sh, 0x213) });
     }
 
@@ -1430,6 +1553,10 @@ impl Maker {
                         }
                         self.stage(cs, b, &mut unsure);
                     }
+                    Cmd::Move(m) if moves() != How::Check => {
+                        self.step.cmd.get_or_insert(k as u32);
+                        self.moved(b, m);
+                    }
                     Cmd::Draw { vs, ps, plan } => {
                         self.step.cmd.get_or_insert(k as u32);
                         self.stage(vs, b, &mut unsure);
@@ -1469,6 +1596,30 @@ impl Maker {
         STATS[11].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         s.list.add(&mut self.out, &mut self.names, unsure);
         true
+    }
+
+    /// What a copy or fill of the section touches.
+    fn moved(&mut self, b: &mut Body, m: &Move) {
+        let end = PLACES.get().map_or(0, |x| x.base + x.size);
+        let mut claim = |once: &mut Once, a: u64| {
+            if once.first(a, m.n) {
+                b.claims.push((a & !0xFFFF, (a.saturating_add(m.n + 0xFFFF) & !0xFFFF).min(end)));
+            }
+        };
+        claim(&mut self.once[2], m.to);
+        if m.from != 0 {
+            claim(&mut self.once[2], m.from);
+            self.reads(b, m.from, m.n);
+            self.step.reads(m.from, m.n);
+        }
+        let e = m.to + m.n;
+        self.step.writes.push((m.to, e));
+        if self.once[1].first(m.to, m.n) {
+            b.writes.push((m.p, m.res, m.to, m.n));
+            self.names.add(m.to, e, By::Write);
+            self.out.push((m.to, e));
+            self.ask(b.moment, m.to, e);
+        }
     }
 
     /// The section reads guest [a, a + n).

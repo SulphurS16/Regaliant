@@ -1414,6 +1414,94 @@ pub fn store(a: u64, data: &[u32]) {
     }
 }
 
+/// A copy or fill the card made: from where (0: filled), to where, the bytes, and the value it was filled with.
+pub type Moved = (u64, u64, u64, u32);
+
+/// Such a copy or fill made in guest memory as well, in the pages of it that go back: the CPU has what was
+/// copied, so nothing comes from the card for it. (A word that stands there already though it is not the one
+/// kept the CPU wrote since the last look: left for that to find, as `Kept::lands`.)
+pub fn moved(&(from, to, n, value): &Moved) {
+    let (p0, p1) = (to / PAGE, (to + n).div_ceil(PAGE));
+    let page = |p: u64| {
+        let (x, y) = ((p * PAGE).max(to), ((p + 1) * PAGE).min(to + n));
+        if !goes_back(p) || !crate::gpu::cp::native_writable(x, y - x) || (from != 0 && !crate::gpu::cp::guest_readable(from + (x - to), y - x)) {
+            return;
+        }
+        let (k0, m) = ((x % PAGE / 4) as usize, ((y - x) / 4) as usize);
+        let (mut new, mut now) = ([value; 1024], [0u32; 1024]);
+        let mut g = shard(p).lock();
+        // SAFETY: mapped memory of the game's (asked just now), the source not freed before this is done
+        // (`Acts::moved`), both whole words.
+        unsafe {
+            if from != 0 {
+                std::ptr::copy_nonoverlapping((from + (x - to)) as *const u32, new.as_mut_ptr(), m);
+            }
+            std::ptr::copy_nonoverlapping(x as *const u32, now.as_mut_ptr(), m);
+        }
+        let (new, now) = (&new[..m], &now[..m]);
+        if checking() {
+            note(&mut g, x, u64::MAX, new.iter().copied(), |a| Some(now[((a - x) / 4) as usize]));
+        } else if let Some(w) = g.get_mut(&p) {
+            if w.words[k0..k0 + m] == *now {
+                w.words[k0..k0 + m].copy_from_slice(new);
+                words(k0 as u64, (k0 + m) as u64, |i, b| w.gpu[i] |= b);
+            } else {
+                for k in 0..m {
+                    if new[k] != now[k] || w.words[k0 + k] == new[k] {
+                        w.words[k0 + k] = new[k];
+                        w.gpu[(k0 + k) / 64] |= 1 << ((k0 + k) % 64);
+                    }
+                }
+            }
+        }
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), x as *mut u32, m) };
+        let seq = landed(p);
+        if let Some(w) = g.get_mut(&p) {
+            w.landed = seq;
+        }
+        LANDED_WORDS.fetch_add(m as u64, Ordering::Relaxed);
+    };
+    // (Few pages here, many on the worker pool.)
+    const GROUP: u64 = 16;
+    if p1 - p0 < 4 * GROUP {
+        (p0..p1).for_each(page);
+    } else {
+        crate::gpu::pool::for_each((p1 - p0).div_ceil(GROUP) as usize, &|g| (p0 + g as u64 * GROUP..(p0 + (g as u64 + 1) * GROUP).min(p1)).for_each(page));
+    }
+}
+
+/// Of a copy or fill the parts whose pages go back, each to `f` with whether what it copies is a result of the
+/// card's itself, which guest memory may not have yet: page by page. (A copy of 8 MiB fetched whole for one page of
+/// its source: 13 ms of the guest thread's, the engine waiting for its labels, run 20261220-032725.)
+pub fn parts_back(&(from, to, n, value): &Moved, f: &mut dyn FnMut(Moved, bool)) {
+    parts(to, n, |p| goes_back(p), |x, k| from != 0 && gpus(from + (x - to), k), &mut |x, k, card| f((if from == 0 { 0 } else { from + (x - to) }, x, k, value), card));
+}
+
+/// The runs of [to, to + n) in pages that are `wanted`, cut where `kind` (an address, its bytes: one page's)
+/// changes.
+fn parts(to: u64, n: u64, wanted: impl Fn(u64) -> bool, kind: impl Fn(u64, u64) -> bool, f: &mut dyn FnMut(u64, u64, bool)) {
+    let mut run: Option<(u64, u64, bool)> = None;
+    for p in to / PAGE..(to + n).div_ceil(PAGE) {
+        if !wanted(p) {
+            continue;
+        }
+        let (x, y) = ((p * PAGE).max(to), ((p + 1) * PAGE).min(to + n));
+        let k = kind(x, y - x);
+        match &mut run {
+            Some(r) if r.0 + r.1 == x && r.2 == k => r.1 += y - x,
+            _ => {
+                if let Some(r) = run.replace((x, y - x, k)) {
+                    f(r.0, r.1, r.2);
+                }
+            }
+        }
+    }
+    if let Some(r) = run {
+        f(r.0, r.1, r.2);
+    }
+}
+
 /// Results stored in guest [a, a + n) by `f`, the comparisons of all its pages held off meanwhile.
 pub fn store_span(a: u64, n: u64, f: impl FnOnce()) {
     if !ON.load(Ordering::Acquire) || n == 0 {
@@ -1670,17 +1758,17 @@ fn lands_on() -> bool {
 }
 
 /// The census, whose results land: a page's last writer (program, resource, the range's bytes);
-/// and by writer and whether in the engine's frame memory the pages landed, their dwords and the largest range.
+/// and by writer and the engine's allocator the pages lie in: the pages landed, their dwords and the largest range.
 type Writer = (u64, u32, u64);
 static WHOSE: Mutex<Option<HashMap<u64, Writer>>> = Mutex::new(None);
-static LANDS: Mutex<std::collections::BTreeMap<(u64, u32, bool), [u64; 3]>> = Mutex::new(std::collections::BTreeMap::new());
+static LANDS: Mutex<std::collections::BTreeMap<(u64, u32, u8), [u64; 3]>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Program `by` writes guest [a, a + n) through one of its resources.
 pub fn whose(by: (u64, u32), a: u64, n: u64) {
     if lands_on() {
         let mut g = WHOSE.lock();
         let m = g.get_or_insert_with(HashMap::new);
-        for p in a / PAGE..(a + n).div_ceil(PAGE).min(a / PAGE + 4096) {
+        for p in a / PAGE..(a + n).div_ceil(PAGE).min(a / PAGE + 32768) {
             m.insert(p, (by.0, by.1, n));
         }
     }
@@ -1691,7 +1779,7 @@ pub fn lands_of(a: u64, dwords: u64) {
     if lands_on() {
         let by = WHOSE.lock().as_ref().and_then(|m| m.get(&(a / PAGE)).copied()).unwrap_or_default();
         let mut g = LANDS.lock();
-        let e = g.entry((by.0, by.1, frame_memory(a))).or_default();
+        let e = g.entry((by.0, by.1, crate::engine::owner(a))).or_default();
         *e = [e[0] + 1, e[1] + dwords, e[2].max(by.2)];
     }
 }
@@ -1704,11 +1792,14 @@ pub fn lands_said() {
         return;
     }
     v.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
-    let sum = |f: bool| v.iter().filter(|x| x.0 .2 == f).fold([0; 2], |s, x| [s[0] + x.1[0], s[1] + x.1[1]]);
-    let (inside, other) = (sum(true), sum(false));
-    crate::info!("half: memory: landed while the chain was recorded: in the engine's frame memory {} pages, {} dwords; elsewhere {} pages, {} dwords; {} writers", inside[0], inside[1], other[0], other[1], v.len());
-    for ((h, r, f), [p, d, n]) in v.into_iter().take(60) {
-        crate::info!("half: memory: landed: {p} pages, {d} dwords of program {h:016x}'s resource {r}, ranges up to {n:#x}{}", if f { ", frame memory" } else { "" });
+    let names = crate::engine::names();
+    let name = |o: u8| names.get(&o).map_or_else(|| format!("allocator {o:#x}"), |n| n.clone());
+    let mut by: std::collections::BTreeMap<u8, u64> = Default::default();
+    v.iter().for_each(|x| *by.entry(x.0 .2).or_default() += x.1[0]);
+    let by: Vec<String> = by.into_iter().map(|(o, n)| format!("{n} of {} ({o:#x})", name(o))).collect();
+    crate::info!("half: memory: landed while the chain was recorded, pages: {}; {} writers", by.join(", "), v.len());
+    for ((h, r, o), [p, d, n]) in v.into_iter().take(60) {
+        crate::info!("half: memory: landed: {p} pages, {d} dwords of program {h:016x}'s resource {r}, ranges up to {n:#x}, {}", name(o));
     }
 }
 
@@ -2531,6 +2622,22 @@ mod tests {
         v.end_frame();
         assert!(!v.gpu_wrote(at(250), PAGE, |_, _| false));
         assert!(v.gpu_wrote(at(250), PAGE, |_, _| true));
+    }
+
+    /// A copy's parts: whole where all of it goes back, cut where a page does not or its source is of another kind.
+    #[test]
+    fn parts_of_a_move() {
+        let all = |to: u64, n: u64, wanted: &[u64], card: &[u64]| {
+            let mut v = Vec::new();
+            parts(to, n, |p| wanted.contains(&p), |x, _| card.contains(&(x / PAGE)), &mut |x, k, c| v.push((x, k, c)));
+            v
+        };
+        let (a, p) = (5 * PAGE + 16, PAGE);
+        assert_eq!(all(a, 32, &[5], &[]), [(a, 32, false)]);
+        assert_eq!(all(a, 32, &[4, 6], &[]), []);
+        assert_eq!(all(a, 3 * p, &[5, 6, 7, 8], &[]), [(a, 3 * p, false)]);
+        assert_eq!(all(a, 3 * p, &[5, 6, 7, 8], &[6]), [(a, p - 16, false), (6 * p, p, true), (7 * p, p + 16, false)]);
+        assert_eq!(all(a, 3 * p, &[5, 8], &[8]), [(a, p - 16, false), (8 * p, 16, true)]);
     }
 
     /// The landings' words across pages, some of them kept.

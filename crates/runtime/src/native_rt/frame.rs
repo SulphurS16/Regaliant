@@ -3221,6 +3221,13 @@ impl Builder {
                     self.dispatch(cs, *groups, (*wave64, *local, *rsrc2), &mut room);
                     self.costs(t);
                 }
+                Cmd::Move(m) if self.drawing && self.compute_now() => {
+                    if super::scan::moves() == super::scan::How::Check {
+                        self.moved_check(m);
+                    } else {
+                        self.moves(m);
+                    }
+                }
                 Cmd::Left(draw) if self.drawing => {
                     LEFT[0].fetch_add(1, Relaxed);
                     self.n[if *draw { 2 } else { 3 }] += 1;
@@ -5166,6 +5173,66 @@ impl Builder {
         };
         self.dispatch_recorded(p, s.w, s.code, &user, rec.words(room), sig, groups, how, job_at);
         self.give(rec, 0);
+    }
+
+    /// `DS_HALF_MOVES=check`: the engine's own program just recorded, waited for, and what it left on the card
+    /// compared with what it is taken to do (the first 4,000 such dispatches, then one in 64).
+    fn moved_check(&mut self, m: &super::scan::Move) {
+        static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let k = N[0].fetch_add(1, Relaxed);
+        if k >= 4000 && k % 64 != 0 {
+            return;
+        }
+        let read = |b: &mut Builder, a: u64, n: u64| b.ex.read_mirror(a, n).ok();
+        let Some(to) = read(self, m.to, m.n) else { return };
+        let ok = if m.from == 0 { to.chunks_exact(4).all(|c| c == m.value.to_le_bytes()) } else { read(self, m.from, m.n).is_some_and(|f| f == to) };
+        let bad = if ok { N[1].load(Relaxed) } else { N[1].fetch_add(1, Relaxed) + 1 };
+        if !ok && bad < 40 {
+            let first = if m.from == 0 { to.chunks_exact(4).position(|c| c != m.value.to_le_bytes()) } else { read(self, m.from, m.n).and_then(|f| f.chunks_exact(4).zip(to.chunks_exact(4)).position(|(x, y)| x != y)) };
+            crate::warn!("half: moves check: frame {}: {:#x} bytes at {:#x} from {:#x} (value {:#x}) are not so on the card, from word {first:?} on", self.frame + 1, m.n, m.to, m.from, m.value);
+        }
+        if k % 1000 == 999 || k % 64000 == 0 {
+            crate::info!("half: moves check: {} of the engine's copies and fills met, {bad} of those compared not what they are taken for", k + 1);
+        }
+    }
+
+    /// One of the engine's copies or fills, made by the card's own: left for the next barrier where the steps tell
+    /// what it meets, and in guest memory too where its pages go back: there by the CPU, which has what was copied,
+    /// unless that is a result of the card's itself.
+    fn moves(&mut self, m: &super::scan::Move) {
+        if self.lost {
+            return;
+        }
+        let later = if self.stepping { self.ex.move_later(m.from, m.to, m.n, m.value) } else { Ok(false) };
+        let done = match later {
+            Ok(false) => {
+                self.ex.order();
+                let r = if m.from == 0 {
+                    self.ex.fill(m.to, m.n, m.value)
+                } else {
+                    const MOST: u64 = 16 << 20;
+                    (0..m.n.div_ceil(MOST)).try_for_each(|k| self.ex.copy(m.from + k * MOST, m.to + k * MOST, MOST.min(m.n - k * MOST)))
+                };
+                // (Commands of its step go on behind it: whatever comes after them waits.)
+                if self.stepping {
+                    self.steps.clear();
+                    self.steps.add_unknown();
+                }
+                r
+            }
+            r => r.map(|_| ()),
+        };
+        match done {
+            Ok(()) => self.n[5] += 1,
+            Err(e) => self.not_recorded("copy", 3, &e),
+        }
+        if self.solo {
+            let acts = &mut self.acts;
+            pages::parts_back(&(m.from, m.to, m.n, m.value), &mut |part, card| if card { acts.range(part.1, part.2) } else { acts.moved(part) });
+        }
+        if m.from == 0 {
+            self.fills(m.to, m.to + m.n, m.value == 0);
+        }
     }
 
     /// `dispatch` where nothing but the picture is asked for (`quick`): its record, the pipeline the last one

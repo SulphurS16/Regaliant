@@ -3622,7 +3622,7 @@ const FILL_KERNEL: u64 = 0xd5c64cacc06f6307;
 pub(crate) struct FillElement {
     base: u64,
     bytes: [u8; 16],
-    size: u8,
+    pub(super) size: u8,
     stride: u32,
 }
 
@@ -3630,7 +3630,7 @@ impl FillElement {
     /// The bytes of every texel of `t` bytes in the memory it fills, when they are all alike: the
     /// element repeated (a texel of whole elements), or the one piece it repeats (elements of
     /// whole texels). None when the elements leave gaps or the texels differ.
-    fn texel(&self, t: usize) -> Option<Vec<u8>> {
+    pub(super) fn texel(&self, t: usize) -> Option<Vec<u8>> {
         let s = self.size as usize;
         if t == 0 || s == 0 || self.stride as usize != s {
             return None;
@@ -3649,7 +3649,7 @@ impl FillElement {
 
 /// A fill kernel's element from its user data (the V# in s0-s3, the values in s4-s7): None for a
 /// format the packing does not cover (block, 11- and 10-bit floats, over 16 bytes).
-fn fill_element(user: &[u32]) -> Option<FillElement> {
+pub(super) fn fill_element(user: &[u32]) -> Option<FillElement> {
     let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
     let fm = rdna::format::gfx10(v.format as u16).filter(|f| !f.block && f.components() > 0)?;
     let size = fm.bytes();
@@ -6309,6 +6309,8 @@ enum GuestDone {
     Write(u64, Vec<u32>),
     /// One word or two.
     Words(u64, [u32; 2], bool),
+    /// Copies and fills the card made, made in guest memory too where its pages go back (`pages::moved`).
+    Moves(Vec<super::pages::Moved>),
     Clock(u64),
     Eop(u32),
     /// A flip's ticket, and when the title handed its submission over, the pre-walk and the
@@ -6419,7 +6421,7 @@ fn guest_kind(a: &GuestDone) -> usize {
         GuestDone::Clock(..) => 1,
         GuestDone::Eop(..) => 2,
         GuestDone::Commit(..) => 3,
-        GuestDone::Copy(..) => 4,
+        GuestDone::Copy(..) | GuestDone::Moves(..) => 4,
         GuestDone::Lod(..) => 5,
         GuestDone::WriteBacks(..) => 6,
         GuestDone::SubEnd(..) => 7,
@@ -6524,13 +6526,19 @@ pub(super) enum Done {
 /// The new renderer alone: its work so far submitted, and `acts` made in order once the card has
 /// done it: with `gather` after the words its programs wrote since the last, and the ranges its
 /// copies wrote (`ranges`) after them, are in guest memory.
-pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, gather: bool, ranges: &[(u64, u64)]) -> Result<(), String> {
+///
+/// `moves`: the copies and fills the card made, done first: the words its programs wrote come from the card as they
+/// stand at the end, over a copy before or after them.
+pub(super) fn solo_send(ex: &mut Exec, acts: Vec<Done>, moves: Vec<super::pages::Moved>, gather: bool, ranges: &[(u64, u64)]) -> Result<(), String> {
     static M: AtomicU64 = AtomicU64::new(0);
     let wbs = if ranges.is_empty() { Vec::new() } else { ex.wb_copy_many(ranges)? };
     let gathers = if gather { ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
     ex.flush()?;
     let (dev, sem, v) = ex.timeline_info();
-    let mut out: Vec<GuestDone> = Vec::with_capacity(acts.len() + 2);
+    let mut out: Vec<GuestDone> = Vec::with_capacity(acts.len() + 3);
+    if !moves.is_empty() {
+        out.push(GuestDone::Moves(moves));
+    }
     out.extend(gathers.into_iter().map(|(ring, heads, k)| GuestDone::Gather(ring, heads, k)));
     if !wbs.is_empty() {
         ex.wb_assign(v);
@@ -6624,6 +6632,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Eop(c) => format!("interrupt {c:#x}"),
                             GuestDone::Commit(t, _) => format!("flip commit {t}"),
                             GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
+                            GuestDone::Moves(v) => format!("{} copies and fills", v.len()),
                             GuestDone::Lod(buf, _, m) => format!("texture LOD statistics {buf:#x}{}", if m.is_some() { " (measured)" } else { "" }),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
                             GuestDone::SubEnd(q, n) => format!("submission {n} of queue {q:#x} done"),
@@ -6646,6 +6655,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         match a {
                             GuestDone::Write(addr, data) => label(addr, &data),
                             GuestDone::Words(addr, w, two) => label(addr, &w[..1 + two as usize]),
+                            GuestDone::Moves(v) => v.iter().for_each(super::pages::moved),
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
                             GuestDone::Commit(t, hand) => {

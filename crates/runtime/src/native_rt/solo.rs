@@ -484,6 +484,8 @@ pub struct Acts {
     pub wrote: bool,
     /// What its commands may have written since the last point, each range once (`WRITES`).
     spans: crate::gpu::fx::Set<(u64, u64)>,
+    /// The card's copies and fills since, to be made in guest memory too.
+    moves: Vec<super::pages::Moved>,
 }
 
 impl Acts {
@@ -509,6 +511,15 @@ impl Acts {
     /// A command may write guest [a, a + n).
     pub fn writes(&mut self, a: u64, n: u64) {
         self.spans.insert((a, n));
+    }
+
+    /// The card copied or filled this: the same in guest memory, where its pages go back. (What it copies from is
+    /// read there then: a free of that waits for it, as for what the card wrote.)
+    pub fn moved(&mut self, m: super::pages::Moved) {
+        if m.0 != 0 {
+            self.spans.insert((m.0, m.2));
+        }
+        self.moves.push(m);
     }
 
     /// A copy or fill of the card's wrote guest [a, a + n).
@@ -538,7 +549,7 @@ impl Acts {
 
     /// A point: the work so far submitted, what it wrote and the acts handed to the guest thread.
     pub fn send(&mut self, ex: &mut Exec) -> Result<(), String> {
-        if self.list.is_empty() && !self.wrote {
+        if self.list.is_empty() && !self.wrote && self.moves.is_empty() {
             return Ok(());
         }
         let n = SENT.load(Acquire) + 1;
@@ -563,7 +574,7 @@ impl Acts {
             g.extend(self.spans.drain().map(|(a, b)| (a, a.saturating_add(b), n)));
         }
         SENT.store(n, Release);
-        let r = super::exec::solo_send(ex, list, std::mem::take(&mut self.wrote), &joined);
+        let r = super::exec::solo_send(ex, list, std::mem::take(&mut self.moves), std::mem::take(&mut self.wrote), &joined);
         if r.is_err() {
             arrived(n);
         }
