@@ -295,6 +295,14 @@ pub fn set_texture_number(w: &mut [u32; 8], n: u32) -> bool {
     w[5] = (w[5] & !m) | (((n >> 12) & TEXTURE_NUMBER_PART) << TEXTURE_NUMBER_SHIFT);
     true
 }
+
+/// The number T# `w` carries taken out again (another goes in).
+pub fn clear_texture_number(w: &mut [u32; 8]) {
+    let m = TEXTURE_NUMBER_PART << TEXTURE_NUMBER_SHIFT;
+    w[1] &= !m;
+    w[5] &= !m;
+}
+
 /// `Spec::numbers`: the bits of an S#'s word 3 that hold its sampler's number (BORDER_COLOR_PTR,
 /// never set by the game: docs/native/DESCRIPTORS.md), and the heap entries each number has: the
 /// S# as it is, with depth comparison, without the upscalers' texture bias, and both.
@@ -831,6 +839,30 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
         tr.b.decorate(img, Decoration::NonUniform, []);
     }
     Ok(img)
+}
+
+/// `Spec::numbers`: the LOD information (`super::LOD_INFO_ENABLED`) of the T# in the SGPRs of the
+/// instruction being translated: counting on (word 5 bit 25), the base level (word 3 bits 12-15), the
+/// counter bank (word 6 bits 0-7); 0 where it counts nothing (a 128-bit T# never does).
+pub(crate) fn lod_info(tr: &mut T) -> R<Word> {
+    let u = tr.t.u32;
+    let (rs, short) = (heap(tr)?.sharps.0, heap(tr)?.short_tsharp);
+    if short {
+        return Ok(tr.u(0));
+    }
+    let (w3, w5, w6) = (tr.sreg(rs + 3)?, tr.sreg(rs + 5)?, tr.sreg(rs + 6)?);
+    // (All ones where the T# counts, else 0: its bit 25 moved to the sign and spread.)
+    let (k6, k31) = (tr.u(6), tr.u(31));
+    let top = e(tr.b.shift_left_logical(u, None, w5, k6))?;
+    let on = e(tr.b.shift_right_arithmetic(u, None, top, k31))?;
+    let (k4, kf00, kff) = (tr.u(4), tr.u(0xF00), tr.u(0xFF));
+    let base = e(tr.b.shift_right_logical(u, None, w3, k4))?;
+    let base = e(tr.b.bitwise_and(u, None, base, kf00))?;
+    let bank = e(tr.b.bitwise_and(u, None, w6, kff))?;
+    let word = e(tr.b.bitwise_or(u, None, base, bank))?;
+    let ken = tr.u(super::LOD_INFO_ENABLED);
+    let word = e(tr.b.bitwise_or(u, None, word, ken))?;
+    e(tr.b.bitwise_and(u, None, word, on))
 }
 
 /// The view at heap entry `idx` of `arr`, the index decorated non-uniform (`Spec::numbers`: a T#

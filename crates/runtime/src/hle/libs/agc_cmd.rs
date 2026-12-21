@@ -95,6 +95,13 @@ pub mod pop {
     pub const CONTEXT_STATE: u32 = 12; // operation
     /// The new half's upload of a copy's source (`half::copies`): src lo, hi, dst lo, hi, bytes.
     pub const UPLOAD: u32 = 13;
+    // (14 and 15, `agc::tape::CLEAR_COLOR` and `CLEAR_DEPTH`: the full-native renderer's clears, `renderer_command`.)
+}
+
+/// A command of the full-native renderer's own (`agc::tape`'s numbers) in graphics command buffer `cb`
+/// (`render::makers`: only with `DS_RENDERER=new`, nothing else knows them).
+pub fn renderer_command(cb: u64, operation: u32, args: &[u32]) -> u64 {
+    private(cb, DCB, operation, args)
 }
 
 /// The new half's copy from staging memory as an upload (`half::copies`, `DS_HALF_COPIES=1`): a

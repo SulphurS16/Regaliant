@@ -83,6 +83,10 @@ pub struct ImageDesc {
     pub samples: u32,
     pub usage: u32,
     pub cube: bool,
+    /// Its views may be of any format whose texels are as large (a compressed image's: of texels as
+    /// large as its blocks, one level and one slice a view), and be written where that format can be.
+    /// Not for depth images.
+    pub recast: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -305,6 +305,7 @@ impl Programs {
             spec.ps_inputs = f.inputs.clone();
             spec.mrt = f.mrt;
             spec.early_tests = f.early_tests;
+            spec.early_ok = f.early_ok;
         }
         let (out, _layout) = match rdna::translate::native::translate_native(&insts, &plan, &spec) {
             Ok(x) => x,
@@ -461,7 +462,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         reg_vars: true,
         lane_guards: true,
         mip_views: true,
-        lod_stats: false,
+        lod_stats: true,
         lod_lean: false,
         early_tests: false,
         early_ok: false,

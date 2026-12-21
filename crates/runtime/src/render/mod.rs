@@ -9,7 +9,10 @@
 //!   table translated programs read it through (`agc::space`).
 //! - [`textures`]: the engine's textures as images, numbered in their descriptors by the makers
 //!   (`agc::images`), their pixels detiled and uploaded where they arrive.
+//! - [`makers`]: the other functions of the game that form texture and sampler descriptors, and its
+//!   clears of targets.
 
+pub mod makers;
 pub mod memory;
 pub mod present;
 pub mod textures;
@@ -31,6 +34,7 @@ struct Parts {
     gpu: &'static gpulayer::Gpu,
     space: agc::space::Space,
     images: agc::images::Images,
+    samplers: agc::samplers::Samplers,
 }
 
 static PARTS: OnceLock<Parts> = OnceLock::new();
@@ -92,11 +96,11 @@ impl agc::build::Host for GameHost {
         crate::hle::libs::agc::instance_offset_slot(program)
     }
     fn switch(&self, name: &str) -> bool {
-        // (`DS_RENDER_RECT=0` turns rect lists off, on since the card's hang with them was found, 2026-12-21;
-        // `DS_RENDER_ATTACHLESS=1`, `DS_RENDER_SPLIT=1` turn those on.)
+        // (`DS_RENDER_RECT=0` and `DS_RENDER_ATTACHLESS=0` turn those off, on since the card's hang was found,
+        // 2026-12-21; `DS_RENDER_SPLIT=1` turns that on.)
         let v = std::env::var(format!("DS_RENDER_{}", name.to_ascii_uppercase())).ok();
         match name {
-            "rect" => v.as_deref() != Some("0"),
+            "rect" | "attachless" => v.as_deref() != Some("0"),
             _ => v.as_deref() == Some("1"),
         }
     }
@@ -152,10 +156,15 @@ pub fn images() -> Option<&'static agc::images::Images> {
     PARTS.get().map(|p| &p.images)
 }
 
-/// The samplers every S# names until the engine's are numbered: in every number's entries, the
-/// plain one, with depth comparison, without the upscalers' bias, both (`rdna::translate::native::
-/// SAMPLER_VARIANTS`): linear, repeating. Every entry holds one: an S# no maker numbered reads
-/// whatever its word 3's low bits make of the number, and an entry with no sampler is undefined.
+/// The engine's samplers, once `init` made the device.
+pub fn samplers() -> Option<&'static agc::samplers::Samplers> {
+    PARTS.get().map(|p| &p.samplers)
+}
+
+/// The sampler an S# without a number names (`makers` numbers the engine's), in every entry until
+/// another goes in: the plain one, with depth comparison, without the upscalers' bias, both
+/// (`rdna::translate::native::SAMPLER_VARIANTS`): linear, repeating. An entry with no sampler is
+/// undefined to read.
 fn default_samplers(g: &'static gpulayer::Gpu) -> Result<(), String> {
     use gpulayer::{Compare, Filter, SamplerDesc, Wrap};
     let d = SamplerDesc { min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear, wrap: [Wrap::Repeat; 3], anisotropy: 1, compare: None, bias: 0, min_lod: 0f32.to_bits(), max_lod: 16f32.to_bits(), border: [0; 4] };
@@ -196,7 +205,7 @@ pub fn init() {
     let t = std::time::Instant::now();
     let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| {
         default_samplers(gpu)?;
-        agc::space::Space::new(gpu).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu) })
+        agc::space::Space::new(gpu).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
     });
     match made {
         Ok(p) => {
@@ -268,6 +277,7 @@ pub fn status() -> String {
     }
     s += &memory::status();
     s += &textures::status();
+    s += &makers::status();
     s += &present::status();
     s
 }

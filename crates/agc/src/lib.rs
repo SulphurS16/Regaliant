@@ -12,12 +12,14 @@
 //! - [`build`]: the submissions carried out on the card, on one queue in label order (WAITS.md), with
 //!   [`regs`] (the registers the commands set) and [`programs`] (the game's programs translated in
 //!   the full-native binding and made into pipelines).
-//! - [`images`]: the game's textures as native images, numbered in their descriptors.
+//! - [`images`]: the game's textures as native images, numbered in their descriptors, and [`samplers`],
+//!   its samplers the same way.
 
 pub mod build;
 pub mod draws;
 pub mod images;
 pub mod programs;
 pub mod regs;
+pub mod samplers;
 pub mod space;
 pub mod tape;

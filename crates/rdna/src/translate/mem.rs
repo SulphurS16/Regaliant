@@ -3331,8 +3331,10 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler):
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let table = tr.image_tables.get(&r).copied();
+    // (`Spec::numbers`: the T# in the instruction's SGPRs says it itself, a table's entry too.)
+    let table = if tr.spec.numbers { None } else { tr.image_tables.get(&r).copied() };
     let info = match table {
+        None if tr.spec.numbers => super::native::lod_info(tr)?,
         Some(pc) => {
             let idx = table_index(tr, ins, pc)?;
             let base = tr.u(super::lod_info_offset(&tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(&tr.plan, r));

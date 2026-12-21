@@ -294,17 +294,25 @@ impl Gpu {
         if d.cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
+        let recast = d.recast && !depth;
         // Other members of the family its views may name: the sRGB twin alone where that is all there is to expect.
-        let list: Vec<vk::Format> = if depth {
+        let list: Vec<vk::Format> = if depth || recast {
             vec![]
         } else if let (Some((a, b)), false) = (d.format.srgb_pair(), d.format.is_typeless() && d.usage & usage::STORAGE != 0) {
             vec![vk_format(a), vk_format(b)]
         } else {
             vec![]
         };
-        let mutable = !depth && (d.format.is_typeless() || !list.is_empty());
+        let mutable = !depth && (d.format.is_typeless() || !list.is_empty() || recast);
         if mutable {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+        if recast {
+            // (Written through a view of another format, where the image's own can't be.)
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+            if d.format.is_block() {
+                flags |= vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
+            }
         }
         if !list.is_empty() && d.usage & usage::STORAGE != 0 {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE; // (no device stores to sRGB)

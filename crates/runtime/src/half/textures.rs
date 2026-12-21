@@ -70,7 +70,8 @@ fn name_of(p: u64) -> String {
 #[allow(clippy::too_many_arguments)]
 extern "sysv64" fn create(w: i32, h: i32, d: i32, a4: i32, a5: i32, format: u32, usage: u32, aa: u32, name: u64, params: u64) -> u64 {
     let Some(game) = own::create() else { return 0 };
-    let t = game(w, h, d, a4, a5, format, usage, aa, name, params);
+    // (The library's own maker of its descriptor runs inside: the image comes here, `created`.)
+    let t = crate::render::textures::creating(|| game(w, h, d, a4, a5, format, usage, aa, name, params));
     let serial = CALLS.fetch_add(1, Ordering::Relaxed);
     if t == 0 {
         FAILED.fetch_add(1, Ordering::Relaxed);

@@ -2106,6 +2106,113 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// Groups `lod_report` runs in for all 256 counter banks.
+pub const LOD_REPORT_GROUPS: u32 = 4;
+
+/// The LOD statistics as the title reads them (`sceAgcDcbGetLodStats`), written by the GPU: each of
+/// the 256 counter banks' finest mip and count of sampling lanes, as translated programs measured
+/// them (`translate::LOD_STATS_DWORDS`: mips in dwords 0-255, counts in 256-511; slot 0 alone), into
+/// the title's buffer's 8-byte entry at 0x40 + 8 * bank: bits 56-59 the mip (15: not sampled), bits
+/// 32-55 the count. With `flags` bit 0 the measurements start again (mip 15, count 0). Push constants
+/// `{statistics (low, high), buffer (low, high), flags}`: device addresses; no bindings.
+pub fn lod_report() -> Vec<u32> {
+    build_lod_report().expect("LOD report kernel")
+}
+
+fn build_lod_report() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::MemoryAccess;
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct(vec![u32t; 5]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..5u32 {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let k: Vec<Word> = (0..5).map(|v| c(&mut b, v)).collect();
+    let (c15, c24) = (c(&mut b, 15), c(&mut b, 24));
+    let (c40, c400, most) = (c(&mut b, 0x40), c(&mut b, 0x400), c(&mut b, 0xFF_FFFF));
+    let none = c(&mut b, 15 << 24);
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut p = [0; 5];
+    for (i, v) in p.iter_mut().enumerate() {
+        let at = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        *v = b.load(u32t, None, at, None, [])?;
+    }
+    let mut wide = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let l = b.u_convert(u64t, None, lo)?;
+        let h = b.u_convert(u64t, None, hi)?;
+        let h = b.shift_left_logical(u64t, None, h, c32_64)?;
+        b.bitwise_or(u64t, None, h, l)
+    };
+    let stats = wide(&mut b, p[0], p[1])?;
+    let to = wide(&mut b, p[2], p[3])?;
+    let g = b.load(v3, None, gid, None, [])?;
+    let bank = b.composite_extract(u32t, None, g, [0])?;
+    // The address `add` bytes and `scale` (a shift) times the bank past `from`.
+    let mut place = |b: &mut Builder, from: Word, scale: Word, add: Word| -> Result<Word, rspirv::dr::Error> {
+        let o = b.shift_left_logical(u32t, None, bank, scale)?;
+        let o = b.i_add(u32t, None, o, add)?;
+        let o = b.u_convert(u64t, None, o)?;
+        let a = b.i_add(u64t, None, from, o)?;
+        b.convert_u_to_ptr(p_dev, None, a)
+    };
+    let aligned = || [lit(4)];
+    let p_mip = place(&mut b, stats, k[2], k[0])?;
+    let p_count = place(&mut b, stats, k[2], c400)?;
+    let mip = b.load(u32t, None, p_mip, Some(MemoryAccess::ALIGNED), aligned())?;
+    let count = b.load(u32t, None, p_count, Some(MemoryAccess::ALIGNED), aligned())?;
+    let any = b.i_not_equal(bool_, None, count, k[0])?;
+    let fine = b.u_less_than(bool_, None, mip, c15)?;
+    let sampled = b.logical_and(bool_, None, any, fine)?;
+    let over = b.u_less_than(bool_, None, most, count)?;
+    let n = b.select(u32t, None, over, most, count)?;
+    let m = b.shift_left_logical(u32t, None, mip, c24)?;
+    let e = b.bitwise_or(u32t, None, m, n)?;
+    let e = b.select(u32t, None, sampled, e, none)?;
+    let c44 = c(&mut b, 0x44);
+    let p_lo = place(&mut b, to, k[3], c40)?;
+    let p_hi = place(&mut b, to, k[3], c44)?;
+    b.store(p_lo, k[0], Some(MemoryAccess::ALIGNED), aligned())?;
+    b.store(p_hi, e, Some(MemoryAccess::ALIGNED), aligned())?;
+    let again = b.bitwise_and(u32t, None, p[4], k[1])?;
+    let again = b.i_not_equal(bool_, None, again, k[0])?;
+    let (l_again, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(again, l_again, l_end, [])?;
+    b.begin_block(Some(l_again))?;
+    b.store(p_mip, c15, Some(MemoryAccess::ALIGNED), aligned())?;
+    b.store(p_count, k[0], Some(MemoryAccess::ALIGNED), aligned())?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [64, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

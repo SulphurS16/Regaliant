@@ -92,6 +92,13 @@ pub const BRANCH: u32 = 8;
 /// push, 2 pop, 3 push and clear), as the library's writers number them.
 pub const ACB_RESET: u32 = 11;
 pub const CONTEXT_STATE: u32 = 12;
+/// The renderer's own clears, in place of the linked library's passes (which clear a target through
+/// its compression data or as plain memory): a colour target's [base lo, hi, width, height, first
+/// slice, last slice, first level, last level, r, g, b, a (floats), its CB_COLOR_INFO], a depth target's [base lo, hi,
+/// width, height, first slice, last slice, first level, last level, parts (1 depth, 2 stencil), depth
+/// (a float), stencil].
+pub const CLEAR_COLOR: u32 = 14;
+pub const CLEAR_DEPTH: u32 = 15;
 
 impl Op {
     fn span_mut(&mut self) -> Option<&mut Span> {

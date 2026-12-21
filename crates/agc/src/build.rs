@@ -91,6 +91,7 @@ enum Did {
     /// (`args`: an indirect draw's, `count` of them at most.)
     Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, args: Option<u64>, state: Box<DrawState> },
     ClearDepth { width: u32, height: u32 },
+    ClearColor { width: u32, height: u32 },
 }
 
 /// The rest of a recorded draw's state, said with it.
@@ -124,6 +125,7 @@ impl std::fmt::Display for Did {
                 state
             ),
             Did::ClearDepth { width, height } => write!(f, "depth clear of {width}x{height}"),
+            Did::ClearColor { width, height } => write!(f, "colour clear of {width}x{height}"),
         }
     }
 }
@@ -151,6 +153,10 @@ pub struct Counts {
     pub barriers: AtomicU64,
     pub copies: AtomicU64,
     pub flips: AtomicU64,
+    /// Clears of targets the engine asked for (`tape::CLEAR_COLOR`, `CLEAR_DEPTH`).
+    pub clears: AtomicU64,
+    /// Reports of the LOD statistics written.
+    pub reports: AtomicU64,
     pub skipped: AtomicU64,
     pub gaps: AtomicU64,
     pub card_submissions: AtomicU64,
@@ -222,6 +228,7 @@ impl Builder {
             frame_at: host.frame(),
             inventory: host.frame() == Some(1),
             inventory_lines: Vec::new(),
+            lod_report: None,
         };
         std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
         let h = host.clone();
@@ -268,7 +275,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers, {} copies, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers, {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -281,6 +288,8 @@ impl Builder {
             l(&c.waits_parked),
             l(&c.barriers),
             l(&c.copies),
+            l(&c.clears),
+            l(&c.reports),
             l(&c.flips),
             l(&c.skipped),
             l(&c.gaps),
@@ -424,6 +433,8 @@ struct Walker {
     frame_at: Option<u64>,
     inventory: bool,
     inventory_lines: Vec<String>,
+    /// The program that writes the LOD statistics' report (made at the first; None inside: refused).
+    lod_report: Option<Option<gpu::Pipeline>>,
 }
 
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
@@ -1093,14 +1104,100 @@ impl Walker {
             crate::tape::ACB_RESET => self.queues[i].regs.sh.fill(0),
             // The new half's upload of a copy's source: src lo, hi, dst lo, hi, bytes.
             13 if w.len() >= 5 => self.copy(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64 | (w[3] as u64) << 32, w[4] as u64, None),
+            // The engine's clears of its targets (the renderer's own commands in place of the library's passes).
+            crate::tape::CLEAR_COLOR if w.len() >= 12 => self.clear(w, false),
+            crate::tape::CLEAR_DEPTH if w.len() >= 11 => self.clear(w, true),
             // Draws of the port's own, LOD statistics.
             9 => {
                 self.counts.draws.fetch_add(1, Relaxed);
             }
-            10 => self.left_out(op | 0x1000, "the LOD statistics' copy"),
+            // The LOD statistics (sceAgcDcbGetLodStats): the buffer's address, its bytes, flags (bit 19 starting again).
+            10 if w.len() >= 4 => self.lod_report(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, w[3] & (1 << 19) != 0),
             _ => {}
         }
         Do::Next
+    }
+
+    /// What the programs before measured of the textures that count (`rdna::translate::Spec::lod_stats`,
+    /// kept past the zero page), written into the game's buffer at `to` as the console's counters
+    /// report it, and started again where `again`: the engine's texture streaming reads it.
+    fn lod_report(&mut self, to: u64, bytes: u64, again: bool) {
+        const BYTES: u64 = 0x40 + 8 * 256;
+        if to == 0 {
+            return;
+        }
+        let place = self.space.find(to).filter(|p| to % 4 == 0 && bytes >= BYTES && to + BYTES <= p.guest + p.size);
+        let Some(place) = place else {
+            return self.left_out(0x100A, "LOD statistics into memory the card doesn't see");
+        };
+        if self.lod_report.is_none() {
+            let made = self.gpu.module(&rdna::kernels::lod_report()).and_then(|m| self.gpu.compute(&m, 0));
+            if let Err(e) = &made {
+                self.once("lod-report", 2, &format!("render: the LOD statistics' program refused: {e}"));
+            }
+            self.lod_report = Some(made.ok());
+        }
+        if !matches!(self.lod_report, Some(Some(_))) {
+            return self.left_out(0x100A, "the LOD statistics");
+        }
+        self.barrier();
+        let from = self.space.zero().address + rdna::translate::native::NATIVE_LOD_STATS_AT as u64;
+        let dst = place.device(to);
+        self.held.push(place.import.clone());
+        self.cmd().barriers();
+        let (Some(c), Some(Some(p))) = (self.cmd.as_mut(), self.lod_report.as_ref()) else { return };
+        c.pipeline(p);
+        c.words(0, &[from as u32, (from >> 32) as u32, dst as u32, (dst >> 32) as u32, again as u32]);
+        c.dispatch(rdna::kernels::LOD_REPORT_GROUPS, 1, 1);
+        c.buffers(Access::All, Access::All);
+        self.counts.reports.fetch_add(1, Relaxed);
+    }
+
+    /// A target cleared (`tape::CLEAR_COLOR`, `tape::CLEAR_DEPTH`: `w` as they say).
+    fn clear(&mut self, w: &[u32], depth: bool) {
+        let base = w[0] as u64 | (w[1] as u64) << 32;
+        let kind = if depth { Kind::Depth } else { Kind::Color };
+        let Some(tex) = self.images.target_at(base, w[2], w[3], kind) else {
+            self.once(&format!("clear-{base:x}"), 1, &format!("render: a clear of a {} target at {base:#x} ({}x{}) with no image left out", if depth { "depth" } else { "colour" }, w[2], w[3]));
+            return self.leave("clear of a target with no image");
+        };
+        let (s0, s1) = (w[4].min(tex.layers.max(1) - 1), w[5].min(tex.layers.max(1) - 1));
+        let (m0, m1) = (w[6].min(tex.levels - 1), w[7].min(tex.levels - 1));
+        // (A colour goes in as the target's registers would write it: its channels in their order, as sRGB where the
+        // image itself holds plain numbers.)
+        let mut color = [0f32; 4];
+        if !depth {
+            color = [8, 9, 10, 11].map(|k| f32::from_bits(w[k]));
+            let (f, own) = (w.get(12).and_then(|&i| crate::images::target_format(i)), tex.image.desc.format);
+            if f.is_some_and(|f| f.is_srgb()) && !own.is_srgb() {
+                for x in &mut color[..3] {
+                    *x = if *x <= 0.003_130_8 { *x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+                }
+            }
+            if f.is_some_and(|f| f.family().0 == 90) && own.family().0 == 27 {
+                color.swap(0, 2);
+            }
+        }
+        self.end_pass();
+        let c = self.cmd();
+        c.buffers(Access::All, Access::CopyTo);
+        c.barriers();
+        for m in m0..=m1.max(m0) {
+            let layers = s1.max(s0) - s0 + 1;
+            if depth {
+                let (z, s) = (f32::from_bits(w[9]), w[10] as u8);
+                c.clear_depth(&tex.image, m, s0, layers, (w[8] & 1 != 0).then_some(z), (w[8] & 2 != 0 && tex.stencil.is_some()).then_some(s));
+            } else {
+                c.clear_image(&tex.image, m, s0, layers, color, tex.whole());
+            }
+        }
+        c.buffers(Access::CopyTo, Access::All);
+        self.held_tex.push(tex);
+        self.counts.clears.fetch_add(1, Relaxed);
+        if self.inventory {
+            self.inventory_lines.push(format!("clear of the {} target at {base:#x} ({}x{}), slices {s0}-{s1}, levels {m0}-{m1}: {:x?}", if depth { "depth" } else { "colour" }, w[2], w[3], &w[8..]));
+        }
+        self.did.push(if depth { Did::ClearDepth { width: w[2], height: w[3] } } else { Did::ClearColor { width: w[2], height: w[3] } });
     }
 
     /// A dispatch of queue `i`: `groups` of the program its registers name, or its arguments at game
@@ -1299,6 +1396,11 @@ impl Walker {
             Ok(g) => g,
             Err(_) => return self.leave("draw of a state not drawn here"),
         };
+        if g.compression_only {
+            // (Nothing to do: no target here is compressed. What it drew into is read after the barrier its pass's end makes.)
+            *self.left.entry("(the library's passes over compression data, nothing to do)").or_insert(0) += 1;
+            return;
+        }
         if g.rect && !self.rect_on {
             return self.leave("rect-list draw (off)");
         }
@@ -1334,12 +1436,19 @@ impl Walker {
         };
         // The targets: the engine's textures drawn into.
         let mut colors: [Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>; 8] = Default::default();
+        let mut drawn_as = [0u8; 8];
         for m in 0..8 {
             let Some(t) = g.colors[m] else { continue };
             match self.images.target_at(t.base, t.width, t.height, Kind::Color) {
-                Some(tex) => match tex.target_view(t.mip, t.slice) {
-                    Ok(v) => colors[m] = Some((tex, v, t.mip, t.slice)),
-                    Err(_) => self.leave("colour target view refused"),
+                Some(tex) => match tex.target_view(t.mip, t.slice, t.format) {
+                    Ok((v, f)) => {
+                        drawn_as[m] = f.0;
+                        colors[m] = Some((tex, v, t.mip, t.slice));
+                    }
+                    Err(e) => {
+                        self.once(&format!("target-{:x}", t.base), 1, &format!("render: draw target {m} at {:#x} ({}x{}, slice {}, level {}): no view to draw into: {e}", t.base, t.width, t.height, t.slice, t.mip));
+                        self.leave("colour target view refused");
+                    }
                 },
                 None => {
                     *self.left.entry("colour target with no image (drawn without it)").or_insert(0) += 1;
@@ -1353,7 +1462,7 @@ impl Walker {
         }
         let depth = match g.depth {
             Some(d) => match self.images.target_at(d.base, d.width, d.height, Kind::Depth) {
-                Some(tex) => tex.target_view(d.mip, d.slice).ok().map(|v| (tex, v, d.mip, d.slice)),
+                Some(tex) => tex.target_view(d.mip, d.slice, None).ok().map(|(v, _)| (tex, v, d.mip, d.slice)),
                 None => {
                     *self.left.entry("depth target with no image (drawn without it)").or_insert(0) += 1;
                     let n = self.left.get("depth target with no image (drawn without it)").copied().unwrap_or(0);
@@ -1408,6 +1517,13 @@ impl Walker {
         if self.programs.dumps(g.vs.address) {
             self.say_resources("vertex", &g.vs, &vs);
         }
+        // (Nothing it draws would change anything: no colour, no depth or stencil written, no memory. The engine draws such
+        // with its programs' outputs masked off.)
+        let marks = g.raster.stencil && g.raster.stencil_write != 0 && [g.raster.front, g.raster.back].iter().any(|f| f.ops != [0; 3]);
+        if !attachless && colors.iter().all(Option::is_none) && !g.raster.depth_write && !marks && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
+            *self.left.entry("(draws that change nothing)").or_insert(0) += 1;
+            return;
+        }
         // (A draw with no target does something only by writing memory.)
         if attachless && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
             self.say_targetless(i, &g, kind, count);
@@ -1417,7 +1533,7 @@ impl Walker {
         let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.id), topology: g.topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
         for m in 0..8 {
             match &colors[m] {
-                Some((tex, ..)) => key.colors[m] = tex.image.desc.format.0,
+                Some(_) => key.colors[m] = drawn_as[m],
                 None => key.blend[m] = Default::default(),
             }
         }
@@ -1630,7 +1746,7 @@ impl Walker {
             let d = crate::images::TDesc::decode(&t);
             let n = crate::images::number(&t);
             let all = self.images.all_at(d.base);
-            let status = if all.iter().any(|x| x.first == n) {
+            let status = if n != 0 && all.iter().any(|x| x.has_number(n)) {
                 "ok".to_string()
             } else if all.is_empty() {
                 "no image".to_string()

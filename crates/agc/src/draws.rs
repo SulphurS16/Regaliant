@@ -56,6 +56,7 @@ pub mod cx {
     pub const PA_SU_SC_MODE_CNTL: u32 = 0x205;
     pub const PA_CL_VTE_CNTL: u32 = 0x206;
     pub const PA_SC_MODE_CNTL_0: u32 = 0x292;
+    pub const DB_ALPHA_TO_MASK: u32 = 0x2DC;
     pub const PA_SU_POLY_OFFSET_CLAMP: u32 = 0x2DE;
     pub const PA_SU_POLY_OFFSET_FRONT_SCALE: u32 = 0x2E0;
     pub const CB_COLOR0_BASE: u32 = 0x318;
@@ -108,6 +109,11 @@ pub struct PixelFacts {
     pub mrt: [MrtSpec; 8],
     pub wave64: bool,
     pub early_tests: bool,
+    /// The draw's state lets the depth and stencil tests run before a program that writes no memory
+    /// (`rdna::translate::Spec::early_ok`, the released renderer's rule): it exports no depth, stencil or
+    /// coverage, and it cannot kill or the draw writes neither depth nor stencil. Such a program keeps
+    /// its early tests with the LOD statistics' small writes in it.
+    pub early_ok: bool,
 }
 
 /// A colour target: its memory, its size, the slice and level drawn into.
@@ -118,6 +124,9 @@ pub struct Target {
     pub height: u32,
     pub slice: u32,
     pub mip: u32,
+    /// The format its registers say (CB_COLOR_INFO), where it is one drawn into here: the texture may
+    /// have been made in another (an sRGB target's texture read as plain numbers).
+    pub format: Option<gpu::Format>,
 }
 
 /// The depth target: its memory, size, slice, level, whether it has stencil, and what the draw does
@@ -177,6 +186,10 @@ pub struct Gfx {
     pub wide_indices: bool,
     /// Colour writes are off (CB_COLOR_CONTROL.MODE not normal).
     pub colorless: bool,
+    /// The draw only works on the targets' compression data, which nothing here has: CB_COLOR_CONTROL.
+    /// MODE eliminating fast clears or decompressing (2, 5, 6), or DB_RENDER_CONTROL making the depth
+    /// summary again (bit 4). The library draws such passes before a target is read.
+    pub compression_only: bool,
     /// Depth clamped rather than clipped (PA_CL_CLIP_CNTL's near and far clipping off).
     pub clamp: bool,
 }
@@ -254,7 +267,15 @@ impl Gfx {
             };
             *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
         }
-        let pixel = PixelFacts { input_addr: c(cx::SPI_PS_INPUT_ADDR), inputs, mrt, wave64: (in_control >> 15) & 1 == 0, early_tests: c(cx::DB_SHADER_CONTROL) & (1 << 12) != 0 };
+        let early_ok = {
+            let (shader, control) = (c(cx::DB_SHADER_CONTROL), c(cx::DB_DEPTH_CONTROL));
+            let z_write = control & 6 == 6;
+            let s_write = control & 1 != 0 && (c(cx::DB_STENCILREFMASK) | c(cx::DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && c(cx::DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
+            let exports = shader & (0x7 | 0x3 << 7) != 0;
+            let may_kill = shader & (1 << 6) != 0 || c(cx::DB_ALPHA_TO_MASK) & 1 != 0;
+            !exports && (!may_kill || !(z_write || s_write))
+        };
+        let pixel = PixelFacts { input_addr: c(cx::SPI_PS_INPUT_ADDR), inputs, mrt, wave64: (in_control >> 15) & 1 == 0, early_tests: c(cx::DB_SHADER_CONTROL) & (1 << 12) != 0, early_ok };
         let pixel_runs = ps.address != 0 && (col != 0 || c(cx::SPI_SHADER_Z_FORMAT) & 0xF != 0 || c(cx::DB_SHADER_CONTROL) & (1 << 10) != 0);
         // Colour targets and their blending.
         let cb_mode = (c(cx::CB_COLOR_CONTROL) >> 4) & 7;
@@ -273,7 +294,7 @@ impl Gfx {
             }
             let view = c(cx::CB_COLOR0_VIEW + cx::CB_STRIDE * m);
             let a2 = c(cx::CB_COLOR0_ATTRIB2 + m);
-            colors[m as usize] = Some(Target { base, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, slice: view & 0x1FFF, mip: (view >> 26) & 0xF });
+            colors[m as usize] = Some(Target { base, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, slice: view & 0x1FFF, mip: (view >> 26) & 0xF, format: crate::images::target_format(info) });
             let b = c(cx::CB_BLEND0_CONTROL + m);
             let enable = b & (1 << 30) != 0;
             let separate = b & (1 << 29) != 0;
@@ -384,6 +405,7 @@ impl Gfx {
             clear_stencil,
             wide_indices: r.get(Space::Uconfig, uc::VGT_INDEX_TYPE) & 3 == 1,
             colorless: cb_mode != 1,
+            compression_only: matches!(cb_mode, 2 | 5 | 6) || render & (1 << 4) != 0,
             clamp: c(cx::PA_CL_CLIP_CNTL) & (3 << 26) != 0,
         })
     }
