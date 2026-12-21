@@ -205,6 +205,7 @@ impl Gpu {
         let mut stages = Vec::new();
         for (m, s, of) in [
             (d.vertex, vk::ShaderStageFlags::VERTEX, Lib::PRE_RASTERIZATION_SHADERS),
+            (d.geometry, vk::ShaderStageFlags::GEOMETRY, Lib::PRE_RASTERIZATION_SHADERS),
             (d.pixel, vk::ShaderStageFlags::FRAGMENT, Lib::FRAGMENT_SHADER),
         ] {
             if let (Some(m), true) = (m, has(of)) {

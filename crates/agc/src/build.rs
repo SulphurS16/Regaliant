@@ -10,11 +10,15 @@
 //! label write or the processor meets it. Everything goes to the card's one queue in the order
 //! recorded, so a label written by an earlier recording is there for every later one.
 //!
-//! What it carries out so far: registers, compute dispatches (direct and indirect), label writes
-//! (WRITE_DATA, RELEASE_MEM, COPY_DATA), copies and fills (DMA_DATA), cache actions and partial
-//! flushes as full barriers, waits, the branch, flips. Draws are counted and left out.
+//! What it carries out so far: registers, compute dispatches (direct and indirect), direct draws
+//! into the engine's targets (passes begun when the targets change, ended before other work),
+//! depth and stencil clears made by draws, label writes (WRITE_DATA, RELEASE_MEM, COPY_DATA),
+//! copies and fills (DMA_DATA), cache actions and partial flushes as full barriers, waits, the
+//! branch, flips. Indirect draws and rect lists are counted and left out.
 
-use crate::programs::Programs;
+use crate::draws::Gfx;
+use crate::images::{Images, Kind, Tex};
+use crate::programs::{GfxKey, Programs};
 use crate::regs::Regs;
 use crate::space::Space;
 use crate::tape::{Op, Snapshot};
@@ -48,10 +52,17 @@ pub trait Host: Send + Sync {
     /// How many dwords from `addr` on can be read (a program's code may lie outside the imported
     /// memory, in the executable's).
     fn readable_dwords(&self, addr: u64) -> usize;
+    /// A switch of the builder's, by name (`rect`: rect-list draws drawn, `attachless`: draws with
+    /// no target that write memory drawn), off unless the game's side turns it on.
+    fn switch(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Bytes of the ring of commands' SGPR data.
 const RING: u64 = 64 << 20;
+/// The submission of labels the current recording writes, until it is submitted.
+const ROUND: u64 = u64::MAX;
 
 /// Counts for the status report.
 #[derive(Default)]
@@ -61,6 +72,7 @@ pub struct Counts {
     pub dispatches: AtomicU64,
     pub indirect: AtomicU64,
     pub draws: AtomicU64,
+    pub drawn: AtomicU64,
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
@@ -82,7 +94,7 @@ pub struct Builder {
 
 impl Builder {
     /// Starts the builder's thread and its completion thread.
-    pub fn start(host: Arc<dyn Host>, space: &'static Space) -> Result<Arc<Builder>, String> {
+    pub fn start(host: Arc<dyn Host>, space: &'static Space, images: &'static Images) -> Result<Arc<Builder>, String> {
         let gpu = space.gpu();
         let counts = Arc::new(Counts::default());
         let programs = Arc::new(Programs::new(gpu));
@@ -101,11 +113,16 @@ impl Builder {
             gpu,
             host: host.clone(),
             space,
+            images,
+            pass: None,
+            held_tex: Vec::new(),
+            left: HashMap::new(),
             programs: programs.clone(),
             counts: counts.clone(),
             parked: parked.clone(),
             queues: Vec::new(),
             labels: HashMap::new(),
+            round_labels: Vec::new(),
             cmd: None,
             tickets: Vec::new(),
             ring,
@@ -121,6 +138,8 @@ impl Builder {
             watchdog,
             watchdog_seen: 0,
             trace: host.trace(),
+            rect_on: host.switch("rect"),
+            attachless_on: host.switch("attachless"),
         };
         std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx, done_tx)).map_err(|e| e.to_string())?;
         let h = host.clone();
@@ -152,13 +171,14 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws left out, {} label writes, {} waits ({} parked), {} barriers, {} copies, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers, {} copies, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
             l(&c.dispatches),
             l(&c.indirect),
             l(&c.draws),
+            l(&c.drawn),
             l(&c.labels),
             l(&c.waits),
             l(&c.waits_parked),
@@ -202,19 +222,42 @@ struct Queue {
     walk: Option<Walk>,
     parked: Option<Wait>,
     bases: [u64; 16],
+    index_base: u64,
+    index_size: u32,
+    instances: u32,
+}
+
+/// The targets of the pass under way: each slot's texture, level and slice.
+#[derive(Clone, PartialEq)]
+struct PassNow {
+    colors: [Option<(usize, u32, u32)>; 8],
+    depth: Option<(usize, u32, u32)>,
+    width: u32,
+    height: u32,
 }
 
 struct Walker {
     gpu: &'static Gpu,
     host: Arc<dyn Host>,
     space: &'static Space,
+    images: &'static Images,
+    /// The pass under way in the recording.
+    pass: Option<PassNow>,
+    /// Textures the recording draws into, held until it is submitted.
+    held_tex: Vec<Arc<Tex>>,
+    /// Draws left out, by why.
+    left: HashMap<&'static str, u64>,
     programs: Arc<Programs>,
     counts: Arc<Counts>,
     parked: Arc<Mutex<Vec<(u32, String)>>>,
     queues: Vec<Queue>,
     /// Labels the recorded work writes, by dword address: the value, and the card's submission that
-    /// writes it (None: its value is not known until that submission is done, a copy).
+    /// writes it (`ROUND`: the recording not yet submitted; None: its value is not known until that
+    /// submission is done, a copy).
     labels: HashMap<u64, (Option<u32>, u64)>,
+    /// The labels the current recording writes (their submission set when it is submitted: other
+    /// threads submit too, uploads, so its number is known only then).
+    round_labels: Vec<u64>,
     cmd: Option<Commands>,
     tickets: Vec<u64>,
     ring: gpu::Buffer,
@@ -236,6 +279,10 @@ struct Walker {
     watchdog_seen: u32,
     /// The first commands that do work still to say (`Host::trace`, diagnosis).
     trace: u64,
+    /// Rect-list draws drawn (`Host::switch("rect")`: off while the card's hang with them is open,
+    /// run 20261221-154050); draws with no target that write memory drawn (`attachless`).
+    rect_on: bool,
+    attachless_on: bool,
 }
 
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
@@ -313,15 +360,19 @@ impl Walker {
                 self.host.say(
                     0,
                     &format!(
-                        "render: work so far: {} submissions, {} dispatches, {} label writes, {} waits ({} parked), {} flips, {} commands left out; {} queues{}",
+                        "render: work so far: {} submissions, {} dispatches, {} draws ({} drawn; left out: {}), {} label writes, {} waits ({} parked), {} flips, {} commands left out; {} queues; {}{}",
                         c.submissions.load(Relaxed),
                         c.dispatches.load(Relaxed),
+                        c.draws.load(Relaxed),
+                        c.drawn.load(Relaxed),
+                        self.left_line(),
                         c.labels.load(Relaxed),
                         c.waits.load(Relaxed),
                         c.waits_parked.load(Relaxed),
                         c.flips.load(Relaxed),
                         c.skipped.load(Relaxed),
                         self.queues.len(),
+                        self.programs.line(),
                         if parked.is_empty() { String::new() } else { format!("; parked: {}", parked.join(", ")) }
                     ),
                 );
@@ -379,8 +430,20 @@ impl Walker {
         self.cmd.as_mut().unwrap()
     }
 
+    /// Ends the pass under way, if one is.
+    fn end_pass(&mut self) {
+        if self.pass.take().is_some() {
+            if let Some(c) = self.cmd.as_mut() {
+                c.end();
+                // (What it drew is seen by everything after.)
+                c.buffers(Access::All, Access::All);
+            }
+        }
+    }
+
     /// Submits what was recorded, with the flips reserved meanwhile.
     fn flush(&mut self, done: &mpsc::Sender<(u64, Vec<u64>)>) {
+        self.end_pass();
         let Some(c) = self.cmd.take() else { return };
         match self.gpu.submit(vec![c.finish()], &[], None) {
             Ok(n) => {
@@ -388,19 +451,32 @@ impl Walker {
                 for (a, b) in std::mem::take(&mut self.round) {
                     self.ring_used.push_back((a, b, n));
                 }
+                for a in std::mem::take(&mut self.round_labels) {
+                    if let Some(x) = self.labels.get_mut(&a) {
+                        if x.1 == ROUND {
+                            x.1 = n;
+                        }
+                    }
+                }
                 let _ = done.send((n, std::mem::take(&mut self.tickets)));
             }
             Err(e) => {
                 self.host.say(2, &format!("render: submitting: {e}"));
                 self.round.clear();
+                for a in std::mem::take(&mut self.round_labels) {
+                    if self.labels.get(&a).is_some_and(|x| x.1 == ROUND) {
+                        self.labels.remove(&a);
+                    }
+                }
                 for t in std::mem::take(&mut self.tickets) {
                     self.host.flip_done(t);
                 }
             }
         }
         self.round_bytes = 0;
-        // (The imports it named go back now: the device frees them after this submission.)
+        // (The imports and textures it named go back now: the device frees them after this submission.)
         self.held.clear();
+        self.held_tex.clear();
     }
 
     /// `bytes` of the ring for a command's SGPR data (16-byte aligned): its offset. Waits for the
@@ -566,15 +642,23 @@ impl Walker {
                 self.queues[i].regs.clear_state(&c);
                 self.cleared = c;
             }
-            Op::IndexBase(_) | Op::IndexSize(_) | Op::Instances(_) | Op::Nop => {}
+            Op::IndexBase(a) => self.queues[i].index_base = a,
+            Op::IndexSize(n) => self.queues[i].index_size = n,
+            Op::Instances(n) => self.queues[i].instances = n,
+            Op::Nop => {}
             Op::Base { index, addr } => self.queues[i].bases[(index & 0xF) as usize] = addr,
             Op::Dispatch { groups, .. } => self.dispatch(i, Some(groups), None),
             Op::DispatchIndirect { own, offset, addr, .. } => {
                 let a = if own { addr } else { self.queues[i].bases[2].wrapping_add(offset as u64) };
                 self.dispatch(i, None, Some(a));
             }
-            Op::Draw { .. } | Op::DrawIndirect { .. } => {
+            Op::Draw { kind, count, offset, .. } => {
                 self.counts.draws.fetch_add(1, Relaxed);
+                self.draw(i, kind, count, offset, w);
+            }
+            Op::DrawIndirect { .. } => {
+                self.counts.draws.fetch_add(1, Relaxed);
+                self.leave("indirect draw");
             }
             Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
                 Some(t) => return Do::Call(t, chain),
@@ -588,6 +672,7 @@ impl Walker {
 
     /// A barrier between everything before and after (the game's cache actions and partial flushes).
     fn barrier(&mut self) {
+        self.end_pass();
         self.counts.barriers.fetch_add(1, Relaxed);
         let c = self.cmd();
         c.buffers(Access::All, Access::All);
@@ -606,12 +691,13 @@ impl Walker {
         }
         self.barrier();
         let off = p.offset + (addr - p.guest);
-        let n = self.gpu.next_submission();
-        self.traced(|| format!("label write at {addr:#x}: {vals:x?} (submission {n})"));
+        self.traced(|| format!("label write at {addr:#x}: {vals:x?}"));
         self.cmd().write_buffer(p.import.buffer(), off, vals);
         self.held.push(p.import.clone());
         for (k, &v) in vals.iter().enumerate() {
-            self.labels.insert(addr + 4 * k as u64, (Some(v), n));
+            let a = addr + 4 * k as u64;
+            self.labels.insert(a, (Some(v), ROUND));
+            self.round_labels.push(a);
         }
         self.counts.labels.fetch_add(1, Relaxed);
         // (After the write, what follows waits for it as the command processor's next packet would.)
@@ -627,7 +713,6 @@ impl Walker {
             None => format!("copy of {bytes:#x} bytes from {src:#x} to {dst:#x}"),
         });
         self.barrier();
-        let n = self.gpu.next_submission();
         let mut done = 0u64;
         while done < bytes {
             let Some(d) = self.space.find(dst + done) else { break };
@@ -646,7 +731,8 @@ impl Walker {
             self.held.push(d.import.clone());
             for a in (dst + done..dst + done + len).step_by(4) {
                 if self.labels.contains_key(&a) {
-                    self.labels.insert(a, (fill, n));
+                    self.labels.insert(a, (fill, ROUND));
+                    self.round_labels.push(a);
                 }
             }
             done += len;
@@ -866,6 +952,7 @@ impl Walker {
         if let Some((p, _)) = &indirect_at {
             self.held.push(p.import.clone());
         }
+        self.end_pass();
         let q = self.queues[i].id;
         let times = prog.times;
         self.traced(|| format!("queue {q:#x}: dispatch of the program at {:#x} ({:?} groups, indirect {indirect:x?}, {} user SGPRs {:x?}, threads {:?}; translated in {} us, made in {} us), its SGPR data at {address:#x}", r.address, groups, r.user_sgprs(), &r.user[..user], r.threads, times.0, times.1));
@@ -894,6 +981,246 @@ impl Walker {
             },
             _ => {}
         }
+    }
+
+    /// A draw left out, counted by why.
+    fn leave(&mut self, why: &'static str) {
+        *self.left.entry(why).or_insert(0) += 1;
+        self.counts.skipped.fetch_add(1, Relaxed);
+    }
+
+    /// The draws left out, by why, for the status line.
+    fn left_line(&self) -> String {
+        let mut l: Vec<_> = self.left.iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(*x.1));
+        l.iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The device address of a command's SGPR data in the ring: `user` (its first dwords), the
+    /// program's address at `code_at`, the address block's header at `header_at`.
+    fn sgpr_block(&mut self, dwords: u32, user: &[u32], code_at: u32, header_at: u32, address: u64) -> u64 {
+        let dwords = dwords.max(rdna::translate::SGPR_DATA_USER) as usize;
+        let at = self.ring(dwords as u64 * 4);
+        let mut data = vec![0u32; dwords];
+        let n = user.len().min(32);
+        data[..n].copy_from_slice(&user[..n]);
+        let (ca, ha) = (code_at as usize, header_at as usize);
+        if ca + 2 <= data.len() {
+            data[ca] = address as u32;
+            data[ca + 1] = (address >> 32) as u32;
+        }
+        if ha + 4 <= data.len() {
+            data[ha..ha + 4].copy_from_slice(&self.space.header());
+        }
+        // SAFETY: inside the ring, a stretch no submission on the card uses (`ring`).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, data.len()) };
+        self.ring.address + at
+    }
+
+    /// How many dwords of a program at `a` may be read.
+    fn readable(&self, a: u64) -> usize {
+        match self.space.find(a) {
+            Some(p) => ((p.guest + p.size - a) / 4) as usize,
+            None => self.host.readable_dwords(a),
+        }
+        .min(crate::programs::MOST_DWORDS)
+    }
+
+    /// A direct draw of queue `i` (`kind`: the command's opcode; `count` vertices or indices from
+    /// `offset`; `w`: the index buffer and its size where the draw names them).
+    fn draw(&mut self, i: usize, kind: u8, count: u32, offset: u32, w: &[u32]) {
+        let g = match Gfx::of(&self.queues[i].regs) {
+            Ok(g) => g,
+            Err(_) => return self.leave("draw of a state not drawn here"),
+        };
+        if g.rect && !self.rect_on {
+            return self.leave("rect-list draw (off)");
+        }
+        if g.rect && !self.gpu.caps.geometry {
+            return self.leave("rect-list draw (the device has no geometry stage)");
+        }
+        // A depth or stencil clear made by a draw: the target cleared, nothing drawn.
+        if g.clear_depth.is_some() || g.clear_stencil.is_some() {
+            let Some(d) = g.depth else { return self.leave("clear without a depth target") };
+            let Some(tex) = self.images.target_at(d.base, d.width, d.height, Kind::Depth) else { return self.leave("clear of a depth target with no image") };
+            self.end_pass();
+            let c = self.cmd();
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            c.clear_depth(&tex.image, d.mip, d.slice, 1, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
+            c.buffers(Access::CopyTo, Access::All);
+            self.held_tex.push(tex);
+            return;
+        }
+        if count == 0 {
+            return;
+        }
+        // The targets: the engine's textures drawn into.
+        let mut colors: [Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>; 8] = Default::default();
+        for m in 0..8 {
+            let Some(t) = g.colors[m] else { continue };
+            match self.images.target_at(t.base, t.width, t.height, Kind::Color) {
+                Some(tex) => match tex.target_view(t.mip, t.slice) {
+                    Ok(v) => colors[m] = Some((tex, v, t.mip, t.slice)),
+                    Err(_) => self.leave("colour target view refused"),
+                },
+                None => {
+                    *self.left.entry("colour target with no image (drawn without it)").or_insert(0) += 1;
+                    let n = self.left.get("colour target with no image (drawn without it)").copied().unwrap_or(0);
+                    if n <= 12 {
+                        let near = self.images.at(t.base).map(|x| format!("an image there of {}x{} ({:?})", x.t.width, x.t.height, x.kind)).unwrap_or_else(|| "no image there".into());
+                        self.host.say(1, &format!("render: draw target {m} at {:#x} ({}x{}, slice {}, level {}) has no image to draw into: {near}", t.base, t.width, t.height, t.slice, t.mip));
+                    }
+                }
+            }
+        }
+        let depth = match g.depth {
+            Some(d) => match self.images.target_at(d.base, d.width, d.height, Kind::Depth) {
+                Some(tex) => tex.target_view(d.mip, d.slice).ok().map(|v| (tex, v, d.mip, d.slice)),
+                None => {
+                    *self.left.entry("depth target with no image (drawn without it)").or_insert(0) += 1;
+                    let n = self.left.get("depth target with no image (drawn without it)").copied().unwrap_or(0);
+                    if n <= 12 {
+                        let near = self.images.at(d.base).map(|x| format!("an image there of {}x{} ({:?})", x.t.width, x.t.height, x.kind)).unwrap_or_else(|| "no image there".into());
+                        self.host.say(1, &format!("render: depth target at {:#x} ({}x{}, slice {}, level {}) has no image to draw into: {near}", d.base, d.width, d.height, d.slice, d.mip));
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        let attachless = colors.iter().all(Option::is_none) && depth.is_none();
+        if attachless && !self.attachless_on {
+            return self.leave("draw with no target (off)");
+        }
+        // The programs and the pipeline.
+        let host = self.host.clone();
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let vs = self.programs.shader(&g.vs, None, self.readable(g.vs.address), &read);
+        if vs.module.is_none() {
+            let e = vs.error.clone().unwrap_or_default();
+            self.once(&format!("vs-{:x}", g.vs.address), 1, &format!("render: the vertex program at {:#x} left out: {e}", g.vs.address));
+            return self.leave("draw of a vertex program not made");
+        }
+        let ps = if g.ps.address != 0 { Some(self.programs.shader(&g.ps, Some(&g.pixel), self.readable(g.ps.address), &read)) } else { None };
+        if let Some(p) = ps.as_ref().filter(|p| p.module.is_none()) {
+            let e = p.error.clone().unwrap_or_default();
+            self.once(&format!("ps-{:x}", g.ps.address), 1, &format!("render: the pixel program at {:#x} left out: {e}", g.ps.address));
+            return self.leave("draw of a pixel program not made");
+        }
+        // (A draw with no target does something only by writing memory.)
+        if attachless && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
+            return self.leave("draw with no target that writes no memory");
+        }
+        let rect = g.rect.then(|| (vs.param_mask, crate::programs::rect_out(vs.param_mask, ps.as_ref().map_or(0, |p| p.in_mask))));
+        let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.id), topology: g.topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
+        for m in 0..8 {
+            match &colors[m] {
+                Some((tex, ..)) => key.colors[m] = tex.image.desc.format.0,
+                None => key.blend[m] = Default::default(),
+            }
+        }
+        if let Some((tex, ..)) = &depth {
+            key.depth = tex.image.desc.format.depth().0;
+        }
+        let pipe = match self.programs.pipeline(&key, &vs, ps.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.once(&format!("pipe-{:x}-{:x}", g.vs.address, g.ps.address), 1, &format!("render: the pipeline of the programs at {:#x} and {:#x} refused: {e}", g.vs.address, g.ps.address));
+                return self.leave("draw whose pipeline was refused");
+            }
+        };
+        // The pass: begun again where its targets change.
+        let ident = |t: &Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>| t.as_ref().map(|(x, _, m, s)| (Arc::as_ptr(x) as usize, *m, *s));
+        let (mut width, mut height) = (u32::MAX, u32::MAX);
+        for (tex, _, m, _) in colors.iter().flatten().chain(depth.iter()) {
+            let (w, h) = tex.size(*m);
+            width = width.min(w);
+            height = height.min(h);
+        }
+        if attachless {
+            // (The area the scissors leave, as its pass's.)
+            width = ((g.scissor.x.max(0) as u32).saturating_add(g.scissor.width)).clamp(1, 16384);
+            height = ((g.scissor.y.max(0) as u32).saturating_add(g.scissor.height)).clamp(1, 16384);
+        }
+        let now = PassNow { colors: std::array::from_fn(|m| ident(&colors[m])), depth: ident(&depth), width, height };
+        if self.pass.as_ref() != Some(&now) {
+            self.end_pass();
+            let c = self.cmd();
+            let pass = gpu::Pass {
+                colors: std::array::from_fn(|m| colors[m].as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep))),
+                depth: depth.as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep, gpu::Load::Keep, false)),
+                width,
+                height,
+                layers: 1,
+            };
+            c.begin(&pass);
+            self.pass = Some(now);
+            for (tex, ..) in colors.iter().flatten().chain(depth.iter()) {
+                self.held_tex.push(tex.clone());
+            }
+        }
+        // The state set while recording.
+        let sc = g.scissor;
+        let (x0, y0) = (sc.x.max(0), sc.y.max(0));
+        let x1 = (sc.x + sc.width as i32).min(width as i32);
+        let y1 = (sc.y + sc.height as i32).min(height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let scissor = gpu::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
+        let topo = match g.topology {
+            0 => gpu::Topology::Points,
+            1 => gpu::Topology::Lines,
+            2 => gpu::Topology::LineStrip,
+            4 => gpu::Topology::TriangleStrip,
+            5 => gpu::Topology::TriangleFan,
+            _ => gpu::Topology::Triangles,
+        };
+        let vs_at = self.sgpr_block(vs.sgpr_dwords, &g.vs.user[..g.vs.user_sgprs() as usize], vs.code_at, vs.header_at, g.vs.address);
+        let ps_at = match &ps {
+            Some(p) => self.sgpr_block(p.sgpr_dwords, &g.ps.user[..g.ps.user_sgprs() as usize], p.code_at, p.header_at, g.ps.address),
+            None => 0,
+        };
+        let instances = self.queues[i].instances.max(1);
+        let (index_base, index_size) = match *w {
+            [lo, hi, size] => (lo as u64 | (hi as u64) << 32, size),
+            _ => (self.queues[i].index_base, self.queues[i].index_size),
+        };
+        let indexed = kind != 0x2D;
+        let index_at = if indexed { self.space.find(index_base).map(|p| (p.clone(), p.offset + (index_base - p.guest), p.guest + p.size - index_base)) } else { None };
+        if indexed && index_at.is_none() {
+            return self.leave("indexed draw whose indices no imported mapping shows");
+        }
+        if let Some((p, ..)) = &index_at {
+            self.held.push(p.import.clone());
+        }
+        let dynamic_clamp = self.gpu.caps.dynamic_clamp;
+        let c = self.cmd();
+        c.pipeline(&pipe);
+        c.viewports(&[g.viewport], &[scissor]);
+        c.raster(&g.raster, None);
+        c.topology(topo);
+        c.blend_constants(g.blend_constants);
+        if dynamic_clamp {
+            c.clamp_depth(g.clamp);
+        }
+        c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
+        match index_at {
+            Some((p, off, left)) => {
+                let size = if g.wide_indices { 4 } else { 2 };
+                // (No more indices than the buffer and the mapping hold.)
+                let fit = ((left / size) as u32).min(if index_size > 0 { index_size } else { u32::MAX });
+                let first = if kind == 0x35 { offset } else { 0 };
+                let n = count.min(fit.saturating_sub(first));
+                c.index_buffer(p.import.buffer(), off, g.wide_indices);
+                c.draw_indexed(n, instances, first, 0, 0);
+            }
+            None => c.draw(count, instances, 0, 0),
+        }
+        self.counts.dispatches.fetch_add(0, Relaxed);
+        self.counts.drawn.fetch_add(1, Relaxed);
+        let _ = ps_at;
     }
 
     /// The loop watchdog's record (`rdna::translate::LOOP_LIMIT`): a program stopped after too many

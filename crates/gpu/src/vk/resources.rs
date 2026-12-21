@@ -259,6 +259,18 @@ impl Gpu {
         unsafe { self.dev.update_descriptor_sets(&w, &[]) };
     }
 
+    /// Whether the device can make images of format `f` for every use in `use_` (`usage` bits), with optimal tiling.
+    pub fn supports(&self, f: Format, use_: u32) -> bool {
+        let format = if use_ & usage::DEPTH != 0 { vk_format(f.depth()) } else { vk_format(f) };
+        if format == vk::Format::UNDEFINED {
+            return false;
+        }
+        // SAFETY: a query of the device's own.
+        let p = unsafe { self.instance.get_physical_device_format_properties(self.pdev, format) }.optimal_tiling_features;
+        use vk::FormatFeatureFlags as F;
+        [(usage::SAMPLED, F::SAMPLED_IMAGE), (usage::STORAGE, F::STORAGE_IMAGE), (usage::COLOR, F::COLOR_ATTACHMENT), (usage::DEPTH, F::DEPTH_STENCIL_ATTACHMENT)].iter().all(|&(bit, need)| use_ & bit == 0 || p.contains(need))
+    }
+
     pub fn image(&'static self, d: &ImageDesc) -> Result<Image, String> {
         let depth = d.usage & usage::DEPTH != 0;
         let f = if depth { d.format.depth() } else { d.format };

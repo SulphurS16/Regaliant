@@ -54,10 +54,14 @@ pub fn mapped(guest: u64, size: u64, slot: u8, kind: crate::mem::VmaKind, prot: 
     }
 }
 
-/// [guest, guest + size) is unmapped (`mem::section_release`, each piece): its entries cleared.
+/// [guest, guest + size) is unmapped (`mem::section_release`, each piece): its entries cleared, the
+/// images of textures there forgotten.
 pub fn unmapped(guest: u64, size: u64) {
     if let Some(sp) = super::space() {
         sp.unmap(guest, size);
+    }
+    if let Some(im) = super::images() {
+        im.forget(guest, size);
     }
 }
 

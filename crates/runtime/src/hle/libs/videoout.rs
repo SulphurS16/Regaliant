@@ -797,6 +797,10 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer, tag: u64) {
+    // (The full-native renderer shows nothing in the window yet: its pictures are read for shots.)
+    if crate::render::on() {
+        return;
+    }
     // (Native running on its own: its pictures only, through its own presenter; main's device is
     // not made, NATIVE-DESIGN.md 7o. Before its first picture the window stays as it is.)
     if crate::native_rt::own() {
@@ -915,7 +919,7 @@ pub fn burst_hotkey() {
 }
 
 /// An RGBA8 frame at half its size (each 2x2 block averaged; an odd last row or column dropped).
-fn half_rgba(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+pub(crate) fn half_rgba(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let (hw, hh) = (w / 2, h / 2);
     let mut out = Vec::with_capacity((hw * hh * 4) as usize);
     for y in 0..hh {
@@ -932,7 +936,7 @@ fn half_rgba(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
 pub static BURST: Mutex<Option<Burst>> = Mutex::new(None);
 
 /// A crop of an RGBA8 frame (clamped to it).
-fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, u32, u32) {
+pub(crate) fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, u32, u32) {
     let (x, y) = (c.0.min(w), c.1.min(h));
     let (cw, ch) = (c.2.min(w - x), c.3.min(h - y));
     let mut out = Vec::with_capacity((cw * ch * 4) as usize);
@@ -994,7 +998,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             }
         }
     }
-    let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
+    let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split([',', '+']).any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
     if requested.is_none() && !listed {
         return;
     }
@@ -1018,6 +1022,17 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         Ok((raw, format, w, h, dir.join(name)))
     };
     let addr = b.addr;
+    // (The full-native renderer: its image of the buffer, `DS_RENDERER=new`.)
+    if crate::render::on() {
+        if let Some(dir) = crate::run_dir() {
+            let name = match &requested {
+                Some(n) if !n.is_empty() => format!("{n}.png"),
+                _ => format!("screenshot-{flip}.png"),
+            };
+            crate::render::present::shot(addr, dir.join(name), crop, half, flip);
+        }
+        return;
+    }
     // (The native picture shown too, beside this one: native_rt::present.)
     if crate::native_rt::present::on() {
         if let Some(dir) = crate::run_dir() {

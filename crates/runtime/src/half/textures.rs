@@ -80,6 +80,8 @@ extern "sysv64" fn create(w: i32, h: i32, d: i32, a4: i32, a5: i32, format: u32,
     let desc: [u32; 8] = unsafe { std::ptr::read_unaligned((t + TEXTURE_DESC) as *const [u32; 8]) };
     let base = ((desc[1] as u64 & 0xFF) << 32 | desc[0] as u64) << 8;
     let made = Made { sizes: [w, h, d, a4, a5], format, usage, aa, name: name_of(name), serial, desc, base };
+    // (The full-native renderer's image of it, numbered in its descriptor before the game has it.)
+    crate::render::textures::created(t, usage, &made.name);
     if serial < LOGGED {
         crate::info!("half: texture {:#x} '{}' sizes {:?} format {} usage {:#x} aa {} at {:#x} (descriptor {:08x?})", t, made.name, made.sizes, made.format, made.usage, made.aa, made.base, made.desc);
     }

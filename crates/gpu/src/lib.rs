@@ -42,6 +42,8 @@ pub struct Caps {
     pub dynamic_clamp: bool,
     /// Pixel programs can read a triangle's three corners.
     pub barycentric: bool,
+    /// Pipelines may have a geometry stage (`PipelineDesc::geometry`; Metal has none).
+    pub geometry: bool,
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
     pub lanes: (u32, u32),
     pub usual_lanes: u32,
@@ -211,6 +213,8 @@ pub enum Topology {
 #[derive(Clone, Default)]
 pub struct PipelineDesc<'a> {
     pub vertex: Option<&'a Module>,
+    /// A geometry stage between the vertex and the pixel stages (`Caps::geometry`).
+    pub geometry: Option<&'a Module>,
     pub pixel: Option<&'a Module>,
     pub topology: Topology,
     pub blend: [Blend; 8],

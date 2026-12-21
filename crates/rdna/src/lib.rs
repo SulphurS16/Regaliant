@@ -361,6 +361,10 @@ impl Inst {
     pub fn mimg_a16(&self) -> bool {
         bits(self.w1, 30, 1) != 0
     }
+    /// The resource is a 128-bit T# (four SGPRs), not 256-bit.
+    pub fn mimg_r128(&self) -> bool {
+        bits(self.w0, 15, 1) != 0
+    }
     pub fn mimg_d16(&self) -> bool {
         bits(self.w1, 31, 1) != 0
     }

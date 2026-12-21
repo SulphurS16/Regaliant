@@ -2977,6 +2977,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     // (`Spec::numbers`: the heap entries come from the T# and S# this instruction names.)
     if let Some(h) = tr.native.as_mut() {
         h.sharps = (ins.mimg_srsrc() as u32, ins.mimg_ssamp() as u32);
+        h.short_tsharp = ins.mimg_r128();
     }
     let (var, img_ty, rdim, class, storage, depth, mips) = {
         let ir = &tr.images[&ri];

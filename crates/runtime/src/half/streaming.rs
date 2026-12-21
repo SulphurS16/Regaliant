@@ -107,6 +107,7 @@ extern "sysv64" fn from_file(build: u64, end: u64, x: u64, tag: u64) -> u64 {
     }
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(read, Relaxed);
+    crate::render::textures::filed(tex);
     if let (Some(base), Some(resident)) = (rd::<u64>(tex + 0x98), rd::<u32>(tex + 0x27c)) {
         if base != 0 {
             FILES.lock().get_or_insert_with(Default::default).insert(base, resident as u64);
@@ -134,6 +135,7 @@ extern "sysv64" fn into_pool(pool: u64, stream: u64, slice: i32, desc: u64) {
         return;
     }
     let at = base + bytes / faces * faces * slice as u64;
+    crate::render::textures::into_pool(pool, slice as u32 * faces as u32, faces as u32);
     crate::native_rt::watch::maker_write(at, bytes);
     // (And whose slice it is: an array the GPU draws into as well, the lamps' kept shadows.)
     if let Some(d) = desc_at(pool + 0xbc) {
@@ -150,11 +152,13 @@ extern "sysv64" fn set_chunk(tex: u64, k: i32) {
     if after > before {
         // Raised: the part `after` was committed and its pixels copied in.
         if let Some((off, size)) = part(tex, after) {
+            crate::render::textures::raised(tex, base, off, size);
             crate::native_rt::watch::maker_write(base + off, size);
             COUNTS[2].fetch_add(1, Relaxed);
             COUNTS[3].fetch_add(size, Relaxed);
         }
     } else if after < before {
+        crate::render::textures::lowered(tex);
         // Lowered: the memory above the new part's end (to the old part's end, in 64 KiB pages) gone.
         if let (Some((o1, s1)), Some((o0, s0))) = (part(tex, after), part(tex, before)) {
             let lo = (base + o1 + s1 + 0xFFFF) & !0xFFFF;

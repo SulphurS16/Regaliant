@@ -384,6 +384,7 @@ impl Gpu {
                 parts: parts && f_parts.graphics_pipeline_library != 0 && p_parts.graphics_pipeline_library_fast_linking != 0 && p_parts.graphics_pipeline_library_independent_interpolation_decoration != 0,
                 dynamic_clamp: dynamic && f_dynamic.extended_dynamic_state3_depth_clamp_enable != 0 && f.depth_clamp != 0,
                 barycentric: f_corners.fragment_shader_barycentric != 0,
+                geometry: f.geometry_shader != 0 && !without("geometry"),
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,
                 reconverge: f_meet.on != 0,
@@ -392,6 +393,7 @@ impl Gpu {
                 one_layout: f_layout.on != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
+                geometry_shader: caps.geometry as u32,
                 sparse_binding: sparse as u32,
                 sparse_residency_buffer: sparse as u32,
                 draw_indirect_first_instance: f.draw_indirect_first_instance,

@@ -261,17 +261,51 @@ fn heap_set(tr: &T) -> u32 {
 pub const HEAP_SAMPLED: u32 = 0;
 pub const HEAP_STORAGE: u32 = 1;
 pub const HEAP_SAMPLERS: u32 = 2;
+/// `Spec::numbers`: arrayed image types (1D and 2D arrays, cube arrays, multisampled arrays) read
+/// the `gpu` layer's bindings of array views, the same entry numbers: every texture's entry holds a
+/// plain view and an array view of it, so a program may read it either way.
+pub const HEAP_SAMPLED_ARRAYS: u32 = 4;
+pub const HEAP_STORAGE_ARRAYS: u32 = 5;
 
-/// `Spec::numbers`: the bits of a T#'s word 1 that hold its texture's first heap entry (the
-/// address's bits 40-47 and MIN_LOD, never set by the game: docs/native/DESCRIPTORS.md). The
-/// texture has one entry per level in both image bindings: the sampled one a view of that level
-/// and the ones after it, the storage one a view of that level alone.
-pub const TEXTURE_NUMBER_MASK: u32 = 0xF_FFFF;
+/// `Spec::numbers`: where a T# holds its texture's first heap entry, 24 bits: the low 12 in word 1
+/// bits 8-19 (MIN_LOD), the high 12 in word 5 bits 8-19 (MIN_LOD_WARN), both never set by the game
+/// (docs/native/DESCRIPTORS.md). (Word 1 bits 0-7, the address's bits 40-47, were the first place:
+/// never set either, but the engine reads its textures' addresses back from their descriptors, and
+/// its GPU memory pool ran out, run 20261221-144744.) A 128-bit T# has no word 5: its number's high
+/// part is 0. The texture has one entry per level in both image bindings: the sampled one a view of
+/// that level and the ones after it, the storage one a view of that level alone.
+pub const TEXTURE_NUMBER_SHIFT: u32 = 8;
+pub const TEXTURE_NUMBER_PART: u32 = 0xFFF;
+
+/// The texture number T# `w` (eight words, or four) carries (`TEXTURE_NUMBER_SHIFT`).
+pub fn texture_number(w: &[u32]) -> u32 {
+    let part = |x: Option<&u32>| x.map_or(0, |&v| (v >> TEXTURE_NUMBER_SHIFT) & TEXTURE_NUMBER_PART);
+    part(w.get(1)) | part(w.get(5)) << 12
+}
+
+/// Writes number `n` into T# `w` (eight words): false (and nothing written) if the bits hold
+/// another number or anything else of the game's.
+pub fn set_texture_number(w: &mut [u32; 8], n: u32) -> bool {
+    let have = texture_number(w);
+    if (have != 0 && have != n) || n >> 24 != 0 {
+        return false;
+    }
+    let m = TEXTURE_NUMBER_PART << TEXTURE_NUMBER_SHIFT;
+    w[1] = (w[1] & !m) | ((n & TEXTURE_NUMBER_PART) << TEXTURE_NUMBER_SHIFT);
+    w[5] = (w[5] & !m) | (((n >> 12) & TEXTURE_NUMBER_PART) << TEXTURE_NUMBER_SHIFT);
+    true
+}
 /// `Spec::numbers`: the bits of an S#'s word 3 that hold its sampler's number (BORDER_COLOR_PTR,
 /// never set by the game: docs/native/DESCRIPTORS.md), and the heap entries each number has: the
 /// S# as it is, with depth comparison, without the upscalers' texture bias, and both.
 pub const SAMPLER_NUMBER_MASK: u32 = 0xFFF;
 pub const SAMPLER_VARIANTS: u32 = 4;
+/// `Spec::numbers`: the entries of the `gpu` layer's table, image views and samplers (powers of
+/// two): an index is masked to them, so that a T# or S# no maker numbered (or words that are no
+/// descriptor) name some entry and never one past the table, which is undefined and may stop the
+/// device (run 20261221-152913).
+pub const NUMBERS_IMAGE_ENTRIES: u32 = 1 << 17;
+pub const NUMBERS_SAMPLER_ENTRIES: u32 = 2048;
 
 /// The entries a native module's image table spans (main's binding takes
 /// [`super::IMAGE_TABLE_LEN`]): the specular IBL's probe cubes are a 256-entry
@@ -541,13 +575,15 @@ pub(crate) struct Heap {
     dyn_mask: u64,
     /// `Spec::numbers`: a sampler placeholder's variant (0 plain, 1 compare, 2 unbiased).
     sampler_variants: crate::HashMap<Word, u32>,
-    /// `Spec::numbers`: the first SGPRs of the T# and the S# of the instruction being translated.
+    /// `Spec::numbers`: the first SGPRs of the T# and the S# of the instruction being translated,
+    /// and whether its T# is a 128-bit one.
     pub(crate) sharps: (u32, u32),
+    pub(crate) short_tsharp: bool,
 }
 
 impl Heap {
     pub(crate) fn new(layout: Layout, dyn_mask: u64) -> Heap {
-        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask, sampler_variants: Default::default(), sharps: (0, 0) }
+        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask, sampler_variants: Default::default(), sharps: (0, 0), short_tsharp: false }
     }
     fn handle(&self, r: usize) -> R<Handle> {
         self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))
@@ -569,9 +605,21 @@ fn array_var(tr: &mut T, img_ty: Word, storage: bool) -> R<Word> {
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, rta);
     let v = tr.global_var(pt, StorageClass::UniformConstant);
     tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(heap_set(tr))]);
-    tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(if storage { HEAP_STORAGE } else { HEAP_SAMPLED })]);
+    // (`Spec::numbers`: arrayed image types from the `gpu` layer's bindings of array views.)
+    let binding = match (storage, tr.spec.numbers && arrayed(tr, img_ty)) {
+        (false, false) => HEAP_SAMPLED,
+        (true, false) => HEAP_STORAGE,
+        (false, true) => HEAP_SAMPLED_ARRAYS,
+        (true, true) => HEAP_STORAGE_ARRAYS,
+    };
+    tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(binding)]);
     heap(tr)?.arrays.insert((img_ty, storage), v);
     Ok(v)
+}
+
+/// Whether the module's image type `img_ty` is arrayed (its OpTypeImage's Arrayed operand).
+fn arrayed(tr: &mut T, img_ty: Word) -> bool {
+    tr.b.module_ref().types_global_values.iter().any(|i| i.class.opcode == spirv::Op::TypeImage && i.result_id == Some(img_ty) && matches!(i.operands.get(3), Some(rspirv::dr::Operand::LiteralBit32(1))))
 }
 
 /// The image type the translator declares for a resource of this kind.
@@ -729,11 +777,21 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
     if tr.spec.numbers {
         // The T# in the instruction's SGPRs names the texture (a table's entry too: the program
         // loaded that entry's T# into them), its base level the entry of that level.
-        let rs = heap(tr)?.sharps.0;
+        let (rs, short) = (heap(tr)?.sharps.0, heap(tr)?.short_tsharp);
         let w1 = tr.sreg(rs + 1)?;
         let w3 = tr.sreg(rs + 3)?;
-        let m = tr.u(TEXTURE_NUMBER_MASK);
-        let first = e(tr.b.bitwise_and(u, None, w1, m))?;
+        let sh = tr.u(TEXTURE_NUMBER_SHIFT);
+        let m = tr.u(TEXTURE_NUMBER_PART);
+        let lo = e(tr.b.shift_right_logical(u, None, w1, sh))?;
+        let mut first = e(tr.b.bitwise_and(u, None, lo, m))?;
+        if !short {
+            let w5 = tr.sreg(rs + 5)?;
+            let hi = e(tr.b.shift_right_logical(u, None, w5, sh))?;
+            let hi = e(tr.b.bitwise_and(u, None, hi, m))?;
+            let k12b = tr.u(12);
+            let hi = e(tr.b.shift_left_logical(u, None, hi, k12b))?;
+            first = e(tr.b.bitwise_or(u, None, first, hi))?;
+        }
         let k12 = tr.u(12);
         let k15 = tr.u(15);
         let bl = e(tr.b.shift_right_logical(u, None, w3, k12))?;
@@ -742,6 +800,8 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
         if let Some(l) = mip {
             idx = e(tr.b.i_add(u, None, idx, l))?;
         }
+        let lim = tr.u(NUMBERS_IMAGE_ENTRIES - 1);
+        let idx = e(tr.b.bitwise_and(u, None, idx, lim))?;
         return nonuniform_image(tr, arr, img_ty, idx);
     }
     let idx = match entry {
@@ -875,6 +935,8 @@ pub(crate) fn load_sampler(tr: &mut T, ph: Word) -> R<Word> {
         let n = e(tr.b.i_mul(u, None, n, k))?;
         let v = tr.u(variant);
         let idx = e(tr.b.i_add(u, None, n, v))?;
+        let lim = tr.u(NUMBERS_SAMPLER_ENTRIES - 1);
+        let idx = e(tr.b.bitwise_and(u, None, idx, lim))?;
         tr.b.extension("SPV_EXT_descriptor_indexing");
         tr.b.capability(Capability::ShaderNonUniform);
         tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);

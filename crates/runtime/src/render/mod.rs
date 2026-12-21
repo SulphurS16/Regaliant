@@ -7,8 +7,12 @@
 //! What it does so far (step 1 of the plan, docs/native/STATUS.md):
 //! - [`memory`]: the game's GPU memory imported where it lies as the system maps it, and the page
 //!   table translated programs read it through (`agc::space`).
+//! - [`textures`]: the engine's textures as images, numbered in their descriptors by the makers
+//!   (`agc::images`), their pixels detiled and uploaded where they arrive.
 
 pub mod memory;
+pub mod present;
+pub mod textures;
 
 use std::sync::OnceLock;
 
@@ -26,6 +30,7 @@ pub fn asked() -> bool {
 struct Parts {
     gpu: &'static gpulayer::Gpu,
     space: agc::space::Space,
+    images: agc::images::Images,
 }
 
 static PARTS: OnceLock<Parts> = OnceLock::new();
@@ -83,6 +88,10 @@ impl agc::build::Host for GameHost {
             _ => 0,
         }
     }
+    fn switch(&self, name: &str) -> bool {
+        // (`DS_RENDER_RECT=1`, `DS_RENDER_ATTACHLESS=1`.)
+        std::env::var(format!("DS_RENDER_{}", name.to_ascii_uppercase())).ok().as_deref() == Some("1")
+    }
     fn trace(&self) -> u64 {
         // (`DS_RENDER_TRACE=<n>`: the builder's first n commands that do work, said.)
         std::env::var("DS_RENDER_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
@@ -97,6 +106,24 @@ pub fn gpu() -> Option<&'static gpulayer::Gpu> {
 /// The game's addresses as the card sees them, once `init` made them.
 pub fn space() -> Option<&'static agc::space::Space> {
     PARTS.get().map(|p| &p.space)
+}
+
+/// The engine's textures as images, once `init` made the device.
+pub fn images() -> Option<&'static agc::images::Images> {
+    PARTS.get().map(|p| &p.images)
+}
+
+/// The samplers every S# names until the engine's are numbered: S# number 0's entries, the plain
+/// one, with depth comparison, without the upscalers' bias, both (`rdna::translate::native::
+/// SAMPLER_VARIANTS`): linear, repeating.
+fn default_samplers(g: &'static gpulayer::Gpu) -> Result<(), String> {
+    use gpulayer::{Compare, Filter, SamplerDesc, Wrap};
+    let d = SamplerDesc { min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear, wrap: [Wrap::Repeat; 3], anisotropy: 1, compare: None, bias: 0, min_lod: 0f32.to_bits(), max_lod: 16f32.to_bits(), border: [0; 4] };
+    let c = SamplerDesc { compare: Some(Compare::LessEqual), wrap: [Wrap::Clamp; 3], ..d };
+    for (k, x) in [d, c, d, c].iter().enumerate() {
+        g.sampler_at(k as u32, x)?;
+    }
+    Ok(())
 }
 
 fn gpu_log(level: u8, text: &str) {
@@ -124,7 +151,10 @@ pub fn init() {
     }
     let validate = std::env::var("DS_RENDERER_VALIDATE").ok().as_deref() == Some("1");
     let t = std::time::Instant::now();
-    let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| agc::space::Space::new(gpu).map(|space| Parts { gpu, space }));
+    let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| {
+        default_samplers(gpu)?;
+        agc::space::Space::new(gpu).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu) })
+    });
     match made {
         Ok(p) => {
             let c = &p.gpu.caps;
@@ -138,9 +168,12 @@ pub fn init() {
                 t.elapsed().as_secs_f64() * 1e3,
                 if validate { ", validation on" } else { "" }
             );
+            if c.name.is_empty() || p.gpu.table_size() < rdna::translate::native::NUMBERS_IMAGE_ENTRIES || p.gpu.samplers_size() < rdna::translate::native::NUMBERS_SAMPLER_ENTRIES {
+                crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
+            }
             let _ = PARTS.set(p);
-            let space = &PARTS.get().unwrap().space;
-            match agc::build::Builder::start(std::sync::Arc::new(GameHost), space) {
+            let parts = PARTS.get().unwrap();
+            match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);
                 }
@@ -191,5 +224,7 @@ pub fn status() -> String {
         }
     }
     s += &memory::status();
+    s += &textures::status();
+    s += &present::status();
     s
 }
