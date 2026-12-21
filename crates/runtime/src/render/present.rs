@@ -9,8 +9,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Reads level 0 of the image at the display buffer `addr` after the work submitted before, and
-/// writes it as a PNG to `path` (cropped to `crop`, halved) on a thread of its own.
+/// writes it as a PNG to `path` (cropped to `crop`, halved) on a thread of its own. With
+/// `DS_RENDER_SHOOT=<hex>+<hex>` (diagnosis) the images at those addresses too, beside it.
 pub fn shot(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: bool, flip: u64) {
+    if let Ok(v) = std::env::var("DS_RENDER_SHOOT") {
+        for a in v.split(['+', ' ']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            one(a, path.with_file_name(format!("{name}-{a:x}.png")), None, false, flip);
+        }
+    }
+    one(addr, path, crop, half, flip);
+}
+
+fn one(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: bool, flip: u64) {
     match read(addr) {
         Ok((raw, format, w, h)) => {
             let write = move || {
@@ -48,6 +59,14 @@ pub fn shot(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: 
 fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
     use gpulayer::{Access, Region};
     let gpu = super::gpu().ok_or("no device")?;
+    // (Every image the engine made at the buffer, said at the first shot: targets share memory.)
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if let Some(im) = super::images() {
+            let l: Vec<String> = im.all_at(addr).iter().map(|t| format!("number {} {}x{} format {} {:?}{}", t.first, t.t.width, t.t.height, t.t.format, t.kind, if t.target { " target" } else { "" })).collect();
+            crate::info!("render: shots: the images at the display buffer {addr:#x}, the newest first: {}", l.join("; "));
+        }
+    });
     let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the buffer")?;
     let (w, h) = (tex.t.width, tex.t.height);
     let format = tex.image.raw().1;

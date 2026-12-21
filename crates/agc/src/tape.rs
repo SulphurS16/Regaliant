@@ -88,6 +88,10 @@ pub enum Op {
 /// The port's own operations a submission is asked about by themselves: the flip and the branch.
 pub const FLIP: u32 = 1;
 pub const BRANCH: u32 = 8;
+/// A compute queue's reset (its SH registers cleared) and the context state operation (0 clear, 1
+/// push, 2 pop, 3 push and clear), as the library's writers number them.
+pub const ACB_RESET: u32 = 11;
+pub const CONTEXT_STATE: u32 = 12;
 
 impl Op {
     fn span_mut(&mut self) -> Option<&mut Span> {

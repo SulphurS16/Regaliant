@@ -152,6 +152,9 @@ pub(crate) struct Table {
     samplers: Mutex<(u32, HashMap<SamplerDesc, u32>)>,
     /// Entries of the table of images.
     pub size: u32,
+    /// Held while the table's entries are written: the set is one object, written from several
+    /// threads (textures made on the game's, entries emptied on the cleaner's).
+    writes: Mutex<()>,
 }
 
 impl Table {
@@ -181,7 +184,7 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = [layout];
             let set = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?[0];
-            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n })
+            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()) })
         }
     }
 
@@ -205,11 +208,14 @@ impl Gpu {
         Ok(Slots { gpu: self, first, count })
     }
 
-    /// Entries that name no image: reads of them give zeros (`Caps::robust`).
+    /// Entries that name no image: reads of them give zeros, writes are lost (`Caps::robust`). Every entry is made so
+    /// when the device is made, and again when its image's entries are freed: an entry that names nothing, or a destroyed
+    /// view, is undefined for a program that reads it anyway, through a number a descriptor kept (a device lost).
     pub fn empty_slots(&self, first: u32, count: u32) {
         if !self.caps.robust {
             return;
         }
+        let _w = self.table.writes.lock();
         let none = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL };
         let infos = vec![none; count.min(4096) as usize];
         let mut at = first;
@@ -391,6 +397,7 @@ impl Gpu {
     /// Puts views into entries of the table: (entry, view, to be written). An entry must not be in use by the device with
     /// another view.
     pub fn put(&self, l: &[(u32, &View, bool)]) {
+        let _w = self.table.writes.lock();
         for l in l.chunks(64) {
             let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1.raw, image_layout: vk::ImageLayout::GENERAL }]).collect();
             let w: Vec<_> = l
@@ -572,7 +579,37 @@ impl Gpu {
         MAX_SAMPLERS
     }
 
+    /// Every entry of the table of samplers set to `ds[entry % ds.len()]`, one sampler made for each (samplers can't be
+    /// null): an entry no sampler was put in is undefined for a program that reads it anyway. For a device that places
+    /// its samplers itself, before any work.
+    pub fn samplers_fill(&self, ds: &[SamplerDesc]) -> Result<(), String> {
+        if ds.is_empty() {
+            return Ok(());
+        }
+        let _g = self.table.samplers.lock();
+        let made: Vec<vk::Sampler> = ds.iter().map(|d| self.make_sampler(d)).collect::<Result<_, _>>()?;
+        let _w = self.table.writes.lock();
+        for first in (0..MAX_SAMPLERS).step_by(256) {
+            let ii: Vec<_> = (first..(first + 256).min(MAX_SAMPLERS)).map(|at| [vk::DescriptorImageInfo { sampler: made[at as usize % made.len()], image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }]).collect();
+            let wr: Vec<_> = ii.iter().enumerate().map(|(k, i)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(first + k as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(i)).collect();
+            // SAFETY: nothing uses the table yet.
+            unsafe { self.dev.update_descriptor_sets(&wr, &[]) };
+        }
+        Ok(())
+    }
+
     fn sampler_into(&self, at: u32, d: &SamplerDesc) -> Result<(), String> {
+        let s = self.make_sampler(d)?;
+        let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+        let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
+        let _w = self.table.writes.lock();
+        // SAFETY: the entry is the caller's to change; the table takes changes to entries not in use at any time.
+        unsafe { self.dev.update_descriptor_sets(&wr, &[]) };
+        Ok(())
+    }
+
+    /// A sampler for `d`; it lives as long as the device.
+    fn make_sampler(&self, d: &SamplerDesc) -> Result<vk::Sampler, String> {
         let f = |x: Filter| if x == Filter::Linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let w = |x: Wrap| match x {
             Wrap::Repeat => vk::SamplerAddressMode::REPEAT,
@@ -608,13 +645,7 @@ impl Gpu {
             info = info.border_color(vk::BorderColor::FLOAT_CUSTOM_EXT).push_next(&mut custom);
         }
         // SAFETY: plain object creation; samplers live as long as the device.
-        unsafe {
-            let s = err("sampler", self.dev.create_sampler(&info, None))?;
-            let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
-            let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
-            self.dev.update_descriptor_sets(&wr, &[]);
-            Ok(())
-        }
+        unsafe { err("sampler", self.dev.create_sampler(&info, None)) }
     }
 }
 

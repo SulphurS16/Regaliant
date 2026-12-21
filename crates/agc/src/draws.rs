@@ -46,6 +46,7 @@ pub mod cx {
     pub const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
     pub const SPI_PS_INPUT_ADDR: u32 = 0x1B4;
     pub const SPI_PS_IN_CONTROL: u32 = 0x1B6;
+    pub const SPI_SHADER_Z_FORMAT: u32 = 0x1C4;
     pub const SPI_SHADER_COL_FORMAT: u32 = 0x1C5;
     pub const CB_BLEND0_CONTROL: u32 = 0x1E0;
     pub const DB_DEPTH_CONTROL: u32 = 0x200;
@@ -146,6 +147,13 @@ pub struct Gfx {
     pub vs: Stage,
     pub ps: Stage,
     pub pixel: PixelFacts,
+    /// The pixel stage runs: the console launches it only where it exports something (a colour,
+    /// SPI_SHADER_COL_FORMAT; depth, stencil or the mask, SPI_SHADER_Z_FORMAT) or is told to run
+    /// regardless (DB_SHADER_CONTROL.EXEC_ON_NOOP, for programs that only write memory). Without it a
+    /// draw is depth and stencil alone, and the program the registers still name is a stale one:
+    /// the library's depth passes clear the context and leave the engine's last pixel program
+    /// there, with no inputs set up (run with them, it hung the card, 2026-12-21).
+    pub pixel_runs: bool,
     /// The colour targets drawn into (none where the target mask or the pixel stage's export
     /// leaves one out).
     pub colors: [Option<Target>; 8],
@@ -245,6 +253,7 @@ impl Gfx {
             *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
         }
         let pixel = PixelFacts { input_addr: c(cx::SPI_PS_INPUT_ADDR), inputs, mrt, wave64: (in_control >> 15) & 1 == 0, early_tests: c(cx::DB_SHADER_CONTROL) & (1 << 12) != 0 };
+        let pixel_runs = ps.address != 0 && (col != 0 || c(cx::SPI_SHADER_Z_FORMAT) & 0xF != 0 || c(cx::DB_SHADER_CONTROL) & (1 << 10) != 0);
         // Colour targets and their blending.
         let cb_mode = (c(cx::CB_COLOR_CONTROL) >> 4) & 7;
         let mask = c(cx::CB_TARGET_MASK) & c(cx::CB_SHADER_MASK);
@@ -253,7 +262,7 @@ impl Gfx {
         for m in 0..8u32 {
             let w = (mask >> (4 * m)) & 0xF;
             let info = c(cx::CB_COLOR0_INFO + cx::CB_STRIDE * m);
-            if cb_mode != 1 || w == 0 || (col >> (4 * m)) & 0xF == 0 || (info >> 2) & 0x1F == 0 || ps.address == 0 {
+            if cb_mode != 1 || w == 0 || (col >> (4 * m)) & 0xF == 0 || (info >> 2) & 0x1F == 0 || !pixel_runs {
                 continue;
             }
             let base = (c(cx::CB_COLOR0_BASE + cx::CB_STRIDE * m) as u64) << 8 | ((c(cx::CB_COLOR0_BASE_EXT + m) & 0xFF) as u64) << 40;
@@ -359,6 +368,7 @@ impl Gfx {
             vs,
             ps,
             pixel,
+            pixel_runs,
             colors,
             blend,
             depth,

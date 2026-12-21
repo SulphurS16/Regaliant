@@ -588,6 +588,12 @@ impl Gpu {
                 sparse,
                 binaries,
             }));
+            // (Every entry of the table of images names nothing until an image is put there: one that was never written is
+            // undefined for a program that reads it anyway.)
+            g.empty_slots(0, g.table.size);
+            if !g.caps.robust {
+                gpu_log!(1, "this device can't make entries of the table that name nothing (VK_EXT_robustness2's null descriptors): a program that reads an entry no image is in may fail");
+            }
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)
         }
@@ -690,14 +696,17 @@ impl Gpu {
 
     fn free_garbage(&self) {
         let done = self.finished();
-        loop {
-            let g = {
-                let mut q = self.garbage.lock();
-                match q.front() {
-                    Some(x) if x.0 <= done => q.pop_front().unwrap().1,
-                    _ => break,
-                }
-            };
+        let mut due = Vec::new();
+        {
+            let mut q = self.garbage.lock();
+            while q.front().is_some_and(|x| x.0 <= done) {
+                due.push(q.pop_front().unwrap().1);
+            }
+        }
+        // (Entries of the table first, emptied before the views they name are destroyed: work submitted since, which
+        // reads one anyway through a number a descriptor kept, finds nothing rather than a destroyed view.)
+        due.sort_by_key(|g| !matches!(g, Garbage::Slots(..)));
+        for g in due {
             // SAFETY: no submission names these any more.
             unsafe {
                 match g {
@@ -706,7 +715,10 @@ impl Gpu {
                         self.memory.free(&self.dev, m);
                     }
                     Garbage::View(v) => self.dev.destroy_image_view(v, None),
-                    Garbage::Slots(first, count) => self.table.free(first, count),
+                    Garbage::Slots(first, count) => {
+                        self.empty_slots(first, count);
+                        self.table.free(first, count)
+                    }
                     Garbage::Buffer(b, m, address) => {
                         self.fault.freed(address);
                         self.dev.destroy_buffer(b, None);

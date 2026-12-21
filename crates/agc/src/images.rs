@@ -255,6 +255,11 @@ impl Images {
         self.by_base.lock().get(&base).and_then(|v| v.first().cloned())
     }
 
+    /// Every image whose memory begins at `base`, the newest first.
+    pub fn all_at(&self, base: u64) -> Vec<Arc<Tex>> {
+        self.by_base.lock().get(&base).cloned().unwrap_or_default()
+    }
+
     /// The image at `base` of size `width` by `height` that can be drawn into as `kind` (the newest
     /// such; any there of that kind when none has the size).
     pub fn target_at(&self, base: u64, width: u32, height: u32, kind: Kind) -> Option<Arc<Tex>> {

@@ -89,12 +89,48 @@ impl agc::build::Host for GameHost {
         }
     }
     fn switch(&self, name: &str) -> bool {
-        // (`DS_RENDER_RECT=1`, `DS_RENDER_ATTACHLESS=1`.)
-        std::env::var(format!("DS_RENDER_{}", name.to_ascii_uppercase())).ok().as_deref() == Some("1")
+        // (`DS_RENDER_RECT=0` turns rect lists off, on since the card's hang with them was found, 2026-12-21;
+        // `DS_RENDER_ATTACHLESS=1`, `DS_RENDER_SPLIT=1` turn those on.)
+        let v = std::env::var(format!("DS_RENDER_{}", name.to_ascii_uppercase())).ok();
+        match name {
+            "rect" => v.as_deref() != Some("0"),
+            _ => v.as_deref() == Some("1"),
+        }
     }
     fn trace(&self) -> u64 {
         // (`DS_RENDER_TRACE=<n>`: the builder's first n commands that do work, said.)
         std::env::var("DS_RENDER_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    }
+    fn dump(&self) -> (Vec<u64>, Option<std::path::PathBuf>) {
+        // (`DS_RENDER_DUMP=<hex address>+<hex address>...`: those programs' words and translations, into the run's
+        // folder under local-data, never published.)
+        let list: Vec<u64> = std::env::var("DS_RENDER_DUMP").ok().map(|v| v.split(['+', ' ']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        let dir = if list.is_empty() { None } else { crate::run_dir().map(|d| d.to_path_buf()) };
+        (list, dir)
+    }
+    fn frame(&self) -> Option<u64> {
+        // (`DS_RENDER_FRAME=<flip>`: that frame said whole, every command with the descriptors it reads.)
+        std::env::var("DS_RENDER_FRAME").ok().and_then(|v| v.trim().parse().ok())
+    }
+    fn watch(&self) -> Vec<(u8, u32)> {
+        // (`DS_RENDER_WATCH=c202+s8`: registers by space, c context, s SH, u uconfig, and hex dword index.)
+        std::env::var("DS_RENDER_WATCH")
+            .ok()
+            .map(|v| {
+                v.split(['+', ' '])
+                    .filter_map(|x| {
+                        let x = x.trim();
+                        let space = match x.chars().next()? {
+                            's' => 0,
+                            'c' => 1,
+                            'u' => 2,
+                            _ => return None,
+                        };
+                        u32::from_str_radix(&x[1..], 16).ok().map(|r| (space, r))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -113,17 +149,15 @@ pub fn images() -> Option<&'static agc::images::Images> {
     PARTS.get().map(|p| &p.images)
 }
 
-/// The samplers every S# names until the engine's are numbered: S# number 0's entries, the plain
-/// one, with depth comparison, without the upscalers' bias, both (`rdna::translate::native::
-/// SAMPLER_VARIANTS`): linear, repeating.
+/// The samplers every S# names until the engine's are numbered: in every number's entries, the
+/// plain one, with depth comparison, without the upscalers' bias, both (`rdna::translate::native::
+/// SAMPLER_VARIANTS`): linear, repeating. Every entry holds one: an S# no maker numbered reads
+/// whatever its word 3's low bits make of the number, and an entry with no sampler is undefined.
 fn default_samplers(g: &'static gpulayer::Gpu) -> Result<(), String> {
     use gpulayer::{Compare, Filter, SamplerDesc, Wrap};
     let d = SamplerDesc { min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear, wrap: [Wrap::Repeat; 3], anisotropy: 1, compare: None, bias: 0, min_lod: 0f32.to_bits(), max_lod: 16f32.to_bits(), border: [0; 4] };
     let c = SamplerDesc { compare: Some(Compare::LessEqual), wrap: [Wrap::Clamp; 3], ..d };
-    for (k, x) in [d, c, d, c].iter().enumerate() {
-        g.sampler_at(k as u32, x)?;
-    }
-    Ok(())
+    g.samplers_fill(&[d, c, d, c])
 }
 
 fn gpu_log(level: u8, text: &str) {
@@ -150,6 +184,12 @@ pub fn init() {
         crate::no_gpu_exit("the new renderer needs DS_RENDERER=new in the environment");
     }
     let validate = std::env::var("DS_RENDERER_VALIDATE").ok().as_deref() == Some("1");
+    // (Diagnosis of a card that stops answering: a lower limit stops a program whose every invocation loops long, and
+    // the watchdog's record names it.)
+    if let Some(n) = std::env::var("DS_LOOP_LIMIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0) {
+        rdna::translate::set_loop_limit(n);
+        crate::info!("render: the loop watchdog's limit is {n} blocks an invocation (DS_LOOP_LIMIT)");
+    }
     let t = std::time::Instant::now();
     let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| {
         default_samplers(gpu)?;

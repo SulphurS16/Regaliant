@@ -30,6 +30,9 @@ pub struct Program {
     pub error: Option<String>,
     /// Microseconds to translate and to make the pipeline.
     pub times: (u64, u64),
+    /// Its resources as the analysis found them (diagnosis: the descriptors a dispatch reads, said
+    /// for a program or an image `dump` names, and in a frame's inventory).
+    pub res: Vec<rdna::analysis::Resource>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +60,45 @@ pub struct Shader {
     pub writes: bool,
     /// A number of its own for pipeline keys.
     pub id: u64,
+    /// Its resources as the analysis found them (diagnosis: the descriptors it reads are said at its
+    /// draws for a program `dump` names, and in a frame's inventory, `eval_prov`).
+    pub res: Vec<rdna::analysis::Resource>,
+}
+
+/// A pointer as a program forms it, evaluated on the processor from its user SGPRs (`user`), the
+/// address of the copy that runs (`code`) and the game's memory (`read`); None where a step can't be.
+fn eval_ptr(p: &rdna::analysis::Ptr, user: &[u32], code: u64, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Option<u64> {
+    use rdna::analysis::Ptr;
+    match p {
+        Ptr::User(i) => {
+            let i = *i as usize;
+            Some(*user.get(i)? as u64 | (*user.get(i + 1)? as u64 & 0xFFFF) << 32)
+        }
+        Ptr::Mem(b, off) => {
+            let a = eval_ptr(b, user, code, read)? + *off as u64;
+            let mut w = [0u32; 2];
+            read(a, &mut w).then(|| w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32)
+        }
+        Ptr::Pc(o) => Some(code + o),
+    }
+}
+
+/// A descriptor dword as a program would read it now (its provenance, `rdna::analysis::Prov`,
+/// evaluated as `eval_ptr` does); None where it can't be (a table read at a run-time offset).
+pub fn eval_prov(p: &rdna::analysis::Prov, user: &[u32], code: u64, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Option<u32> {
+    use rdna::analysis::Prov;
+    match p {
+        Prov::Unknown | Prov::Table(..) => None,
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Const(c) => Some(*c),
+        Prov::Mem(ptr, off) => {
+            let a = eval_ptr(ptr, user, code, read)? + *off as u64;
+            let mut w = [0u32];
+            read(a, &mut w).then_some(w[0])
+        }
+        Prov::PtrLo(ptr, bias) => eval_ptr(ptr, user, code, read).map(|a| (a + *bias as u64) as u32),
+        Prov::PtrHi(ptr, bias) => eval_ptr(ptr, user, code, read).map(|a| ((a + *bias as u64) >> 32) as u32),
+    }
 }
 
 /// The locations a rect list's geometry stage outputs (the released renderer's rule): 0-15 beside
@@ -99,11 +141,40 @@ pub struct Programs {
     next_id: std::sync::atomic::AtomicU64,
     /// Programs made, failed; microseconds translating and making pipelines; the longest making.
     pub counts: [std::sync::atomic::AtomicU64; 5],
+    /// Programs whose words (disassembled) and translation are written into a folder as they are made
+    /// (diagnosis: the game's code, so the folder is the run's, never published), and the folder.
+    dump: (Vec<u64>, Option<std::path::PathBuf>),
 }
 
 impl Programs {
-    pub fn new(gpu: &'static Gpu) -> Programs {
-        Programs { gpu, compute: Mutex::new(HashMap::new()), shaders: Mutex::new(HashMap::new()), pipelines: Mutex::new(HashMap::new()), rect_stages: Mutex::new(HashMap::new()), next_id: std::sync::atomic::AtomicU64::new(1), counts: Default::default() }
+    pub fn new(gpu: &'static Gpu, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
+        Programs { gpu, compute: Mutex::new(HashMap::new()), shaders: Mutex::new(HashMap::new()), pipelines: Mutex::new(HashMap::new()), rect_stages: Mutex::new(HashMap::new()), next_id: std::sync::atomic::AtomicU64::new(1), counts: Default::default(), dump }
+    }
+
+    /// Whether `dump` names address `a` (a program's, or a target's whose draws are said).
+    pub fn dumps(&self, a: u64) -> bool {
+        self.dump.0.contains(&a)
+    }
+
+    /// Whether `dump` names anything.
+    pub fn dumping(&self) -> bool {
+        !self.dump.0.is_empty()
+    }
+
+    /// A program's words and translation written out where `dump` asks for them: each translation of it in files of its
+    /// own (`-1`, `-2`, ...: a pixel program is translated again for other pixel facts, named at the text's top).
+    fn dump(&self, address: u64, stage: &str, insts: &[rdna::Inst], spirv: &[u32], facts: Option<&crate::draws::PixelFacts>) {
+        let (list, Some(dir)) = (&self.dump.0, &self.dump.1) else { return };
+        if !list.contains(&address) {
+            return;
+        }
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut text = facts.map(|f| format!("; {f:?}\n")).unwrap_or_default();
+        text.extend(insts.iter().map(|i| rdna::disasm(i) + "\n"));
+        let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.txt")), text);
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.spv")), bytes);
     }
 
     /// The compute program at `address` with its group's threads and COMPUTE_PGM_RSRC2; `readable`
@@ -113,7 +184,7 @@ impl Programs {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
         if !read(address, &mut first[..n]) {
-            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0) });
+            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new() });
         }
         let key = Key { address, first, rsrc2, threads };
         if let Some(p) = self.compute.lock().get(&key) {
@@ -142,7 +213,7 @@ impl Programs {
 
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Program {
         let t0 = std::time::Instant::now();
-        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0) };
+        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new() };
         let insts = match rdna::decode_program(code) {
             Ok(i) => i,
             Err(e) => return failed(format!("decoding: {}", e.0)),
@@ -163,13 +234,15 @@ impl Programs {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
+        self.dump(address, "cs", &insts, &out.spirv, None);
         let t1 = std::time::Instant::now();
         let made = self.gpu.module(&out.spirv).and_then(|m| self.gpu.compute(&m, if spec.wave_sg { 32 } else { 0 }));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
+        let res = plan.resources.clone();
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times },
-            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res },
+            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res },
         }
     }
 
@@ -178,7 +251,7 @@ impl Programs {
     pub fn shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Shader> {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
-        let failed = |e: String| Arc::new(Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (0, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id: 0 });
+        let failed = |e: String| Arc::new(Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (0, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id: 0, res: Vec::new() });
         if !read(st.address, &mut first[..n]) {
             return failed(format!("its words at {:#x} could not be read", st.address));
         }
@@ -208,7 +281,7 @@ impl Programs {
     fn make_shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, code: &[u32]) -> Shader {
         let t0 = std::time::Instant::now();
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id };
+        let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() };
         let insts = match rdna::decode_program(code) {
             Ok(i) => i,
             Err(e) => return failed(format!("decoding: {}", e.0)),
@@ -234,13 +307,14 @@ impl Programs {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
+        self.dump(st.address, if pixel.is_some() { "ps" } else { "vs" }, &insts, &out.spirv, pixel);
         let t1 = std::time::Instant::now();
         let module = self.gpu.module(&out.spirv);
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         match module {
-            Ok(m) => Shader { module: Some(m), sgpr_dwords, code_at, header_at, error: None, times, param_mask: out.param_mask, mrt_mask: out.mrt_mask, in_mask: out.in_mask, writes: plan.resources.iter().any(|r| r.written), id },
-            Err(e) => Shader { module: None, sgpr_dwords, code_at, header_at, error: Some(format!("its module: {e}")), times, param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id },
+            Ok(m) => Shader { module: Some(m), sgpr_dwords, code_at, header_at, error: None, times, param_mask: out.param_mask, mrt_mask: out.mrt_mask, in_mask: out.in_mask, writes: plan.resources.iter().any(|r| r.written), id, res: plan.resources.clone() },
+            Err(e) => Shader { module: None, sgpr_dwords, code_at, header_at, error: Some(format!("its module: {e}")), times, param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() },
         }
     }
 
@@ -265,7 +339,12 @@ impl Programs {
                 match m {
                     Some(m) => Some(m),
                     None => {
-                        let m = Arc::new(self.gpu.module(&rdna::translate::gs::rect_list_gs(params, out))?);
+                        let words = rdna::translate::gs::rect_list_gs(params, out);
+                        if let (false, Some(dir)) = (self.dump.0.is_empty(), &self.dump.1) {
+                            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            let _ = std::fs::write(dir.join(format!("rect-gs-{params:x}-{out:x}.spv")), bytes);
+                        }
+                        let m = Arc::new(self.gpu.module(&words)?);
                         self.rect_stages.lock().insert((params, out), m.clone());
                         Some(m)
                     }

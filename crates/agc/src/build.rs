@@ -14,7 +14,8 @@
 //! into the engine's targets (passes begun when the targets change, ended before other work),
 //! depth and stencil clears made by draws, label writes (WRITE_DATA, RELEASE_MEM, COPY_DATA),
 //! copies and fills (DMA_DATA), cache actions and partial flushes as full barriers, waits, the
-//! branch, flips. Indirect draws and rect lists are counted and left out.
+//! branch, flips; rect lists through a geometry stage of the translator's. Indirect draws are
+//! counted and left out.
 
 use crate::draws::Gfx;
 use crate::images::{Images, Kind, Tex};
@@ -53,11 +54,71 @@ pub trait Host: Send + Sync {
     /// memory, in the executable's).
     fn readable_dwords(&self, addr: u64) -> usize;
     /// A switch of the builder's, by name (`rect`: rect-list draws drawn, `attachless`: draws with
-    /// no target that write memory drawn), off unless the game's side turns it on.
+    /// no target that write memory drawn, `split`: each draw and dispatch submitted on its own, so a
+    /// submission the card stops in names its one command), off unless the game's side turns it on.
     fn switch(&self, _name: &str) -> bool {
         false
     }
+    /// Programs whose words and translation are written out as they are made, and the folder
+    /// (diagnosis: the game's code, so the run's folder, never published).
+    fn dump(&self) -> (Vec<u64>, Option<std::path::PathBuf>) {
+        (Vec::new(), None)
+    }
+    /// Registers whose changes are said with the command that made them (diagnosis): (space: 0 SH, 1
+    /// context, 2 uconfig; the register's dword index).
+    fn watch(&self) -> Vec<(u8, u32)> {
+        Vec::new()
+    }
+    /// The flip whose frame is said whole (diagnosis): every draw and dispatch recorded after the flip
+    /// before it, with its programs, targets and the descriptors it reads.
+    fn frame(&self) -> Option<u64> {
+        None
+    }
 }
+
+/// A command recorded, kept until its submission is done: said when the card stops answering in it.
+#[derive(Clone, Debug)]
+enum Did {
+    Dispatch { program: u64, groups: [u32; 3] },
+    Indirect { program: u64 },
+    Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, state: Box<DrawState> },
+    ClearDepth { width: u32, height: u32 },
+}
+
+/// The rest of a recorded draw's state, said with it.
+#[derive(Clone, Debug)]
+struct DrawState {
+    viewport: gpu::Viewport,
+    scissor: gpu::Rect,
+    raster: gpu::RasterState,
+    clamp: bool,
+    /// The targets' formats (colour, then depth: the `gpu` layer's numbers) and the depth target's
+    /// image size.
+    formats: [u8; 9],
+    depth_size: (u32, u32),
+}
+
+impl std::fmt::Display for Did {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match *self {
+            Did::Dispatch { program, groups } => write!(f, "dispatch of {program:#x}, {}x{}x{} groups", groups[0], groups[1], groups[2]),
+            Did::Indirect { program } => write!(f, "indirect dispatch of {program:#x}"),
+            Did::Draw { vs, ps, count, instances, rect, width, height, colors, depth, indexed, ref state } => write!(
+                f,
+                "{}draw{} of {vs:#x} and {ps:#x}, {count} {} x{instances}, into {width}x{height} (colour targets {colors:#04b}{}); {:?}",
+                if indexed { "indexed " } else { "" },
+                if rect { " of rects" } else { "" },
+                if indexed { "indices" } else { "vertices" },
+                if depth { ", depth" } else { "" },
+                state
+            ),
+            Did::ClearDepth { width, height } => write!(f, "depth clear of {width}x{height}"),
+        }
+    }
+}
+
+/// What the completion thread gets for each submission: its number, the flips it carries, what it holds.
+type Done = (u64, Vec<u64>, Vec<Did>);
 
 /// Bytes of the ring of commands' SGPR data.
 const RING: u64 = 64 << 20;
@@ -97,10 +158,10 @@ impl Builder {
     pub fn start(host: Arc<dyn Host>, space: &'static Space, images: &'static Images) -> Result<Arc<Builder>, String> {
         let gpu = space.gpu();
         let counts = Arc::new(Counts::default());
-        let programs = Arc::new(Programs::new(gpu));
+        let programs = Arc::new(Programs::new(gpu, host.dump()));
         let parked = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel::<(u32, Snapshot)>();
-        let (done_tx, done_rx) = mpsc::channel::<(u64, Vec<u64>)>();
+        let (done_tx, done_rx) = mpsc::channel::<Done>();
         let ring = gpu.upload_buffer(RING)?;
         // The buffers every program shares (`rdna::translate::NUMBERS_GDS`, `NUMBERS_WATCHDOG`).
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64)?;
@@ -109,6 +170,8 @@ impl Builder {
         unsafe { std::ptr::write_bytes(watchdog.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         gpu.set_shared(0, &gds);
         gpu.set_shared(1, &watchdog);
+        // (The watchdog's record, read by the completion thread too: the buffer lives as long as the builder.)
+        let record = watchdog.ptr() as usize;
         let mut w = Walker {
             gpu,
             host: host.clone(),
@@ -140,15 +203,38 @@ impl Builder {
             trace: host.trace(),
             rect_on: host.switch("rect"),
             attachless_on: host.switch("attachless"),
+            split_on: host.switch("split"),
+            did: Vec::new(),
+            done: done_tx,
+            watch: host.watch().into_iter().map(|(s, r)| (match s { 0 => crate::tape::Space::Sh, 1 => crate::tape::Space::Context, _ => crate::tape::Space::Uconfig }, r)).collect(),
+            watch_said: 0,
+            frame_at: host.frame(),
+            inventory: host.frame() == Some(1),
+            inventory_lines: Vec::new(),
         };
-        std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx, done_tx)).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
         let h = host.clone();
         std::thread::Builder::new()
             .name("render-done".into())
             .spawn(move || {
-                while let Ok((n, tickets)) = done_rx.recv() {
-                    if !gpu.wait(n) {
-                        h.say(2, &format!("render: the card stopped answering at submission {n}"));
+                let mut told = 0;
+                while let Ok((n, tickets, did)) = done_rx.recv() {
+                    if !gpu.wait(n) && told < 3 {
+                        // (What it held, and the loop watchdog's record: a program stopped there names itself.)
+                        told += 1;
+                        let mut s = format!("render: the card stopped answering at submission {n}, which holds {} commands", did.len());
+                        for (k, d) in did.iter().enumerate().take(48) {
+                            s += &format!("\n    {k}: {d}");
+                        }
+                        if did.len() > 48 {
+                            s += &format!("\n    ({} more)", did.len() - 48);
+                        }
+                        // SAFETY: the record's buffer is mapped and lives as long as the builder; the card may write it.
+                        let r: Vec<u32> = (0..rdna::translate::WATCHDOG_DWORDS as usize).map(|k| unsafe { std::ptr::read_volatile((record as *const u32).add(k)) }).collect();
+                        if r[0] != 0 {
+                            s += &format!("\n    the loop watchdog stopped {} invocations, the last of the program at {:#x}, its SGPRs {:x?}", r[0], r[1] as u64 | (r[2] as u64) << 32, &r[rdna::translate::WATCHDOG_SGPRS_AT as usize..]);
+                        }
+                        h.say(2, &s);
                     }
                     for t in tickets {
                         h.flip_done(t);
@@ -218,6 +304,9 @@ enum Wait {
 struct Queue {
     id: u32,
     regs: Regs,
+    /// The context registers pushed by the library's context state operation (private 12), newest
+    /// last.
+    ctx_stack: Vec<Box<[u32; 0x400]>>,
     pending: VecDeque<Arc<Snapshot>>,
     walk: Option<Walk>,
     parked: Option<Wait>,
@@ -279,10 +368,23 @@ struct Walker {
     watchdog_seen: u32,
     /// The first commands that do work still to say (`Host::trace`, diagnosis).
     trace: u64,
-    /// Rect-list draws drawn (`Host::switch("rect")`: off while the card's hang with them is open,
-    /// run 20261221-154050); draws with no target that write memory drawn (`attachless`).
+    /// Rect-list draws drawn (`Host::switch("rect")`: on unless turned off since the card's hang with
+    /// them was found, a pixel program run where the console's pixel stage does not run,
+    /// `Gfx::pixel_runs`); draws with no target that write memory drawn (`attachless`).
     rect_on: bool,
     attachless_on: bool,
+    /// Each draw and dispatch submitted on its own (`Host::switch("split")`, diagnosis).
+    split_on: bool,
+    /// What the current recording holds.
+    did: Vec<Did>,
+    done: mpsc::Sender<Done>,
+    /// Registers whose changes are said (`Host::watch`), and how many were.
+    watch: Vec<(crate::tape::Space, u32)>,
+    watch_said: u32,
+    /// The frame said whole (`Host::frame`): its flip, whether it is under way, its lines.
+    frame_at: Option<u64>,
+    inventory: bool,
+    inventory_lines: Vec<String>,
 }
 
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
@@ -305,7 +407,7 @@ fn compare(func: u32, v: u64, r: u64) -> bool {
 }
 
 impl Walker {
-    fn run(&mut self, rx: mpsc::Receiver<(u32, Snapshot)>, done: mpsc::Sender<(u64, Vec<u64>)>) {
+    fn run(&mut self, rx: mpsc::Receiver<(u32, Snapshot)>) {
         let mut idle_since: Option<std::time::Instant> = None;
         let mut last_line = std::time::Instant::now();
         loop {
@@ -338,7 +440,7 @@ impl Walker {
                 }
             }
             if self.cmd.is_some() {
-                self.flush(&done);
+                self.flush();
             }
             // (Parked walks that stay parked a long time: said once, with the labels' values.)
             let all_parked = !self.queues.is_empty() && self.queues.iter().all(|q| q.parked.is_some() || (q.walk.is_none() && q.pending.is_empty())) && self.queues.iter().any(|q| q.parked.is_some());
@@ -442,9 +544,10 @@ impl Walker {
     }
 
     /// Submits what was recorded, with the flips reserved meanwhile.
-    fn flush(&mut self, done: &mpsc::Sender<(u64, Vec<u64>)>) {
+    fn flush(&mut self) {
         self.end_pass();
         let Some(c) = self.cmd.take() else { return };
+        let did = std::mem::take(&mut self.did);
         match self.gpu.submit(vec![c.finish()], &[], None) {
             Ok(n) => {
                 self.counts.card_submissions.fetch_add(1, Relaxed);
@@ -458,7 +561,7 @@ impl Walker {
                         }
                     }
                 }
-                let _ = done.send((n, std::mem::take(&mut self.tickets)));
+                let _ = self.done.send((n, std::mem::take(&mut self.tickets), did));
             }
             Err(e) => {
                 self.host.say(2, &format!("render: submitting: {e}"));
@@ -631,6 +734,23 @@ impl Walker {
 
     /// One command of queue `i`.
     fn command(&mut self, i: usize, snap: &Snapshot, op: Op, w: &[u32]) -> Do {
+        if !self.watch.is_empty() && self.watch_said < 64 && matches!(op, Op::Set { .. } | Op::Pairs { .. } | Op::ClearState | Op::Private { op: crate::tape::CONTEXT_STATE | crate::tape::ACB_RESET, .. }) {
+            let before: Vec<u32> = self.watch.iter().map(|&(s, r)| self.queues[i].regs.get(s, r)).collect();
+            let d = self.command_inner(i, snap, op, w);
+            for (k, &(s, r)) in self.watch.clone().iter().enumerate() {
+                let now = self.queues[i].regs.get(s, r);
+                if now != before[k] && self.watch_said < 64 {
+                    self.watch_said += 1;
+                    let q = self.queues[i].id;
+                    self.host.say(0, &format!("render: watch: queue {q:#x}: {s:?} register {r:#x} {:#x} -> {now:#x} by {op:?} ({} words)", before[k], w.len()));
+                }
+            }
+            return d;
+        }
+        self.command_inner(i, snap, op, w)
+    }
+
+    fn command_inner(&mut self, i: usize, snap: &Snapshot, op: Op, w: &[u32]) -> Do {
         match op {
             Op::Set { space, reg, .. } => self.queues[i].regs.set(space, reg, w),
             Op::Pairs { space, n, .. } => {
@@ -858,7 +978,16 @@ impl Walker {
     fn private(&mut self, i: usize, snap: &Snapshot, op: u32, w: &[u32]) -> Do {
         match op {
             crate::tape::FLIP => {
-                self.counts.flips.fetch_add(1, Relaxed);
+                let f = self.counts.flips.fetch_add(1, Relaxed) + 1;
+                if let Some(n) = self.frame_at {
+                    if f == n && self.inventory {
+                        self.inventory = false;
+                        let l = std::mem::take(&mut self.inventory_lines);
+                        self.host.say(0, &format!("render: frame {n} whole, {} commands:\n    {}", l.len(), l.join("\n    ")));
+                    } else if f + 1 == n {
+                        self.inventory = true;
+                    }
+                }
                 self.traced(|| format!("flip {w:x?}"));
                 // (After everything recorded before it.)
                 self.barrier();
@@ -891,6 +1020,36 @@ impl Walker {
                     }
                 }
             }
+            // The library's context state operation (its passes save the engine's context registers,
+            // set their own and draw, then restore them): 0 cleared, 1 pushed, 2 popped, 3 pushed and
+            // cleared. The engine's ordinary draws rely on it: they leave registers such as
+            // CB_COLOR_CONTROL at their cleared values, and a pass's left behind turned their colour off.
+            crate::tape::CONTEXT_STATE if !w.is_empty() => {
+                let op = w[0];
+                if matches!(op, 1 | 3) {
+                    if self.queues[i].ctx_stack.len() < 64 {
+                        let c = self.queues[i].regs.ctx.clone();
+                        self.queues[i].ctx_stack.push(c);
+                    } else {
+                        self.once("ctx-push", 1, "render: context state pushes 64 deep without a pop: not kept");
+                    }
+                }
+                match op {
+                    0 | 3 => {
+                        let c = std::mem::take(&mut self.cleared);
+                        self.queues[i].regs.clear_state(&c);
+                        self.cleared = c;
+                    }
+                    2 => match self.queues[i].ctx_stack.pop() {
+                        Some(c) => self.queues[i].regs.ctx = c,
+                        None => self.once("ctx-pop", 1, "render: a context state pop without a push"),
+                    },
+                    1 => {}
+                    _ => self.once("ctx-op", 1, &format!("render: context state operation {op} unknown")),
+                }
+            }
+            // A compute queue's reset: its SH registers cleared.
+            crate::tape::ACB_RESET => self.queues[i].regs.sh.fill(0),
             // The new half's upload of a copy's source: src lo, hi, dst lo, hi, bytes.
             13 if w.len() >= 5 => self.copy(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64 | (w[3] as u64) << 32, w[4] as u64, None),
             // Draws of the port's own, LOD statistics.
@@ -931,6 +1090,14 @@ impl Walker {
             self.counts.skipped.fetch_add(1, Relaxed);
             return;
         };
+        if self.programs.dumping() {
+            self.say_dispatch_writes(&r, &prog, groups);
+        }
+        if self.inventory {
+            let user = &r.user[..r.user_sgprs() as usize];
+            let t = self.tsharps(&prog.res, user, r.address);
+            self.inventory_lines.push(format!("dispatch of {:#x} ({groups:?} groups, indirect {indirect:x?}): {t}", r.address));
+        }
         // The command's SGPR data: user data, the program's address, the address block's header.
         let dwords = prog.sgpr_dwords.max(rdna::translate::SGPR_DATA_USER) as u64;
         let at = self.ring(dwords * 4);
@@ -967,12 +1134,14 @@ impl Walker {
                     c.dispatch(g[0], g[1], g[2]);
                 }
                 self.counts.dispatches.fetch_add(1, Relaxed);
+                self.did.push(Did::Dispatch { program: r.address, groups: g });
             }
             (None, Some(a)) => match indirect_at {
                 Some((p, off)) => {
                     c.dispatch_indirect(p.import.buffer(), off);
                     self.counts.dispatches.fetch_add(1, Relaxed);
                     self.counts.indirect.fetch_add(1, Relaxed);
+                    self.did.push(Did::Indirect { program: r.address });
                 }
                 None => {
                     self.counts.skipped.fetch_add(1, Relaxed);
@@ -981,12 +1150,18 @@ impl Walker {
             },
             _ => {}
         }
+        if self.split_on {
+            self.flush();
+        }
     }
 
     /// A draw left out, counted by why.
     fn leave(&mut self, why: &'static str) {
         *self.left.entry(why).or_insert(0) += 1;
         self.counts.skipped.fetch_add(1, Relaxed);
+        if self.inventory {
+            self.inventory_lines.push(format!("a draw left out: {why}"));
+        }
     }
 
     /// The draws left out, by why, for the status line.
@@ -1050,6 +1225,7 @@ impl Walker {
             c.clear_depth(&tex.image, d.mip, d.slice, 1, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
             c.buffers(Access::CopyTo, Access::All);
             self.held_tex.push(tex);
+            self.did.push(Did::ClearDepth { width: d.width, height: d.height });
             return;
         }
         if count == 0 {
@@ -1091,6 +1267,7 @@ impl Walker {
         };
         let attachless = colors.iter().all(Option::is_none) && depth.is_none();
         if attachless && !self.attachless_on {
+            self.say_targetless(i, &g, kind, count);
             return self.leave("draw with no target (off)");
         }
         // The programs and the pipeline.
@@ -1102,14 +1279,34 @@ impl Walker {
             self.once(&format!("vs-{:x}", g.vs.address), 1, &format!("render: the vertex program at {:#x} left out: {e}", g.vs.address));
             return self.leave("draw of a vertex program not made");
         }
-        let ps = if g.ps.address != 0 { Some(self.programs.shader(&g.ps, Some(&g.pixel), self.readable(g.ps.address), &read)) } else { None };
+        // (The pixel program only where the console's pixel stage runs: `Gfx::pixel_runs`.)
+        let ps = if g.pixel_runs { Some(self.programs.shader(&g.ps, Some(&g.pixel), self.readable(g.ps.address), &read)) } else { None };
         if let Some(p) = ps.as_ref().filter(|p| p.module.is_none()) {
             let e = p.error.clone().unwrap_or_default();
             self.once(&format!("ps-{:x}", g.ps.address), 1, &format!("render: the pixel program at {:#x} left out: {e}", g.ps.address));
             return self.leave("draw of a pixel program not made");
         }
+        // (Diagnosis, `Host::dump`: the descriptors read by a program it names, or by a draw into a target it names, with
+        // the draw's targets.)
+        let into = colors.iter().flatten().find(|(t, ..)| self.programs.dumps(t.t.base)).map(|(t, ..)| t.t.base);
+        if let Some(base) = into {
+            let n = self.said.entry(format!("into-{base:x}")).or_insert(0);
+            *n += 1;
+            if *n <= 24 {
+                let l: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: number {} at {:#x} {}x{} format {} level {mip} slice {sl}", t.first, t.t.base, t.t.width, t.t.height, t.t.format))).collect();
+                let text = format!("render: dump: a draw into {base:x}: programs {:#x} and {:#x}, {count} ({}), rect {}, targets {}", g.vs.address, g.ps.address, kind, g.rect, l.join("; "));
+                self.host.say(0, &text);
+            }
+        }
+        if let Some(p) = ps.as_ref().filter(|_| into.is_some() || self.programs.dumps(g.ps.address)) {
+            self.say_resources("pixel", &g.ps, p);
+        }
+        if self.programs.dumps(g.vs.address) {
+            self.say_resources("vertex", &g.vs, &vs);
+        }
         // (A draw with no target does something only by writing memory.)
         if attachless && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
+            self.say_targetless(i, &g, kind, count);
             return self.leave("draw with no target that writes no memory");
         }
         let rect = g.rect.then(|| (vs.param_mask, crate::programs::rect_out(vs.param_mask, ps.as_ref().map_or(0, |p| p.in_mask))));
@@ -1206,7 +1403,7 @@ impl Walker {
             c.clamp_depth(g.clamp);
         }
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
-        match index_at {
+        let drawn = match index_at {
             Some((p, off, left)) => {
                 let size = if g.wide_indices { 4 } else { 2 };
                 // (No more indices than the buffer and the mapping hold.)
@@ -1215,12 +1412,172 @@ impl Walker {
                 let n = count.min(fit.saturating_sub(first));
                 c.index_buffer(p.import.buffer(), off, g.wide_indices);
                 c.draw_indexed(n, instances, first, 0, 0);
+                n
             }
-            None => c.draw(count, instances, 0, 0),
-        }
-        self.counts.dispatches.fetch_add(0, Relaxed);
+            None => {
+                c.draw(count, instances, 0, 0);
+                count
+            }
+        };
         self.counts.drawn.fetch_add(1, Relaxed);
-        let _ = ps_at;
+        if g.rect {
+            *self.left.entry("(rect-list draws drawn)").or_insert(0) += 1;
+        }
+        let mut formats = [0u8; 9];
+        formats[..8].copy_from_slice(&key.colors);
+        formats[8] = key.depth;
+        let depth_size = depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m));
+        let state = Box::new(DrawState { viewport: g.viewport, scissor, raster: g.raster, clamp: g.clamp, formats, depth_size });
+        if self.inventory {
+            let targets: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: {:#x} {}x{} f{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.t.format, t.first))).chain(depth.iter().map(|(t, _, mip, sl)| format!("depth: {:#x} {}x{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.first))).collect();
+            let pt = ps.as_ref().map(|p| self.tsharps(&p.res, &g.ps.user[..g.ps.user_sgprs() as usize], g.ps.address)).unwrap_or_default();
+            let vt = self.tsharps(&vs.res, &g.vs.user[..g.vs.user_sgprs() as usize], g.vs.address);
+            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {drawn} x{instances}, into [{}]; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", ")));
+        }
+        let colors = (0..8).filter(|&m| colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
+        self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, state });
+        if self.split_on {
+            self.flush();
+        }
+    }
+
+    /// The image and sampler descriptors a program `Host::dump` names reads at a draw, as it would read them now (its
+    /// resources' provenance evaluated on the processor), with each T#'s number and the image made at its address: at
+    /// its first six draws.
+    fn say_resources(&mut self, stage: &str, st: &crate::draws::Stage, sh: &crate::programs::Shader) {
+        use rdna::analysis::ResKind;
+        let key = format!("resources-{:x}", st.address);
+        let n = *self.said.get(&key).unwrap_or(&0);
+        if n >= 6 {
+            return;
+        }
+        self.said.insert(key, n + 1);
+        let host = self.host.clone();
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let mut s = format!("render: dump: the {stage} program at {:#x} reads, at a draw:", st.address);
+        for (k, r) in sh.res.iter().enumerate() {
+            if !matches!(r.kind, ResKind::Image | ResKind::ImageTable | ResKind::Sampler) {
+                continue;
+            }
+            let w: Vec<Option<u32>> = r.dwords.iter().map(|p| crate::programs::eval_prov(p, &st.user, st.address, &read)).collect();
+            s += &format!("\n    resource {k} ({:?}{}): {:x?}", r.kind, if r.written { ", written" } else { "" }, w);
+            if r.kind != ResKind::Sampler && w.len() == 8 && w.iter().all(Option::is_some) {
+                let t: [u32; 8] = std::array::from_fn(|i| w[i].unwrap());
+                let d = crate::images::TDesc::decode(&t);
+                let num = crate::images::number(&t);
+                let there = match self.images.at(d.base) {
+                    Some(x) => format!("the image there: number {}, {}x{}, type {}, {} levels, {:?}", x.first, x.t.width, x.t.height, x.t.ty, x.levels, x.kind),
+                    None => "no image made there".into(),
+                };
+                s += &format!("\n        base {:#x}, format {}, {}x{}x{}, type {}, levels {}-{}, swizzle {}; number {num}; {there}", d.base, d.format, d.width, d.height, d.depth, d.ty, d.base_level, d.last_level, d.sw_mode);
+            }
+        }
+        self.host.say(0, &s);
+    }
+
+    /// The image descriptors a program reads, as it would read them now, each with whether its number names the image
+    /// made at its memory (the frame inventory): `ok`, `no image` (none made there: a texture made outside the makers,
+    /// or memory read as one), `number n, the image there m` (a number the makers did not write), or `unresolved`.
+    fn tsharps(&self, res: &[rdna::analysis::Resource], user: &[u32], code: u64) -> String {
+        use rdna::analysis::ResKind;
+        let host = self.host.clone();
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let mut out = Vec::new();
+        for (k, r) in res.iter().enumerate() {
+            if !matches!(r.kind, ResKind::Image | ResKind::ImageTable) {
+                continue;
+            }
+            let w: Vec<Option<u32>> = r.dwords.iter().map(|p| crate::programs::eval_prov(p, user, code, &read)).collect();
+            let wr = if r.written { "w" } else { "" };
+            if w.len() != 8 || !w.iter().all(Option::is_some) {
+                out.push(format!("r{k}{wr} unresolved"));
+                continue;
+            }
+            let t: [u32; 8] = std::array::from_fn(|i| w[i].unwrap());
+            let d = crate::images::TDesc::decode(&t);
+            let n = crate::images::number(&t);
+            let all = self.images.all_at(d.base);
+            let status = if all.iter().any(|x| x.first == n) {
+                "ok".to_string()
+            } else if all.is_empty() {
+                "no image".to_string()
+            } else {
+                format!("number {n}, the image there {}", all[0].first)
+            };
+            out.push(format!("r{k}{wr} {:#x} f{} {}x{} t{} {status}", d.base, d.format, d.width, d.height, d.ty));
+        }
+        out.join(", ")
+    }
+
+    /// A dispatch that writes an image whose memory `Host::dump` names, said with every image its program reads and
+    /// writes (diagnosis; 24 at most).
+    fn say_dispatch_writes(&mut self, r: &crate::regs::ComputeRegs, prog: &crate::programs::Program, groups: Option<[u32; 3]>) {
+        use rdna::analysis::ResKind;
+        let host = self.host.clone();
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let user = &r.user[..r.user_sgprs() as usize];
+        let mut hit = None;
+        let mut lines = Vec::new();
+        for (k, res) in prog.res.iter().enumerate() {
+            if !matches!(res.kind, ResKind::Image | ResKind::ImageTable) {
+                continue;
+            }
+            let w: Vec<Option<u32>> = res.dwords.iter().map(|p| crate::programs::eval_prov(p, user, r.address, &read)).collect();
+            if w.len() != 8 || !w.iter().all(Option::is_some) {
+                lines.push(format!("resource {k} ({:?}{}): {:x?}", res.kind, if res.written { ", written" } else { "" }, w));
+                continue;
+            }
+            let t: [u32; 8] = std::array::from_fn(|i| w[i].unwrap());
+            let d = crate::images::TDesc::decode(&t);
+            if res.written && self.programs.dumps(d.base) {
+                hit = Some(d.base);
+            }
+            let there = self.images.at(d.base).map(|x| format!("the image there: number {} {}x{} {:?}", x.first, x.t.width, x.t.height, x.kind)).unwrap_or_else(|| "no image made there".into());
+            lines.push(format!("resource {k}{}: base {:#x}, format {}, {}x{}, type {}, number {}; {there}", if res.written { " (written)" } else { "" }, d.base, d.format, d.width, d.height, d.ty, crate::images::number(&t)));
+        }
+        let Some(base) = hit else { return };
+        let n = self.said.entry(format!("cs-into-{base:x}")).or_insert(0);
+        *n += 1;
+        if *n > 24 {
+            return;
+        }
+        self.host.say(0, &format!("render: dump: a dispatch of {:#x} ({groups:?} groups) writes {base:#x}:\n    {}", r.address, lines.join("\n    ")));
+    }
+
+    /// A draw with no target that writes no memory, said with the registers that decide its targets: the first of each
+    /// kind (its programs, colour mode, depth's render control), sixteen kinds at most.
+    fn say_targetless(&mut self, i: usize, g: &Gfx, kind: u8, count: u32) {
+        use crate::draws::cx;
+        use crate::tape::Space;
+        let r = &self.queues[i].regs;
+        let c = |k: u32| r.get(Space::Context, k);
+        let key = format!("targetless-{:x}-{:x}-{:x}-{:x}", g.vs.address, g.ps.address, c(cx::CB_COLOR_CONTROL), c(cx::DB_RENDER_CONTROL));
+        if self.said.contains_key(&key) || self.said.keys().filter(|k| k.starts_with("targetless-")).count() >= 16 {
+            return;
+        }
+        self.said.insert(key, 1);
+        let text = format!(
+            "render: a draw with no target that writes no memory (opcode {kind:#x}, {count}, primitive {:#x}): programs {:#x} and {:#x}; CB_COLOR_CONTROL {:#x}, CB_TARGET_MASK {:#x}, CB_SHADER_MASK {:#x}, SPI_SHADER_COL_FORMAT {:#x}, CB_COLOR0_INFO {:#x}, CB_COLOR0_BASE {:#x}; DB_RENDER_CONTROL {:#x}, DB_Z_INFO {:#x}, DB_STENCIL_INFO {:#x}, DB_DEPTH_CONTROL {:#x}, DB_Z_READ_BASE {:#x}, DB_COUNT_CONTROL {:#x}, DB_RENDER_OVERRIDE {:#x}; PA_CL_CLIP_CNTL {:#x}, DB_SHADER_CONTROL {:#x}",
+            r.get(Space::Uconfig, crate::draws::uc::VGT_PRIMITIVE_TYPE),
+            g.vs.address,
+            g.ps.address,
+            c(cx::CB_COLOR_CONTROL),
+            c(cx::CB_TARGET_MASK),
+            c(cx::CB_SHADER_MASK),
+            c(cx::SPI_SHADER_COL_FORMAT),
+            c(cx::CB_COLOR0_INFO),
+            c(cx::CB_COLOR0_BASE),
+            c(cx::DB_RENDER_CONTROL),
+            c(cx::DB_Z_INFO),
+            c(cx::DB_STENCIL_INFO),
+            c(cx::DB_DEPTH_CONTROL),
+            c(cx::DB_Z_READ_BASE),
+            c(0x001),
+            c(0x003),
+            c(cx::PA_CL_CLIP_CNTL),
+            c(cx::DB_SHADER_CONTROL),
+        );
+        self.host.say(0, &text);
     }
 
     /// The loop watchdog's record (`rdna::translate::LOOP_LIMIT`): a program stopped after too many
