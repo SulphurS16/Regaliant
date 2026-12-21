@@ -131,6 +131,9 @@ const SAMPLERS: u32 = 2;
 const GLOBALS: u32 = 3;
 const IMAGES_ARRAYS: u32 = 4;
 const STORAGE_ARRAYS: u32 = 5;
+/// Storage buffers every program sees, set once before any work (`Gpu::set_shared`): bindings `SHARED` on.
+const SHARED: u32 = 6;
+pub const SHARED_BUFFERS: u32 = 2;
 /// Bytes of the uniform buffer every program sees.
 pub const GLOBALS_BYTES: u64 = 4096;
 const MAX_SAMPLERS: u32 = 2048;
@@ -155,10 +158,21 @@ impl Table {
     /// `most`: how many images the device takes in one table.
     pub fn new(dev: &ash::Device, most: u32) -> Result<Table, String> {
         let n = (most / 2).min(1 << 17);
-        let kinds = [(vk::DescriptorType::SAMPLED_IMAGE, n), (vk::DescriptorType::STORAGE_IMAGE, n), (vk::DescriptorType::SAMPLER, MAX_SAMPLERS), (vk::DescriptorType::UNIFORM_BUFFER, 1), (vk::DescriptorType::SAMPLED_IMAGE, n), (vk::DescriptorType::STORAGE_IMAGE, n)];
+        let kinds = [
+            (vk::DescriptorType::SAMPLED_IMAGE, n),
+            (vk::DescriptorType::STORAGE_IMAGE, n),
+            (vk::DescriptorType::SAMPLER, MAX_SAMPLERS),
+            (vk::DescriptorType::UNIFORM_BUFFER, 1),
+            (vk::DescriptorType::SAMPLED_IMAGE, n),
+            (vk::DescriptorType::STORAGE_IMAGE, n),
+            (vk::DescriptorType::STORAGE_BUFFER, 1),
+            (vk::DescriptorType::STORAGE_BUFFER, 1),
+        ];
         let binds: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(k.0).descriptor_count(k.1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let f = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-        let flags = [f, f, f, vk::DescriptorBindingFlags::empty(), f, f];
+        // (The shared buffers are set before any work, but may stay unset: partly bound.)
+        let none = vk::DescriptorBindingFlags::empty();
+        let flags = [f, f, f, none, f, f, vk::DescriptorBindingFlags::PARTIALLY_BOUND, vk::DescriptorBindingFlags::PARTIALLY_BOUND];
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         // SAFETY: plain object creation.
         unsafe {
@@ -226,6 +240,15 @@ impl Gpu {
     /// How many entries the table of images has.
     pub fn table_size(&self) -> u32 {
         self.table.size
+    }
+
+    /// Sets shared storage buffer `i` (below `SHARED_BUFFERS`) every program sees (binding 6 + `i`), once, before any work.
+    pub fn set_shared(&self, i: u32, b: &Buffer) {
+        assert!(i < SHARED_BUFFERS);
+        let info = [vk::DescriptorBufferInfo { buffer: b.raw, offset: 0, range: b.size }];
+        let w = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SHARED + i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
+        // SAFETY: nothing uses the table yet.
+        unsafe { self.dev.update_descriptor_sets(&w, &[]) };
     }
 
     /// Sets the uniform buffer every program sees (binding 3), once, before any work.
@@ -515,6 +538,29 @@ impl Gpu {
         if g.0 == MAX_SAMPLERS {
             return Err("the table of samplers is full".into());
         }
+        let at = g.0;
+        self.sampler_into(at, d)?;
+        g.0 += 1;
+        g.1.insert(*d, at);
+        Ok(at)
+    }
+
+    /// A sampler put at entry `at` of the table of samplers, whatever was there (a device that places its samplers itself,
+    /// by numbers of its own, and never asks `sampler`). The one it replaces lives on: programs under way may use it.
+    pub fn sampler_at(&self, at: u32, d: &SamplerDesc) -> Result<(), String> {
+        if at >= MAX_SAMPLERS {
+            return Err(format!("sampler {at} is past the table's {MAX_SAMPLERS}"));
+        }
+        let _g = self.table.samplers.lock();
+        self.sampler_into(at, d)
+    }
+
+    /// How many entries the table of samplers has.
+    pub fn samplers_size(&self) -> u32 {
+        MAX_SAMPLERS
+    }
+
+    fn sampler_into(&self, at: u32, d: &SamplerDesc) -> Result<(), String> {
         let f = |x: Filter| if x == Filter::Linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let w = |x: Wrap| match x {
             Wrap::Repeat => vk::SamplerAddressMode::REPEAT,
@@ -552,13 +598,10 @@ impl Gpu {
         // SAFETY: plain object creation; samplers live as long as the device.
         unsafe {
             let s = err("sampler", self.dev.create_sampler(&info, None))?;
-            let at = g.0;
-            g.0 += 1;
             let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
             let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
             self.dev.update_descriptor_sets(&wr, &[]);
-            g.1.insert(*d, at);
-            Ok(at)
+            Ok(())
         }
     }
 }

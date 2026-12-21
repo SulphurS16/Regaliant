@@ -250,8 +250,13 @@ pub fn writes_exec_constant(code: &[Inst]) -> bool {
     })
 }
 
-/// The heap's descriptor set.
+/// The heap's descriptor set (`Spec::numbers`: [`super::NUMBERS_SET`], the `gpu` layer's table, whose
+/// bindings are the same).
 pub const HEAP_SET: u32 = 1;
+
+fn heap_set(tr: &T) -> u32 {
+    if tr.spec.numbers { super::NUMBERS_SET } else { HEAP_SET }
+}
 /// Its bindings.
 pub const HEAP_SAMPLED: u32 = 0;
 pub const HEAP_STORAGE: u32 = 1;
@@ -563,7 +568,7 @@ fn array_var(tr: &mut T, img_ty: Word, storage: bool) -> R<Word> {
     let rta = tr.b.type_runtime_array(img_ty);
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, rta);
     let v = tr.global_var(pt, StorageClass::UniformConstant);
-    tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(HEAP_SET)]);
+    tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(heap_set(tr))]);
     tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(if storage { HEAP_STORAGE } else { HEAP_SAMPLED })]);
     heap(tr)?.arrays.insert((img_ty, storage), v);
     Ok(v)
@@ -850,7 +855,7 @@ pub(crate) fn load_sampler(tr: &mut T, ph: Word) -> R<Word> {
             let rta = tr.b.type_runtime_array(st);
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, rta);
             let v = tr.global_var(pt, StorageClass::UniformConstant);
-            tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(HEAP_SET)]);
+            tr.b.decorate(v, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(heap_set(tr))]);
             tr.b.decorate(v, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(HEAP_SAMPLERS)]);
             heap(tr)?.samplers = Some(v);
             v

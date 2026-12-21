@@ -611,6 +611,11 @@ impl Snapshot {
         self.by.get(&(addr, dwords)).map(|&i| &self.lists[i])
     }
 
+    /// The index in `lists` of the range (`addr`, `dwords`) a command of this snapshot names.
+    pub fn by_range(&self, addr: u64, dwords: u32) -> Option<usize> {
+        self.by.get(&(addr, dwords)).copied()
+    }
+
     /// One of its lists flips.
     pub fn flips(&self) -> bool {
         self.lists.iter().any(|l| l.noted().any(|x| matches!(x.0.op, Op::Private { op: FLIP, .. })))

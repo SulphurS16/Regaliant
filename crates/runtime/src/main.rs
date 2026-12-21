@@ -31,6 +31,7 @@ mod memhooks;
 mod sections;
 mod spatial;
 mod half;
+mod render;
 mod probe;
 mod sample;
 mod own;
@@ -689,7 +690,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
         // (`capture on|off` is the mouse's test capture, not main's frame capture: refused with
         // the rest since 0.2.0, the scripted mouse look never turned the camera, 2026-12-17.)
         let input_capture = cmd == "capture" && matches!(parts.clone().next(), Some("on" | "off"));
-        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) && !input_capture {
+        if (native_rt::own() || render::on()) && MAIN_RENDERER_COMMANDS.contains(&cmd) && !input_capture {
             warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
             continue;
         }
@@ -1474,7 +1475,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}{}{}{}", thread_summary(), hle::libs::agc_cmd::emit_status(), native_rt::cmdcheck::origin_status(), half::status(), probe::status());
+                info!("status at flip {flip}:\n{}{}{}{}{}{}", thread_summary(), hle::libs::agc_cmd::emit_status(), native_rt::cmdcheck::origin_status(), half::status(), render::status(), probe::status());
                 Ok(())
             }
             "waits" => {
@@ -2884,10 +2885,11 @@ pub(crate) fn main_renderer() -> bool {
     std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("main"))
 }
 
-/// Sets `NATIVE_DEFAULTS` unless main's renderer is asked for.
+/// Sets `NATIVE_DEFAULTS` unless main's renderer or the full-native one (`DS_RENDERER=new`,
+/// `render`) is asked for.
 /// SAFETY: at the start of `main`, before any thread of ours (as `apply_diagnostics`).
 unsafe fn apply_renderer_defaults() {
-    if main_renderer() {
+    if main_renderer() || render::asked() {
         return;
     }
     for (k, v) in NATIVE_DEFAULTS {
@@ -2901,6 +2903,9 @@ unsafe fn apply_renderer_defaults() {
 fn renderer_line() -> String {
     if main_renderer() {
         return "renderer: main's (DS_RENDERER=main)".into();
+    }
+    if render::asked() {
+        return "renderer: the full-native one (DS_RENDERER=new): neither the released renderer nor main's is started".into();
     }
     let other: Vec<String> = NATIVE_DEFAULTS.iter().filter_map(|(k, v)| std::env::var(k).ok().filter(|g| g != v).map(|g| format!("{k}={g}"))).collect();
     if other.is_empty() { "renderer: native (its switches as by default)".into() } else { format!("renderer: native (switches given other values: {})", other.join(", ")) }
@@ -3057,6 +3062,9 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     // The new half's direct path of commands, before the game's code writes its first one.
     half::init();
+    // The full-native renderer's device and address space (`DS_RENDERER=new`), before the game's
+    // first mapping of GPU memory.
+    render::init();
     // (`DS_SAMPLE_THREADS`: a flat profile of named native threads, diagnosis.)
     sample::start();
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
@@ -3235,7 +3243,7 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     if !cfg.headless {
         // (Native running on its own: the window alone, main's device not made.)
-        let r = if native_rt::own() { gpu::vk::present::init_window_only("Regaliant - Demon's Souls") } else { gpu::vk::present::init("Regaliant - Demon's Souls") };
+        let r = if native_rt::own() || render::on() { gpu::vk::present::init_window_only("Regaliant - Demon's Souls") } else { gpu::vk::present::init("Regaliant - Demon's Souls") };
         if let Err(e) = r {
             warn!("no presentation window: {e}");
         }

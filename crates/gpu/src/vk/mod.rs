@@ -15,7 +15,7 @@ pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
-pub use resources::{Buffer, GLOBALS_BYTES, Image, Slots, View};
+pub use resources::{Buffer, GLOBALS_BYTES, Image, SHARED_BUFFERS, Slots, View};
 pub use swapchain::{Present, Presented, Surface, Swapchain};
 
 use crate::{Caps, gpu_log};
@@ -51,6 +51,8 @@ pub struct Gpu {
     timeline: vk::Semaphore,
     submitted: AtomicU64,
     finished: AtomicU64,
+    /// The last submission whose garbage has been freed (`freed_through`).
+    freed: AtomicU64,
     /// What to free once the device has passed a submission.
     garbage: Mutex<VecDeque<(u64, Garbage)>>,
     free_commands: Mutex<Vec<(u64, commands::Recorder)>>,
@@ -575,6 +577,7 @@ impl Gpu {
                 timeline,
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
+                freed: AtomicU64::new(0),
                 garbage: Mutex::new(VecDeque::new()),
                 free_commands: Mutex::new(Vec::new()),
                 ready_commands: Mutex::new(Vec::new()),
@@ -676,6 +679,13 @@ impl Gpu {
         }
     }
 
+    /// Everything retired before submission `n` - 8 was given back to the device (`free_garbage` ran with `n` finished): memory
+    /// of the process that a buffer imported (`import`) is no longer held by the device once this reaches the submission that
+    /// was next when the buffer went (`next_submission` then, plus 8).
+    pub fn freed_through(&self) -> u64 {
+        self.freed.load(Acquire)
+    }
+
     fn free_garbage(&self) {
         let done = self.finished();
         loop {
@@ -713,6 +723,7 @@ impl Gpu {
                 }
             }
         }
+        self.freed.fetch_max(done, AcqRel);
     }
 
     /// Video memory in use by this layer and reserved from the device, in bytes.

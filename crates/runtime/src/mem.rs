@@ -992,6 +992,30 @@ pub fn env_is(name: &str, value: &str) -> bool {
     len == value.len() && buf[..len].iter().zip(value.bytes()).all(|(&a, b)| a == b as u16)
 }
 
+/// `env_is` with the value's ASCII case and surrounding spaces ignored (allocating nothing).
+pub fn env_is_nocase(name: &str, value: &str) -> bool {
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    let mut n = [0u16; 64];
+    if name.len() >= n.len() {
+        return false;
+    }
+    for (d, c) in n.iter_mut().zip(name.bytes()) {
+        *d = c as u16;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetEnvironmentVariableW(n.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let got = &buf[..len.min(buf.len())];
+    let (mut a, mut b) = (0, got.len());
+    while a < b && got[a] == b' ' as u16 {
+        a += 1;
+    }
+    while b > a && got[b - 1] == b' ' as u16 {
+        b -= 1;
+    }
+    let got = &got[a..b];
+    got.len() == value.len() && got.iter().zip(value.bytes()).all(|(&x, y)| x < 128 && (x as u8).eq_ignore_ascii_case(&y))
+}
+
 /// Reserves the whole guest range once, allocating nothing: called by
 /// `reserve_guest_range` at the start of `main` and by the first heap
 /// allocation should one come earlier (`heap`). With write watching (the
@@ -1214,8 +1238,10 @@ fn reserve_guest_range_once() {
         unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE, PAGE_NOACCESS) };
         sim_module();
     }
-    // Section-backed guest memory (no write watching: views have none).
-    if env_is("DS_SECTIONS", "1") && crate::sections::reserve(GUEST_BASE, size as u64, DMEM_SIZE, ANON_SIZE).is_ok() {
+    // Section-backed guest memory (no write watching: views have none). The full-native renderer
+    // (`DS_RENDERER=new`) needs it: it imports every mapping's alias view (`render::memory`).
+    let sections = env_is("DS_SECTIONS", "1") || (env_is_nocase("DS_RENDERER", "new") && !env_is("DS_SECTIONS", "0"));
+    if sections && crate::sections::reserve(GUEST_BASE, size as u64, DMEM_SIZE, ANON_SIZE).is_ok() {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
         return;
     }
@@ -1932,7 +1958,7 @@ fn mixed_view_release(w: u64) {
         crate::gpu::resident::settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
+        crate::sections::alias_unref(w, win, slot, alias_imported);
     }
     VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1967,7 +1993,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         crate::gpu::resident::settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
+        crate::sections::alias_unref(w, win, slot, alias_imported);
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
@@ -2819,15 +2845,21 @@ fn cancel_deferred(start: u64, end: u64) -> Vec<(u64, u64)> {
     hit
 }
 
+/// Whether the alias view of guest [a, a+n) in `slot` may still be imported: by main's renderer or
+/// the released one (`gpu::imports_may_cover`), or by the full-native renderer (`render::memory`).
+fn alias_imported(slot: u8, a: u64, n: u64) -> bool {
+    crate::gpu::imports_may_cover(a, n) || crate::render::memory::imported(slot, a, n)
+}
+
 /// Decommits the deferred ranges no import covers any more (the GPU
 /// completion thread, after freeing dropped imports).
 pub fn retry_deferred() {
     if crate::sections::on() {
-        crate::sections::retry_deferred(crate::gpu::imports_may_cover);
+        crate::sections::retry_deferred(alias_imported);
         return;
     }
     if views_on() {
-        crate::sections::retry_deferred(crate::gpu::imports_may_cover);
+        crate::sections::retry_deferred(alias_imported);
     }
     if DEFERRED_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
@@ -3263,7 +3295,11 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         return Err(MemError::HostFailure(0));
     }
     let slots = match sec::map_alias(addr, size, which, off) {
-        Ok(s) => 1u8 << s,
+        Ok(s) => {
+            // (The full-native renderer imports it now, before the game has its address.)
+            crate::render::memory::mapped(addr, size, s, kind, prot);
+            1u8 << s
+        }
         Err(e) => {
             crate::warn!("mem: {e} (the GPU cannot import it)");
             0
@@ -3278,6 +3314,8 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 fn section_release(v: &Vma) {
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_DECOMMIT);
     repaged(v.start, v.size);
+    // (The full-native renderer's page table first: the card's reads there give zeros from now on.)
+    crate::render::memory::unmapped(v.start, v.size);
     {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard();
@@ -3288,7 +3326,7 @@ fn section_release(v: &Vma) {
     }
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
         if v.slots & (1 << slot) != 0 {
-            crate::sections::alias_unref(v.start, v.size, slot, crate::gpu::imports_may_cover);
+            crate::sections::alias_unref(v.start, v.size, slot, alias_imported);
         }
     }
     if v.kind != VmaKind::Direct {

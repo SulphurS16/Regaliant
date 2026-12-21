@@ -689,6 +689,11 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
+        // (The full-native renderer, `DS_RENDERER=new`: neither main's nor the released one.)
+        if crate::render::on() {
+            crate::info!("gpu: the full-native renderer runs: main's renderer is not started");
+            return false;
+        }
         // (Native running on its own: main's device, caches and threads are not made,
         // NATIVE-DESIGN.md 7o.)
         if crate::native_rt::own() {

@@ -1,0 +1,936 @@
+//! The engine's submissions carried out on the card (docs/native/PLAN.md section 3, docs/native/
+//! WAITS.md): each submission's commands, as the engine recorded them (`tape::Snapshot`), walked in
+//! order on one thread, their work recorded into the `gpu` layer's recordings and submitted on its
+//! one queue. Nothing is read back from the command buffers.
+//!
+//! The console runs each of its queues' lists in order and lets a list wait for a label that another
+//! queue's list writes later (WAIT_REG_MEM; WAITS.md: five such waits a frame). Here a queue's walk
+//! stops at a wait its label does not meet by then (by what the card has written, and what the work
+//! recorded before it will write: `labels`), and the other queues go on; it resumes once a recorded
+//! label write or the processor meets it. Everything goes to the card's one queue in the order
+//! recorded, so a label written by an earlier recording is there for every later one.
+//!
+//! What it carries out so far: registers, compute dispatches (direct and indirect), label writes
+//! (WRITE_DATA, RELEASE_MEM, COPY_DATA), copies and fills (DMA_DATA), cache actions and partial
+//! flushes as full barriers, waits, the branch, flips. Draws are counted and left out.
+
+use crate::programs::Programs;
+use crate::regs::Regs;
+use crate::space::Space;
+use crate::tape::{Op, Snapshot};
+use gpu::{Access, Commands, Gpu};
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
+
+/// What the game's side gives the builder.
+pub trait Host: Send + Sync {
+    /// Reads the game's memory (false where it can't).
+    fn read(&self, addr: u64, out: &mut [u32]) -> bool;
+    /// A flip in a submission (the library's words: handle, index, mode, argument): reserved in the
+    /// display's queue now, its ticket.
+    fn flip(&self, words: &[u32]) -> Option<u64>;
+    /// The work before a reserved flip is done: it may be shown.
+    fn flip_done(&self, ticket: u64);
+    /// Whether the display buffer the words name (handle, index) is shown or queued
+    /// (`WaitUntilSafeForRendering` waits until it is neither).
+    fn buffer_busy(&self, words: &[u32]) -> bool;
+    /// The context registers' cleared values (register, value).
+    fn cleared(&self) -> Vec<(u32, u32)>;
+    /// Writes a message (0 a note, 1 a warning, 2 an error).
+    fn say(&self, level: u8, text: &str);
+    /// How many of the first commands that do work to say (diagnosis; 0: none).
+    fn trace(&self) -> u64 {
+        0
+    }
+    /// How many dwords from `addr` on can be read (a program's code may lie outside the imported
+    /// memory, in the executable's).
+    fn readable_dwords(&self, addr: u64) -> usize;
+}
+
+/// Bytes of the ring of commands' SGPR data.
+const RING: u64 = 64 << 20;
+
+/// Counts for the status report.
+#[derive(Default)]
+pub struct Counts {
+    pub submissions: AtomicU64,
+    pub commands: AtomicU64,
+    pub dispatches: AtomicU64,
+    pub indirect: AtomicU64,
+    pub draws: AtomicU64,
+    pub labels: AtomicU64,
+    pub waits: AtomicU64,
+    pub waits_parked: AtomicU64,
+    pub barriers: AtomicU64,
+    pub copies: AtomicU64,
+    pub flips: AtomicU64,
+    pub skipped: AtomicU64,
+    pub gaps: AtomicU64,
+    pub card_submissions: AtomicU64,
+}
+
+pub struct Builder {
+    tx: Mutex<mpsc::Sender<(u32, Snapshot)>>,
+    pub counts: Arc<Counts>,
+    pub programs: Arc<Programs>,
+    /// The queues' walks parked at waits, for the status report: (queue, what it waits for).
+    parked: Arc<Mutex<Vec<(u32, String)>>>,
+}
+
+impl Builder {
+    /// Starts the builder's thread and its completion thread.
+    pub fn start(host: Arc<dyn Host>, space: &'static Space) -> Result<Arc<Builder>, String> {
+        let gpu = space.gpu();
+        let counts = Arc::new(Counts::default());
+        let programs = Arc::new(Programs::new(gpu));
+        let parked = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<(u32, Snapshot)>();
+        let (done_tx, done_rx) = mpsc::channel::<(u64, Vec<u64>)>();
+        let ring = gpu.upload_buffer(RING)?;
+        // The buffers every program shares (`rdna::translate::NUMBERS_GDS`, `NUMBERS_WATCHDOG`).
+        let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64)?;
+        let watchdog = gpu.readback_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4)?;
+        // SAFETY: ours, mapped, not yet in use.
+        unsafe { std::ptr::write_bytes(watchdog.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
+        gpu.set_shared(0, &gds);
+        gpu.set_shared(1, &watchdog);
+        let mut w = Walker {
+            gpu,
+            host: host.clone(),
+            space,
+            programs: programs.clone(),
+            counts: counts.clone(),
+            parked: parked.clone(),
+            queues: Vec::new(),
+            labels: HashMap::new(),
+            cmd: None,
+            tickets: Vec::new(),
+            ring,
+            ring_at: 0,
+            ring_used: VecDeque::new(),
+            round: Vec::new(),
+            round_bytes: 0,
+            held: Vec::new(),
+            gds_clear: true,
+            cleared: host.cleared(),
+            said: HashMap::new(),
+            _gds: gds,
+            watchdog,
+            watchdog_seen: 0,
+            trace: host.trace(),
+        };
+        std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx, done_tx)).map_err(|e| e.to_string())?;
+        let h = host.clone();
+        std::thread::Builder::new()
+            .name("render-done".into())
+            .spawn(move || {
+                while let Ok((n, tickets)) = done_rx.recv() {
+                    if !gpu.wait(n) {
+                        h.say(2, &format!("render: the card stopped answering at submission {n}"));
+                    }
+                    for t in tickets {
+                        h.flip_done(t);
+                    }
+                    gpu.collect();
+                    space.collect();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Builder { tx: Mutex::new(tx), counts, programs, parked }))
+    }
+
+    /// A submission of queue `queue`, its commands as they were when it was submitted.
+    pub fn submit(&self, queue: u32, snap: Snapshot) {
+        self.counts.submissions.fetch_add(1, Relaxed);
+        let _ = self.tx.lock().send((queue, snap));
+    }
+
+    pub fn line(&self) -> String {
+        let c = &self.counts;
+        let l = |a: &AtomicU64| a.load(Relaxed);
+        let mut s = format!(
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws left out, {} label writes, {} waits ({} parked), {} barriers, {} copies, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            l(&c.submissions),
+            l(&c.card_submissions),
+            l(&c.commands),
+            l(&c.dispatches),
+            l(&c.indirect),
+            l(&c.draws),
+            l(&c.labels),
+            l(&c.waits),
+            l(&c.waits_parked),
+            l(&c.barriers),
+            l(&c.copies),
+            l(&c.flips),
+            l(&c.skipped),
+            l(&c.gaps),
+            self.programs.line()
+        );
+        let p = self.parked.lock();
+        if !p.is_empty() {
+            s += &format!("; parked now: {}", p.iter().map(|(q, w)| format!("queue {q:#x} at {w}")).collect::<Vec<_>>().join(", "));
+        }
+        s
+    }
+}
+
+/// Where a queue's walk is: the snapshot, and the lists it is inside (calls nest), each at an entry.
+struct Walk {
+    snap: Arc<Snapshot>,
+    stack: Vec<(usize, usize)>,
+    /// The next of the snapshot's top lists.
+    top: usize,
+}
+
+/// What a parked walk waits for.
+#[derive(Clone, Copy, Debug)]
+enum Wait {
+    /// A label: (address, 64 bits, function, reference, mask).
+    Label { addr: u64, wide: bool, func: u32, reference: u64, mask: u64 },
+    /// A display buffer free (handle, index).
+    Safe([u32; 2]),
+}
+
+#[derive(Default)]
+struct Queue {
+    id: u32,
+    regs: Regs,
+    pending: VecDeque<Arc<Snapshot>>,
+    walk: Option<Walk>,
+    parked: Option<Wait>,
+    bases: [u64; 16],
+}
+
+struct Walker {
+    gpu: &'static Gpu,
+    host: Arc<dyn Host>,
+    space: &'static Space,
+    programs: Arc<Programs>,
+    counts: Arc<Counts>,
+    parked: Arc<Mutex<Vec<(u32, String)>>>,
+    queues: Vec<Queue>,
+    /// Labels the recorded work writes, by dword address: the value, and the card's submission that
+    /// writes it (None: its value is not known until that submission is done, a copy).
+    labels: HashMap<u64, (Option<u32>, u64)>,
+    cmd: Option<Commands>,
+    tickets: Vec<u64>,
+    ring: gpu::Buffer,
+    ring_at: u64,
+    /// The ring's stretches in use: (start, end, the card's submission using them), oldest first.
+    ring_used: VecDeque<(u64, u64, u64)>,
+    /// The current recording's stretches of the ring, and its bytes.
+    round: Vec<(u64, u64)>,
+    round_bytes: u64,
+    /// Imports the current recording names, held until it is submitted (`space::Import`).
+    held: Vec<Arc<crate::space::Import>>,
+    /// The global data share is cleared in the first recording.
+    gds_clear: bool,
+    cleared: Vec<(u32, u32)>,
+    /// Messages said, by kind, and how often.
+    said: HashMap<String, u64>,
+    _gds: gpu::Buffer,
+    watchdog: gpu::Buffer,
+    watchdog_seen: u32,
+    /// The first commands that do work still to say (`Host::trace`, diagnosis).
+    trace: u64,
+}
+
+/// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
+fn clock_100mhz() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (START.get_or_init(std::time::Instant::now).elapsed().as_nanos() / 10) as u64
+}
+
+fn compare(func: u32, v: u64, r: u64) -> bool {
+    match func & 7 {
+        0 => true,
+        1 => v < r,
+        2 => v <= r,
+        3 => v == r,
+        4 => v != r,
+        5 => v >= r,
+        6 => v > r,
+        _ => false,
+    }
+}
+
+impl Walker {
+    fn run(&mut self, rx: mpsc::Receiver<(u32, Snapshot)>, done: mpsc::Sender<(u64, Vec<u64>)>) {
+        let mut idle_since: Option<std::time::Instant> = None;
+        let mut last_line = std::time::Instant::now();
+        loop {
+            // New submissions: wait for one while nothing can go on, but look at parked waits every
+            // millisecond (the processor may meet them).
+            let parked_only = self.queues.iter().all(|q| q.walk.is_none() && q.pending.is_empty() || q.parked.is_some());
+            let first = if parked_only {
+                match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                    Ok(x) => Some(x),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                rx.try_recv().ok()
+            };
+            for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                self.take(q, s);
+            }
+            // Every queue as far as it goes, again while one went on (a label it wrote may meet
+            // another's wait).
+            let mut any = false;
+            loop {
+                let mut moved = false;
+                for i in 0..self.queues.len() {
+                    moved |= self.go(i);
+                }
+                any |= moved;
+                if !moved {
+                    break;
+                }
+            }
+            if self.cmd.is_some() {
+                self.flush(&done);
+            }
+            // (Parked walks that stay parked a long time: said once, with the labels' values.)
+            let all_parked = !self.queues.is_empty() && self.queues.iter().all(|q| q.parked.is_some() || (q.walk.is_none() && q.pending.is_empty())) && self.queues.iter().any(|q| q.parked.is_some());
+            if all_parked && !any {
+                let t = *idle_since.get_or_insert_with(std::time::Instant::now);
+                if t.elapsed() > std::time::Duration::from_secs(2) {
+                    let l: Vec<String> = self.queues.iter().filter_map(|q| q.parked.map(|w| format!("queue {:#x} at {}", q.id, self.describe(w)))).collect();
+                    self.once("stuck", 1, &format!("render: every queue's walk is parked for 2 s: {}", l.join(", ")));
+                    idle_since = Some(std::time::Instant::now());
+                }
+            } else {
+                idle_since = None;
+            }
+            self.check_watchdog();
+            if last_line.elapsed() > std::time::Duration::from_secs(5) {
+                last_line = std::time::Instant::now();
+                let parked: Vec<String> = self.queues.iter().filter_map(|q| q.parked.map(|w| format!("queue {:#x} at {}", q.id, self.describe(w)))).collect();
+                let c = &self.counts;
+                self.host.say(
+                    0,
+                    &format!(
+                        "render: work so far: {} submissions, {} dispatches, {} label writes, {} waits ({} parked), {} flips, {} commands left out; {} queues{}",
+                        c.submissions.load(Relaxed),
+                        c.dispatches.load(Relaxed),
+                        c.labels.load(Relaxed),
+                        c.waits.load(Relaxed),
+                        c.waits_parked.load(Relaxed),
+                        c.flips.load(Relaxed),
+                        c.skipped.load(Relaxed),
+                        self.queues.len(),
+                        if parked.is_empty() { String::new() } else { format!("; parked: {}", parked.join(", ")) }
+                    ),
+                );
+            }
+        }
+    }
+
+    /// A trace line (`Host::trace`), while any are left.
+    fn traced(&mut self, text: impl FnOnce() -> String) {
+        if self.trace > 0 {
+            self.trace -= 1;
+            self.host.say(0, &format!("render: trace: {}", text()));
+        }
+    }
+
+    fn once(&mut self, kind: &str, level: u8, text: &str) {
+        let n = self.said.entry(kind.to_string()).or_insert(0);
+        *n += 1;
+        if *n <= 3 {
+            self.host.say(level, text);
+        }
+    }
+
+    fn take(&mut self, q: u32, s: Snapshot) {
+        let gaps: u64 = s.lists.iter().map(|l| l.gaps as u64).sum();
+        if gaps > 0 {
+            self.counts.gaps.fetch_add(gaps, Relaxed);
+        }
+        if !s.unread.is_empty() {
+            let u = s.unread.len();
+            self.once("unread", 1, &format!("render: a submission of queue {q:#x}: {u} values its commands keep in the game's memory could not be read"));
+        }
+        let i = match self.queues.iter().position(|x| x.id == q) {
+            Some(i) => i,
+            None => {
+                self.queues.push(Queue { id: q, ..Default::default() });
+                self.queues.len() - 1
+            }
+        };
+        self.queues[i].pending.push_back(Arc::new(s));
+    }
+
+    fn cmd(&mut self) -> &mut Commands {
+        if self.cmd.is_none() {
+            match self.gpu.commands() {
+                Ok(c) => self.cmd = Some(c),
+                Err(e) => panic!("render: no recording: {e}"),
+            }
+            if std::mem::take(&mut self.gds_clear) {
+                let c = self.cmd.as_mut().unwrap();
+                c.fill_buffer(&self._gds, 0, rdna::translate::GDS_BYTES as u64, 0);
+                c.buffers(Access::CopyTo, Access::All);
+            }
+        }
+        self.cmd.as_mut().unwrap()
+    }
+
+    /// Submits what was recorded, with the flips reserved meanwhile.
+    fn flush(&mut self, done: &mpsc::Sender<(u64, Vec<u64>)>) {
+        let Some(c) = self.cmd.take() else { return };
+        match self.gpu.submit(vec![c.finish()], &[], None) {
+            Ok(n) => {
+                self.counts.card_submissions.fetch_add(1, Relaxed);
+                for (a, b) in std::mem::take(&mut self.round) {
+                    self.ring_used.push_back((a, b, n));
+                }
+                let _ = done.send((n, std::mem::take(&mut self.tickets)));
+            }
+            Err(e) => {
+                self.host.say(2, &format!("render: submitting: {e}"));
+                self.round.clear();
+                for t in std::mem::take(&mut self.tickets) {
+                    self.host.flip_done(t);
+                }
+            }
+        }
+        self.round_bytes = 0;
+        // (The imports it named go back now: the device frees them after this submission.)
+        self.held.clear();
+    }
+
+    /// `bytes` of the ring for a command's SGPR data (16-byte aligned): its offset. Waits for the
+    /// card where the ring comes round to a stretch an earlier submission still uses.
+    fn ring(&mut self, bytes: u64) -> u64 {
+        let bytes = bytes.next_multiple_of(16);
+        if self.ring_at + bytes > RING {
+            self.ring_at = 0;
+        }
+        let (from, to) = (self.ring_at, self.ring_at + bytes);
+        let done = self.gpu.finished();
+        self.ring_used.retain(|x| x.2 > done);
+        if let Some(n) = self.ring_used.iter().filter(|x| x.0 < to && from < x.1).map(|x| x.2).max() {
+            // (The newest stretch it meets: the older ones are done once that is.)
+            if self.gpu.wait(n) {
+                self.ring_used.retain(|x| x.2 > n);
+            }
+        }
+        match self.round.last_mut() {
+            Some(r) if r.1 == from => r.1 = to,
+            _ => self.round.push((from, to)),
+        }
+        self.round_bytes += bytes;
+        self.ring_at = to;
+        from
+    }
+
+    /// The value of a label as the next recorded work will find it.
+    fn label(&self, addr: u64, wide: bool) -> Option<u64> {
+        let done = self.gpu.finished();
+        let dword = |a: u64| -> Option<u32> {
+            if let Some(&(v, n)) = self.labels.get(&a) {
+                if n > done {
+                    return v;
+                }
+            }
+            let mut w = [0u32];
+            self.host.read(a, &mut w).then_some(w[0])
+        };
+        let lo = dword(addr)? as u64;
+        if !wide {
+            return Some(lo);
+        }
+        Some(lo | (dword(addr + 4)? as u64) << 32)
+    }
+
+    fn met(&self, w: Wait) -> bool {
+        match w {
+            Wait::Label { addr, wide, func, reference, mask } => self.label(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)),
+            Wait::Safe(h) => !self.host.buffer_busy(&h),
+        }
+    }
+
+    fn describe(&self, w: Wait) -> String {
+        match w {
+            Wait::Label { addr, wide, func, reference, mask } => format!("a wait on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}, now {:x?})", self.label(addr, wide)),
+            Wait::Safe(h) => format!("display buffer {} of handle {} free", h[1], h[0]),
+        }
+    }
+
+    /// Walks queue `i` until it parks or has nothing left; whether it went on.
+    fn go(&mut self, i: usize) -> bool {
+        let mut moved = false;
+        if let Some(w) = self.queues[i].parked {
+            if !self.met(w) {
+                return false;
+            }
+            self.queues[i].parked = None;
+            self.update_parked();
+            moved = true;
+        }
+        loop {
+            if self.queues[i].walk.is_none() {
+                let Some(s) = self.queues[i].pending.pop_front() else { return moved };
+                self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
+                moved = true;
+            }
+            match self.step(i) {
+                Step::Parked => return moved,
+                Step::Ended => {
+                    self.queues[i].walk = None;
+                    moved = true;
+                }
+            }
+        }
+    }
+
+    fn update_parked(&mut self) {
+        let l: Vec<(u32, String)> = self.queues.iter().filter_map(|q| q.parked.map(|w| (q.id, self.describe(w)))).collect();
+        *self.parked.lock() = l;
+    }
+
+    /// Carries out queue `i`'s commands from where its walk is, until it parks or its snapshot ends.
+    fn step(&mut self, i: usize) -> Step {
+        let snap = self.queues[i].walk.as_ref().unwrap().snap.clone();
+        loop {
+            // The list the walk is in, or the next top list.
+            let (list, pos) = {
+                let w = self.queues[i].walk.as_mut().unwrap();
+                match w.stack.last().copied() {
+                    Some(x) => x,
+                    None => {
+                        let Some(&t) = snap.top.get(w.top) else { return Step::Ended };
+                        w.top += 1;
+                        w.stack.push((t, 0));
+                        (t, 0)
+                    }
+                }
+            };
+            let l = &snap.lists[list];
+            let mut at = pos;
+            let mut next: Option<(usize, bool)> = None;
+            let mut parked = false;
+            for (e, words) in l.iter().skip(pos) {
+                at += 1;
+                self.counts.commands.fetch_add(1, Relaxed);
+                match self.command(i, &snap, e.op, words) {
+                    Do::Next => {}
+                    Do::Call(target, chain) => {
+                        next = Some((target, chain));
+                        break;
+                    }
+                    Do::Park => {
+                        parked = true;
+                        break;
+                    }
+                }
+            }
+            let w = self.queues[i].walk.as_mut().unwrap();
+            if let Some(top) = w.stack.last_mut() {
+                top.1 = at;
+            }
+            if parked {
+                return Step::Parked;
+            }
+            match next {
+                Some((target, chain)) => {
+                    if chain {
+                        w.stack.pop();
+                    }
+                    if w.stack.len() < 16 {
+                        w.stack.push((target, 0));
+                    }
+                }
+                None => {
+                    // (The list ended: back to its caller.)
+                    w.stack.pop();
+                }
+            }
+        }
+    }
+
+    /// One command of queue `i`.
+    fn command(&mut self, i: usize, snap: &Snapshot, op: Op, w: &[u32]) -> Do {
+        match op {
+            Op::Set { space, reg, .. } => self.queues[i].regs.set(space, reg, w),
+            Op::Pairs { space, n, .. } => {
+                let k = (2 * n as usize).min(w.len());
+                self.queues[i].regs.pairs(space, &w[..k]);
+            }
+            Op::ClearState => {
+                let c = std::mem::take(&mut self.cleared);
+                self.queues[i].regs.clear_state(&c);
+                self.cleared = c;
+            }
+            Op::IndexBase(_) | Op::IndexSize(_) | Op::Instances(_) | Op::Nop => {}
+            Op::Base { index, addr } => self.queues[i].bases[(index & 0xF) as usize] = addr,
+            Op::Dispatch { groups, .. } => self.dispatch(i, Some(groups), None),
+            Op::DispatchIndirect { own, offset, addr, .. } => {
+                let a = if own { addr } else { self.queues[i].bases[2].wrapping_add(offset as u64) };
+                self.dispatch(i, None, Some(a));
+            }
+            Op::Draw { .. } | Op::DrawIndirect { .. } => {
+                self.counts.draws.fetch_add(1, Relaxed);
+            }
+            Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
+                Some(t) => return Do::Call(t, chain),
+                None => self.once("call", 1, &format!("render: a call to {addr:#x}+{dwords:#x} dwords the snapshot does not hold")),
+            },
+            Op::Effect { op, .. } => return self.effect(i, op, w),
+            Op::Private { op, .. } => return self.private(i, snap, op, w),
+        }
+        Do::Next
+    }
+
+    /// A barrier between everything before and after (the game's cache actions and partial flushes).
+    fn barrier(&mut self) {
+        self.counts.barriers.fetch_add(1, Relaxed);
+        let c = self.cmd();
+        c.buffers(Access::All, Access::All);
+        c.barriers();
+    }
+
+    /// Writes dwords at game address `addr` after everything recorded before (a label).
+    fn write(&mut self, addr: u64, vals: &[u32]) {
+        let Some(p) = self.space.find(addr) else {
+            self.once("label-out", 1, &format!("render: a label write at {addr:#x}, which no imported mapping shows"));
+            return;
+        };
+        if addr + 4 * vals.len() as u64 > p.guest + p.size || addr & 3 != 0 || vals.is_empty() || vals.len() > 16384 {
+            self.once("label-odd", 1, &format!("render: a label write of {} dwords at {addr:#x} left out", vals.len()));
+            return;
+        }
+        self.barrier();
+        let off = p.offset + (addr - p.guest);
+        let n = self.gpu.next_submission();
+        self.traced(|| format!("label write at {addr:#x}: {vals:x?} (submission {n})"));
+        self.cmd().write_buffer(p.import.buffer(), off, vals);
+        self.held.push(p.import.clone());
+        for (k, &v) in vals.iter().enumerate() {
+            self.labels.insert(addr + 4 * k as u64, (Some(v), n));
+        }
+        self.counts.labels.fetch_add(1, Relaxed);
+        // (After the write, what follows waits for it as the command processor's next packet would.)
+        let c = self.cmd();
+        c.buffers(Access::CopyTo, Access::All);
+    }
+
+    /// Copies `bytes` from game address `src` to `dst` (fills with `fill` when given) after
+    /// everything recorded before.
+    fn copy(&mut self, src: u64, dst: u64, bytes: u64, fill: Option<u32>) {
+        self.traced(|| match fill {
+            Some(v) => format!("fill of {bytes:#x} bytes at {dst:#x} with {v:#x}"),
+            None => format!("copy of {bytes:#x} bytes from {src:#x} to {dst:#x}"),
+        });
+        self.barrier();
+        let n = self.gpu.next_submission();
+        let mut done = 0u64;
+        while done < bytes {
+            let Some(d) = self.space.find(dst + done) else { break };
+            let mut len = (d.guest + d.size - (dst + done)).min(bytes - done);
+            let doff = d.offset + (dst + done - d.guest);
+            match fill {
+                Some(v) => self.cmd().fill_buffer(d.import.buffer(), doff, len, v),
+                None => {
+                    let Some(s) = self.space.find(src + done) else { break };
+                    len = len.min(s.guest + s.size - (src + done));
+                    let soff = s.offset + (src + done - s.guest);
+                    self.cmd().copy_buffer(s.import.buffer(), soff, d.import.buffer(), doff, len);
+                    self.held.push(s.import.clone());
+                }
+            }
+            self.held.push(d.import.clone());
+            for a in (dst + done..dst + done + len).step_by(4) {
+                if self.labels.contains_key(&a) {
+                    self.labels.insert(a, (fill, n));
+                }
+            }
+            done += len;
+        }
+        if done < bytes {
+            self.once("copy-out", 1, &format!("render: a copy of {bytes:#x} bytes from {src:#x} to {dst:#x}: {done:#x} of them inside imported mappings"));
+        }
+        self.counts.copies.fetch_add(1, Relaxed);
+        self.cmd().buffers(Access::CopyTo, Access::All);
+    }
+
+    fn effect(&mut self, i: usize, op: u32, p: &[u32]) -> Do {
+        let w = |k: usize| p.get(k).copied().unwrap_or(0);
+        let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+        match op {
+            // RELEASE_MEM: once the work before is done, a value (DATA_SEL 1: 32 bits, 2: 64).
+            0x49 => {
+                let data_sel = (w(1) >> 29) & 7;
+                let a = a64(w(2) & !3, w(3));
+                match data_sel {
+                    1 => self.write(a, &[w(4)]),
+                    2 => self.write(a, &[w(4), w(5)]),
+                    0 => self.barrier(),
+                    3 | 4 => {
+                        // (The GPU's clock, 100 MHz on the console: the time the work is recorded,
+                        // until the card's own timestamps are copied there.)
+                        self.once("timestamp", 0, &format!("render: RELEASE_MEM of a timestamp (DATA_SEL {data_sel}) at {a:#x}: the recording's time written"));
+                        let t = clock_100mhz();
+                        self.write(a, &[t as u32, (t >> 32) as u32]);
+                    }
+                    _ => {
+                        self.left_out(op, "RELEASE_MEM of another kind of value");
+                        self.barrier();
+                    }
+                }
+            }
+            // WRITE_DATA into memory.
+            0x37 => {
+                let c = w(0);
+                let dst = (c >> 8) & 0xF;
+                let no_incr = (c >> 16) & 1 != 0;
+                if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
+                    let vals: Vec<u32> = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
+                    self.write(a64(w(1), w(2)), &vals);
+                } else {
+                    self.left_out(op, "WRITE_DATA to a register");
+                }
+            }
+            // WAIT_REG_MEM, WAIT_REG_MEM64 on memory.
+            0x3C | 0x93 => {
+                let c = w(0);
+                if (c >> 4) & 3 != 1 {
+                    self.left_out(op, "a wait on a register");
+                    return Do::Next;
+                }
+                let wide = op == 0x93;
+                let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+                let addr = (w(1) & if wide { !7 } else { !3 }) as u64 | (w(2) as u64) << 32;
+                self.counts.waits.fetch_add(1, Relaxed);
+                let wait = Wait::Label { addr, wide, func: c & 7, reference, mask };
+                let q = self.queues[i].id;
+                let d = self.describe(wait);
+                self.traced(|| format!("queue {q:#x}: {d}"));
+                if !self.met(wait) {
+                    self.counts.waits_parked.fetch_add(1, Relaxed);
+                    self.queues[i].parked = Some(wait);
+                    self.update_parked();
+                    return Do::Park;
+                }
+                // (Met by work recorded before: in order on the one queue, but its writes seen.)
+                self.cmd().buffers(Access::All, Access::All);
+            }
+            // DMA_DATA: a fill (SRC_SEL 2) or a copy between memory.
+            0x50 => {
+                let (c1, c6) = (w(0), w(5));
+                let src_sel = (c1 >> 29) & 3;
+                let dst_sel = (c1 >> 20) & 3;
+                let bytes = (c6 & 0x03FF_FFFF) as u64;
+                let (sas, das, saic, daic) = ((c6 >> 26) & 1 != 0, (c6 >> 27) & 1 != 0, (c6 >> 28) & 1 != 0, (c6 >> 29) & 1 != 0);
+                let (src, dst) = (a64(w(1), w(2)), a64(w(3), w(4)));
+                if bytes == 0 {
+                    return Do::Next;
+                }
+                if dst_sel != 0 || das || daic || saic || bytes & 3 != 0 {
+                    self.left_out(op, "DMA_DATA not into memory");
+                    return Do::Next;
+                }
+                match src_sel {
+                    2 => self.copy(0, dst, bytes, Some(src as u32)),
+                    0 | 3 if !sas => self.copy(src, dst, bytes, None),
+                    _ => self.left_out(op, "DMA_DATA from a register"),
+                }
+            }
+            // COPY_DATA into memory: a value from memory, an immediate one.
+            0x40 => {
+                let c = w(0);
+                let (src, dst, wide) = (c & 0xF, (c >> 8) & 0xF, (c >> 16) & 1 != 0);
+                let (src_v, dst_a) = (a64(w(1), w(2)), a64(w(3), w(4)));
+                let n = if wide { 8 } else { 4 };
+                match (src, matches!(dst, 1 | 2 | 5)) {
+                    (1 | 2, true) => self.copy(src_v, dst_a, n, None),
+                    (5, true) => {
+                        let v = [src_v as u32, (src_v >> 32) as u32];
+                        self.write(dst_a, &v[..if wide { 2 } else { 1 }]);
+                    }
+                    _ => self.left_out(op, "COPY_DATA of a register or a timestamp"),
+                }
+            }
+            // ACQUIRE_MEM, EVENT_WRITE: cache actions, partial flushes.
+            0x58 | 0x46 => self.barrier(),
+            // PFP_SYNC_ME.
+            0x42 => {}
+            _ => self.left_out(op, "a command"),
+        }
+        Do::Next
+    }
+
+    fn left_out(&mut self, op: u32, what: &str) {
+        self.counts.skipped.fetch_add(1, Relaxed);
+        self.once(&format!("left-{op:x}-{what}"), 1, &format!("render: {what} (opcode {op:#x}) left out"));
+    }
+
+    fn private(&mut self, i: usize, snap: &Snapshot, op: u32, w: &[u32]) -> Do {
+        match op {
+            crate::tape::FLIP => {
+                self.counts.flips.fetch_add(1, Relaxed);
+                self.traced(|| format!("flip {w:x?}"));
+                // (After everything recorded before it.)
+                self.barrier();
+                if let Some(t) = self.host.flip(w) {
+                    self.tickets.push(t);
+                }
+            }
+            // WaitUntilSafeForRendering: handle, index.
+            2 if w.len() >= 2 => {
+                let wait = Wait::Safe([w[0], w[1]]);
+                if !self.met(wait) {
+                    self.queues[i].parked = Some(wait);
+                    self.update_parked();
+                    return Do::Park;
+                }
+            }
+            crate::tape::BRANCH if w.len() >= 13 => {
+                // [mode | func << 8, compared lo, hi, mask lo, hi, reference lo, hi, b1 lo, hi, size1 | cp << 28, b2 lo, hi, size2 | cp << 28]
+                let func = (w[0] >> 8) & 7;
+                let a = w[1] as u64 | (w[2] as u64) << 32;
+                let mask = w[3] as u64 | (w[4] as u64) << 32;
+                let reference = w[5] as u64 | (w[6] as u64) << 32;
+                let v = self.label(a & !7, true).unwrap_or(0);
+                let k = if compare(func, v & mask, reference & mask) { 7 } else { 10 };
+                let (t, size) = (w[k] as u64 | (w[k + 1] as u64) << 32, w[k + 2] & 0x0FFF_FFFF);
+                if t != 0 && size != 0 {
+                    match snap.by_range(t, size) {
+                        Some(l) => return Do::Call(l, false),
+                        None => self.once("branch", 1, &format!("render: a branch to {t:#x}+{size:#x} the snapshot does not hold")),
+                    }
+                }
+            }
+            // The new half's upload of a copy's source: src lo, hi, dst lo, hi, bytes.
+            13 if w.len() >= 5 => self.copy(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64 | (w[3] as u64) << 32, w[4] as u64, None),
+            // Draws of the port's own, LOD statistics.
+            9 => {
+                self.counts.draws.fetch_add(1, Relaxed);
+            }
+            10 => self.left_out(op | 0x1000, "the LOD statistics' copy"),
+            _ => {}
+        }
+        Do::Next
+    }
+
+    /// A dispatch of queue `i`: `groups` of the program its registers name, or its arguments at game
+    /// address `indirect`.
+    fn dispatch(&mut self, i: usize, groups: Option<[u32; 3]>, indirect: Option<u64>) {
+        let r = self.queues[i].regs.compute();
+        let host = self.host.clone();
+        let readable = match self.space.find(r.address) {
+            Some(place) => ((place.guest + place.size - r.address) / 4) as usize,
+            None => {
+                // (A program of the executable's own: read where it lies. What it reads near itself
+                // through its own address is outside the page table: zeros.)
+                let a = r.address;
+                self.once("prog-exe", 1, &format!("render: a dispatch of a program at {a:#x}, outside the imported memory: its code read where it lies"));
+                host.readable_dwords(a)
+            }
+        }
+        .min(crate::programs::MOST_DWORDS);
+        if readable == 0 {
+            self.once("prog-out", 1, &format!("render: a dispatch of a program at {:#x}, which can't be read", r.address));
+            self.counts.skipped.fetch_add(1, Relaxed);
+            return;
+        }
+        let prog = self.programs.compute(r.address, r.threads, r.rsrc2, readable, &|a, out| host.read(a, out));
+        let Some(pipe) = prog.pipeline.as_ref() else {
+            let e = prog.error.clone().unwrap_or_default();
+            self.once(&format!("prog-{:x}", r.address), 1, &format!("render: the compute program at {:#x} left out: {e}", r.address));
+            self.counts.skipped.fetch_add(1, Relaxed);
+            return;
+        };
+        // The command's SGPR data: user data, the program's address, the address block's header.
+        let dwords = prog.sgpr_dwords.max(rdna::translate::SGPR_DATA_USER) as u64;
+        let at = self.ring(dwords * 4);
+        let mut data = vec![0u32; dwords as usize];
+        let user = (r.user_sgprs() as usize).min(16);
+        data[..user].copy_from_slice(&r.user[..user]);
+        let (ca, ha) = (prog.code_at as usize, prog.header_at as usize);
+        if ca + 2 <= data.len() {
+            data[ca] = r.address as u32;
+            data[ca + 1] = (r.address >> 32) as u32;
+        }
+        if ha + 4 <= data.len() {
+            data[ha..ha + 4].copy_from_slice(&self.space.header());
+        }
+        // SAFETY: inside the ring, a stretch no submission on the card uses (`ring`).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, data.len()) };
+        let address = self.ring.address + at;
+        let indirect_at = indirect.and_then(|a| self.space.find(a).map(|p| (p.clone(), p.offset + (a - p.guest))));
+        if let Some((p, _)) = &indirect_at {
+            self.held.push(p.import.clone());
+        }
+        let q = self.queues[i].id;
+        let times = prog.times;
+        self.traced(|| format!("queue {q:#x}: dispatch of the program at {:#x} ({:?} groups, indirect {indirect:x?}, {} user SGPRs {:x?}, threads {:?}; translated in {} us, made in {} us), its SGPR data at {address:#x}", r.address, groups, r.user_sgprs(), &r.user[..user], r.threads, times.0, times.1));
+        let c = self.cmd();
+        c.barriers();
+        // (The program lives in the programs' cache as long as the builder.)
+        c.pipeline(pipe);
+        c.words(0, &[address as u32, (address >> 32) as u32]);
+        match (groups, indirect) {
+            (Some(g), _) => {
+                if g.iter().all(|&x| x > 0) {
+                    c.dispatch(g[0], g[1], g[2]);
+                }
+                self.counts.dispatches.fetch_add(1, Relaxed);
+            }
+            (None, Some(a)) => match indirect_at {
+                Some((p, off)) => {
+                    c.dispatch_indirect(p.import.buffer(), off);
+                    self.counts.dispatches.fetch_add(1, Relaxed);
+                    self.counts.indirect.fetch_add(1, Relaxed);
+                }
+                None => {
+                    self.counts.skipped.fetch_add(1, Relaxed);
+                    self.once("indirect-out", 1, &format!("render: an indirect dispatch's arguments at {a:#x}, which no imported mapping shows"));
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// The loop watchdog's record (`rdna::translate::LOOP_LIMIT`): a program stopped after too many
+    /// blocks, said with its address.
+    fn check_watchdog(&mut self) {
+        // SAFETY: the watchdog's buffer is mapped for the processor; the card may write it meanwhile.
+        let w = unsafe { std::slice::from_raw_parts(self.watchdog.ptr() as *const u32, 4) };
+        let n = unsafe { std::ptr::read_volatile(&w[0]) };
+        if n != self.watchdog_seen {
+            self.watchdog_seen = n;
+            let a = unsafe { std::ptr::read_volatile(&w[1]) } as u64 | (unsafe { std::ptr::read_volatile(&w[2]) } as u64) << 32;
+            self.once("watchdog", 1, &format!("render: the loop watchdog stopped {n} invocations so far, the last of the program at {a:#x}"));
+        }
+    }
+}
+
+enum Step {
+    Parked,
+    Ended,
+}
+
+enum Do {
+    Next,
+    Call(usize, bool),
+    Park,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare;
+
+    #[test]
+    fn waits_compare_as_the_command_processor() {
+        assert!(compare(0, 1, 2));
+        assert!(compare(3, 5, 5) && !compare(3, 5, 6));
+        assert!(compare(5, 6, 5) && compare(5, 5, 5) && !compare(5, 4, 5));
+        assert!(compare(1, 4, 5) && !compare(1, 5, 5));
+        assert!(!compare(7, 1, 1));
+    }
+}

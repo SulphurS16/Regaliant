@@ -3243,6 +3243,11 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     if buffers.is_empty() {
         return;
     }
+    // (The full-native renderer, `DS_RENDERER=new`, takes every submission.)
+    if crate::render::on() {
+        crate::render::submit(queue_id, &buffers);
+        return;
+    }
     if tune::fe3_scan() != 0 && fe2::on() {
         fe3_probe::note_submission();
     }

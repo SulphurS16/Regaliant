@@ -1,0 +1,195 @@
+//! The full-native renderer (docs/native/PLAN.md section 3), the game's own parts: chosen per run
+//! with `DS_RENDERER=new` while the released renderer stays the default (PLAN.md section 6). Neither
+//! the released renderer nor main's is started then; the general parts are the `gpu` layer
+//! (`gpulayer` here, the Colossus port's), `agc` (the library's work and the game's addresses as the
+//! card sees them) and `rdna` (the translator, in its `Spec::numbers` form).
+//!
+//! What it does so far (step 1 of the plan, docs/native/STATUS.md):
+//! - [`memory`]: the game's GPU memory imported where it lies as the system maps it, and the page
+//!   table translated programs read it through (`agc::space`).
+
+pub mod memory;
+
+use std::sync::OnceLock;
+
+/// Whether this run draws with the full-native renderer (`DS_RENDERER=new`).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(asked)
+}
+
+/// `DS_RENDERER=new`, read straight from the environment (`main` asks before anything else runs).
+pub fn asked() -> bool {
+    std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("new"))
+}
+
+struct Parts {
+    gpu: &'static gpulayer::Gpu,
+    space: agc::space::Space,
+}
+
+static PARTS: OnceLock<Parts> = OnceLock::new();
+/// The submissions' builder (`agc::build`), started by `init`.
+static BUILDER: OnceLock<std::sync::Arc<agc::build::Builder>> = OnceLock::new();
+
+/// What the game's side gives the builder: its memory, the display's flips, the library's defaults.
+struct GameHost;
+
+impl agc::build::Host for GameHost {
+    fn read(&self, addr: u64, out: &mut [u32]) -> bool {
+        let n = 4 * out.len() as u64;
+        if n == 0 {
+            return true;
+        }
+        if addr & 3 != 0 || !crate::mem::readable(addr, n) {
+            return false;
+        }
+        // SAFETY: readable memory of the game's; its words its own to change meanwhile.
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, out.as_mut_ptr(), out.len()) };
+        true
+    }
+    fn flip(&self, w: &[u32]) -> Option<u64> {
+        // (The library's words: handle, index, mode, argument low, high.)
+        let (handle, index) = (w.first().copied()? as i32, w.get(1).copied()? as i32);
+        let arg = w.get(3).copied().unwrap_or(0) as u64 | (w.get(4).copied().unwrap_or(0) as u64) << 32;
+        match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, 0) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                crate::warn!("render: a flip of buffer {index} (handle {handle}) refused by the display: {e:#x}");
+                None
+            }
+        }
+    }
+    fn flip_done(&self, ticket: u64) {
+        crate::hle::libs::videoout::commit_flip(ticket);
+    }
+    fn buffer_busy(&self, w: &[u32]) -> bool {
+        w.len() >= 2 && crate::hle::libs::videoout::buffer_busy(w[0] as i32, w[1] as i32)
+    }
+    fn cleared(&self) -> Vec<(u32, u32)> {
+        // (The context registers' defaults the library reports, as the cleared state.)
+        crate::hle::libs::agc_defaults::PUBLIC.iter().filter(|d| matches!(d.table(), 0 | 3)).flat_map(|d| d.regs.iter().copied()).collect()
+    }
+    fn say(&self, level: u8, text: &str) {
+        match level {
+            0 => crate::info!("{text}"),
+            1 => crate::warn!("{text}"),
+            _ => crate::error!("{text}"),
+        }
+    }
+    fn readable_dwords(&self, addr: u64) -> usize {
+        match crate::mem::readable_span(addr) {
+            Some((_, e)) if e > addr => ((e - addr) / 4) as usize,
+            _ => 0,
+        }
+    }
+    fn trace(&self) -> u64 {
+        // (`DS_RENDER_TRACE=<n>`: the builder's first n commands that do work, said.)
+        std::env::var("DS_RENDER_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    }
+}
+
+/// The device, once `init` opened it.
+pub fn gpu() -> Option<&'static gpulayer::Gpu> {
+    PARTS.get().map(|p| p.gpu)
+}
+
+/// The game's addresses as the card sees them, once `init` made them.
+pub fn space() -> Option<&'static agc::space::Space> {
+    PARTS.get().map(|p| &p.space)
+}
+
+fn gpu_log(level: u8, text: &str) {
+    match level {
+        0 => crate::info!("render: gpu: {text}"),
+        1 => crate::warn!("render: gpu: {text}"),
+        _ => crate::error!("render: gpu: {text}"),
+    }
+}
+
+/// At start, before the game's code runs (its first mapping of GPU memory must find the device): the
+/// device and the game's address space. Without them the game cannot run on this renderer: the
+/// player is told and the game ends.
+pub fn init() {
+    if !on() {
+        return;
+    }
+    gpulayer::set_log(gpu_log);
+    // (Every mapping must be a view with an alias the card can import: section-backed memory, which
+    // the guest range's reservation chose already for `DS_RENDERER=new` in the environment. Asked
+    // for later, from the player's diagnostics.txt, it came too late.)
+    if !crate::sections::on() {
+        crate::error!("render: the full-native renderer needs section-backed guest memory: DS_RENDERER=new must be set in the environment before the game starts (not in diagnostics.txt), and DS_SECTIONS not 0");
+        crate::no_gpu_exit("the new renderer needs DS_RENDERER=new in the environment");
+    }
+    let validate = std::env::var("DS_RENDERER_VALIDATE").ok().as_deref() == Some("1");
+    let t = std::time::Instant::now();
+    let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| agc::space::Space::new(gpu).map(|space| Parts { gpu, space }));
+    match made {
+        Ok(p) => {
+            let c = &p.gpu.caps;
+            crate::info!(
+                "render: the full-native renderer (DS_RENDERER=new): {} ({}), {} MiB of video memory, imports aligned to {:#x}, {} lanes usually; device and address space made in {:.0} ms{}",
+                c.name,
+                c.driver,
+                c.video_memory >> 20,
+                c.import,
+                c.usual_lanes,
+                t.elapsed().as_secs_f64() * 1e3,
+                if validate { ", validation on" } else { "" }
+            );
+            let _ = PARTS.set(p);
+            let space = &PARTS.get().unwrap().space;
+            match agc::build::Builder::start(std::sync::Arc::new(GameHost), space) {
+                Ok(b) => {
+                    let _ = BUILDER.set(b);
+                }
+                Err(e) => {
+                    crate::error!("render: the submissions' builder could not start: {e}");
+                    crate::no_gpu_exit(&format!("the new renderer: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            crate::error!("render: the full-native renderer could not start: {e}");
+            crate::no_gpu_exit(&format!("the new renderer: {e}"));
+        }
+    }
+}
+
+/// Submissions taken (`submit`).
+static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A submission of command ranges to queue `queue` (`gpu::submit`, from the driver's submit
+/// functions): its commands as the engine recorded them (`agc::tape`), with the values they keep in
+/// the game's memory read now (the game may write the buffers again at once), handed to the builder.
+pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
+    let n = SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 4 {
+        crate::info!("render: submission {n} to queue {queue:#x}: {} ranges, the first {:#x}+{:#x} dwords", buffers.len(), buffers[0].0, buffers[0].1);
+    }
+    let Some(b) = BUILDER.get() else { return };
+    let host = GameHost;
+    let snap = agc::tape::snapshot(buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
+    b.submit(queue, snap);
+}
+
+/// For the status report.
+pub fn status() -> String {
+    if !on() {
+        return String::new();
+    }
+    let mut s = format!("    render: {} submissions taken\n", SUBMITS.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(b) = BUILDER.get() {
+        s += &format!("    render: work: {}\n", b.line());
+    }
+    if let Some(sp) = space() {
+        s += &format!("    render: memory: {}\n", sp.line());
+        let (n, last) = sp.misses();
+        if n > 0 {
+            s += &format!("    render: memory: {n} reads through pages the table did not map, the last at {last:#x}\n");
+        }
+    }
+    s += &memory::status();
+    s
+}

@@ -483,9 +483,11 @@ fn covers(s: &State, slot: u8, a: u64, n: u64) -> bool {
 }
 
 /// The guest bytes [va, va+n) no longer map through their alias in `slot`:
-/// once an alias view has none left it is unmapped, unless `imported(alias
-/// guest range)` says a GPU import may still use it (`retry_deferred` later).
-pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u64, u64) -> bool) {
+/// once an alias view has none left it is unmapped, unless `imported(slot,
+/// alias guest range)` says a GPU import may still use it (`retry_deferred`
+/// later). The full-native renderer is told first (`render::memory::
+/// alias_done`): it lets its import of the view go.
+pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u8, u64, u64) -> bool) {
     let done = {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return };
@@ -494,7 +496,8 @@ pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u64, u64) -> boo
         (a.refs == 0).then_some((key, a.size))
     };
     if let Some(((sl, st), size)) = done {
-        if imported(st, size) {
+        crate::render::memory::alias_done(sl, st);
+        if imported(sl, st, size) {
             DEFERRED.lock().push((sl, st));
         } else {
             drop_alias(sl, st);
@@ -510,12 +513,12 @@ fn drop_alias(slot: u8, va: u64) {
 }
 
 /// Unmaps deferred alias views no import covers any more.
-pub fn retry_deferred(imported: impl Fn(u64, u64) -> bool) {
+pub fn retry_deferred(imported: impl Fn(u8, u64, u64) -> bool) {
     let list = std::mem::take(&mut *DEFERRED.lock());
     let mut keep = Vec::new();
     for (slot, va) in list {
         let size = STATE.lock().as_ref().and_then(|s| s.aliases.get(&(slot, va)).map(|a| a.size)).unwrap_or(0);
-        if size > 0 && imported(va, size) {
+        if size > 0 && imported(slot, va, size) {
             keep.push((slot, va));
         } else {
             drop_alias(slot, va);

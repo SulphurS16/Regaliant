@@ -7,4 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gpu = { path = "../gpu" }
+rdna = { path = "../rdna" }
 parking_lot = "0.12"

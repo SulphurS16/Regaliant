@@ -599,6 +599,40 @@ pub fn sgpr_pc_offset(stage: Stage) -> u32 {
     }
 }
 
+impl Spec {
+    /// This spec in the full-native renderer's binding (`numbers`): the switches that form leaves
+    /// out cleared (dynamic forms, the SGPR data's own binding and its offsets, batches, marks,
+    /// diagnoses that bind buffers).
+    pub fn numbers_form(&mut self) {
+        self.numbers = true;
+        self.dyn_classes = false;
+        self.dyn_sampled = false;
+        self.sgpr_pc = None;
+        self.sgpr_ubo = 0;
+        self.batched = false;
+        self.write_marks = false;
+        self.dump = None;
+        self.outlier = None;
+    }
+}
+
+/// `Spec::numbers`: the byte offset of a stage's SGPR data address (u64) in the push constants:
+/// the vertex and pixel stages of a draw push both.
+pub fn sgpr_ptr_offset(stage: Stage) -> u32 {
+    match stage {
+        Stage::Fragment => 8,
+        Stage::Vertex | Stage::Compute => 0,
+    }
+}
+
+/// `Spec::numbers`: the descriptor set of everything a program binds (the table of the `gpu`
+/// layer: images at [`native::HEAP_SAMPLED`], [`native::HEAP_STORAGE`], samplers at
+/// [`native::HEAP_SAMPLERS`]) and the bindings of the buffers every program shares there: the
+/// global data share ([`GDS_BYTES`]) and the loop watchdog's record ([`WATCHDOG_DWORDS`]).
+pub const NUMBERS_SET: u32 = 0;
+pub const NUMBERS_GDS: u32 = 6;
+pub const NUMBERS_WATCHDOG: u32 = 7;
+
 /// As derived, except that `base_instance_sgpr`, `sgpr_pc` and the later
 /// switches are hashed only when set: translations and pipelines keyed by
 /// the hash of a spec without them keep their keys (pipeline cache files
@@ -1062,6 +1096,9 @@ pub(crate) struct T<'a> {
     /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
     /// loaded in the entry block.
     pub sgpr_base: Option<Word>,
+    /// `Spec::numbers`: the device address of the command's SGPR data (u64, from the push
+    /// constants at [`sgpr_ptr_offset`]), loaded in the entry block; no binding holds it.
+    pub sgpr_ptr: Option<Word>,
     pub load_offsets: Vec<u32>,
     pub res_info: u32,
     /// Offset of the program's address in the SGPR data.
@@ -1837,6 +1874,16 @@ impl<'a> T<'a> {
 
     /// Reads dword `i` of the SGPR data binding itself (no command offset).
     pub fn sgpr_raw(&mut self, i: Word) -> R<Word> {
+        if let Some(ptr) = self.sgpr_ptr {
+            // (`Spec::numbers`: the command's SGPR data by its device address.)
+            let w = e(self.b.u_convert(self.t.u64, None, i))?;
+            let two = self.u64c(2);
+            let off = e(self.b.shift_left_logical(self.t.u64, None, w, two))?;
+            let a = e(self.b.i_add(self.t.u64, None, ptr, off))?;
+            let pt = self.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, self.t.u32);
+            let p = e(self.b.convert_u_to_ptr(pt, None, a))?;
+            return e(self.b.load(self.t.u32, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]));
+        }
         let z = self.u(0);
         if let Some(pt) = self.sgpr_ub {
             let two = self.u(2);
@@ -1923,6 +1970,12 @@ impl<'a> T<'a> {
         self.next_binding += 1;
         self.bindings.push(Binding { binding: n, kind });
         n
+    }
+
+    /// `Spec::numbers`: a buffer every program shares, at its fixed binding of the table's set.
+    fn shared_binding(&mut self, kind: BindingKind, binding: u32) -> u32 {
+        self.bindings.push(Binding { binding, kind });
+        binding
     }
 
     fn decorate_binding(&mut self, var: Word, binding: u32) {
@@ -2969,6 +3022,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if spec.numbers && (native.is_none() || spec.dyn_classes) {
         return Err("`Spec::numbers` is a form of the native binding model, without dynamic forms".into());
     }
+    if spec.numbers && (spec.batched || spec.sgpr_pc.is_some() || spec.sgpr_ubo != 0 || spec.write_marks || spec.dump.is_some() || spec.outlier.is_some()) {
+        return Err("`Spec::numbers` reads its SGPR data by the pointer in its push constants and binds nothing but the table".into());
+    }
     // (`Spec::numbers`: every buffer through the V# its instructions hold, written ones too: their
     // stores outside the V#'s range are dropped by the same check, and nothing else watches them.)
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| !spec.numbers && spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
@@ -3091,6 +3147,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         sgpr_data: 0,
         sgpr_ub: None,
         sgpr_base: None,
+        sgpr_ptr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
         code_base_at: code_base_offset(plan),
@@ -3212,24 +3269,26 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     for pc in elected {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
-    // SGPR data buffer (binding base + 0).
+    // SGPR data buffer (binding base + 0; `Spec::numbers`: none, read by its device address).
     let sgpr_dwords = sgpr_data_dwords(plan);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
-    let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
-    let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
-    tr.decorate_binding(sd, bnd);
-    if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
-        // Read-only: its loads need not wait for device-pointer stores.
-        tr.b.decorate(sd, Decoration::NonWritable, []);
-    }
-    tr.sgpr_data = sd;
-    if ubo {
-        tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+    if !spec.numbers {
+        let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
+        let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
+        tr.decorate_binding(sd, bnd);
+        if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+            // Read-only: its loads need not wait for device-pointer stores.
+            tr.b.decorate(sd, Decoration::NonWritable, []);
+        }
+        tr.sgpr_data = sd;
+        if ubo {
+            tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+        }
     }
     if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
         let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::Gds);
+        let bnd = if spec.numbers { tr.shared_binding(BindingKind::Gds, NUMBERS_GDS) } else { tr.alloc_binding(BindingKind::Gds) };
         tr.decorate_binding(v, bnd);
         tr.gds = Some(v);
     }
@@ -3241,7 +3300,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     }
     if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::Watchdog);
+        let bnd = if spec.numbers { tr.shared_binding(BindingKind::Watchdog, NUMBERS_WATCHDOG) } else { tr.alloc_binding(BindingKind::Watchdog) };
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
@@ -3487,7 +3546,20 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     }
     // The command's SGPR data offset (`Spec::sgpr_pc`), loaded once in the
     // entry block (after its variables), which dominates every read.
-    if spec.batched && spec.stage == Stage::Compute {
+    if spec.numbers {
+        // Its device address (`sgpr_ptr_offset`): a struct type of its own, whose member's offset
+        // is the stage's.
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(sgpr_ptr_offset(spec.stage))]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        let var = tr.global_var(pt, StorageClass::PushConstant);
+        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
+        let z = tr.u(0);
+        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
+        tr.sgpr_ptr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+    } else if spec.batched && spec.stage == Stage::Compute {
         // The table's offset (push constant byte 0), this workgroup's entry:
         // its command's SGPR data offset and its x within that command.
         let st = tr.b.id();

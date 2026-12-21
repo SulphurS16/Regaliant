@@ -6,5 +6,15 @@
 //! - [`tape`]: the commands as the engine records them, kept beside the place each takes in its
 //!   command buffer, and copied for the renderer when the buffer is submitted. The renderer takes
 //!   them from here instead of reading the command buffers back.
+//! - [`space`]: the game's addresses as the card sees them (the full-native renderer, docs/native/
+//!   PLAN.md section 3): its GPU memory imported where it lies as it is mapped, and the page table
+//!   translated programs read it through.
+//! - [`build`]: the submissions carried out on the card, on one queue in label order (WAITS.md), with
+//!   [`regs`] (the registers the commands set) and [`programs`] (the game's programs translated in
+//!   the full-native binding and made into pipelines).
 
+pub mod build;
+pub mod programs;
+pub mod regs;
+pub mod space;
 pub mod tape;
