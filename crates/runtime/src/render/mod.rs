@@ -256,7 +256,9 @@ pub fn init() {
         crate::info!("render: the loop watchdog's limit is {n} blocks an invocation (DS_LOOP_LIMIT)");
     }
     let t = std::time::Instant::now();
-    let made = gpulayer::Gpu::new(&[], validate, None).and_then(|gpu| {
+    // (What the driver compiled in earlier runs: its own file beside the store of programs, `keep_compiled`.)
+    let compiled = std::fs::read(compiled_file()).unwrap_or_default();
+    let made = gpulayer::Gpu::new(&compiled, validate, None).and_then(|gpu| {
         default_samplers(gpu)?;
         agc::space::Space::new(gpu).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
     });
@@ -281,6 +283,7 @@ pub fn init() {
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);
+                    let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keep_compiled);
                 }
                 Err(e) => {
                     crate::error!("render: the submissions' builder could not start: {e}");
@@ -292,6 +295,33 @@ pub fn init() {
             crate::error!("render: the full-native renderer could not start: {e}");
             crate::no_gpu_exit(&format!("the new renderer: {e}"));
         }
+    }
+}
+
+/// What the driver compiled for the renderer's programs, in its own form for this driver and card.
+fn compiled_file() -> std::path::PathBuf {
+    crate::native_rt::native_cache().join("pipelines.bin")
+}
+
+/// Writes `compiled_file` while the game runs, once new programs were made and none came for a while (a
+/// stop of the game at any moment loses little). (Until the plan's own store of pipelines.)
+fn keep_compiled() {
+    let (mut kept, mut before) = (0, 0);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let (Some(b), Some(g)) = (BUILDER.get(), gpu()) else { continue };
+        let now = b.making();
+        if now == before && now != kept {
+            let (file, t) = (compiled_file(), std::time::Instant::now());
+            let data = g.cache_data();
+            let next = file.with_extension("new");
+            match std::fs::create_dir_all(crate::native_rt::native_cache()).and_then(|_| std::fs::write(&next, &data)).and_then(|_| std::fs::rename(&next, &file)) {
+                Ok(()) => crate::info!("render: {} MiB of compiled programs kept in {:.0} ms", data.len() >> 20, t.elapsed().as_secs_f64() * 1e3),
+                Err(e) => crate::warn!("render: the compiled programs could not be kept: {e}"),
+            }
+            kept = now;
+        }
+        before = now;
     }
 }
 

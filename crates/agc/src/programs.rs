@@ -292,6 +292,8 @@ pub struct Programs {
     warmed: [AtomicUsize; 2],
     /// The store, open for what is met first now.
     store: Mutex<Option<std::fs::File>>,
+    /// What the translator could not do, by kind, and in how many programs.
+    said: Mutex<HashMap<String, u32>>,
     /// Programs whose words (disassembled) and translation are written into a folder as they are made
     /// (diagnosis: the game's code, so the folder is the run's, never published), and the folder.
     dump: (Vec<u64>, Option<std::path::PathBuf>),
@@ -311,6 +313,7 @@ impl Programs {
             counts: Default::default(),
             warmed: Default::default(),
             store: Mutex::new(None),
+            said: Mutex::new(HashMap::new()),
             dump,
         }
     }
@@ -328,8 +331,11 @@ impl Programs {
         if known {
             // (A record cut short by a crash ends what is known: the file goes on from there.)
             let mut i = In(&whole[STORE.len()..]);
+            let mut seen = std::collections::HashSet::new();
             while let Some(b) = i.bytes() {
-                records.push(b.to_vec());
+                if seen.insert(digest(b)) {
+                    records.push(b.to_vec());
+                }
                 good += 8 + b.len();
             }
         }
@@ -354,24 +360,29 @@ impl Programs {
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
         let (programs, pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
-        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads)));
+        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads), std::sync::Barrier::new(threads)));
         for _ in 0..threads {
             let (me, work) = (self.clone(), work.clone());
-            let r = std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
-                let (programs, pipelines, next, left) = &*work;
-                loop {
-                    let k = next.fetch_add(1, Relaxed);
-                    let Some(r) = programs.get(k).or_else(|| pipelines.get(k - programs.len())) else { break };
-                    me.make_record(r);
-                    me.warmed[0].fetch_add(1, Relaxed);
+            std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
+                let (programs, pipelines, next, left, all) = &*work;
+                let each = |l: &[Vec<u8>]| {
+                    while let Some(r) = l.get(next.fetch_add(1, Relaxed)) {
+                        me.make_record(r);
+                        me.warmed[0].fetch_add(1, Relaxed);
+                    }
+                };
+                each(programs);
+                // (A pipeline needs its programs: until the last of them is made. One begun before was passed over, and
+                // put into the store again when it was met.)
+                if all.wait().is_leader() {
+                    next.store(0, Relaxed);
                 }
+                all.wait();
+                each(pipelines);
                 if left.fetch_sub(1, Relaxed) == 1 {
                     gpu::say(0, &format!("programs: the store made ahead in {:.1} s: {}", t.elapsed().as_secs_f64(), me.line()));
                 }
-            });
-            if r.is_err() {
-                break;
-            }
+            }).expect("a thread");
         }
     }
 
@@ -479,6 +490,21 @@ impl Programs {
         p
     }
 
+    /// What the translator could not do in a program, said once for each kind of it (the addresses and
+    /// numbers aside), its first words naming the program.
+    fn warned(&self, address: u64, stage: &str, code: &[u32], warnings: &[String]) {
+        for w in warnings {
+            // ("0x1f0: unsupported ds_append": the same for every place.)
+            let kind = w.split_once(": ").filter(|x| x.0.starts_with("0x")).map_or(w.as_str(), |x| x.1).to_string();
+            let mut g = self.said.lock();
+            let n = g.entry(kind).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                gpu::say(1, &format!("programs: a {stage} program of {} words (at {address:#x}, beginning {:08x?}): {w}", code.len(), &code[..code.len().min(4)]));
+            }
+        }
+    }
+
     fn compute_counted(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Arc<Program> {
         let p = Arc::new(self.make_compute(address, code, threads, rsrc2));
         self.counted(p.pipeline.is_some(), p.times);
@@ -518,6 +544,7 @@ impl Programs {
             Err(e) => return failed(format!("translating: {e}")),
         };
         self.dump(address, "cs", &insts, &out.spirv, None);
+        self.warned(address, "compute", code, &out.warnings);
         let t1 = std::time::Instant::now();
         let made = self.gpu.module(&out.spirv).and_then(|m| self.gpu.compute(&m, if spec.wave_sg { 32 } else { 0 }));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
@@ -593,6 +620,7 @@ impl Programs {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
+        self.warned(address, if pixel.is_some() { "pixel" } else { "vertex" }, code, &out.warnings);
         self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, &insts, &out.spirv, pixel);
         let t1 = std::time::Instant::now();
         let module = self.gpu.module(&out.spirv);

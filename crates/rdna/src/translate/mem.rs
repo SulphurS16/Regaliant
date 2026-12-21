@@ -433,6 +433,28 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     Ok(super::RtVsharp { r, base, bias, stride, limit, range })
 }
 
+/// `Spec::numbers`: a GLOBAL instruction's base, the 64-bit address in the SGPR pair at `sr` with the
+/// instruction's own offset added, as a range without an end (its lanes add 32 bits to it).
+fn rt_global(tr: &mut T, r: usize, sr: u32, offset: i32) -> R<super::RtVsharp> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let lo = tr.sreg(sr)?;
+    let hi = tr.sreg(sr + 1)?;
+    let m16 = tr.u(0xFFFF);
+    let hi = e(tr.b.bitwise_and(u, None, hi, m16))?;
+    let base = u64_of(tr, lo, hi)?;
+    let k = tr.u64c(offset as i64 as u64);
+    let base = e(tr.b.i_add(u64t, None, base, k))?;
+    // (Aligned down to 16 bytes, as a V#'s: vector accesses look at the offset's alignment.)
+    let low = e(tr.b.u_convert(u, None, base))?;
+    let k15 = tr.u(15);
+    let bias = e(tr.b.bitwise_and(u, None, low, k15))?;
+    let nk15 = tr.u64c(!15u64);
+    let base = e(tr.b.bitwise_and(u64t, None, base, nk15))?;
+    let all = tr.u(u32::MAX);
+    let z = tr.u(0);
+    Ok(super::RtVsharp { r, base, bias, stride: z, limit: all, range: all })
+}
+
 /// GPU-resolved chains: counts a read through a page the table does not
 /// map when `miss` holds (the table's feedback words: count, the guest
 /// address). Call at an instruction's top level (it opens a block).
@@ -491,7 +513,8 @@ fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
     report_miss(tr, miss, v.base)
 }
 
-/// Whether resource `r` is GPU-resolved (`Spec::gpu_res`).
+/// Whether resource `r` is GPU-resolved (`Spec::gpu_res`): with `Spec::numbers` every V#, and GLOBAL
+/// instructions' bases by `rt_global`.
 fn gpu_resolved(tr: &T, r: usize) -> bool {
     (tr.spec.numbers && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer)) || (r < 64 && tr.spec.gpu_res & (1u64 << r) != 0)
 }
@@ -2010,6 +2033,16 @@ pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let var = tr.buffers[&r];
     let off = tr.vreg(ins.flat_addr() as u32)?;
+    if tr.spec.numbers {
+        // (`Spec::numbers`: the base is in the instruction's SGPRs when it runs; nobody binds it.)
+        let v = rt_global(tr, r, ins.flat_saddr() as u32, ins.flat_offset())?;
+        let addr = e(tr.b.i_add(u, None, off, v.bias))?;
+        tr.rt_vsharp = Some(v);
+        let name = name.replacen("global_", "buffer_", 1);
+        let res = mem_access(tr, ins, &name, r, var, addr, 0, 0xFAC);
+        tr.rt_vsharp = None;
+        return res;
+    }
     let k = tr.u(ins.flat_offset() as u32);
     let a = e(tr.b.i_add(u, None, off, k))?;
     let bias = tr.res_info(r, 0)?;

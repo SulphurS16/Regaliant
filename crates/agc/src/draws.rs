@@ -58,7 +58,7 @@ pub mod cx {
     pub const PA_SC_MODE_CNTL_0: u32 = 0x292;
     pub const VGT_MULTI_PRIM_IB_RESET_EN: u32 = 0x2A5;
     pub const DB_ALPHA_TO_MASK: u32 = 0x2DC;
-    pub const PA_SU_POLY_OFFSET_CLAMP: u32 = 0x2DE;
+    pub const PA_SU_POLY_OFFSET_CLAMP: u32 = 0x2DF;
     pub const PA_SU_POLY_OFFSET_FRONT_SCALE: u32 = 0x2E0;
     pub const CB_COLOR0_BASE: u32 = 0x318;
     pub const CB_COLOR0_VIEW: u32 = 0x31B;

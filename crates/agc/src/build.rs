@@ -239,6 +239,11 @@ impl Builder {
         let _ = self.tx.lock().send((queue, snap));
     }
 
+    /// Microseconds spent making pipelines so far: more than before means new ones were made.
+    pub fn making(&self) -> u64 {
+        self.programs.counts[3].load(Relaxed)
+    }
+
     pub fn line(&self) -> String {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
@@ -333,6 +338,8 @@ impl Walker {
             lod_report: None,
             keep_due: None,
             starts: HashMap::new(),
+            crew: Self::crew(&host, &programs),
+            asked: Default::default(),
         };
         Ok((w, record))
     }
@@ -474,7 +481,15 @@ struct Walker {
     keep_due: Option<(std::path::PathBuf, u64)>,
     /// The vertex programs asked about, and their start instance's user SGPR and one (0: none).
     starts: HashMap<u64, u32>,
+    /// Compute programs of submissions taken and not reached yet, made by a crew of threads (`look_ahead`):
+    /// where they are asked for, and those asked for already.
+    crew: Option<mpsc::Sender<Wanted>>,
+    asked: std::collections::HashSet<(u64, u32, [u32; 3])>,
 }
+
+/// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
+/// dwords may be read there.
+type Wanted = (u64, u32, [u32; 3], usize);
 
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
 fn clock_100mhz() -> u64 {
@@ -748,7 +763,59 @@ impl Walker {
         }
     }
 
+    /// Threads that make the programs submissions name before the builder gets to them (none with
+    /// `Host::switch("alone")`).
+    fn crew(host: &Arc<dyn Host>, programs: &Arc<Programs>) -> Option<mpsc::Sender<Wanted>> {
+        if host.switch("alone") {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel::<Wanted>();
+        let rx = Arc::new(Mutex::new(rx));
+        let n = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 12));
+        for _ in 0..n {
+            let (rx, host, programs) = (rx.clone(), host.clone(), programs.clone());
+            let run = move || {
+                loop {
+                    let next = rx.lock().recv();
+                    let Ok((a, rsrc2, threads, readable)) = next else { return };
+                    programs.compute(a, threads, rsrc2, readable, &|a, out| host.read(a, out));
+                }
+            };
+            if std::thread::Builder::new().name("render-crew".into()).spawn(run).is_err() {
+                break;
+            }
+        }
+        Some(tx)
+    }
+
+    /// The compute programs `s` names, asked of the crew where none asked for them before. (Each list
+    /// binds its programs itself, so the registers before it don't matter.)
+    fn look_ahead(&mut self, s: &Snapshot) {
+        use crate::tape::Space;
+        let Some(crew) = &self.crew else { return };
+        let mut regs = Regs::default();
+        for l in &s.lists {
+            for (e, w) in l.iter() {
+                match e.op {
+                    Op::Set { space: Space::Sh, reg, .. } => regs.set(Space::Sh, reg, w),
+                    Op::Pairs { space: Space::Sh, .. } => regs.pairs(Space::Sh, w),
+                    Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
+                        let r = regs.compute();
+                        if r.address != 0 && r.rsrc2 != 0 && self.asked.insert((r.address, r.rsrc2, r.threads)) {
+                            let readable = self.readable(r.address);
+                            if readable > 0 {
+                                let _ = crew.send((r.address, r.rsrc2, r.threads, readable));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn take(&mut self, q: u32, s: Arc<Snapshot>) {
+        self.look_ahead(&s);
         let gaps: u64 = s.lists.iter().map(|l| l.gaps as u64).sum();
         if gaps > 0 {
             self.counts.gaps.fetch_add(gaps, Relaxed);
@@ -1910,7 +1977,23 @@ impl Walker {
                 }
                 None => format!("{drawn} x{instances}"),
             };
-            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", ")));
+            // (Its state in short: the faces culled, the winding of the front, depth test and write, bias, clamp.)
+            let r = &g.raster;
+            let how = format!(
+                "cull {}{} front {}, depth {}{} {:?}, stencil {}, bias {:?}, clamp {}, type {}{}",
+                if r.cull_front { "f" } else { "" },
+                if r.cull_back { "b" } else { "" },
+                if r.front_ccw { "ccw" } else { "cw" },
+                if r.depth_test { "t" } else { "" },
+                if r.depth_write { "w" } else { "" },
+                r.depth_compare,
+                r.stencil,
+                r.bias,
+                g.clamp,
+                g.topology,
+                if g.restart { "r" } else { "" }
+            );
+            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; {how}; view {:?}; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", "), [g.viewport.x, g.viewport.y, g.viewport.width, g.viewport.height, g.viewport.min, g.viewport.max]));
         }
         let colors = (0..8).filter(|&m| colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
         self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, args: indirect.as_ref().map(|x| x.args), state });
@@ -1962,11 +2045,19 @@ impl Walker {
         let read = |a: u64, out: &mut [u32]| host.read(a, out);
         let mut out = Vec::new();
         for (k, r) in res.iter().enumerate() {
-            if !matches!(r.kind, ResKind::Image | ResKind::ImageTable) {
+            if !matches!(r.kind, ResKind::Image | ResKind::ImageTable | ResKind::Buffer) {
                 continue;
             }
             let w: Vec<Option<u32>> = r.dwords.iter().map(|p| crate::programs::eval_prov(p, user, code, &read)).collect();
             let wr = if r.written { "w" } else { "" };
+            if r.kind == ResKind::Buffer {
+                // (A buffer: its address, stride and records.)
+                out.push(match w[..] {
+                    [Some(a), Some(b), Some(n), _] => format!("b{k}{wr} {:#x} {}x{n}", a as u64 | ((b & 0xFFFF) as u64) << 32, (b >> 16) & 0x3FFF),
+                    _ => format!("b{k}{wr} unresolved"),
+                });
+                continue;
+            }
             if w.len() != 8 || !w.iter().all(Option::is_some) {
                 out.push(format!("r{k}{wr} unresolved"));
                 continue;
