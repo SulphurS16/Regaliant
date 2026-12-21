@@ -257,6 +257,17 @@ pub const HEAP_SAMPLED: u32 = 0;
 pub const HEAP_STORAGE: u32 = 1;
 pub const HEAP_SAMPLERS: u32 = 2;
 
+/// `Spec::numbers`: the bits of a T#'s word 1 that hold its texture's first heap entry (the
+/// address's bits 40-47 and MIN_LOD, never set by the game: docs/native/DESCRIPTORS.md). The
+/// texture has one entry per level in both image bindings: the sampled one a view of that level
+/// and the ones after it, the storage one a view of that level alone.
+pub const TEXTURE_NUMBER_MASK: u32 = 0xF_FFFF;
+/// `Spec::numbers`: the bits of an S#'s word 3 that hold its sampler's number (BORDER_COLOR_PTR,
+/// never set by the game: docs/native/DESCRIPTORS.md), and the heap entries each number has: the
+/// S# as it is, with depth comparison, without the upscalers' texture bias, and both.
+pub const SAMPLER_NUMBER_MASK: u32 = 0xFFF;
+pub const SAMPLER_VARIANTS: u32 = 4;
+
 /// The entries a native module's image table spans (main's binding takes
 /// [`super::IMAGE_TABLE_LEN`]): the specular IBL's probe cubes are a 256-entry
 /// table, and in 4-2 20 cubes sat past the 64th. The record writer fills
@@ -523,11 +534,15 @@ pub(crate) struct Heap {
     sampler_handles: crate::HashMap<Word, u32>,
     /// `Spec::dyn_classes`: the images typed by their views' indices (`dynamic_images`).
     dyn_mask: u64,
+    /// `Spec::numbers`: a sampler placeholder's variant (0 plain, 1 compare, 2 unbiased).
+    sampler_variants: crate::HashMap<Word, u32>,
+    /// `Spec::numbers`: the first SGPRs of the T# and the S# of the instruction being translated.
+    pub(crate) sharps: (u32, u32),
 }
 
 impl Heap {
     pub(crate) fn new(layout: Layout, dyn_mask: u64) -> Heap {
-        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask }
+        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask, sampler_variants: Default::default(), sharps: (0, 0) }
     }
     fn handle(&self, r: usize) -> R<Handle> {
         self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))
@@ -706,6 +721,24 @@ pub(crate) fn dyn_class(tr: &mut T, ph: Word, storage: bool) -> R<(Word, Word)> 
 fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Option<Word>) -> R<Word> {
     let (arr, at) = *heap(tr)?.images.get(&ph).ok_or("image without its heap placeholder")?;
     let u = tr.t.u32;
+    if tr.spec.numbers {
+        // The T# in the instruction's SGPRs names the texture (a table's entry too: the program
+        // loaded that entry's T# into them), its base level the entry of that level.
+        let rs = heap(tr)?.sharps.0;
+        let w1 = tr.sreg(rs + 1)?;
+        let w3 = tr.sreg(rs + 3)?;
+        let m = tr.u(TEXTURE_NUMBER_MASK);
+        let first = e(tr.b.bitwise_and(u, None, w1, m))?;
+        let k12 = tr.u(12);
+        let k15 = tr.u(15);
+        let bl = e(tr.b.shift_right_logical(u, None, w3, k12))?;
+        let bl = e(tr.b.bitwise_and(u, None, bl, k15))?;
+        let mut idx = e(tr.b.i_add(u, None, first, bl))?;
+        if let Some(l) = mip {
+            idx = e(tr.b.i_add(u, None, idx, l))?;
+        }
+        return nonuniform_image(tr, arr, img_ty, idx);
+    }
     let idx = match entry {
         Some(k) => {
             let base = tr.u(at);
@@ -732,6 +765,22 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
     if non_uniform {
         tr.b.decorate(img, Decoration::NonUniform, []);
     }
+    Ok(img)
+}
+
+/// The view at heap entry `idx` of `arr`, the index decorated non-uniform (`Spec::numbers`: a T#
+/// may come from memory per wave, so its entry need not be the same in the whole command).
+fn nonuniform_image(tr: &mut T, arr: Word, img_ty: Word, idx: Word) -> R<Word> {
+    tr.b.extension("SPV_EXT_descriptor_indexing");
+    tr.b.capability(Capability::ShaderNonUniform);
+    tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+    tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+    tr.b.decorate(idx, Decoration::NonUniform, []);
+    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+    let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+    tr.b.decorate(p, Decoration::NonUniform, []);
+    let img = e(tr.b.load(img_ty, None, p, None, []))?;
+    tr.b.decorate(img, Decoration::NonUniform, []);
     Ok(img)
 }
 
@@ -762,6 +811,7 @@ pub(crate) fn sampler_placeholder(tr: &mut T, i: usize, compare: bool) -> R<Word
     let h = heap(tr)?.handle(i)?;
     let ph = tr.b.id();
     heap(tr)?.sampler_handles.insert(ph, h.at + compare as u32);
+    heap(tr)?.sampler_variants.insert(ph, compare as u32);
     if compare {
         tr.compare_sampler_vars.insert(i, ph);
     } else {
@@ -783,6 +833,7 @@ pub(crate) fn sampler_placeholder_unbiased(tr: &mut T, i: usize) -> R<Word> {
     }
     let ph = tr.b.id();
     heap(tr)?.sampler_handles.insert(ph, h.at + 2);
+    heap(tr)?.sampler_variants.insert(ph, 2);
     tr.unbiased_sampler_vars.insert(i, ph);
     Ok(ph)
 }
@@ -805,9 +856,31 @@ pub(crate) fn load_sampler(tr: &mut T, ph: Word) -> R<Word> {
             v
         }
     };
-    let idx = tr.sgpr_data(at)?;
     let st = tr.sampler_ty;
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, st);
+    if tr.spec.numbers {
+        // The S# in the instruction's SGPRs names the sampler; the placeholder its variant.
+        let variant = *heap(tr)?.sampler_variants.get(&ph).ok_or("sampler without its variant")?;
+        let ss = heap(tr)?.sharps.1;
+        let u = tr.t.u32;
+        let w3 = tr.sreg(ss + 3)?;
+        let m = tr.u(SAMPLER_NUMBER_MASK);
+        let n = e(tr.b.bitwise_and(u, None, w3, m))?;
+        let k = tr.u(SAMPLER_VARIANTS);
+        let n = e(tr.b.i_mul(u, None, n, k))?;
+        let v = tr.u(variant);
+        let idx = e(tr.b.i_add(u, None, n, v))?;
+        tr.b.extension("SPV_EXT_descriptor_indexing");
+        tr.b.capability(Capability::ShaderNonUniform);
+        tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+        tr.b.decorate(idx, Decoration::NonUniform, []);
+        let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+        tr.b.decorate(p, Decoration::NonUniform, []);
+        let s = e(tr.b.load(st, None, p, None, []))?;
+        tr.b.decorate(s, Decoration::NonUniform, []);
+        return Ok(s);
+    }
+    let idx = tr.sgpr_data(at)?;
     let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
     e(tr.b.load(st, None, p, None, []))
 }

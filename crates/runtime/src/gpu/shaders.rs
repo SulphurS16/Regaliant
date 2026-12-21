@@ -2192,6 +2192,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     };
     apply_modes(&mut spec, code_hash);
     // LOD statistics in rotation (`tune lod_cs` >= 2): a dispatch measures
@@ -2845,6 +2846,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -3219,6 +3221,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -4350,6 +4353,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     })
 }
 
@@ -4420,6 +4424,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     }
 }
 
@@ -4508,6 +4513,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        numbers: false,
     };
     apply_modes(&mut spec, code_hash);
     spec

@@ -493,7 +493,7 @@ fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
 
 /// Whether resource `r` is GPU-resolved (`Spec::gpu_res`).
 fn gpu_resolved(tr: &T, r: usize) -> bool {
-    r < 64 && tr.spec.gpu_res & (1u64 << r) != 0
+    (tr.spec.numbers && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer)) || (r < 64 && tr.spec.gpu_res & (1u64 << r) != 0)
 }
 
 /// A GPU-resolved s_load (`Spec::gpu_loads`): `n` dwords from the address
@@ -625,7 +625,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
     let zlo = tr.addr_header(0)?;
     let zhi = tr.addr_header(1)?;
     tr.zero_addr = Some(u64_of(tr, zlo, zhi)?);
-    if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 {
+    if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 || tr.spec.numbers {
         let lo = tr.addr_header(2)?;
         let hi = tr.addr_header(3)?;
         tr.pt_addr = Some(u64_of(tr, lo, hi)?);
@@ -1164,6 +1164,10 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     // Dynamic-offset s_load from a known base: read through its binding
     // (same path as s_buffer_load).
     let dynamic_load = name.starts_with("s_load_dword") && !tr.plan.inst_load.contains_key(&ins.pc) && tr.plan.inst_res.contains_key(&ins.pc);
+    // (`Spec::numbers`: every s_load reads memory where its SGPRs point when it runs.)
+    if tr.spec.numbers && name.starts_with("s_load_dword") {
+        return gpu_smem(tr, ins, d, smem_dwords(name));
+    }
     if name.starts_with("s_load_dword") && !dynamic_load {
         let n = smem_dwords(name);
         let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
@@ -2970,6 +2974,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let Some(&(ri, si)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
+    // (`Spec::numbers`: the heap entries come from the T# and S# this instruction names.)
+    if let Some(h) = tr.native.as_mut() {
+        h.sharps = (ins.mimg_srsrc() as u32, ins.mimg_ssamp() as u32);
+    }
     let (var, img_ty, rdim, class, storage, depth, mips) = {
         let ir = &tr.images[&ri];
         (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips)

@@ -540,6 +540,14 @@ pub struct Spec {
     /// Colossus port follows them; only lane-computed addresses keep their checks). The pointer
     /// form's compute cost with the check: x1.3-1.7 (PLAN.md section 2, 2026-12-17).
     pub smem_unchecked: bool,
+    /// The full-native renderer's binding (docs/native/PLAN.md section 3, DESCRIPTORS.md): with
+    /// the native binding model, an image instruction's view is the heap entry its T# names
+    /// (word 1 bits 0-19, the texture's first entry, plus the T#'s base level, word 3 bits
+    /// 12-15) and a sampler the entries its S# names (word 3 bits 0-11, times
+    /// [`native::SAMPLER_VARIANTS`], plus the variant), both read from the SGPRs the instruction
+    /// names when it runs: nothing for images and samplers in the SGPR data. Indices are
+    /// decorated non-uniform (a T# may come from memory per wave).
+    pub numbers: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -725,6 +733,9 @@ impl std::hash::Hash for Spec {
         }
         if self.smem_groups {
             0x534D_4752u32.hash(state);
+        }
+        if self.numbers {
+            0x4E55_4D42u32.hash(state);
         }
     }
 }
@@ -2952,10 +2963,15 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.gpu_res != 0) && !spec.addresses {
+    if (spec.gpu_loads != 0 || spec.gpu_res != 0 || spec.numbers) && !spec.addresses {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
+    if spec.numbers && (native.is_none() || spec.dyn_classes) {
+        return Err("`Spec::numbers` is a form of the native binding model, without dynamic forms".into());
+    }
+    // (`Spec::numbers`: every buffer through the V# its instructions hold, written ones too: their
+    // stores outside the V#'s range are dropped by the same check, and nothing else watches them.)
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| !spec.numbers && spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let mut b = Builder::new();
@@ -5101,6 +5117,7 @@ impl Spec {
             smem_groups,
             dyn_sampled,
             smem_unchecked,
+            numbers,
         } = self;
         let flags = [
             *wave64,
@@ -5144,6 +5161,7 @@ impl Spec {
             *smem_groups,
             *dyn_sampled,
             *smem_unchecked,
+            *numbers,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5414,6 +5432,7 @@ impl Spec {
             smem_groups: f(38),
             dyn_sampled: f(39),
             smem_unchecked: f(40),
+            numbers: f(41),
         })
     }
 }
@@ -5497,6 +5516,7 @@ mod tests {
         s.smem_groups = b();
         s.dyn_sampled = b();
         s.smem_unchecked = b();
+        s.numbers = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5595,6 +5615,7 @@ mod tests {
             smem_groups: false,
             dyn_sampled: false,
             smem_unchecked: false,
+            numbers: false,
         }
     }
 

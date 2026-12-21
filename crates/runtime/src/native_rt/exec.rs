@@ -21010,6 +21010,10 @@ impl Run {
                         EXEC_PAGES[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.k.sync().ex.mirror.pages * self.k.sync().ex.mirror.page, Ordering::Relaxed);
+                    // (`DS_DESC_CENSUS=1`: the bits of the game's T#s and S#s ever used, docs/native/PLAN.md.)
+                    for l in ::native::census::due_lines() {
+                        crate::info!("native exec: {l} (flip {})", self.flips);
+                    }
                     // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)
                     if let Some((now, peak)) = ::native::gpu::mem_report_vram() {
                         if peak >= self.stats.vram_peak_said + (128 << 20) {
