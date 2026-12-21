@@ -546,6 +546,18 @@ fn write_image(gpu: &'static Gpu, x: &Tex, back: &gpu::Buffer, f: &mut impl Writ
     Ok(total)
 }
 
+/// The bytes an image of T# `t` takes at least (its texels, without the console's padding), from level
+/// `from` on.
+pub fn texels(t: &crate::images::TDesc, from: u32) -> u64 {
+    let Some(f) = rdna::format::gfx10(t.format) else { return 0 };
+    let level = |m: u32| {
+        let (w, h) = ((t.width >> m).max(1), (t.height >> m).max(1));
+        let (w, h) = if f.block { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) };
+        w as u64 * h as u64 * f.bytes() as u64 * if t.three_d() { (t.depth >> m).max(1) as u64 } else { 1 }
+    };
+    (from..t.levels()).map(level).sum::<u64>() * t.layers() as u64
+}
+
 /// What was kept, read back.
 pub struct Reader {
     dir: PathBuf,
@@ -575,6 +587,21 @@ impl Reader {
         Ok(Reader { dir: dir.into(), kept, steps: std::io::BufReader::with_capacity(4 << 20, steps) })
     }
 
+    /// Where the memory kept lies: every piece's address and length.
+    pub fn held(&self) -> Result<Vec<(u64, u64)>, String> {
+        use std::io::Seek;
+        let f = std::fs::File::open(self.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
+        let mut f = std::io::BufReader::new(f);
+        let mut l = Vec::new();
+        let mut h = [0u8; 16];
+        while f.read_exact(&mut h).is_ok() {
+            let u = |k: usize| u32::from_le_bytes(h[k..k + 4].try_into().unwrap());
+            l.push((u64::from_le_bytes(h[..8].try_into().unwrap()), u(8) as u64));
+            f.seek_relative(u(12) as i64).map_err(|e| e.to_string())?;
+        }
+        Ok(l)
+    }
+
     /// The memory as it was, each piece handed to `put` (address, bytes) by several threads.
     pub fn memory(&self, put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
         let f = std::fs::File::open(self.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
@@ -593,19 +620,52 @@ impl Reader {
         self.steps.rewind().map_err(|e| e.to_string())
     }
 
-    /// The images' pixels, in `kept.images`' order: into those made again (`made`; None: passed over).
+    /// The images' pixels, in `kept.images`' order: into those made again (`made`; None: passed over), by
+    /// several threads. A level an image was made without (`Tex::drop`) is passed over.
     pub fn pixels(&self, gpu: &'static Gpu, made: &[Option<Arc<Tex>>]) -> Result<(), String> {
-        let f = std::fs::File::open(self.dir.join("images.bin")).map_err(|e| format!("images.bin: {e}"))?;
-        let mut f = std::io::BufReader::with_capacity(4 << 20, f);
+        use std::io::{Seek, SeekFrom};
+        let path = self.dir.join("images.bin");
+        let open = || std::fs::File::open(&path).map_err(|e| format!("images.bin: {e}"));
+        // Where each image's parts lie: (level, stencil, [offset in the file, bytes, packed]).
+        type Parts = Vec<(u32, bool, Vec<(u64, u32, u32)>)>;
+        let mut f = std::io::BufReader::with_capacity(1 << 16, open()?);
         let e = |e: std::io::Error| e.to_string();
-        let mut from: Option<gpu::Buffer> = None;
+        let mut at = 0u64;
+        let mut work: Vec<(Arc<Tex>, Parts)> = Vec::new();
         for x in made {
             let Some(x) = x else { return Err("an image could not be made again".into()) };
-            let sizes: Vec<(u64, u64)> = (0..x.levels).map(|m| level_bytes(x, m)).collect();
-            let total = whole(x);
-            // (The one before filled again once the card has read it.)
-            if from.as_ref().is_none_or(|b: &gpu::Buffer| b.size < total) {
-                from = Some(gpu.staging_buffer(total)?);
+            let mut parts = Parts::new();
+            for m in 0..x.levels {
+                let s = level_bytes(x, m);
+                for (n, stencil) in [(s.0, false), (s.1, true)] {
+                    let (mut left, mut l) = (n, Vec::new());
+                    while left > 0 {
+                        let mut h = [0u8; 8];
+                        f.read_exact(&mut h).map_err(e)?;
+                        let (raw, packed) = (u32::from_le_bytes(h[..4].try_into().unwrap()), u32::from_le_bytes(h[4..].try_into().unwrap()));
+                        left = left.checked_sub(raw as u64).ok_or("images.bin does not hold what frame.bin says")?;
+                        l.push((at + 8, raw, packed));
+                        at += 8 + packed as u64;
+                        f.seek_relative(packed as i64).map_err(e)?;
+                    }
+                    if n > 0 && m >= x.drop {
+                        parts.push((m, stencil, l));
+                    }
+                }
+            }
+            work.push((x.clone(), parts));
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bad = Mutex::new(None::<String>);
+        let one = |f: &mut std::fs::File, from: &mut Option<gpu::Buffer>, x: &Tex, parts: &Parts| -> Result<(), String> {
+            let sum = |l: &[(u64, u32, u32)]| l.iter().map(|p| p.1 as u64).sum::<u64>();
+            let total: u64 = parts.iter().map(|p| sum(&p.2).next_multiple_of(16)).sum();
+            if total == 0 {
+                return Ok(());
+            }
+            // (The one before filled again: the card is done with it.)
+            if from.as_ref().is_none_or(|b| b.size < total) {
+                *from = Some(gpu.staging_buffer(total)?);
             }
             let Some(from) = from.as_ref() else { return Err("no staging buffer".into()) };
             // SAFETY: ours, mapped, not in use.
@@ -613,46 +673,44 @@ impl Reader {
             let mut c = gpu.commands()?;
             c.image(&x.image, Access::Nothing, Access::CopyTo);
             c.barriers();
-            let mut at = 0u64;
-            for (m, s) in sizes.iter().enumerate() {
-                let (w, h) = x.size(m as u32);
-                let r = Region { mip: m as u32, layer: 0, layers: x.layers.max(1), offset: [0; 3], size: [w, h, if x.t.three_d() { (x.t.depth >> m).max(1) } else { 1 }] };
-                for (n, stencil) in [(s.0, false), (s.1, true)] {
-                    if n == 0 {
-                        continue;
-                    }
-                    let mut z: Vec<(Vec<u8>, usize)> = Vec::new();
-                    let mut left = n;
-                    while left > 0 {
-                        let mut h = [0u8; 8];
-                        f.read_exact(&mut h).map_err(e)?;
-                        let (raw, packed) = (u32::from_le_bytes(h[..4].try_into().unwrap()), u32::from_le_bytes(h[4..].try_into().unwrap()));
-                        let mut p = vec![0u8; packed as usize];
-                        f.read_exact(&mut p).map_err(e)?;
-                        z.push((p, raw as usize));
-                        left = left.checked_sub(raw as u64).ok_or("images.bin does not hold what frame.bin says")?;
-                    }
-                    let mut rest = &mut b[at as usize..(at + n) as usize];
-                    std::thread::scope(|sc| {
-                        for (p, raw) in &z {
-                            let (a, r) = std::mem::take(&mut rest).split_at_mut(*raw);
-                            rest = r;
-                            sc.spawn(move || {
-                                let _ = zstd::bulk::decompress_to_buffer(p, a);
-                            });
-                        }
-                    });
-                    c.copy_to_image(from, at, 0, 0, &x.image, &r, stencil);
-                    at += n.next_multiple_of(16);
+            let mut at = 0usize;
+            for (m, stencil, l) in parts {
+                let mut to = at;
+                for &(o, raw, packed) in l {
+                    let mut z = vec![0u8; packed as usize];
+                    f.seek(SeekFrom::Start(o)).map_err(e)?;
+                    f.read_exact(&mut z).map_err(e)?;
+                    zstd::bulk::decompress_to_buffer(&z, &mut b[to..to + raw as usize]).map_err(e)?;
+                    to += raw as usize;
                 }
+                let (w, h) = x.size(*m);
+                let r = Region { mip: m - x.drop, layer: 0, layers: x.layers.max(1), offset: [0; 3], size: [w, h, if x.t.three_d() { (x.t.depth >> m).max(1) } else { 1 }] };
+                c.copy_to_image(from, at as u64, 0, 0, &x.image, &r, *stencil);
+                at += (sum(l) as usize).next_multiple_of(16);
             }
             c.image(&x.image, Access::CopyTo, Access::All);
             let n = gpu.submit(vec![c.finish()], &[], None)?;
-            if !gpu.wait(n) {
-                return Err("the card stopped answering".into());
+            if gpu.wait(n) { Ok(()) } else { Err("the card stopped answering".into()) }
+        };
+        std::thread::scope(|s| {
+            for _ in 0..CREW {
+                s.spawn(|| {
+                    let mut from = None;
+                    let mut f = match open() {
+                        Ok(f) => f,
+                        Err(e) => return *bad.lock() = Some(e),
+                    };
+                    while let Some((x, parts)) = work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        if let Err(e) = one(&mut f, &mut from, x, parts) {
+                            *bad.lock() = Some(e);
+                            return;
+                        }
+                    }
+                });
             }
-        }
-        Ok(())
+        });
+        gpu.collect();
+        bad.into_inner().map_or(Ok(()), Err)
     }
 }
 

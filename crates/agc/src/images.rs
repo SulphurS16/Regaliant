@@ -336,6 +336,9 @@ pub struct Tex {
     pub stencil: Option<u64>,
     /// Its programs may write it (`How::written`).
     pub written: bool,
+    /// Largest levels its image lacks: a kept frame's file textures made small (`restore`). Always 0 in
+    /// the game.
+    pub drop: u32,
     /// Its maker's descriptor (its number's place empty).
     words: [u32; 8],
     look: Look,
@@ -427,7 +430,7 @@ impl Tex {
         if g.len() >= 512 {
             return Err("more than 512 ways to read one image".into());
         }
-        let e = entries(self.image.gpu(), &self.image, &look, self.levels, self.layers, at)?;
+        let e = entries(self.image.gpu(), &self.image, &look, self.levels, self.layers, at, self.drop)?;
         let n = e.first;
         g.insert(look, (e, renumbered(w, 0)));
         Ok(n)
@@ -436,8 +439,9 @@ impl Tex {
 
 /// The entries of `look` over `image` (`levels` and `layers` of it): one for each level from 0 to the
 /// look's last, with its views to be read (from that level on) and to be written (that level alone);
-/// from entry `at` on where a number asks for it.
-fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u32, at: Option<u32>) -> Result<Entries, String> {
+/// from entry `at` on where a number asks for it. `drop`: the image lacks that many of its largest
+/// levels: their entries begin at the largest there is.
+fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u32, at: Option<u32>, drop: u32) -> Result<Entries, String> {
     let d = &image.desc;
     let last = look.last_level.min(levels - 1);
     if look.first_slice >= layers {
@@ -473,8 +477,9 @@ fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u
     let mut views = Vec::new();
     let mut put: Vec<(u32, usize, bool)> = Vec::new();
     for k in 0..=last {
-        let mips = if blocks { 1 } else { last + 1 - k };
-        let v = |kind: ViewKind, format: Format, layers: u32, mips: u32, usage: u32, swizzle: [u8; 4]| ViewDesc { kind, format, mip: k, mips, layer: look.first_slice, layers, stencil: look.stencil, swizzle, usage };
+        let mip = k.saturating_sub(drop);
+        let mips = if blocks { 1 } else { (last + 1).saturating_sub(drop + mip).max(1) };
+        let v = |kind: ViewKind, format: Format, layers: u32, mips: u32, usage: u32, swizzle: [u8; 4]| ViewDesc { kind, format, mip, mips, layer: look.first_slice, layers, stencil: look.stencil, swizzle, usage };
         for (kind, n) in std::iter::once(plain).chain(array) {
             views.push(gpu.view(image, &v(kind, look.format, n, mips, usage::SAMPLED, sw))?);
             put.push((first + k, views.len() - 1, false));
@@ -603,22 +608,26 @@ impl Images {
     /// The image for T# `w` (a texture the engine made, `how`), made now and cleared, beside any
     /// image of the same memory. Its number is `Tex::first`.
     pub fn make(&self, w: &[u32; 8], how: How) -> Result<Arc<Tex>, String> {
-        self.make_at(w, how, None)
+        self.make_at(w, how, None, 0)
     }
 
-    /// A kept frame's image made again, with its numbers (`keep`; its pixels come after).
-    pub fn restore(&self, k: &crate::keep::KeptImage) -> Result<Arc<Tex>, String> {
+    /// A kept frame's image made again, with its numbers (`keep`; its pixels come after). `drop`: a file's
+    /// texture without that many of its largest levels, where it has more and is large.
+    pub fn restore(&self, k: &crate::keep::KeptImage, drop: u32) -> Result<Arc<Tex>, String> {
+        let t = TDesc::decode(&k.t);
+        let small = k.written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
+        let drop = if small { 0 } else { drop };
         let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
-        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil) }, Some(k.first))?;
+        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil) }, Some(k.first), drop)?;
         for (w, stencil, n) in &k.looks {
             x.number(w, *stencil, Some(*n))?;
         }
         Ok(x)
     }
 
-    fn make_at(&self, w: &[u32; 8], how: How, at: Option<u32>) -> Result<Arc<Tex>, String> {
+    fn make_at(&self, w: &[u32; 8], how: How, at: Option<u32>, drop: u32) -> Result<Arc<Tex>, String> {
         let t = TDesc::decode(w);
-        let r = self.make_tex(w, &t, how, at);
+        let r = self.make_tex(w, &t, how, at, drop);
         self.counts[if r.is_ok() { 0 } else { 1 }].fetch_add(1, Relaxed);
         let tex = Arc::new(r?);
         {
@@ -637,7 +646,7 @@ impl Images {
         Ok(tex)
     }
 
-    fn make_tex(&self, w: &[u32; 8], t: &TDesc, how: How, at: Option<u32>) -> Result<Tex, String> {
+    fn make_tex(&self, w: &[u32; 8], t: &TDesc, how: How, at: Option<u32>, drop: u32) -> Result<Tex, String> {
         let mut format = format_of(t.format).ok_or_else(|| format!("format {} has no image format here", t.format))?;
         if matches!(t.ty, 14 | 15) {
             return Err("multisampled textures are not made yet".into());
@@ -673,11 +682,11 @@ impl Images {
         let d = ImageDesc {
             kind: if t.three_d() { ImageKind::D3 } else { ImageKind::D2 },
             format,
-            width: t.width,
-            height: t.height,
+            width: (t.width >> drop).max(1),
+            height: (t.height >> drop).max(1),
             depth: if t.three_d() { t.depth.max(1) } else { 1 },
             layers,
-            mips: levels,
+            mips: levels - drop,
             samples: 1,
             usage: use_,
             cube: cubes && (t.cube() || how.written),
@@ -691,7 +700,7 @@ impl Images {
         };
         let use_ = image.desc.usage;
         let look = Look { format, last_level: levels - 1, first_slice: 0, slices: layers, ..Look::of(t, false).ok_or("a type not read here")? };
-        let own = entries(self.gpu, &image, &look, levels, layers, at)?;
+        let own = entries(self.gpu, &image, &look, levels, layers, at, drop)?;
         // (Its descriptor's look, as `Tex::number` compares: the T#'s own format.)
         let look = Look { format: format_of(t.format).unwrap_or(format), slices: if look.ty == 9 { 1 } else { layers }, ..look };
         // Into the general layout, cleared.
@@ -699,7 +708,7 @@ impl Images {
         c.image(&image, Access::Nothing, Access::CopyTo);
         c.barriers();
         // (Compressed images can't be cleared: their pixels come by upload.)
-        for m in (0..levels).filter(|_| !block) {
+        for m in (0..levels - drop).filter(|_| !block) {
             if depth {
                 c.clear_depth(&image, m, 0, layers, Some(0.0), stencil.map(|_| 0));
             } else {
@@ -709,7 +718,7 @@ impl Images {
         c.image(&image, Access::CopyTo, Access::All);
         self.gpu.submit(vec![c.finish()], &[], None)?;
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, words: renumbered(w, 0), look, _own: own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, words: renumbered(w, 0), look, _own: own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements

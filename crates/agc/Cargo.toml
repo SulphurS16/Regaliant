@@ -15,4 +15,4 @@ zstd = { version = "0.13", default-features = false }
 
 # (The kept frames' player, examples/frame.rs: memory for the card.)
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_Foundation"] }
