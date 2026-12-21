@@ -221,6 +221,8 @@ pub struct PipelineDesc<'a> {
     pub geometry: Option<&'a Module>,
     pub pixel: Option<&'a Module>,
     pub topology: Topology,
+    /// The largest index ends a strip or a fan and begins the next (indexed draws of those alone).
+    pub restart: bool,
     pub blend: [Blend; 8],
     pub colors: [Format; 8],
     pub depth: Format,

@@ -358,9 +358,14 @@ impl Writer {
         skip.sort_unstable();
         let mut f = file("images.bin")?;
         let mut pixels = 0u64;
+        // (One buffer for all of them, grown to the largest: a buffer of its own for each went back only after everything,
+        // and the memory the card shares ran out at 1.1 GB of pixels, run 20261221-222341.)
+        let most = all.iter().map(|x| whole(x)).max().unwrap_or(16);
+        let back = gpu.readback_buffer(most)?;
         for x in &all {
-            pixels += write_image(gpu, x, &mut f)?;
+            pixels += write_image(gpu, x, &back, &mut f)?;
         }
+        drop(back);
         f.flush().map_err(e)?;
         let t1 = t0.elapsed();
         // The memory, without the pixels of textures from files.
@@ -487,11 +492,16 @@ fn level_bytes(x: &Tex, mip: u32) -> (u64, u64) {
     (main * d, if x.stencil.is_some() { w as u64 * h as u64 * d } else { 0 })
 }
 
-/// An image's levels read back and written, each level's parts as {length, compressed length, bytes}.
-fn write_image(gpu: &'static Gpu, x: &Tex, f: &mut impl Write) -> Result<u64, String> {
+/// The bytes all of `x`'s levels take beside each other.
+fn whole(x: &Tex) -> u64 {
+    (0..x.levels).map(|m| level_bytes(x, m)).map(|s| s.0.next_multiple_of(16) + s.1.next_multiple_of(16)).sum()
+}
+
+/// An image's levels read back through `back` (as large as they are) and written, each level's parts as
+/// {length, compressed length, bytes}.
+fn write_image(gpu: &'static Gpu, x: &Tex, back: &gpu::Buffer, f: &mut impl Write) -> Result<u64, String> {
     let sizes: Vec<(u64, u64)> = (0..x.levels).map(|m| level_bytes(x, m)).collect();
-    let total: u64 = sizes.iter().map(|s| s.0.next_multiple_of(16) + s.1.next_multiple_of(16)).sum();
-    let back = gpu.readback_buffer(total)?;
+    let total = whole(x);
     let mut c = gpu.commands()?;
     c.image(&x.image, Access::All, Access::CopyFrom);
     c.barriers();
@@ -502,7 +512,7 @@ fn write_image(gpu: &'static Gpu, x: &Tex, f: &mut impl Write) -> Result<u64, St
         let r = Region { mip: m as u32, layer: 0, layers: x.layers.max(1), offset: [0; 3], size: [w, h, if x.t.three_d() { (x.t.depth >> m).max(1) } else { 1 }] };
         for (n, stencil) in [(s.0, false), (s.1, true)] {
             if n > 0 {
-                c.copy_from_image(&x.image, &r, &back, at, stencil);
+                c.copy_from_image(&x.image, &r, back, at, stencil);
                 parts.push((at, n));
                 at += n.next_multiple_of(16);
             }
@@ -588,11 +598,16 @@ impl Reader {
         let f = std::fs::File::open(self.dir.join("images.bin")).map_err(|e| format!("images.bin: {e}"))?;
         let mut f = std::io::BufReader::with_capacity(4 << 20, f);
         let e = |e: std::io::Error| e.to_string();
+        let mut from: Option<gpu::Buffer> = None;
         for x in made {
             let Some(x) = x else { return Err("an image could not be made again".into()) };
             let sizes: Vec<(u64, u64)> = (0..x.levels).map(|m| level_bytes(x, m)).collect();
-            let total: u64 = sizes.iter().map(|s| s.0.next_multiple_of(16) + s.1.next_multiple_of(16)).sum();
-            let from = gpu.staging_buffer(total)?;
+            let total = whole(x);
+            // (The one before filled again once the card has read it.)
+            if from.as_ref().is_none_or(|b: &gpu::Buffer| b.size < total) {
+                from = Some(gpu.staging_buffer(total)?);
+            }
+            let Some(from) = from.as_ref() else { return Err("no staging buffer".into()) };
             // SAFETY: ours, mapped, not in use.
             let b = unsafe { std::slice::from_raw_parts_mut(from.ptr(), total as usize) };
             let mut c = gpu.commands()?;
@@ -627,12 +642,15 @@ impl Reader {
                             });
                         }
                     });
-                    c.copy_to_image(&from, at, 0, 0, &x.image, &r, stencil);
+                    c.copy_to_image(from, at, 0, 0, &x.image, &r, stencil);
                     at += n.next_multiple_of(16);
                 }
             }
             c.image(&x.image, Access::CopyTo, Access::All);
-            gpu.submit(vec![c.finish()], &[], None)?;
+            let n = gpu.submit(vec![c.finish()], &[], None)?;
+            if !gpu.wait(n) {
+                return Err("the card stopped answering".into());
+            }
         }
         Ok(())
     }

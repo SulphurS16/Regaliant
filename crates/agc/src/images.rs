@@ -71,6 +71,11 @@ impl TDesc {
         (self.max_mip + 1).max(self.last_level + 1).clamp(1, 16)
     }
 
+    /// Its swizzle names no channel: it reads as constants, whatever its memory holds.
+    pub fn constant(&self) -> bool {
+        (0..4).all(|k| (self.dst_sel >> (3 * k)) & 7 < 2)
+    }
+
     /// Slices of the resource (1 for 2D and 3D textures).
     pub fn layers(&self) -> u32 {
         match self.ty {
@@ -546,7 +551,9 @@ impl Images {
             return None;
         }
         let there = self.by_base.lock().get(&t.base).cloned().unwrap_or_default();
-        if let Some(x) = there.iter().find(|x| x.fits(&t)) {
+        // (One that reads as constants takes any image's entries: the movie player's stand-in for a plane a movie doesn't
+        // have, 1x1 over another plane's memory.)
+        if let Some(x) = there.iter().find(|x| x.fits(&t)).or_else(|| there.iter().find(|x| t.constant() && !x.t.three_d())) {
             return Some(x.number(w, false, None));
         }
         // (A depth texture's stencil plane: 8-bit integers in memory of its own.)

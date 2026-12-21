@@ -144,6 +144,9 @@ pub struct GfxKey {
     pub rect: Option<(u32, u32)>,
 }
 
+/// In a key's topology: the largest index begins a strip or a fan anew.
+pub const RESTART: u8 = 0x80;
+
 /// Things made once each, by whoever asks first; another who asks meanwhile waits.
 struct Once<K, V> {
     map: Mutex<HashMap<K, Option<V>>>,
@@ -619,7 +622,7 @@ impl Programs {
     }
 
     fn make_pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Pipeline, String> {
-        let topology = match key.topology {
+        let topology = match key.topology & !RESTART {
             0 => gpu::Topology::Points,
             1 => gpu::Topology::Lines,
             2 => gpu::Topology::LineStrip,
@@ -648,6 +651,7 @@ impl Programs {
             geometry: gs.as_deref(),
             pixel: ps.and_then(|p| p.module.as_ref()),
             topology,
+            restart: key.topology & RESTART != 0,
             blend,
             colors: key.colors.map(gpu::Format),
             depth: gpu::Format(key.depth),

@@ -56,6 +56,7 @@ pub mod cx {
     pub const PA_SU_SC_MODE_CNTL: u32 = 0x205;
     pub const PA_CL_VTE_CNTL: u32 = 0x206;
     pub const PA_SC_MODE_CNTL_0: u32 = 0x292;
+    pub const VGT_MULTI_PRIM_IB_RESET_EN: u32 = 0x2A5;
     pub const DB_ALPHA_TO_MASK: u32 = 0x2DC;
     pub const PA_SU_POLY_OFFSET_CLAMP: u32 = 0x2DE;
     pub const PA_SU_POLY_OFFSET_FRONT_SCALE: u32 = 0x2E0;
@@ -184,6 +185,12 @@ pub struct Gfx {
     pub clear_depth: Option<f32>,
     pub clear_stencil: Option<u8>,
     pub wide_indices: bool,
+    /// The largest index begins a strip or a fan anew (VGT_MULTI_PRIM_IB_RESET_EN).
+    pub restart: bool,
+    /// Nothing goes on to the rasterizer (PA_CL_CLIP_CNTL.DX_RASTERIZATION_KILL).
+    pub undrawn: bool,
+    /// The viewport transform is off (PA_CL_VTE_CNTL): the whole target, as the released renderer has it.
+    pub whole: bool,
     /// Colour writes are off (CB_COLOR_CONTROL.MODE not normal).
     pub colorless: bool,
     /// The draw only works on the targets' compression data, which nothing here has: CB_COLOR_CONTROL.
@@ -351,7 +358,7 @@ impl Gfx {
             cull_front: mode & 1 != 0,
             cull_back: mode & 2 != 0,
             front_ccw: mode & 4 == 0,
-            bias: if bias_on { [f32r(c(cx::PA_SU_POLY_OFFSET_FRONT_SCALE + 1)), f32r(c(cx::PA_SU_POLY_OFFSET_CLAMP)), f32r(c(cx::PA_SU_POLY_OFFSET_FRONT_SCALE))] } else { [0.0; 3] },
+            bias: if bias_on { [f32r(c(cx::PA_SU_POLY_OFFSET_FRONT_SCALE + 1)), f32r(c(cx::PA_SU_POLY_OFFSET_CLAMP)), f32r(c(cx::PA_SU_POLY_OFFSET_FRONT_SCALE)) / 16.0] } else { [0.0; 3] },
             depth_test: z_test,
             depth_write: z_test && dctl & 4 != 0,
             depth_compare: compare(dctl >> 4),
@@ -404,6 +411,9 @@ impl Gfx {
             clear_depth,
             clear_stencil,
             wide_indices: r.get(Space::Uconfig, uc::VGT_INDEX_TYPE) & 3 == 1,
+            restart: c(cx::VGT_MULTI_PRIM_IB_RESET_EN) & 1 != 0 && matches!(prim, 3 | 5 | 6),
+            undrawn: c(cx::PA_CL_CLIP_CNTL) & (1 << 22) != 0,
+            whole: !(vte & 0x3F == 0x3F && xs != 0.0 && ys != 0.0),
             colorless: cb_mode != 1,
             compression_only: matches!(cb_mode, 2 | 5 | 6) || render & (1 << 4) != 0,
             clamp: c(cx::PA_CL_CLIP_CNTL) & (3 << 26) != 0,

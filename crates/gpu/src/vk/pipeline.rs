@@ -213,7 +213,7 @@ impl Gpu {
             }
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(d.topology));
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(d.topology)).primitive_restart_enable(d.restart);
         let vp = vk::PipelineViewportStateCreateInfo::default();
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(if d.wireframe && self.caps.wide_fill { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })

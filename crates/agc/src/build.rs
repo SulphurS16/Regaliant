@@ -1742,7 +1742,8 @@ impl Walker {
         // (Nothing it draws would change anything: no colour, no depth or stencil written, no memory. The engine draws such
         // with its programs' outputs masked off.)
         let marks = g.raster.stencil && g.raster.stencil_write != 0 && [g.raster.front, g.raster.back].iter().any(|f| f.ops != [0; 3]);
-        if !attachless && colors.iter().all(Option::is_none) && !g.raster.depth_write && !marks && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
+        let shown = !g.undrawn && (colors.iter().any(Option::is_some) || g.raster.depth_write || marks || ps.as_ref().is_some_and(|p| p.writes));
+        if !attachless && !shown && !vs.writes {
             *self.left.entry("(draws that change nothing)").or_insert(0) += 1;
             return;
         }
@@ -1752,7 +1753,10 @@ impl Walker {
             return self.leave("draw with no target that writes no memory");
         }
         let rect = g.rect.then(|| (vs.param_mask, crate::programs::rect_out(vs.param_mask, ps.as_ref().map_or(0, |p| p.in_mask))));
-        let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.id), topology: g.topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
+        // (Strips begun anew by the largest index: in the pipeline.)
+        let restart = g.restart && indirect.as_ref().map_or(kind != 0x2D, |x| x.indexed);
+        let topology = g.topology | if restart { crate::programs::RESTART } else { 0 };
+        let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.id), topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
         for m in 0..8 {
             match &colors[m] {
                 Some(_) => key.colors[m] = drawn_as[m],
@@ -1835,10 +1839,13 @@ impl Walker {
             self.held.push(p.import.clone());
         }
         let dynamic_clamp = self.gpu.caps.dynamic_clamp;
+        // (No viewport transform: the whole target. Nothing for the rasterizer: both faces culled.)
+        let viewport = if g.whole { gpu::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min: 0.0, max: 1.0 } } else { g.viewport };
+        let raster = gpu::RasterState { cull_front: g.raster.cull_front || g.undrawn, cull_back: g.raster.cull_back || g.undrawn, ..g.raster };
         let c = self.cmd();
         c.pipeline(&pipe);
-        c.viewports(&[g.viewport], &[scissor]);
-        c.raster(&g.raster, None);
+        c.viewports(&[viewport], &[scissor]);
+        c.raster(&raster, None);
         c.topology(topo);
         c.blend_constants(g.blend_constants);
         if dynamic_clamp {
@@ -1889,7 +1896,7 @@ impl Walker {
         formats[..8].copy_from_slice(&key.colors);
         formats[8] = key.depth;
         let depth_size = depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m));
-        let state = Box::new(DrawState { viewport: g.viewport, scissor, raster: g.raster, clamp: g.clamp, formats, depth_size });
+        let state = Box::new(DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size });
         if self.inventory {
             let targets: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: {:#x} {}x{} f{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.t.format, t.first))).chain(depth.iter().map(|(t, _, mip, sl)| format!("depth: {:#x} {}x{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.first))).collect();
             let pt = ps.as_ref().map(|p| self.tsharps(&p.res, &g.ps.user[..g.ps.user_sgprs() as usize], g.ps.address)).unwrap_or_default();
