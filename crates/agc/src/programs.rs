@@ -116,6 +116,7 @@ struct ShaderKey {
     first: [u32; KEY_WORDS],
     rsrc2: u32,
     pixel: Option<crate::draws::PixelFacts>,
+    start: Option<u32>,
 }
 
 /// What a graphics pipeline is made of: its programs' numbers and its fixed state.
@@ -247,15 +248,16 @@ impl Programs {
     }
 
     /// A graphics stage's program at `st` (the vertex stage when `pixel` is None, else the pixel
-    /// stage with those facts), read as `compute` reads programs.
-    pub fn shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Shader> {
+    /// stage with those facts), read as `compute` reads programs. `start`: the user SGPR a vertex
+    /// program takes its draw's start instance in (from Vulkan's base instance here).
+    pub fn shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Shader> {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
         let failed = |e: String| Arc::new(Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (0, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id: 0, res: Vec::new() });
         if !read(st.address, &mut first[..n]) {
             return failed(format!("its words at {:#x} could not be read", st.address));
         }
-        let key = ShaderKey { address: st.address, first, rsrc2: st.rsrc2, pixel: pixel.cloned() };
+        let key = ShaderKey { address: st.address, first, rsrc2: st.rsrc2, pixel: pixel.cloned(), start };
         if let Some(p) = self.shaders.lock().get(&key) {
             return p.clone();
         }
@@ -269,7 +271,7 @@ impl Programs {
             got += k;
         }
         code.truncate(got);
-        let sh = Arc::new(self.make_shader(st, pixel, &code));
+        let sh = Arc::new(self.make_shader(st, pixel, start, &code));
         use std::sync::atomic::Ordering::Relaxed;
         self.counts[if sh.module.is_some() { 0 } else { 1 }].fetch_add(1, Relaxed);
         self.counts[2].fetch_add(sh.times.0, Relaxed);
@@ -278,7 +280,7 @@ impl Programs {
         sh
     }
 
-    fn make_shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, code: &[u32]) -> Shader {
+    fn make_shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
         let t0 = std::time::Instant::now();
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() };
@@ -296,6 +298,7 @@ impl Programs {
         spec.wave64 = wave64(&insts);
         spec.resources = resources_for(&insts, &plan);
         spec.barycentric = self.gpu.caps.barycentric;
+        spec.base_instance_sgpr = start.filter(|_| pixel.is_none()).map(|s| user_base + s as u16);
         if let Some(f) = pixel {
             spec.wave64 = f.wave64;
             spec.ps_input_addr = f.input_addr;

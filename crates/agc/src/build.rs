@@ -14,8 +14,9 @@
 //! into the engine's targets (passes begun when the targets change, ended before other work),
 //! depth and stencil clears made by draws, label writes (WRITE_DATA, RELEASE_MEM, COPY_DATA),
 //! copies and fills (DMA_DATA), cache actions and partial flushes as full barriers, waits, the
-//! branch, flips; rect lists through a geometry stage of the translator's. Indirect draws are
-//! counted and left out.
+//! branch, flips; rect lists through a geometry stage of the translator's; indirect draws, one or
+//! several to a command, their arguments and counts read by the card where the game's culling wrote
+//! them.
 
 use crate::draws::Gfx;
 use crate::images::{Images, Kind, Tex};
@@ -53,6 +54,12 @@ pub trait Host: Send + Sync {
     /// How many dwords from `addr` on can be read (a program's code may lie outside the imported
     /// memory, in the executable's).
     fn readable_dwords(&self, addr: u64) -> usize;
+    /// The user SGPR (counted from the stage's first) in which the vertex program at `program` takes
+    /// a draw's start instance, where it takes one: the library's shader object says so (AGC.md 2.7),
+    /// the commands name no register.
+    fn start_instance(&self, _program: u64) -> Option<u32> {
+        None
+    }
     /// A switch of the builder's, by name (`rect`: rect-list draws drawn, `attachless`: draws with
     /// no target that write memory drawn, `split`: each draw and dispatch submitted on its own, so a
     /// submission the card stops in names its one command), off unless the game's side turns it on.
@@ -81,7 +88,8 @@ pub trait Host: Send + Sync {
 enum Did {
     Dispatch { program: u64, groups: [u32; 3] },
     Indirect { program: u64 },
-    Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, state: Box<DrawState> },
+    /// (`args`: an indirect draw's, `count` of them at most.)
+    Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, args: Option<u64>, state: Box<DrawState> },
     ClearDepth { width: u32, height: u32 },
 }
 
@@ -103,12 +111,15 @@ impl std::fmt::Display for Did {
         match *self {
             Did::Dispatch { program, groups } => write!(f, "dispatch of {program:#x}, {}x{}x{} groups", groups[0], groups[1], groups[2]),
             Did::Indirect { program } => write!(f, "indirect dispatch of {program:#x}"),
-            Did::Draw { vs, ps, count, instances, rect, width, height, colors, depth, indexed, ref state } => write!(
+            Did::Draw { vs, ps, count, instances, rect, width, height, colors, depth, indexed, args, ref state } => write!(
                 f,
-                "{}draw{} of {vs:#x} and {ps:#x}, {count} {} x{instances}, into {width}x{height} (colour targets {colors:#04b}{}); {:?}",
+                "{}draw{} of {vs:#x} and {ps:#x}, {}, into {width}x{height} (colour targets {colors:#04b}{}); {:?}",
                 if indexed { "indexed " } else { "" },
                 if rect { " of rects" } else { "" },
-                if indexed { "indices" } else { "vertices" },
+                match args {
+                    Some(a) => format!("{count} at most by the arguments at {a:#x}"),
+                    None => format!("{count} {} x{instances}", if indexed { "indices" } else { "vertices" }),
+                },
                 if depth { ", depth" } else { "" },
                 state
             ),
@@ -314,6 +325,34 @@ struct Queue {
     index_base: u64,
     index_size: u32,
     instances: u32,
+}
+
+/// What a draw command draws.
+#[derive(Clone, Copy)]
+enum Args<'a> {
+    /// `kind`: the command's opcode; `count` vertices or indices from `offset`; `w`: the index buffer
+    /// and its size where the draw names them.
+    Direct { kind: u8, count: u32, offset: u32, w: &'a [u32] },
+    /// Arguments in the game's memory: `kind`, the command's opcode (0x24 a draw, 0x25 an indexed one,
+    /// 0x2C and 0x38 several); `w`, its words.
+    Indirect { kind: u32, w: &'a [u32] },
+}
+
+/// An indirect draw's arguments as the card reads them (`Walker::indirect`).
+struct Indirect {
+    /// Their address in the game's memory.
+    args: u64,
+    place: crate::space::Place,
+    /// Where they begin in the place's import.
+    at: u64,
+    indexed: bool,
+    /// How many draws at most, and the bytes from one's arguments to the next's.
+    most: u32,
+    stride: u32,
+    /// Where the card reads how many: the place, the offset in its import.
+    count: Option<(crate::space::Place, u64)>,
+    /// The user SGPR the command names for the start instance.
+    instance: Option<u32>,
 }
 
 /// The targets of the pass under way: each slot's texture, level and slice.
@@ -774,11 +813,13 @@ impl Walker {
             }
             Op::Draw { kind, count, offset, .. } => {
                 self.counts.draws.fetch_add(1, Relaxed);
-                self.draw(i, kind, count, offset, w);
+                self.draw(i, Args::Direct { kind, count, offset, w });
             }
-            Op::DrawIndirect { .. } => {
-                self.counts.draws.fetch_add(1, Relaxed);
-                self.leave("indirect draw");
+            Op::DrawIndirect { kind, .. } => {
+                // (A command of several draws counts as that many.)
+                let n = if matches!(kind, 0x2C | 0x38) { w.get(4).copied().unwrap_or(1) as u64 } else { 1 };
+                self.counts.draws.fetch_add(n, Relaxed);
+                self.draw(i, Args::Indirect { kind, w });
             }
             Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
                 Some(t) => return Do::Call(t, chain),
@@ -1201,9 +1242,59 @@ impl Walker {
         .min(crate::programs::MOST_DWORDS)
     }
 
-    /// A direct draw of queue `i` (`kind`: the command's opcode; `count` vertices or indices from
-    /// `offset`; `w`: the index buffer and its size where the draw names them).
-    fn draw(&mut self, i: usize, kind: u8, count: u32, offset: u32, w: &[u32]) {
+    /// An indirect draw's arguments (`Args::Indirect`) as the card reads them: where they lie in the
+    /// imports, how many and how far apart, where their count lies; None (left out, said why) where
+    /// the card can't read them. The arguments' layouts are Vulkan's own: {indices, instances, first
+    /// index, vertex offset, first instance}, {vertices, instances, first vertex, first instance}.
+    fn indirect(&mut self, i: usize, kind: u32, w: &[u32]) -> Option<Indirect> {
+        let p = |k: usize| w.get(k).copied().unwrap_or(0);
+        let (several, indexed) = (matches!(kind, 0x2C | 0x38), matches!(kind, 0x25 | 0x38));
+        let (vertex, instance, number) = if several { (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) >> 31 != 0) } else { (p(1) & 0xFFFF, p(1) >> 16, false) };
+        if vertex != 0 || number {
+            // (The port's commands name neither, `agc_cmd`; the engine's own never came.)
+            self.once("indirect-regs", 1, &format!("render: an indirect draw that names a register for its base vertex or its number ({w:x?}) left out"));
+            self.leave("indirect draw that names registers");
+            return None;
+        }
+        let record = if indexed { 20u32 } else { 16 };
+        let stride = if several && p(7) != 0 { p(7) } else { record };
+        let most = if several { p(4) } else { 1 };
+        if most == 0 {
+            return None;
+        }
+        if stride < record || stride % 4 != 0 || most > 1 << 16 {
+            self.leave("indirect draw of a layout not drawn here");
+            return None;
+        }
+        let args = self.queues[i].bases[1].wrapping_add(p(0) as u64);
+        let bytes = (most as u64 - 1) * stride as u64 + record as u64;
+        let place = self.space.find(args).filter(|x| args + bytes <= x.guest + x.size && args % 4 == 0);
+        let Some(place) = place else {
+            self.once("indirect-args", 1, &format!("render: an indirect draw's arguments at {args:#x} ({most} of {stride} bytes), which no imported mapping shows whole"));
+            self.leave("indirect draw whose arguments no imported mapping shows");
+            return None;
+        };
+        let at = place.offset + (args - place.guest);
+        let count = if several && p(3) & (1 << 30) != 0 {
+            let a = p(5) as u64 | (p(6) as u64) << 32;
+            match self.space.find(a).filter(|x| a + 4 <= x.guest + x.size && a % 4 == 0) {
+                Some(x) => {
+                    let o = x.offset + (a - x.guest);
+                    Some((x, o))
+                }
+                None => {
+                    self.leave("indirect draw whose count no imported mapping shows");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        Some(Indirect { args, place, at, indexed, most, stride, count, instance: (instance >= crate::draws::sh::NGG_USER_DATA_0).then(|| instance - crate::draws::sh::NGG_USER_DATA_0) })
+    }
+
+    /// A draw of queue `i`.
+    fn draw(&mut self, i: usize, what: Args) {
         let g = match Gfx::of(&self.queues[i].regs) {
             Ok(g) => g,
             Err(_) => return self.leave("draw of a state not drawn here"),
@@ -1228,9 +1319,19 @@ impl Walker {
             self.did.push(Did::ClearDepth { width: d.width, height: d.height });
             return;
         }
-        if count == 0 {
-            return;
-        }
+        // What it draws: the arguments in the command, or where the card reads them.
+        let indirect = match what {
+            Args::Direct { count: 0, .. } => return,
+            Args::Direct { .. } => None,
+            Args::Indirect { kind, w } => match self.indirect(i, kind, w) {
+                Some(x) => Some(x),
+                None => return,
+            },
+        };
+        let (kind, count, offset, w) = match (&what, &indirect) {
+            (&Args::Direct { kind, count, offset, w }, _) => (kind, count, offset, w),
+            (&Args::Indirect { kind, .. }, x) => (kind as u8, x.as_ref().map_or(0, |x| x.most), 0, &[][..]),
+        };
         // The targets: the engine's textures drawn into.
         let mut colors: [Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>; 8] = Default::default();
         for m in 0..8 {
@@ -1273,14 +1374,17 @@ impl Walker {
         // The programs and the pipeline.
         let host = self.host.clone();
         let read = |a: u64, out: &mut [u32]| host.read(a, out);
-        let vs = self.programs.shader(&g.vs, None, self.readable(g.vs.address), &read);
+        // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
+        // base instance, `Spec::base_instance_sgpr`: the arguments' own, or what the register holds for a direct draw.)
+        let start = indirect.as_ref().and_then(|x| x.instance).or_else(|| self.host.start_instance(g.vs.address)).filter(|&s| s < 32);
+        let vs = self.programs.shader(&g.vs, None, start, self.readable(g.vs.address), &read);
         if vs.module.is_none() {
             let e = vs.error.clone().unwrap_or_default();
             self.once(&format!("vs-{:x}", g.vs.address), 1, &format!("render: the vertex program at {:#x} left out: {e}", g.vs.address));
             return self.leave("draw of a vertex program not made");
         }
         // (The pixel program only where the console's pixel stage runs: `Gfx::pixel_runs`.)
-        let ps = if g.pixel_runs { Some(self.programs.shader(&g.ps, Some(&g.pixel), self.readable(g.ps.address), &read)) } else { None };
+        let ps = if g.pixel_runs { Some(self.programs.shader(&g.ps, Some(&g.pixel), None, self.readable(g.ps.address), &read)) } else { None };
         if let Some(p) = ps.as_ref().filter(|p| p.module.is_none()) {
             let e = p.error.clone().unwrap_or_default();
             self.once(&format!("ps-{:x}", g.ps.address), 1, &format!("render: the pixel program at {:#x} left out: {e}", g.ps.address));
@@ -1384,7 +1488,7 @@ impl Walker {
             [lo, hi, size] => (lo as u64 | (hi as u64) << 32, size),
             _ => (self.queues[i].index_base, self.queues[i].index_size),
         };
-        let indexed = kind != 0x2D;
+        let indexed = indirect.as_ref().map_or(kind != 0x2D, |x| x.indexed);
         let index_at = if indexed { self.space.find(index_base).map(|p| (p.clone(), p.offset + (index_base - p.guest), p.guest + p.size - index_base)) } else { None };
         if indexed && index_at.is_none() {
             return self.leave("indexed draw whose indices no imported mapping shows");
@@ -1403,23 +1507,43 @@ impl Walker {
             c.clamp_depth(g.clamp);
         }
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
-        let drawn = match index_at {
-            Some((p, off, left)) => {
+        // (A direct draw's first vertex, GE_INDX_OFFSET, and its start instance.)
+        let base_vertex = self.queues[i].regs.get(crate::tape::Space::Uconfig, crate::draws::uc::GE_INDX_OFFSET);
+        let first_instance = start.map_or(0, |s| g.vs.user[s as usize]);
+        let c = self.cmd.as_mut().unwrap();
+        let drawn = match (index_at, &indirect) {
+            (index, Some(x)) => {
+                if let Some((p, off, _)) = &index {
+                    c.index_buffer(p.import.buffer(), *off, g.wide_indices);
+                }
+                match &x.count {
+                    Some((p, o)) => c.draw_counted(x.place.import.buffer(), x.at, p.import.buffer(), *o, x.indexed, x.most, x.stride),
+                    None => c.draw_indirect(x.place.import.buffer(), x.at, x.indexed, x.most, x.stride),
+                }
+                x.most
+            }
+            (Some((p, off, left)), None) => {
                 let size = if g.wide_indices { 4 } else { 2 };
                 // (No more indices than the buffer and the mapping hold.)
                 let fit = ((left / size) as u32).min(if index_size > 0 { index_size } else { u32::MAX });
                 let first = if kind == 0x35 { offset } else { 0 };
                 let n = count.min(fit.saturating_sub(first));
                 c.index_buffer(p.import.buffer(), off, g.wide_indices);
-                c.draw_indexed(n, instances, first, 0, 0);
+                c.draw_indexed(n, instances, first, base_vertex as i32, first_instance);
                 n
             }
-            None => {
-                c.draw(count, instances, 0, 0);
+            (None, None) => {
+                c.draw(count, instances, base_vertex, first_instance);
                 count
             }
         };
-        self.counts.drawn.fetch_add(1, Relaxed);
+        if let Some(x) = &indirect {
+            self.held.push(x.place.import.clone());
+            if let Some((p, _)) = &x.count {
+                self.held.push(p.import.clone());
+            }
+        }
+        self.counts.drawn.fetch_add(indirect.as_ref().map_or(1, |x| x.most as u64), Relaxed);
         if g.rect {
             *self.left.entry("(rect-list draws drawn)").or_insert(0) += 1;
         }
@@ -1432,10 +1556,19 @@ impl Walker {
             let targets: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: {:#x} {}x{} f{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.t.format, t.first))).chain(depth.iter().map(|(t, _, mip, sl)| format!("depth: {:#x} {}x{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.first))).collect();
             let pt = ps.as_ref().map(|p| self.tsharps(&p.res, &g.ps.user[..g.ps.user_sgprs() as usize], g.ps.address)).unwrap_or_default();
             let vt = self.tsharps(&vs.res, &g.vs.user[..g.vs.user_sgprs() as usize], g.vs.address);
-            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {drawn} x{instances}, into [{}]; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", ")));
+            let what = match &indirect {
+                // (The arguments as they lie there now: this frame's culling may not have written them yet.)
+                Some(x) => {
+                    let mut a = vec![0u32; (x.stride as usize / 4) * (x.most as usize - 1).min(3) + if x.indexed { 5 } else { 4 }];
+                    let ok = self.host.read(x.args, &mut a);
+                    format!("indirect, {} at most by the arguments at {:#x} (now {}){}", x.most, x.args, if ok { format!("{a:?}") } else { "unreadable".into() }, if x.count.is_some() { ", counted" } else { "" })
+                }
+                None => format!("{drawn} x{instances}"),
+            };
+            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", ")));
         }
         let colors = (0..8).filter(|&m| colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
-        self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, state });
+        self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, args: indirect.as_ref().map(|x| x.args), state });
         if self.split_on {
             self.flush();
         }

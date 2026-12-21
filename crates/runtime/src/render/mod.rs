@@ -88,6 +88,9 @@ impl agc::build::Host for GameHost {
             _ => 0,
         }
     }
+    fn start_instance(&self, program: u64) -> Option<u32> {
+        crate::hle::libs::agc::instance_offset_slot(program)
+    }
     fn switch(&self, name: &str) -> bool {
         // (`DS_RENDER_RECT=0` turns rect lists off, on since the card's hang with them was found, 2026-12-21;
         // `DS_RENDER_ATTACHLESS=1`, `DS_RENDER_SPLIT=1` turn those on.)

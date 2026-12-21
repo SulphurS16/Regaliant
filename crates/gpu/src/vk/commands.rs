@@ -475,10 +475,11 @@ impl Commands {
         // SAFETY: recording.
         unsafe { if indexed { self.gpu.dev.cmd_draw_indexed_indirect(self.cmd, b.raw, offset, count, stride) } else { self.gpu.dev.cmd_draw_indirect(self.cmd, b.raw, offset, count, stride) } };
     }
-    /// As many indexed draws as the word at `at` in `counts` says, no more than `most`.
-    pub fn draw_counted(&mut self, b: &Buffer, offset: u64, counts: &Buffer, at: u64, most: u32, stride: u32) {
+    /// As many draws as the word at `at` in `counts` says, no more than `most`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_counted(&mut self, b: &Buffer, offset: u64, counts: &Buffer, at: u64, indexed: bool, most: u32, stride: u32) {
         // SAFETY: recording.
-        unsafe { self.gpu.dev.cmd_draw_indexed_indirect_count(self.cmd, b.raw, offset, counts.raw, at, most, stride) };
+        unsafe { if indexed { self.gpu.dev.cmd_draw_indexed_indirect_count(self.cmd, b.raw, offset, counts.raw, at, most, stride) } else { self.gpu.dev.cmd_draw_indirect_count(self.cmd, b.raw, offset, counts.raw, at, most, stride) } };
     }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         // SAFETY: recording.

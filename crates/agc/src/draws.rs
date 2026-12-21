@@ -72,6 +72,8 @@ pub mod cx {
 pub mod uc {
     pub const VGT_PRIMITIVE_TYPE: u32 = 0x242;
     pub const VGT_INDEX_TYPE: u32 = 0x243;
+    /// Added to every index of a direct draw (an indirect one's arguments bring their own).
+    pub const GE_INDX_OFFSET: u32 = 0x24A;
 }
 
 /// A graphics stage's program and registers.
