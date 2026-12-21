@@ -14,10 +14,12 @@
 //!   the full-native binding and made into pipelines).
 //! - [`images`]: the game's textures as native images, numbered in their descriptors, and [`samplers`],
 //!   its samplers the same way.
+//! - [`keep`]: a stretch of frames kept on disk and drawn again without the game.
 
 pub mod build;
 pub mod draws;
 pub mod images;
+pub mod keep;
 pub mod programs;
 pub mod regs;
 pub mod samplers;

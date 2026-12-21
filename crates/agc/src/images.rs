@@ -329,10 +329,14 @@ pub struct Tex {
     pub target: bool,
     /// The memory of its stencil plane, where it has one.
     pub stencil: Option<u64>,
+    /// Its programs may write it (`How::written`).
+    pub written: bool,
+    /// Its maker's descriptor (its number's place empty).
+    words: [u32; 8],
     look: Look,
     _own: Entries,
-    /// Its other looks, by what a descriptor asked for.
-    looks: Mutex<HashMap<Look, Entries>>,
+    /// Its other looks, by what a descriptor asked for, with the first such descriptor.
+    looks: Mutex<HashMap<Look, (Entries, [u32; 8])>>,
     /// Views to draw into, by (level, slice, format), made when a draw first asks.
     targets: Mutex<HashMap<(u32, u32, Format), Arc<View>>>,
 }
@@ -373,7 +377,7 @@ impl Tex {
 
     /// Whether number `n` is one of its own (its descriptor's or another look's).
     pub fn has_number(&self, n: u32) -> bool {
-        self.first == n || self.looks.lock().values().any(|e| e.first == n)
+        self.first == n || self.looks.lock().values().any(|e| e.0.first == n)
     }
 
     /// Whether a descriptor `t` of its memory reads this image: the same size and texels as large, or a
@@ -386,30 +390,49 @@ impl Tex {
         if mine.block && !asked.block { (t.width, t.height) == (self.t.width.div_ceil(4), self.t.height.div_ceil(4)) } else { (t.width, t.height) == (self.t.width, self.t.height) }
     }
 
-    /// The number whose entries are what descriptor `t` says (of its stencil plane where `stencil`):
-    /// its own, or another look's, made now where nothing asked for it before.
-    fn number(&self, t: &TDesc, stencil: bool) -> Result<u32, String> {
+    /// What makes it again (`keep`).
+    pub(crate) fn keep(&self) -> crate::keep::KeptImage {
+        crate::keep::KeptImage {
+            t: self.words,
+            kind: match self.kind {
+                Kind::Sampled => 0,
+                Kind::Color => 1,
+                Kind::Depth => 2,
+            },
+            written: self.written,
+            stencil: self.stencil.unwrap_or(0),
+            first: self.first,
+            looks: self.looks.lock().iter().map(|(l, (e, w))| (*w, l.stencil, e.first)).collect(),
+        }
+    }
+
+    /// The number whose entries are what descriptor `w` says (of its stencil plane where `stencil`):
+    /// its own, or another look's, made now where nothing asked for it before (at entry `at`, a kept
+    /// frame's).
+    fn number(&self, w: &[u32; 8], stencil: bool, at: Option<u32>) -> Result<u32, String> {
+        let t = &TDesc::decode(w);
         let look = Look::of(t, stencil).ok_or_else(|| format!("type {} or format {} is not read here", t.ty, t.format))?;
         if look == self.look {
             return Ok(self.first);
         }
         let mut g = self.looks.lock();
         if let Some(e) = g.get(&look) {
-            return Ok(e.first);
+            return Ok(e.0.first);
         }
         if g.len() >= 512 {
             return Err("more than 512 ways to read one image".into());
         }
-        let e = entries(self.image.gpu(), &self.image, &look, self.levels, self.layers)?;
+        let e = entries(self.image.gpu(), &self.image, &look, self.levels, self.layers, at)?;
         let n = e.first;
-        g.insert(look, e);
+        g.insert(look, (e, renumbered(w, 0)));
         Ok(n)
     }
 }
 
 /// The entries of `look` over `image` (`levels` and `layers` of it): one for each level from 0 to the
-/// look's last, with its views to be read (from that level on) and to be written (that level alone).
-fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u32) -> Result<Entries, String> {
+/// look's last, with its views to be read (from that level on) and to be written (that level alone);
+/// from entry `at` on where a number asks for it.
+fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u32, at: Option<u32>) -> Result<Entries, String> {
     let d = &image.desc;
     let last = look.last_level.min(levels - 1);
     if look.first_slice >= layers {
@@ -436,7 +459,10 @@ fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u
         _ => look.format,
     };
     let stored = d.usage & usage::STORAGE != 0 && !depth && !look.stencil && !write.is_block() && gpu.supports(write, usage::STORAGE);
-    let slots = gpu.slots(last + 1)?;
+    let slots = match at {
+        Some(first) => gpu.slots_at(first, last + 1)?,
+        None => gpu.slots(last + 1)?,
+    };
     let first = slots.first;
     let sw = swizzle(look.dst_sel);
     let mut views = Vec::new();
@@ -521,12 +547,12 @@ impl Images {
         }
         let there = self.by_base.lock().get(&t.base).cloned().unwrap_or_default();
         if let Some(x) = there.iter().find(|x| x.fits(&t)) {
-            return Some(x.number(&t, false));
+            return Some(x.number(w, false, None));
         }
         // (A depth texture's stencil plane: 8-bit integers in memory of its own.)
         let planes: Vec<Arc<Tex>> = self.by_stencil.lock().get(&t.base).into_iter().flatten().filter_map(Weak::upgrade).collect();
         if let Some(x) = planes.iter().find(|x| matches!(t.format, 1 | 5) && (x.t.width, x.t.height) == (t.width, t.height)) {
-            return Some(x.number(&t, true));
+            return Some(x.number(w, true, None));
         }
         self.counts[4].fetch_add(1, Relaxed);
         let near = there.first().or(planes.first())?;
@@ -570,8 +596,22 @@ impl Images {
     /// The image for T# `w` (a texture the engine made, `how`), made now and cleared, beside any
     /// image of the same memory. Its number is `Tex::first`.
     pub fn make(&self, w: &[u32; 8], how: How) -> Result<Arc<Tex>, String> {
+        self.make_at(w, how, None)
+    }
+
+    /// A kept frame's image made again, with its numbers (`keep`; its pixels come after).
+    pub fn restore(&self, k: &crate::keep::KeptImage) -> Result<Arc<Tex>, String> {
+        let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
+        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil) }, Some(k.first))?;
+        for (w, stencil, n) in &k.looks {
+            x.number(w, *stencil, Some(*n))?;
+        }
+        Ok(x)
+    }
+
+    fn make_at(&self, w: &[u32; 8], how: How, at: Option<u32>) -> Result<Arc<Tex>, String> {
         let t = TDesc::decode(w);
-        let r = self.make_tex(&t, how);
+        let r = self.make_tex(w, &t, how, at);
         self.counts[if r.is_ok() { 0 } else { 1 }].fetch_add(1, Relaxed);
         let tex = Arc::new(r?);
         {
@@ -590,7 +630,7 @@ impl Images {
         Ok(tex)
     }
 
-    fn make_tex(&self, t: &TDesc, how: How) -> Result<Tex, String> {
+    fn make_tex(&self, w: &[u32; 8], t: &TDesc, how: How, at: Option<u32>) -> Result<Tex, String> {
         let mut format = format_of(t.format).ok_or_else(|| format!("format {} has no image format here", t.format))?;
         if matches!(t.ty, 14 | 15) {
             return Err("multisampled textures are not made yet".into());
@@ -644,7 +684,7 @@ impl Images {
         };
         let use_ = image.desc.usage;
         let look = Look { format, last_level: levels - 1, first_slice: 0, slices: layers, ..Look::of(t, false).ok_or("a type not read here")? };
-        let own = entries(self.gpu, &image, &look, levels, layers)?;
+        let own = entries(self.gpu, &image, &look, levels, layers, at)?;
         // (Its descriptor's look, as `Tex::number` compares: the T#'s own format.)
         let look = Look { format: format_of(t.format).unwrap_or(format), slices: if look.ty == 9 { 1 } else { layers }, ..look };
         // Into the general layout, cleared.
@@ -662,7 +702,7 @@ impl Images {
         c.image(&image, Access::CopyTo, Access::All);
         self.gpu.submit(vec![c.finish()], &[], None)?;
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), look, _own: own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, words: renumbered(w, 0), look, _own: own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements

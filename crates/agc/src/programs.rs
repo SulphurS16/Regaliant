@@ -1,15 +1,26 @@
 //! The game's programs as native ones (docs/native/PLAN.md section 3, "Programs"): translated by
 //! `rdna` in the full-native binding (`Spec::numbers`: textures and samplers by the numbers in their
 //! descriptors, buffers through the page table, the command's SGPR data by its address in the push
-//! constants) and made into the `gpu` layer's pipelines, kept by the program's address and first
-//! words. (First form: translated and compiled the first time a command needs them; the plan's form
-//! translates them ahead, from the game's files.)
+//! constants) and made into the `gpu` layer's pipelines.
+//!
+//! What a program becomes depends on its words and a few facts, not on where it lies: it is made once
+//! for those, by whoever needs it first, another who needs it meanwhile waiting for it. A command finds
+//! it by its address and first words.
+//!
+//! **The store** (`warm`): a file of every program and pipeline ever needed on this device, in the order
+//! they were first met. The next start makes them all again on several threads while the game loads, so
+//! that the first commands to need one find it (the driver's own cache makes that quick, until the
+//! translator or the driver changes). It holds the game's programs: made on the player's device from the
+//! player's copy, never published. (The plan's form makes them ahead, from the game's files.)
 
 use gpu::{Gpu, Module, Pipeline};
-use parking_lot::Mutex;
+use crate::keep::{In, Out};
+use parking_lot::{Condvar, Mutex};
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{ImageDim, MrtSpec, NumClass, ResSpec, Spec, Stage, FORMAT_RT};
 use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Words of a program the key holds (its address and these identify it).
@@ -133,15 +144,151 @@ pub struct GfxKey {
     pub rect: Option<(u32, u32)>,
 }
 
+/// Things made once each, by whoever asks first; another who asks meanwhile waits.
+struct Once<K, V> {
+    map: Mutex<HashMap<K, Option<V>>>,
+    made: Condvar,
+}
+
+impl<K: std::hash::Hash + Eq + Copy, V: Clone> Once<K, V> {
+    fn new() -> Once<K, V> {
+        Once { map: Mutex::new(HashMap::new()), made: Condvar::new() }
+    }
+    /// The thing for `k`, and whether `make` made it now.
+    fn get(&self, k: K, make: impl FnOnce() -> V) -> (V, bool) {
+        let mut g = self.map.lock();
+        loop {
+            match g.get(&k) {
+                Some(Some(v)) => return (v.clone(), false),
+                Some(None) => self.made.wait(&mut g),
+                None => break,
+            }
+        }
+        g.insert(k, None);
+        drop(g);
+        let v = make();
+        self.map.lock().insert(k, Some(v.clone()));
+        self.made.notify_all();
+        (v, true)
+    }
+}
+
+/// A record's content in 128 bits: what programs and pipelines are known by.
+fn digest(b: &[u8]) -> u128 {
+    let half = |seed: u64| -> u64 {
+        let mut h = seed ^ (b.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            let m = (u64::from_le_bytes(w) ^ 0xA076_1D64_78BD_642F) as u128 * (h ^ 0xE703_7ED1_A0B4_28DB) as u128;
+            h = (m as u64 ^ (m >> 64) as u64).rotate_left(27).wrapping_add(seed);
+        }
+        h
+    };
+    half(0x8EBC_6AF0_9C88_C6E3) as u128 | (half(0x5899_65CC_7537_4CC3) as u128) << 64
+}
+
+/// What the store keeps, as bytes: a compute program, a graphics stage's, a pipeline.
+const COMPUTE: u32 = 1;
+const SHADER: u32 = 2;
+const PIPELINE: u32 = 3;
+/// The store's first bytes (its form's number last).
+const STORE: &[u8; 8] = b"AGCPRG01";
+
+fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
+    let mut o = Out::default();
+    o.u32(COMPUTE);
+    o.u32(rsrc2);
+    threads.iter().for_each(|&t| o.u32(t));
+    o.words(code);
+    o.0
+}
+
+fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>) -> Vec<u8> {
+    let mut o = Out::default();
+    o.u32(SHADER);
+    o.u32(rsrc2);
+    o.u32(start.map_or(0, |s| s + 1));
+    o.u32(pixel.is_some() as u32);
+    if let Some(f) = pixel {
+        o.u32(f.input_addr);
+        o.u32(f.wave64 as u32 | (f.early_tests as u32) << 1 | (f.early_ok as u32) << 2);
+        f.mrt.iter().for_each(|m| o.u32(m.export_format as u32 | (m.class as u32) << 8));
+        o.u32(f.inputs.len() as u32);
+        f.inputs.iter().for_each(|i| o.u32(i.param as u32 | (i.flat as u32) << 8 | i.default.map_or(0, |d| d as u32 + 1) << 16));
+    }
+    o.words(code);
+    o.0
+}
+
+fn read_shader(i: &mut In) -> Option<(Vec<u32>, u32, Option<crate::draws::PixelFacts>, Option<u32>)> {
+    let (rsrc2, start) = (i.u32()?, i.u32()?.checked_sub(1));
+    let pixel = if i.u32()? != 0 {
+        let (input_addr, bits) = (i.u32()?, i.u32()?);
+        let mut mrt = [MrtSpec::default(); 8];
+        for m in &mut mrt {
+            let v = i.u32()?;
+            *m = MrtSpec { export_format: v as u8, class: (v >> 8) as u8 };
+        }
+        let mut inputs = Vec::new();
+        for _ in 0..i.u32()?.min(64) {
+            let v = i.u32()?;
+            inputs.push(rdna::translate::PsInput { param: v as u8, flat: v >> 8 & 1 != 0, default: (v >> 16).checked_sub(1).map(|d| d as u8) });
+        }
+        Some(crate::draws::PixelFacts { input_addr, inputs, mrt, wave64: bits & 1 != 0, early_tests: bits & 2 != 0, early_ok: bits & 4 != 0 })
+    } else {
+        None
+    };
+    Some((i.words()?, rsrc2, pixel, start))
+}
+
+fn pipeline_record(k: &GfxKey) -> Vec<u8> {
+    let mut o = Out::default();
+    o.u32(PIPELINE);
+    o.u64(k.vs);
+    o.u64(k.ps);
+    o.u32(k.topology as u32 | (k.depth as u32) << 8 | (k.clamp as u32) << 16 | (k.rect.is_some() as u32) << 17);
+    let (a, b) = k.rect.unwrap_or_default();
+    o.u32(a);
+    o.u32(b);
+    for m in 0..8 {
+        let b = &k.blend[m];
+        o.u32(k.colors[m] as u32 | (b.enable as u32) << 8 | (b.mask as u32) << 16);
+        o.u32(u32::from_le_bytes([b.color[0], b.color[1], b.color[2], 0]));
+        o.u32(u32::from_le_bytes([b.alpha[0], b.alpha[1], b.alpha[2], 0]));
+    }
+    o.0
+}
+
+fn read_pipeline(i: &mut In) -> Option<GfxKey> {
+    let (vs, ps, bits, a, b) = (i.u64()?, i.u64()?, i.u32()?, i.u32()?, i.u32()?);
+    let mut k = GfxKey { vs, ps, topology: bits as u8, colors: [0; 8], blend: Default::default(), depth: (bits >> 8) as u8, clamp: bits >> 16 & 1 != 0, rect: (bits >> 17 & 1 != 0).then_some((a, b)) };
+    for m in 0..8 {
+        let (v, c, d) = (i.u32()?, i.u32()?.to_le_bytes(), i.u32()?.to_le_bytes());
+        k.colors[m] = v as u8;
+        k.blend[m] = crate::draws::Blend { enable: v >> 8 & 1 != 0, color: [c[0], c[1], c[2]], alpha: [d[0], d[1], d[2]], mask: (v >> 16) as u8 };
+    }
+    Some(k)
+}
+
 pub struct Programs {
     gpu: &'static Gpu,
+    /// By where they lie: address, first words, the facts beside them.
     compute: Mutex<HashMap<Key, Arc<Program>>>,
     shaders: Mutex<HashMap<ShaderKey, Arc<Shader>>>,
-    pipelines: Mutex<HashMap<GfxKey, Option<Arc<Pipeline>>>>,
-    rect_stages: Mutex<HashMap<(u32, u32), Arc<Module>>>,
-    next_id: std::sync::atomic::AtomicU64,
+    /// By what they are (`digest` of their records).
+    compute_made: Once<u128, Arc<Program>>,
+    shaders_made: Once<u128, Arc<Shader>>,
+    pipelines: Once<GfxKey, Option<Arc<Pipeline>>>,
+    rect_stages: Once<(u32, u32), Result<Arc<Module>, String>>,
+    /// Graphics stages' programs by their numbers (`Shader::id`), for the store's pipelines.
+    by_id: Mutex<HashMap<u64, Arc<Shader>>>,
     /// Programs made, failed; microseconds translating and making pipelines; the longest making.
-    pub counts: [std::sync::atomic::AtomicU64; 5],
+    pub counts: [AtomicU64; 5],
+    /// The store's records made ahead so far, and all of them.
+    warmed: [AtomicUsize; 2],
+    /// The store, open for what is met first now.
+    store: Mutex<Option<std::fs::File>>,
     /// Programs whose words (disassembled) and translation are written into a folder as they are made
     /// (diagnosis: the game's code, so the folder is the run's, never published), and the folder.
     dump: (Vec<u64>, Option<std::path::PathBuf>),
@@ -149,7 +296,115 @@ pub struct Programs {
 
 impl Programs {
     pub fn new(gpu: &'static Gpu, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
-        Programs { gpu, compute: Mutex::new(HashMap::new()), shaders: Mutex::new(HashMap::new()), pipelines: Mutex::new(HashMap::new()), rect_stages: Mutex::new(HashMap::new()), next_id: std::sync::atomic::AtomicU64::new(1), counts: Default::default(), dump }
+        Programs {
+            gpu,
+            compute: Mutex::new(HashMap::new()),
+            shaders: Mutex::new(HashMap::new()),
+            compute_made: Once::new(),
+            shaders_made: Once::new(),
+            pipelines: Once::new(),
+            rect_stages: Once::new(),
+            by_id: Mutex::new(HashMap::new()),
+            counts: Default::default(),
+            warmed: Default::default(),
+            store: Mutex::new(None),
+            dump,
+        }
+    }
+
+    /// Makes everything the store at `path` knows, on `threads` threads in the background, and writes
+    /// into it what is met first from here on. (Not where programs are written out: those are made as
+    /// they are met.)
+    pub fn warm(self: &Arc<Self>, path: &std::path::Path, threads: usize) {
+        if self.dumping() {
+            return;
+        }
+        let whole = std::fs::read(path).unwrap_or_default();
+        let known = whole.starts_with(STORE);
+        let (mut records, mut good) = (Vec::new(), STORE.len());
+        if known {
+            // (A record cut short by a crash ends what is known: the file goes on from there.)
+            let mut i = In(&whole[STORE.len()..]);
+            while let Some(b) = i.bytes() {
+                records.push(b.to_vec());
+                good += 8 + b.len();
+            }
+        }
+        let opened = std::fs::OpenOptions::new().create(true).truncate(!known).write(true).open(path).and_then(|mut f| {
+            if !known {
+                f.write_all(STORE)?;
+            }
+            f.set_len(good as u64)?;
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0))?;
+            Ok(f)
+        });
+        match opened {
+            Ok(f) => *self.store.lock() = Some(f),
+            Err(e) => gpu::say(1, &format!("programs: the store at {} can't be written: {e}", path.display())),
+        }
+        let n = records.len();
+        self.warmed[1].store(n, Relaxed);
+        if n == 0 {
+            return;
+        }
+        gpu::say(0, &format!("programs: {n} programs and pipelines of the store made ahead on {threads} threads"));
+        let t = std::time::Instant::now();
+        // (The programs first, in the order they were met; then the pipelines made of them.)
+        let (programs, pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
+        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads)));
+        for _ in 0..threads {
+            let (me, work) = (self.clone(), work.clone());
+            let r = std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
+                let (programs, pipelines, next, left) = &*work;
+                loop {
+                    let k = next.fetch_add(1, Relaxed);
+                    let Some(r) = programs.get(k).or_else(|| pipelines.get(k - programs.len())) else { break };
+                    me.make_record(r);
+                    me.warmed[0].fetch_add(1, Relaxed);
+                }
+                if left.fetch_sub(1, Relaxed) == 1 {
+                    gpu::say(0, &format!("programs: the store made ahead in {:.1} s: {}", t.elapsed().as_secs_f64(), me.line()));
+                }
+            });
+            if r.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn make_record(&self, r: &[u8]) {
+        let mut i = In(r);
+        match i.u32() {
+            Some(COMPUTE) => {
+                let (Some(rsrc2), Some(x), Some(y), Some(z), Some(code)) = (i.u32(), i.u32(), i.u32(), i.u32(), i.words()) else { return };
+                self.compute_made.get(digest(r), || self.compute_counted(0, &code, [x, y, z], rsrc2));
+            }
+            Some(SHADER) => {
+                if let Some((code, rsrc2, pixel, start)) = read_shader(&mut i) {
+                    self.shader_made(r, 0, rsrc2, pixel.as_ref(), start, &code);
+                }
+            }
+            Some(PIPELINE) => {
+                let Some(k) = read_pipeline(&mut i) else { return };
+                let (vs, ps) = {
+                    let g = self.by_id.lock();
+                    (g.get(&k.vs).cloned(), g.get(&k.ps).cloned())
+                };
+                if let (Some(vs), true) = (vs, k.ps == 0 || ps.is_some()) {
+                    let _ = self.pipeline(&k, &vs, ps.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A record met for the first time, into the store.
+    fn met(&self, r: &[u8]) {
+        if let Some(f) = self.store.lock().as_mut() {
+            let mut o = Out::default();
+            o.bytes(r);
+            let _ = f.write_all(&o.0);
+        }
     }
 
     /// Whether `dump` names address `a` (a program's, or a target's whose draws are said).
@@ -170,12 +425,32 @@ impl Programs {
             return;
         }
         static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = MADE.fetch_add(1, Relaxed) + 1;
         let mut text = facts.map(|f| format!("; {f:?}\n")).unwrap_or_default();
         text.extend(insts.iter().map(|i| rdna::disasm(i) + "\n"));
         let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.txt")), text);
         let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.spv")), bytes);
+    }
+
+    /// The words of the program at `address`, to its end (its last instruction; all that can be read, at
+    /// most `readable`, where it can't be decoded).
+    fn code(address: u64, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Vec<u32> {
+        // (Read in pieces, so that a program ending before an unreadable page is read whole.)
+        let mut code = vec![0u32; readable];
+        let mut got = 0;
+        while got < readable {
+            let k = (readable - got).min(4096);
+            if !read(address + 4 * got as u64, &mut code[got..got + k]) {
+                break;
+            }
+            got += k;
+        }
+        code.truncate(got);
+        if let Some(end) = rdna::decode_program(&code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)) {
+            code.truncate(end);
+        }
+        code
     }
 
     /// The compute program at `address` with its group's threads and COMPUTE_PGM_RSRC2; `readable`
@@ -191,25 +466,30 @@ impl Programs {
         if let Some(p) = self.compute.lock().get(&key) {
             return p.clone();
         }
-        // (Read in pieces, so that a program ending before an unreadable page is read whole.)
-        let mut code = vec![0u32; readable];
-        let mut got = 0;
-        while got < readable {
-            let k = (readable - got).min(4096);
-            if !read(address + 4 * got as u64, &mut code[got..got + k]) {
-                break;
-            }
-            got += k;
+        let code = Self::code(address, readable, read);
+        let r = compute_record(&code, threads, rsrc2);
+        let (p, new) = self.compute_made.get(digest(&r), || self.compute_counted(address, &code, threads, rsrc2));
+        if new {
+            self.met(&r);
         }
-        code.truncate(got);
-        let p = Arc::new(self.make_compute(address, &code, threads, rsrc2));
-        use std::sync::atomic::Ordering::Relaxed;
-        self.counts[if p.pipeline.is_some() { 0 } else { 1 }].fetch_add(1, Relaxed);
-        self.counts[2].fetch_add(p.times.0, Relaxed);
-        self.counts[3].fetch_add(p.times.1, Relaxed);
-        self.counts[4].fetch_max(p.times.1, Relaxed);
         self.compute.lock().insert(key, p.clone());
         p
+    }
+
+    fn compute_counted(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Arc<Program> {
+        let p = Arc::new(self.make_compute(address, code, threads, rsrc2));
+        self.counted(p.pipeline.is_some(), p.times);
+        if p.times.1 > 10_000_000 {
+            gpu::say(0, &format!("programs: a compute program of {} words took {:.1} s to compile", code.len(), p.times.1 as f64 / 1e6));
+        }
+        p
+    }
+
+    fn counted(&self, made: bool, times: (u64, u64)) {
+        self.counts[if made { 0 } else { 1 }].fetch_add(1, Relaxed);
+        self.counts[2].fetch_add(times.0, Relaxed);
+        self.counts[3].fetch_add(times.1, Relaxed);
+        self.counts[4].fetch_max(times.1, Relaxed);
     }
 
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Program {
@@ -223,7 +503,6 @@ impl Programs {
         let plan = rdna::analysis::analyze(&insts, user, 0);
         let mut spec = plain_spec(Stage::Compute);
         spec.user_sgprs = user;
-        spec.code_base = address;
         spec.wave64 = wave64(&insts);
         spec.cs_local_size = threads;
         spec.cs_rsrc2 = rsrc2;
@@ -261,40 +540,40 @@ impl Programs {
         if let Some(p) = self.shaders.lock().get(&key) {
             return p.clone();
         }
-        let mut code = vec![0u32; readable];
-        let mut got = 0;
-        while got < readable {
-            let k = (readable - got).min(4096);
-            if !read(st.address + 4 * got as u64, &mut code[got..got + k]) {
-                break;
-            }
-            got += k;
+        let code = Self::code(st.address, readable, read);
+        let r = shader_record(&code, st.rsrc2, pixel, start);
+        let (sh, new) = self.shader_made(&r, st.address, st.rsrc2, pixel, start, &code);
+        if new {
+            self.met(&r);
         }
-        code.truncate(got);
-        let sh = Arc::new(self.make_shader(st, pixel, start, &code));
-        use std::sync::atomic::Ordering::Relaxed;
-        self.counts[if sh.module.is_some() { 0 } else { 1 }].fetch_add(1, Relaxed);
-        self.counts[2].fetch_add(sh.times.0, Relaxed);
-        self.counts[3].fetch_add(sh.times.1, Relaxed);
         self.shaders.lock().insert(key, sh.clone());
         sh
     }
 
-    fn make_shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
+    fn shader_made(&self, record: &[u8], address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> (Arc<Shader>, bool) {
+        let d = digest(record);
+        self.shaders_made.get(d, || {
+            // (Its number by its content: the same at every start, as the store's pipelines name it.)
+            let sh = Arc::new(self.make_shader(d as u64 | 1, address, rsrc2, pixel, start, code));
+            self.counted(sh.module.is_some(), sh.times);
+            self.by_id.lock().insert(sh.id, sh.clone());
+            sh
+        })
+    }
+
+    fn make_shader(&self, id: u64, address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
         let t0 = std::time::Instant::now();
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() };
         let insts = match rdna::decode_program(code) {
             Ok(i) => i,
             Err(e) => return failed(format!("decoding: {}", e.0)),
         };
-        let user = st.user_sgprs();
+        let user = crate::draws::Stage { address, rsrc2, user: [0; 32] }.user_sgprs();
         let user_base = if pixel.is_some() { 0 } else { 8 };
         let plan = rdna::analysis::analyze(&insts, user, user_base);
         let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
         spec.user_sgprs = user;
         spec.user_base = user_base;
-        spec.code_base = st.address;
         spec.wave64 = wave64(&insts);
         spec.resources = resources_for(&insts, &plan);
         spec.barycentric = self.gpu.caps.barycentric;
@@ -311,7 +590,7 @@ impl Programs {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
-        self.dump(st.address, if pixel.is_some() { "ps" } else { "vs" }, &insts, &out.spirv, pixel);
+        self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, &insts, &out.spirv, pixel);
         let t1 = std::time::Instant::now();
         let module = self.gpu.module(&out.spirv);
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
@@ -325,9 +604,21 @@ impl Programs {
     /// The graphics pipeline of `vs` and `ps` with the fixed state `key` (made the first time; None:
     /// the device refused it, said once).
     pub fn pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Arc<Pipeline>, String> {
-        if let Some(p) = self.pipelines.lock().get(key) {
-            return p.clone().ok_or_else(|| "refused before".to_string());
+        let mut why = "refused before".to_string();
+        let (p, new) = self.pipelines.get(*key, || match self.make_pipeline(key, vs, ps) {
+            Ok(p) => Some(Arc::new(p)),
+            Err(e) => {
+                why = e;
+                None
+            }
+        });
+        if new {
+            self.met(&pipeline_record(key));
         }
+        p.ok_or(why)
+    }
+
+    fn make_pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Pipeline, String> {
         let topology = match key.topology {
             0 => gpu::Topology::Points,
             1 => gpu::Topology::Lines,
@@ -338,22 +629,18 @@ impl Programs {
         };
         let blend = key.blend.map(|b| gpu::Blend { enable: b.enable, color: b.color, alpha: b.alpha, mask: b.mask });
         let gs = match key.rect {
-            Some((params, out)) => {
-                let m = self.rect_stages.lock().get(&(params, out)).cloned();
-                match m {
-                    Some(m) => Some(m),
-                    None => {
+            Some((params, out)) => Some(
+                self.rect_stages
+                    .get((params, out), || {
                         let words = rdna::translate::gs::rect_list_gs(params, out);
                         if let (false, Some(dir)) = (self.dump.0.is_empty(), &self.dump.1) {
                             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                             let _ = std::fs::write(dir.join(format!("rect-gs-{params:x}-{out:x}.spv")), bytes);
                         }
-                        let m = Arc::new(self.gpu.module(&words)?);
-                        self.rect_stages.lock().insert((params, out), m.clone());
-                        Some(m)
-                    }
-                }
-            }
+                        self.gpu.module(&words).map(Arc::new)
+                    })
+                    .0?,
+            ),
             None => None,
         };
         let d = gpu::PipelineDesc {
@@ -371,17 +658,25 @@ impl Programs {
             undrawn: false,
         };
         let t = std::time::Instant::now();
-        let r = self.gpu.graphics(&d).map(Arc::new);
-        self.counts[3].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        self.counts[4].fetch_max(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        self.pipelines.lock().insert(*key, r.as_ref().ok().cloned());
+        let r = self.gpu.graphics(&d);
+        let us = t.elapsed().as_micros() as u64;
+        self.counts[3].fetch_add(us, Relaxed);
+        self.counts[4].fetch_max(us, Relaxed);
         r
     }
 
     pub fn line(&self) -> String {
-        use std::sync::atomic::Ordering::Relaxed;
         let c = |i: usize| self.counts[i].load(Relaxed);
-        format!("{} compute programs made, {} failed ({:.1} s translating, {:.1} s making pipelines, the longest {:.1} s)", c(0), c(1), c(2) as f64 / 1e6, c(3) as f64 / 1e6, c(4) as f64 / 1e6)
+        let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
+        format!(
+            "{} programs made, {} failed ({:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
+            c(0),
+            c(1),
+            c(2) as f64 / 1e6,
+            c(3) as f64 / 1e6,
+            c(4) as f64 / 1e6,
+            if of > 0 { format!("; {done} of the store's {of} made ahead") } else { String::new() }
+        )
     }
 }
 
@@ -504,4 +799,51 @@ pub fn plain_spec(stage: Stage) -> Spec {
     };
     s.numbers_form();
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stores_records_come_back() {
+        let facts = crate::draws::PixelFacts {
+            input_addr: 0x702,
+            inputs: vec![rdna::translate::PsInput { param: 3, flat: true, default: Some(2) }, rdna::translate::PsInput { param: 1, flat: false, default: None }],
+            mrt: std::array::from_fn(|m| MrtSpec { export_format: m as u8, class: (m % 3) as u8 }),
+            wave64: true,
+            early_tests: false,
+            early_ok: true,
+        };
+        let r = shader_record(&[1, 2, 3], 0x55, Some(&facts), None);
+        let mut i = In(&r[4..]);
+        assert_eq!(read_shader(&mut i), Some((vec![1, 2, 3], 0x55, Some(facts), None)));
+        let v = shader_record(&[1, 2, 3], 0x55, None, Some(0));
+        assert_eq!(read_shader(&mut In(&v[4..])), Some((vec![1, 2, 3], 0x55, None, Some(0))));
+        assert_ne!(digest(&r), digest(&v));
+        let mut k = GfxKey { vs: 7, ps: 9, topology: 4, colors: [10, 0, 24, 0, 0, 0, 0, 0], blend: Default::default(), depth: 20, clamp: true, rect: Some((3, 0xFFFF)) };
+        k.blend[2] = crate::draws::Blend { enable: true, color: [2, 6, 1], alpha: [2, 1, 5], mask: 7 };
+        assert_eq!(read_pipeline(&mut In(&pipeline_record(&k)[4..])), Some(k));
+        k.rect = None;
+        assert_eq!(read_pipeline(&mut In(&pipeline_record(&k)[4..])), Some(k));
+    }
+
+    /// Two who need one thing at once: made once, both have it.
+    #[test]
+    fn a_thing_is_made_once() {
+        let once = Once::new();
+        let n = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let (v, _) = once.get(5, || {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        n.fetch_add(1, Relaxed) + 100
+                    });
+                    assert_eq!(v, 100);
+                });
+            }
+        });
+        assert_eq!(n.load(Relaxed), 1);
+    }
 }

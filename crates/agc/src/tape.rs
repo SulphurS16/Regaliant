@@ -633,6 +633,115 @@ impl Snapshot {
     }
 }
 
+/// A register space as a number, and back.
+fn space_number(s: Space) -> u32 {
+    match s {
+        Space::Sh => 0,
+        Space::Context => 1,
+        Space::Uconfig => 2,
+        Space::Config => 3,
+    }
+}
+
+fn space_of(n: u32) -> Option<Space> {
+    [Space::Sh, Space::Context, Space::Uconfig, Space::Config].get(n as usize).copied()
+}
+
+impl Snapshot {
+    /// The snapshot into bytes: every command with its words, the title's own values with them (`keep`).
+    pub fn write(&self, o: &mut crate::keep::Out) {
+        o.u32(self.lists.len() as u32);
+        for l in &self.lists {
+            o.u64(l.addr);
+            o.u32(l.dwords);
+            o.u32(l.gaps);
+            o.u32(l.len() as u32);
+            for (e, w) in l.iter() {
+                o.u64(e.at);
+                o.u32(e.dwords);
+                let t: [u64; 5] = match e.op {
+                    Op::Set { space, reg, filled, index, .. } => [0, space_number(space) as u64, reg as u64, filled as u64, index as u64],
+                    Op::Pairs { space, n, addr } => [1, space_number(space) as u64, n as u64, addr, 0],
+                    Op::ClearState => [2, 0, 0, 0, 0],
+                    Op::IndexBase(a) => [3, a, 0, 0, 0],
+                    Op::IndexSize(n) => [4, n as u64, 0, 0, 0],
+                    Op::Instances(n) => [5, n as u64, 0, 0, 0],
+                    Op::Base { index, addr } => [6, index as u64, addr, 0, 0],
+                    Op::Dispatch { groups, initiator } => [7, groups[0] as u64, groups[1] as u64, groups[2] as u64, initiator as u64],
+                    Op::DispatchIndirect { own, offset, addr, initiator } => [8, own as u64, offset as u64, addr, initiator as u64],
+                    Op::Draw { kind, count, offset, initiator, .. } => [9, kind as u64, count as u64, offset as u64, initiator as u64],
+                    Op::DrawIndirect { kind, .. } => [10, kind as u64, 0, 0, 0],
+                    Op::Call { addr, dwords, chain } => [11, addr, dwords as u64, chain as u64, 0],
+                    Op::Effect { op, .. } => [12, op as u64, 0, 0, 0],
+                    Op::Private { op, .. } => [13, op as u64, 0, 0, 0],
+                    Op::Nop => [14, 0, 0, 0, 0],
+                };
+                for v in t {
+                    o.u64(v);
+                }
+                o.words(w);
+            }
+        }
+        o.u32(self.top.len() as u32);
+        for &t in &self.top {
+            o.u32(t as u32);
+        }
+    }
+
+    /// `write`'s bytes back; None where they are not a snapshot.
+    pub fn read(i: &mut crate::keep::In) -> Option<Snapshot> {
+        let mut s = Snapshot { valued: true, ..Default::default() };
+        for k in 0..i.u32()? as usize {
+            let mut l = List { addr: i.u64()?, dwords: i.u32()?, gaps: i.u32()?, ..Default::default() };
+            let n = i.u32()? as usize;
+            let mut run = Run::default();
+            for _ in 0..n {
+                let (at, dwords) = (i.u64()?, i.u32()?);
+                let mut t = [0u64; 5];
+                for v in &mut t {
+                    *v = i.u64()?;
+                }
+                let w = i.words()?;
+                let words = Span::default();
+                let op = match t[0] {
+                    0 => Op::Set { space: space_of(t[1] as u32)?, reg: t[2] as u32, words, filled: t[3] != 0, index: t[4] != 0 },
+                    1 => Op::Pairs { space: space_of(t[1] as u32)?, n: t[2] as u32, addr: t[3] },
+                    2 => Op::ClearState,
+                    3 => Op::IndexBase(t[1]),
+                    4 => Op::IndexSize(t[1] as u32),
+                    5 => Op::Instances(t[1] as u32),
+                    6 => Op::Base { index: t[1] as u32, addr: t[2] },
+                    7 => Op::Dispatch { groups: [t[1] as u32, t[2] as u32, t[3] as u32], initiator: t[4] as u32 },
+                    8 => Op::DispatchIndirect { own: t[1] != 0, offset: t[2] as u32, addr: t[3], initiator: t[4] as u32 },
+                    9 => Op::Draw { kind: t[1] as u8, count: t[2] as u32, offset: t[3] as u32, initiator: t[4] as u32, words },
+                    10 => Op::DrawIndirect { kind: t[1] as u32, words },
+                    11 => Op::Call { addr: t[1], dwords: t[2] as u32, chain: t[3] != 0 },
+                    12 => Op::Effect { op: t[1] as u32, words },
+                    13 => Op::Private { op: t[1] as u32, words },
+                    14 => Op::Nop,
+                    _ => return None,
+                };
+                let e = Entry { at, dwords, op };
+                run.push(e, &w);
+                // (The title's own values lie apart, as `snapshot` leaves them.)
+                if op.titles(at).is_some() {
+                    l.values.push(Span { start: l.pool.len() as u32, len: w.len() as u32 });
+                    l.pool.extend_from_slice(&w);
+                }
+            }
+            s.by.insert((l.addr, l.dwords), k);
+            if n > 0 {
+                l.parts.push(Part { run: Arc::new(run), from: 0, to: n });
+            }
+            s.lists.push(l);
+        }
+        for _ in 0..i.u32()? {
+            s.top.push(i.u32()? as usize);
+        }
+        s.top.iter().all(|&t| t < s.lists.len()).then_some(s)
+    }
+}
+
 /// How deep calls are followed (the command processor's limit is lower).
 const DEPTH: u32 = 8;
 

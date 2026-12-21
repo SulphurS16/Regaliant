@@ -10,3 +10,9 @@ rust-version.workspace = true
 gpu = { path = "../gpu" }
 rdna = { path = "../rdna" }
 parking_lot = "0.12"
+# Kept frames (`keep`): their memory and pixels.
+zstd = { version = "0.13", default-features = false }
+
+# (The kept frames' player, examples/frame.rs: memory for the card.)
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }

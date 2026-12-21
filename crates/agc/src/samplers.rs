@@ -92,6 +92,18 @@ impl Samplers {
         Ok(n)
     }
 
+    /// A kept frame's sampler made again under its number (`keep`).
+    pub fn restore(&self, s: &[u32; 4], n: u32) -> Result<(), String> {
+        let key = numbered(s, 0);
+        let mut g = self.made.lock();
+        for v in 0..SAMPLER_VARIANTS {
+            self.gpu.sampler_at(n * SAMPLER_VARIANTS + v, &describe(&key, v & 1 != 0))?;
+        }
+        g.0 = g.0.max(n + 1);
+        g.1.insert(key, n);
+        Ok(())
+    }
+
     /// Those made, their words and numbers (diagnosis, a frame kept).
     pub fn all(&self) -> Vec<([u32; 4], u32)> {
         let g = self.made.lock();

@@ -839,6 +839,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            // `keep <name> [<frames>]`: the full-native renderer's next frames (two) kept in local-data/frames/<name>,
+            // to be drawn again without the game (`render::keep_frames`).
+            "keep" => {
+                let name: String = parts.next().unwrap_or("frame").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                render::keep_frames(&name, parts.next().and_then(|v| v.parse().ok()).unwrap_or(2));
+                if render::on() { Ok(()) } else { Err("only with DS_RENDERER=new".into()) }
+            }
             // `half <switch> [<value>]`: the new renderer's frame builder's switches while it runs
             // (`native_rt::frame::set_switch`).
             "half" => {

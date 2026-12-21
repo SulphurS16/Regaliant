@@ -276,6 +276,16 @@ fn upload(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) {
     }
 }
 
+/// The bytes the memory of texture `t` takes, by its layout (0: a layout not known here).
+pub fn bytes(t: &TDesc) -> u64 {
+    let Some(el) = crate::gpu::images::elem_log2(t.format) else { return 0 };
+    if t.three_d() {
+        return if t.levels() == 1 { crate::gpu::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth).map_or(0, |l| l.size()) } else { 0 };
+    }
+    let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
+    crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block).map_or(0, |l| l.size(t.layers()))
+}
+
 /// The pixels of a 3D texture (one level, in thick blocks: the game's look-up tables and volumes),
 /// once all of them are there.
 fn upload_3d(x: &Tex, to: u64, el: u32, block: bool) {

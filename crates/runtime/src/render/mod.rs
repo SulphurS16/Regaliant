@@ -115,6 +115,50 @@ impl agc::build::Host for GameHost {
         let dir = if list.is_empty() { None } else { crate::run_dir().map(|d| d.to_path_buf()) };
         (list, dir)
     }
+    fn store(&self) -> Option<(std::path::PathBuf, usize)> {
+        // (`DS_RENDER_AHEAD=<threads>`; 0: none made ahead, nothing kept. Half the processor's threads otherwise.)
+        let threads = match std::env::var("DS_RENDER_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => return None,
+            Some(n) => n.min(64),
+            None => std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2)),
+        };
+        let dir = crate::native_rt::native_cache();
+        let _ = std::fs::create_dir_all(&dir);
+        Some((dir.join("programs.bin"), threads))
+    }
+    fn keep(&self) -> Option<(std::path::PathBuf, u64)> {
+        // (`DS_RENDER_KEEP=<flip>`: two frames from that flip on; else as the control channel's `keep` asks.)
+        static AT: OnceLock<Option<u64>> = OnceLock::new();
+        static FLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let at = *AT.get_or_init(|| std::env::var("DS_RENDER_KEEP").ok().and_then(|v| v.trim().parse().ok()));
+        let asked = if at == Some(n) { Some((format!("flip-{n}"), 2)) } else { KEEP.lock().take() };
+        let (name, flips) = asked?;
+        // (Beside the runs' folders, so that a run's pruning leaves it: local-data/frames, never published.)
+        let dir = crate::run_dir()?.parent()?.parent()?.join("frames").join(name);
+        Some((dir, flips))
+    }
+    fn samplers(&self) -> Vec<([u32; 4], u32)> {
+        samplers().map(|s| s.all()).unwrap_or_default()
+    }
+    fn texture_bytes(&self, t: &agc::images::TDesc) -> u64 {
+        textures::bytes(t)
+    }
+    fn outside(&self) -> Vec<(u64, usize)> {
+        // (The game's main module: the video player's and the library's programs lie in it.)
+        let (mut a, end) = (crate::own::base(), crate::own::base() + 0x400_0000);
+        let mut l = Vec::new();
+        while a != 0 && a < end {
+            match crate::mem::readable_span(a) {
+                Some((_, e)) if e > a => {
+                    l.push((a, (e.min(end) - a) as usize));
+                    a = e;
+                }
+                _ => a += 0x4000,
+            }
+        }
+        l
+    }
     fn frame(&self) -> Option<u64> {
         // (`DS_RENDER_FRAME=<flip>`: that frame said whole, every command with the descriptors it reads.)
         std::env::var("DS_RENDER_FRAME").ok().and_then(|v| v.trim().parse().ok())
@@ -139,6 +183,15 @@ impl agc::build::Host for GameHost {
             })
             .unwrap_or_default()
     }
+}
+
+/// Frames asked to be kept from the next flip on: a name, how many flips.
+static KEEP: parking_lot::Mutex<Option<(String, u64)>> = parking_lot::Mutex::new(None);
+
+/// The next `flips` frames kept on disk (`agc::keep`: local-data/frames/<name>), to be drawn again
+/// without the game (crates/agc/examples/frame.rs).
+pub fn keep_frames(name: &str, flips: u64) {
+    *KEEP.lock() = Some((name.to_string(), flips.clamp(1, 8)));
 }
 
 /// The device, once `init` opened it.

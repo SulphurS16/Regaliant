@@ -2160,7 +2160,7 @@ fn build_lod_report() -> Result<Vec<u32>, rspirv::dr::Error> {
         let at = b.access_chain(p_pcu, None, pcv, [k[i]])?;
         *v = b.load(u32t, None, at, None, [])?;
     }
-    let mut wide = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+    let wide = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
         let l = b.u_convert(u64t, None, lo)?;
         let h = b.u_convert(u64t, None, hi)?;
         let h = b.shift_left_logical(u64t, None, h, c32_64)?;
@@ -2171,7 +2171,7 @@ fn build_lod_report() -> Result<Vec<u32>, rspirv::dr::Error> {
     let g = b.load(v3, None, gid, None, [])?;
     let bank = b.composite_extract(u32t, None, g, [0])?;
     // The address `add` bytes and `scale` (a shift) times the bank past `from`.
-    let mut place = |b: &mut Builder, from: Word, scale: Word, add: Word| -> Result<Word, rspirv::dr::Error> {
+    let place = |b: &mut Builder, from: Word, scale: Word, add: Word| -> Result<Word, rspirv::dr::Error> {
         let o = b.shift_left_logical(u32t, None, bank, scale)?;
         let o = b.i_add(u32t, None, o, add)?;
         let o = b.u_convert(u64t, None, o)?;

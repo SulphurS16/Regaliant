@@ -242,6 +242,11 @@ impl Space {
         self.released.lock().iter().any(|x| over(x.host, x.size)) || self.graves.lock().iter().any(|g| over(g.0, g.1))
     }
 
+    /// Every stretch the table holds, by address (each keeps its import while the caller has it).
+    pub fn places(&self) -> Vec<Place> {
+        self.places.read().values().cloned().collect()
+    }
+
     /// Where game address `g` lies for the card: its place (whose import the caller may hold while
     /// recorded work uses it).
     pub fn find(&self, g: u64) -> Option<Place> {

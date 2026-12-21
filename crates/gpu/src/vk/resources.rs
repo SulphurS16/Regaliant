@@ -208,6 +208,17 @@ impl Gpu {
         Ok(Slots { gpu: self, first, count })
     }
 
+    /// The row of `count` entries from `first` on, free or never used yet (a kept frame's images made again under their
+    /// numbers, before any other).
+    pub fn slots_at(&'static self, first: u32, count: u32) -> Result<Slots, String> {
+        let mut p = self.table.images.lock();
+        if first + count > p.max {
+            return Err(format!("entries {first} to {} are past the table's {}", first + count, p.max));
+        }
+        p.next = p.next.max(first + count);
+        Ok(Slots { gpu: self, first, count })
+    }
+
     /// Entries that name no image: reads of them give zeros, writes are lost (`Caps::robust`). Every entry is made so
     /// when the device is made, and again when its image's entries are freed: an entry that names nothing, or a destroyed
     /// view, is undefined for a program that reads it anyway, through a number a descriptor kept (a device lost).

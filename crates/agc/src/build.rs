@@ -71,9 +71,29 @@ pub trait Host: Send + Sync {
     fn dump(&self) -> (Vec<u64>, Option<std::path::PathBuf>) {
         (Vec::new(), None)
     }
+    /// The store of programs met before (`Programs::warm`) and the threads that make them ahead.
+    fn store(&self) -> Option<(std::path::PathBuf, usize)> {
+        None
+    }
     /// Registers whose changes are said with the command that made them (diagnosis): (space: 0 SH, 1
     /// context, 2 uconfig; the register's dword index).
     fn watch(&self) -> Vec<(u8, u32)> {
+        Vec::new()
+    }
+    /// Asked at every flip: frames to keep on disk from here on (`keep`, diagnosis), the folder and how
+    /// many flips.
+    fn keep(&self) -> Option<(std::path::PathBuf, u64)> {
+        None
+    }
+    /// For a kept frame: the samplers made and their numbers; the bytes a texture's memory takes (0: not
+    /// known); memory the card doesn't see whose programs it runs (the executable's).
+    fn samplers(&self) -> Vec<([u32; 4], u32)> {
+        Vec::new()
+    }
+    fn texture_bytes(&self, _t: &crate::images::TDesc) -> u64 {
+        0
+    }
+    fn outside(&self) -> Vec<(u64, usize)> {
         Vec::new()
     }
     /// The flip whose frame is said whole (diagnosis): every draw and dispatch recorded after the flip
@@ -174,62 +194,10 @@ impl Builder {
     /// Starts the builder's thread and its completion thread.
     pub fn start(host: Arc<dyn Host>, space: &'static Space, images: &'static Images) -> Result<Arc<Builder>, String> {
         let gpu = space.gpu();
-        let counts = Arc::new(Counts::default());
-        let programs = Arc::new(Programs::new(gpu, host.dump()));
-        let parked = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel::<(u32, Snapshot)>();
         let (done_tx, done_rx) = mpsc::channel::<Done>();
-        let ring = gpu.upload_buffer(RING)?;
-        // The buffers every program shares (`rdna::translate::NUMBERS_GDS`, `NUMBERS_WATCHDOG`).
-        let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64)?;
-        let watchdog = gpu.readback_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4)?;
-        // SAFETY: ours, mapped, not yet in use.
-        unsafe { std::ptr::write_bytes(watchdog.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
-        gpu.set_shared(0, &gds);
-        gpu.set_shared(1, &watchdog);
-        // (The watchdog's record, read by the completion thread too: the buffer lives as long as the builder.)
-        let record = watchdog.ptr() as usize;
-        let mut w = Walker {
-            gpu,
-            host: host.clone(),
-            space,
-            images,
-            pass: None,
-            held_tex: Vec::new(),
-            left: HashMap::new(),
-            programs: programs.clone(),
-            counts: counts.clone(),
-            parked: parked.clone(),
-            queues: Vec::new(),
-            labels: HashMap::new(),
-            round_labels: Vec::new(),
-            cmd: None,
-            tickets: Vec::new(),
-            ring,
-            ring_at: 0,
-            ring_used: VecDeque::new(),
-            round: Vec::new(),
-            round_bytes: 0,
-            held: Vec::new(),
-            gds_clear: true,
-            cleared: host.cleared(),
-            said: HashMap::new(),
-            _gds: gds,
-            watchdog,
-            watchdog_seen: 0,
-            trace: host.trace(),
-            rect_on: host.switch("rect"),
-            attachless_on: host.switch("attachless"),
-            split_on: host.switch("split"),
-            did: Vec::new(),
-            done: done_tx,
-            watch: host.watch().into_iter().map(|(s, r)| (match s { 0 => crate::tape::Space::Sh, 1 => crate::tape::Space::Context, _ => crate::tape::Space::Uconfig }, r)).collect(),
-            watch_said: 0,
-            frame_at: host.frame(),
-            inventory: host.frame() == Some(1),
-            inventory_lines: Vec::new(),
-            lod_report: None,
-        };
+        let (mut w, record) = Walker::new(host.clone(), space, images, done_tx)?;
+        let (counts, programs, parked) = (w.counts.clone(), w.programs.clone(), w.parked.clone());
         std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
         let h = host.clone();
         std::thread::Builder::new()
@@ -300,6 +268,73 @@ impl Builder {
             s += &format!("; parked now: {}", p.iter().map(|(q, w)| format!("queue {q:#x} at {w}")).collect::<Vec<_>>().join(", "));
         }
         s
+    }
+}
+
+impl Walker {
+    /// A builder at rest, what it submits told to `done`; and where the loop watchdog's record lies.
+    fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, done: mpsc::Sender<Done>) -> Result<(Walker, usize), String> {
+        let gpu = space.gpu();
+        let counts = Arc::new(Counts::default());
+        let programs = Arc::new(Programs::new(gpu, host.dump()));
+        if let Some((path, threads)) = host.store() {
+            programs.warm(&path, threads.max(1));
+        }
+        let parked = Arc::new(Mutex::new(Vec::new()));
+        let ring = gpu.upload_buffer(RING)?;
+        // The buffers every program shares (`rdna::translate::NUMBERS_GDS`, `NUMBERS_WATCHDOG`).
+        let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64)?;
+        let watchdog = gpu.readback_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4)?;
+        // SAFETY: ours, mapped, not yet in use.
+        unsafe { std::ptr::write_bytes(watchdog.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
+        gpu.set_shared(0, &gds);
+        gpu.set_shared(1, &watchdog);
+        // (The watchdog's record, read by the completion thread too: the buffer lives as long as the builder.)
+        let record = watchdog.ptr() as usize;
+        let w = Walker {
+            gpu,
+            host: host.clone(),
+            space,
+            images,
+            pass: None,
+            held_tex: Vec::new(),
+            left: HashMap::new(),
+            programs: programs.clone(),
+            counts: counts.clone(),
+            parked: parked.clone(),
+            queues: Vec::new(),
+            labels: HashMap::new(),
+            round_labels: Vec::new(),
+            cmd: None,
+            tickets: Vec::new(),
+            ring,
+            ring_at: 0,
+            ring_used: VecDeque::new(),
+            round: Vec::new(),
+            round_bytes: 0,
+            held: Vec::new(),
+            gds_clear: true,
+            cleared: host.cleared(),
+            said: HashMap::new(),
+            _gds: gds,
+            watchdog,
+            watchdog_seen: 0,
+            trace: host.trace(),
+            rect_on: host.switch("rect"),
+            attachless_on: host.switch("attachless"),
+            split_on: host.switch("split"),
+            did: Vec::new(),
+            done,
+            watch: host.watch().into_iter().map(|(s, r)| (match s { 0 => crate::tape::Space::Sh, 1 => crate::tape::Space::Context, _ => crate::tape::Space::Uconfig }, r)).collect(),
+            watch_said: 0,
+            frame_at: host.frame(),
+            inventory: host.frame() == Some(1),
+            inventory_lines: Vec::new(),
+            lod_report: None,
+            keep_due: None,
+            starts: HashMap::new(),
+        };
+        Ok((w, record))
     }
 }
 
@@ -435,6 +470,10 @@ struct Walker {
     inventory_lines: Vec<String>,
     /// The program that writes the LOD statistics' report (made at the first; None inside: refused).
     lod_report: Option<Option<gpu::Pipeline>>,
+    /// Frames to keep from the flip that just went by (`Host::keep`): the folder, how many flips.
+    keep_due: Option<(std::path::PathBuf, u64)>,
+    /// The vertex programs asked about, and their start instance's user SGPR and one (0: none).
+    starts: HashMap<u64, u32>,
 }
 
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
@@ -474,23 +513,11 @@ impl Walker {
                 rx.try_recv().ok()
             };
             for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-                self.take(q, s);
+                self.take(q, Arc::new(s));
             }
-            // Every queue as far as it goes, again while one went on (a label it wrote may meet
-            // another's wait).
-            let mut any = false;
-            loop {
-                let mut moved = false;
-                for i in 0..self.queues.len() {
-                    moved |= self.go(i);
-                }
-                any |= moved;
-                if !moved {
-                    break;
-                }
-            }
-            if self.cmd.is_some() {
-                self.flush();
+            let any = self.drain();
+            if let Some((dir, flips)) = self.keep_due.take() {
+                self.keep_frames(&rx, dir, flips);
             }
             // (Parked walks that stay parked a long time: said once, with the labels' values.)
             let all_parked = !self.queues.is_empty() && self.queues.iter().all(|q| q.parked.is_some() || (q.walk.is_none() && q.pending.is_empty())) && self.queues.iter().any(|q| q.parked.is_some());
@@ -532,6 +559,177 @@ impl Walker {
         }
     }
 
+    /// Every queue as far as it goes, again while one went on (a label it wrote may meet another's
+    /// wait), and what was recorded submitted; whether any went on.
+    fn drain(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let mut moved = false;
+            for i in 0..self.queues.len() {
+                moved |= self.go(i);
+            }
+            any |= moved;
+            if !moved {
+                break;
+            }
+        }
+        if self.cmd.is_some() {
+            self.flush();
+        }
+        any
+    }
+
+    /// The card done with everything submitted; false: it stopped answering.
+    fn idle(&mut self) -> bool {
+        self.gpu.wait(self.gpu.next_submission() - 1)
+    }
+
+    /// The submissions that come until none came for `quiet` (`most` at most).
+    fn settle(rx: &mpsc::Receiver<(u32, Snapshot)>, quiet: std::time::Duration, most: std::time::Duration) -> Vec<(u32, Arc<Snapshot>)> {
+        let (t, mut l) = (std::time::Instant::now(), Vec::new());
+        while t.elapsed() < most {
+            match rx.recv_timeout(quiet) {
+                Ok((q, s)) => l.push((q, Arc::new(s))),
+                Err(_) => break,
+            }
+        }
+        l
+    }
+
+    /// Keeps the frames of the next `flips` flips in `dir` (`keep`): everything as it is with the card
+    /// idle, then step by step. The game waits meanwhile, as it does for a slow card.
+    fn keep_frames(&mut self, rx: &mpsc::Receiver<(u32, Snapshot)>, dir: std::path::PathBuf, flips: u64) {
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        self.host.say(1, &format!("render: keeping {flips} frames in {}", dir.display()));
+        let kept = (|| -> Result<String, String> {
+            if !self.idle() {
+                return Err("the card stopped answering".into());
+            }
+            // (The game goes on until it waits for the card.)
+            for (q, s) in Self::settle(rx, Duration::from_millis(500), Duration::from_secs(5)) {
+                self.take(q, s);
+            }
+            let kept = self.kept()?;
+            let host = self.host.clone();
+            let mut w = crate::keep::Writer::begin(&dir, self.gpu, self.space, self.images, kept, &|t| host.texture_bytes(t), &host.outside())?;
+            let until = self.counts.flips.load(Relaxed) + flips;
+            loop {
+                self.drain();
+                if !self.idle() {
+                    return Err("the card stopped answering".into());
+                }
+                if self.counts.flips.load(Relaxed) >= until {
+                    break;
+                }
+                // (Until something came or a wait is met, the game settled after it.)
+                let (t, mut came) = (std::time::Instant::now(), Vec::new());
+                while came.is_empty() && !self.queues.iter().any(|q| q.parked.is_some_and(|w| self.met(w))) {
+                    if t.elapsed() > Duration::from_secs(20) {
+                        return Err("the game sent nothing more for 20 s".into());
+                    }
+                    came = Self::settle(rx, Duration::from_millis(150), Duration::from_secs(3));
+                }
+                came.extend(Self::settle(rx, Duration::from_millis(150), Duration::from_secs(3)));
+                for (q, s) in &came {
+                    self.take(*q, s.clone());
+                }
+                w.step(came)?;
+            }
+            let mut starts: Vec<(u64, u32)> = self.starts.iter().map(|(&a, &s)| (a, s)).collect();
+            starts.sort_unstable();
+            w.end(starts)
+        })();
+        match kept {
+            Ok(s) => self.host.say(1, &format!("render: {flips} frames kept in {:.1} s: {s}", t0.elapsed().as_secs_f64())),
+            Err(e) => self.host.say(2, &format!("render: the frames were not kept: {e}")),
+        }
+    }
+
+    /// What `keep` writes of the builder: its queues, the shared buffers, the samplers. The card is idle.
+    fn kept(&mut self) -> Result<crate::keep::Kept, String> {
+        let bytes = rdna::translate::GDS_BYTES as u64;
+        let back = self.gpu.readback_buffer(bytes)?;
+        let mut c = self.gpu.commands()?;
+        c.buffers(Access::All, Access::CopyFrom);
+        c.barriers();
+        c.copy_buffer(&self._gds, 0, &back, 0, bytes);
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+        let n = self.gpu.submit(vec![c.finish()], &[], None)?;
+        if !self.gpu.wait(n) {
+            return Err("the card stopped answering".into());
+        }
+        // SAFETY: the readback buffer, mapped, the card done with it.
+        let gds = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, bytes as usize / 4) }.to_vec();
+        let queues = self
+            .queues
+            .iter()
+            .map(|q| crate::keep::KeptQueue {
+                id: q.id,
+                sh: q.regs.sh.to_vec(),
+                ctx: q.regs.ctx.to_vec(),
+                uconfig: q.regs.uconfig.to_vec(),
+                stack: q.ctx_stack.iter().map(|s| s.to_vec()).collect(),
+                bases: q.bases,
+                index_base: q.index_base,
+                index_size: q.index_size,
+                instances: q.instances,
+                walk: q.walk.as_ref().map(|w| {
+                    // (A parked walk stands after its wait: kept before it, to come to it again.)
+                    let mut stack = w.stack.clone();
+                    if let (Some(top), true) = (stack.last_mut(), q.parked.is_some()) {
+                        top.1 = top.1.saturating_sub(1);
+                    }
+                    (w.snap.clone(), stack, w.top)
+                }),
+                pending: q.pending.iter().cloned().collect(),
+            })
+            .collect();
+        Ok(crate::keep::Kept { samplers: self.host.samplers(), cleared: self.cleared.clone(), gds, queues, ..Default::default() })
+    }
+
+    /// The builder as `keep` found it: its queues and the shared buffers.
+    fn restore(&mut self, k: &crate::keep::Kept) -> Result<(), String> {
+        fn part<const N: usize>(v: &[u32]) -> Result<Box<[u32; N]>, String> {
+            v.to_vec().into_boxed_slice().try_into().map_err(|_| "registers of another size".to_string())
+        }
+        self.cleared = k.cleared.clone();
+        self.queues.clear();
+        for q in &k.queues {
+            let mut stack = Vec::new();
+            for s in &q.stack {
+                stack.push(part::<0x400>(s)?);
+            }
+            self.queues.push(Queue {
+                id: q.id,
+                regs: Regs { sh: part(&q.sh)?, ctx: part(&q.ctx)?, uconfig: part(&q.uconfig)? },
+                ctx_stack: stack,
+                pending: q.pending.iter().cloned().collect(),
+                walk: q.walk.as_ref().map(|(s, stack, top)| Walk { snap: s.clone(), stack: stack.clone(), top: *top }),
+                parked: None,
+                bases: q.bases,
+                index_base: q.index_base,
+                index_size: q.index_size,
+                instances: q.instances,
+            });
+        }
+        self.labels.clear();
+        self.round_labels.clear();
+        self.ring_at = 0;
+        self.gds_clear = false;
+        let from = self.gpu.staging_buffer(4 * k.gds.len().max(4) as u64)?;
+        // SAFETY: ours, mapped, not in use.
+        unsafe { std::ptr::copy_nonoverlapping(k.gds.as_ptr(), from.ptr() as *mut u32, k.gds.len()) };
+        let mut c = self.gpu.commands()?;
+        c.copy_buffer(&from, 0, &self._gds, 0, (4 * k.gds.len() as u64).min(rdna::translate::GDS_BYTES as u64));
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+        let n = self.gpu.submit(vec![c.finish()], &[], None)?;
+        self.gpu.wait(n);
+        Ok(())
+    }
+
     /// A trace line (`Host::trace`), while any are left.
     fn traced(&mut self, text: impl FnOnce() -> String) {
         if self.trace > 0 {
@@ -548,7 +746,7 @@ impl Walker {
         }
     }
 
-    fn take(&mut self, q: u32, s: Snapshot) {
+    fn take(&mut self, q: u32, s: Arc<Snapshot>) {
         let gaps: u64 = s.lists.iter().map(|l| l.gaps as u64).sum();
         if gaps > 0 {
             self.counts.gaps.fetch_add(gaps, Relaxed);
@@ -564,7 +762,7 @@ impl Walker {
                 self.queues.len() - 1
             }
         };
-        self.queues[i].pending.push_back(Arc::new(s));
+        self.queues[i].pending.push_back(s);
     }
 
     fn cmd(&mut self) -> &mut Commands {
@@ -703,6 +901,10 @@ impl Walker {
         }
         loop {
             if self.queues[i].walk.is_none() {
+                if self.keep_due.is_some() {
+                    // (The frame just flipped is the last before those kept.)
+                    return moved;
+                }
                 let Some(s) = self.queues[i].pending.pop_front() else { return moved };
                 self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
                 moved = true;
@@ -1045,6 +1247,9 @@ impl Walker {
                 self.barrier();
                 if let Some(t) = self.host.flip(w) {
                     self.tickets.push(t);
+                }
+                if self.keep_due.is_none() {
+                    self.keep_due = self.host.keep();
                 }
             }
             // WaitUntilSafeForRendering: handle, index.
@@ -1486,6 +1691,7 @@ impl Walker {
         // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
         // base instance, `Spec::base_instance_sgpr`: the arguments' own, or what the register holds for a direct draw.)
         let start = indirect.as_ref().and_then(|x| x.instance).or_else(|| self.host.start_instance(g.vs.address)).filter(|&s| s < 32);
+        self.starts.entry(g.vs.address).or_insert(start.map_or(0, |s| s + 1));
         let vs = self.programs.shader(&g.vs, None, start, self.readable(g.vs.address), &read);
         if vs.module.is_none() {
             let e = vs.error.clone().unwrap_or_default();
@@ -1840,6 +2046,60 @@ impl Walker {
             let a = unsafe { std::ptr::read_volatile(&w[1]) } as u64 | (unsafe { std::ptr::read_volatile(&w[2]) } as u64) << 32;
             self.once("watchdog", 1, &format!("render: the loop watchdog stopped {n} invocations so far, the last of the program at {a:#x}"));
         }
+    }
+}
+
+/// The builder driven by hand, without threads of its own: for frames kept on disk (`keep`).
+pub struct Stepper {
+    w: Walker,
+    done: mpsc::Receiver<Done>,
+    pub counts: Arc<Counts>,
+}
+
+impl Stepper {
+    /// A builder over memory and images made again as `k` says, its queues where they were.
+    pub fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, k: &crate::keep::Kept) -> Result<Stepper, String> {
+        let (tx, done) = mpsc::channel();
+        let (mut w, _) = Walker::new(host, space, images, tx)?;
+        w.restore(k)?;
+        let counts = w.counts.clone();
+        Ok(Stepper { w, done, counts })
+    }
+
+    /// The queues where `k` had them again, for another round.
+    pub fn restore(&mut self, k: &crate::keep::Kept) -> Result<(), String> {
+        self.w.restore(k)
+    }
+
+    pub fn submit(&mut self, q: u32, s: Arc<Snapshot>) {
+        self.w.take(q, s);
+    }
+
+    /// Everything submitted carried out as far as it goes, the card idle after: the time taken to build
+    /// it, and to the card's end. Err: the card stopped, with what it held.
+    pub fn run(&mut self) -> Result<(std::time::Duration, std::time::Duration), String> {
+        let t = std::time::Instant::now();
+        self.w.drain();
+        let built = t.elapsed();
+        let ok = self.w.idle();
+        let mut held = Vec::new();
+        while let Ok((_, tickets, did)) = self.done.try_recv() {
+            for t in tickets {
+                self.w.host.flip_done(t);
+            }
+            held = did;
+        }
+        self.w.check_watchdog();
+        if !ok {
+            return Err(format!("the card stopped answering; the last submission held {} commands:\n    {}", held.len(), held.iter().rev().take(24).map(|d| d.to_string()).collect::<Vec<_>>().join("\n    ")));
+        }
+        Ok((built, t.elapsed()))
+    }
+
+    /// What was left out, by why, and what the queues wait for.
+    pub fn line(&self) -> String {
+        let parked: Vec<String> = self.w.queues.iter().filter_map(|q| q.parked.map(|w| format!("queue {:#x} at {}", q.id, self.w.describe(w)))).collect();
+        format!("left out: {}; {}; parked: {}", self.w.left_line(), self.w.programs.line(), if parked.is_empty() { "none".into() } else { parked.join(", ") })
     }
 }
 
