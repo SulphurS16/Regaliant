@@ -25,6 +25,13 @@ const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 /// (`rdna::translate::native::NATIVE_LOD_STATS_AT`), rounded up.
 const ZERO_BYTES: u64 = (rdna::translate::native::NATIVE_LOD_STATS_AT as u64 + rdna::translate::LOD_STATS_DWORDS as u64 * 4).next_multiple_of(64 << 10);
 
+/// Game addresses programs that lie outside the table's span are seen at (`Space::shadow`): the last
+/// 64 MiB of the span, which the game's memory never reaches (its highest address seen: 0x14_7810_0000).
+const SHADOW: u64 = PT_END - SHADOW_BYTES;
+const SHADOW_BYTES: u64 = 64 << 20;
+/// Copied a piece at a time.
+const SHADOW_PIECE: u64 = 1 << 20;
+
 /// Memory of the process the card sees where it lies.
 pub struct Import {
     pub host: u64,
@@ -84,6 +91,9 @@ pub struct Space {
     graves: Arc<Mutex<Vec<(u64, u64, u64)>>>,
     /// The game's mappings the table holds, by guest start.
     places: RwLock<BTreeMap<u64, Place>>,
+    /// Copies of memory outside the span, by their piece of the shadow: the address copied, its buffer
+    /// (None: nothing readable there).
+    shadows: Mutex<BTreeMap<u64, (u64, Option<Buffer>)>>,
     /// Counts: imports made, bytes, failed; mappings put in the table, taken out.
     pub counts: [std::sync::atomic::AtomicU64; 5],
 }
@@ -112,6 +122,7 @@ impl Space {
             released: Mutex::new(Vec::new()),
             graves: Arc::new(Mutex::new(Vec::new())),
             places: RwLock::new(BTreeMap::new()),
+            shadows: Mutex::new(BTreeMap::new()),
             counts: Default::default(),
         })
     }
@@ -253,6 +264,50 @@ impl Space {
         let p = self.places.read();
         let (_, x) = p.range(..=g).next_back()?;
         (g < x.guest + x.size).then(|| x.clone())
+    }
+
+    /// The address a program at `a` is told it lies at: its own where the table shows it; for one outside
+    /// the span (the executable's: the linked library's passes, the block compressor, the movie player's),
+    /// that of a copy, so that the constants beside its code are there for the card. The copy is made
+    /// once, of the megabyte `a` is in and the next: such programs never change. `read` reads the
+    /// process's memory, false where it can't.
+    pub fn shadow(&self, a: u64, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Result<u64, Said> {
+        if (PT_BASE..PT_END).contains(&a) {
+            return Ok(a);
+        }
+        let mut g = self.shadows.lock();
+        let first = a & !(SHADOW_PIECE - 1);
+        for from in [first, first + SHADOW_PIECE] {
+            let at = from % SHADOW_BYTES;
+            if let Some((was, _)) = g.get(&at) {
+                if *was != from {
+                    return Err(format!("{from:#x} and {was:#x} would share one place"));
+                }
+                continue;
+            }
+            // (Page by page: what can't be read stays zeros.)
+            let mut words = vec![0u32; SHADOW_PIECE as usize / 4];
+            let mut any = false;
+            for (k, p) in words.chunks_mut(PAGE as usize / 4).enumerate() {
+                any |= read(from + k as u64 * PAGE, p);
+            }
+            let b = if any {
+                let b = self.gpu.upload_buffer(SHADOW_PIECE)?;
+                // SAFETY: ours, mapped, as large, not yet in use.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), b.ptr() as *mut u32, words.len()) };
+                let entries = self.table.ptr() as *mut u64;
+                let page = (SHADOW + at - PT_BASE) >> PT_PAGE_SHIFT;
+                for k in 0..SHADOW_PIECE >> PT_PAGE_SHIFT {
+                    // SAFETY: inside the table: the shadow is the span's last part.
+                    unsafe { entries.add((page + k) as usize).write_volatile(b.address + (k << PT_PAGE_SHIFT)) };
+                }
+                Some(b)
+            } else {
+                None
+            };
+            g.insert(at, (from, b));
+        }
+        Ok(SHADOW + a % SHADOW_BYTES)
     }
 
     /// The card's address of game address `g`, if a mapping shows it.

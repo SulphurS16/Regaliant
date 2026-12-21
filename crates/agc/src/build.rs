@@ -617,7 +617,9 @@ impl Walker {
             loop {
                 self.drain();
                 if !self.idle() {
-                    return Err("the card stopped answering".into());
+                    // (What stopped it is kept with the rest: to be found without the game.)
+                    self.host.say(2, "render: the card stopped answering in the frames being kept");
+                    break;
                 }
                 if self.counts.flips.load(Relaxed) >= until {
                     break;
@@ -1413,10 +1415,10 @@ impl Walker {
         let readable = match self.space.find(r.address) {
             Some(place) => ((place.guest + place.size - r.address) / 4) as usize,
             None => {
-                // (A program of the executable's own: read where it lies. What it reads near itself
-                // through its own address is outside the page table: zeros.)
+                // (A program of the executable's own: read where it lies; what it reads beside its code
+                // from a copy, `Space::shadow`.)
                 let a = r.address;
-                self.once("prog-exe", 1, &format!("render: a dispatch of a program at {a:#x}, outside the imported memory: its code read where it lies"));
+                self.once("prog-exe", 0, &format!("render: a dispatch of a program at {a:#x}, outside the imported memory: its code read where it lies"));
                 host.readable_dwords(a)
             }
         }
@@ -1449,8 +1451,9 @@ impl Walker {
         data[..user].copy_from_slice(&r.user[..user]);
         let (ca, ha) = (prog.code_at as usize, prog.header_at as usize);
         if ca + 2 <= data.len() {
-            data[ca] = r.address as u32;
-            data[ca + 1] = (r.address >> 32) as u32;
+            let a = self.told(r.address);
+            data[ca] = a as u32;
+            data[ca + 1] = (a >> 32) as u32;
         }
         if ha + 4 <= data.len() {
             data[ha..ha + 4].copy_from_slice(&self.space.header());
@@ -1524,8 +1527,9 @@ impl Walker {
         data[..n].copy_from_slice(&user[..n]);
         let (ca, ha) = (code_at as usize, header_at as usize);
         if ca + 2 <= data.len() {
-            data[ca] = address as u32;
-            data[ca + 1] = (address >> 32) as u32;
+            let a = self.told(address);
+            data[ca] = a as u32;
+            data[ca + 1] = (a >> 32) as u32;
         }
         if ha + 4 <= data.len() {
             data[ha..ha + 4].copy_from_slice(&self.space.header());
@@ -1533,6 +1537,18 @@ impl Walker {
         // SAFETY: inside the ring, a stretch no submission on the card uses (`ring`).
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, data.len()) };
         self.ring.address + at
+    }
+
+    /// The address a program at `a` is told it lies at (`Space::shadow`).
+    fn told(&mut self, a: u64) -> u64 {
+        let host = self.host.clone();
+        match self.space.shadow(a, &|a, out| host.read(a, out)) {
+            Ok(x) => x,
+            Err(e) => {
+                self.once("shadow", 2, &format!("render: the program at {a:#x} reads nothing beside its code: {e}"));
+                a
+            }
+        }
     }
 
     /// How many dwords of a program at `a` may be read.
