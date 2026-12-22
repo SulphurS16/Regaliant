@@ -18,38 +18,66 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Mappings that stand behind images only (`images_only`), and their bytes.
 static BEHIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether the mapping being made is memory that stands behind the engine's images as long as it is mapped and is read and
-/// written by nothing else: the two pools of its render targets (asked for at eboot+0x91c82e and 0x91c965: Some(false),
-/// nothing comes into them), and what its functions that make textures (0x8fe750 to 0x901600) commit inside a texture's
-/// own reserved range, through 0x7f9f70 (streamed parts, slices of arrays: Some(true), a file's pixels come at
-/// once). **Not what they take from its heap** (0x7f9cf0): a block given up is cut up for file buffers and meshes without
-/// being mapped again (2026-12-22: file reads into a 21 MiB block a texture had left).
-///
-/// The images are ours, so the card gets none of it (what it gets is held in the PC's memory whole), and the process
-/// has it only where something writes (`sections::map_loose`), a file's pixels until they are uploaded: in the
-/// courtyard 1.6 GiB of pools and some 0.8 of parts. No buffer of a frame lies there. `DS_RENDER_IMPORT_ALL=1` treats
-/// it as any other memory, to compare.
-pub fn images_only(size: u64) -> Option<bool> {
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !super::on() || *ALL.get_or_init(|| std::env::var("DS_RENDER_IMPORT_ALL").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
+/// What a mapping being made is for, by who asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// Anything: shared with the card.
+    Any,
+    /// It stands behind the engine's images as long as it is mapped and is read and written by nothing else: the two pools
+    /// of its render targets (asked for at eboot+0x91c82e and 0x91c965, 1.6 GiB). The images are ours, so the card gets
+    /// none of it (what it gets is held in the PC's memory whole), and the process has it only where something writes
+    /// (`sections::map_loose`). Its textures' own memory never comes here (`pixels`).
+    Images,
+    /// The frame allocators' blocks (asked for at 0x7ff170, three of 120 MiB): each frame's constants, descriptors and
+    /// lists, filled anew by the processor and read by the card's programs over and over, which out of the PC's memory
+    /// took 25 of 121 ms of two frames' work in the courtyard (`frame --own`, 2026-12-22). The card has a copy that
+    /// follows (`twin`). What programs write there (particles) lies in pages of its own and stays with the card.
+    Frames,
+}
+
+/// `DS_RENDER_IMPORT_ALL=1`: always any, to compare.
+pub fn asked_for(size: u64) -> For {
     let base = crate::own::base();
-    if base == 0 {
-        return None;
+    if size < 64 << 20 || !super::on() || import_all() || base == 0 {
+        return For::Any;
     }
     // (The memory map's lock is held here: the system's own word on what can be read.)
-    let l: Vec<u64> = crate::exception::current_guest_returns(12, &crate::exception::readable).into_iter().map(|a| a.wrapping_sub(base)).collect();
-    let r = if size >= 64 << 20 && l.iter().any(|a| matches!(a, 0x91c82e | 0x91c965)) {
-        Some(false)
-    } else {
-        l.windows(2).any(|w| w[0] == 0x7fa1b6 && (0x8fe750..0x901600).contains(&w[1])).then_some(true)
-    };
-    if r.is_some() {
-        BEHIND[0].fetch_add(1, Relaxed);
-        BEHIND[1].fetch_add(size, Relaxed);
+    for a in crate::exception::current_guest_returns(12, &crate::exception::readable) {
+        match a.wrapping_sub(base) {
+            0x91c82e | 0x91c965 => {
+                BEHIND[0].fetch_add(1, Relaxed);
+                BEHIND[1].fetch_add(size, Relaxed);
+                return For::Images;
+            }
+            0x7ff170 => return For::Frames,
+            _ => {}
+        }
     }
-    r
+    For::Any
+}
+
+/// The card gets a copy of [guest, guest + size), memory of `sections::map_watched`, that follows it. False: it has nothing
+/// there.
+pub fn twin(guest: u64, size: u64) -> bool {
+    let Some(sp) = super::space() else { return false };
+    // SAFETY: mapped just now, nothing has its address yet; it stays while `imported` says so (never unmapped by the engine,
+    // `unmapped` else).
+    match unsafe { sp.twin(guest, guest, size) } {
+        Ok(()) => {
+            crate::info!("render: memory: {guest:#x}+{size:#x}: the frame allocators', with a copy on the card");
+            true
+        }
+        Err(e) => {
+            crate::warn!("render: memory: no copy on the card for the frame allocators' {guest:#x}+{size:#x}: {e}");
+            false
+        }
+    }
+}
+
+/// `DS_RENDER_IMPORT_ALL=1`: every mapping the card may use is given to it, whoever asked for it.
+pub fn import_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("DS_RENDER_IMPORT_ALL").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The pixels in game memory [a, a + n) are in the card's image now (a file's texture, `textures`): memory behind images
@@ -144,6 +172,7 @@ pub fn unmapped(guest: u64, size: u64) {
     }
     if let Some(sp) = super::space() {
         sp.unmap(guest, size);
+        sp.untwin(guest, size);
     }
     if let Some(im) = super::images() {
         im.forget(guest, size);
@@ -171,6 +200,12 @@ pub fn status() -> String {
         "    render: memory: {} mappings imported, {} out of the table's reach, {} failed; {} alias views released; {} behind images only ({} MiB): {} MiB given back after their upload, {} times touched later (last at {:#x})\n",
         c(0), c(1), c(2), c(3), BEHIND[0].load(Relaxed), BEHIND[1].load(Relaxed) >> 20, l(2) >> 20, l(0), l(1)
     );
+    if let Some(sp) = super::space() {
+        let c = |i: usize| sp.sent[i].load(Relaxed);
+        if c(2) > 0 {
+            s += &format!("    render: memory: the frame allocators' copies on the card: {} MiB in {} stretches sent before {} submissions, {:.0} us each to find and record\n", c(1) >> 20, c(0), c(2), c(3) as f64 / c(2) as f64);
+        }
+    }
     if let Some(g) = CHAINS.lock().as_ref() {
         let mut l: Vec<_> = g.iter().collect();
         l.sort_by_key(|x| std::cmp::Reverse(x.1[3]));

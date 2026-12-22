@@ -71,6 +71,12 @@ impl Vma {
     pub fn end(&self) -> u64 {
         self.start + self.size
     }
+
+    /// Whether a search through the game's data looks here: readable, and not memory that only stands behind the card's
+    /// images and buffers (`sections::map_loose`; a look there would only bring it to life, or a buffer back from the card).
+    pub fn searched(&self) -> bool {
+        self.kind != VmaKind::Reserved && self.prot & PROT_CPU_READ != 0 && self.slots & crate::sections::LOOSE == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3007,6 +3013,7 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
+    crate::render::buffers::system(base, len);
     crate::sections::loose_here(base, len);
     // (No import of the range meanwhile, `importgate`.)
     let _gate = into_guest.then(|| crate::native_rt::importgate::io(base, len));
@@ -3285,14 +3292,24 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     use crate::sections::{self as sec, Sec};
     crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     repaged(addr, size);
-    // (Memory behind the card's images alone, with the full-native renderer: private, there only where it is written.)
-    if let Some(filled) = (kind == VmaKind::Direct).then(|| crate::render::memory::images_only(size)).flatten() {
-        match sec::map_loose(addr, size, filled) {
-            Ok(()) => {
+    // (With the full-native renderer private memory for two kinds: what only stands behind the card's images, there where it
+    // is written; and what the card has a copy of, whose written pages have to be known.)
+    if kind == VmaKind::Direct {
+        use crate::render::memory::{asked_for, twin, For};
+        let own = match asked_for(size) {
+            For::Any => None,
+            For::Images => Some(sec::map_loose(addr, size).map(|_| sec::LOOSE)),
+            For::Frames => Some(sec::map_watched(addr, size).and_then(|_| {
+                if twin(addr, size) { Ok(sec::WATCHED) } else { sec::unmap_loose(addr, size).and_then(|_| Err("no copy".into())) }
+            })),
+        };
+        match own {
+            Some(Ok(slots)) => {
                 crate::gpu::resident::settled(addr, size);
-                return Ok((sec::LOOSE, 0));
+                return Ok((slots, 0));
             }
-            Err(e) => crate::warn!("mem: {e}: mapped as other memory"),
+            Some(Err(e)) => crate::warn!("mem: {addr:#x}+{size:#x}: {e}: mapped as other memory"),
+            None => {}
         }
     }
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
@@ -3330,7 +3347,7 @@ fn section_release(v: &Vma) {
     {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard();
-        let r = if v.slots & crate::sections::LOOSE != 0 { crate::sections::unmap_loose(v.start, v.size) } else { crate::sections::unmap_view(v.start) };
+        let r = if v.slots & (crate::sections::LOOSE | crate::sections::WATCHED) != 0 { crate::sections::unmap_loose(v.start, v.size) } else { crate::sections::unmap_view(v.start) };
         if let Err(e) = r {
             crate::warn!("mem: {e}");
         }
@@ -3474,9 +3491,15 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     let _arm = crate::gpu::resident::remap_guard();
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
+    if v.slots & sec::WATCHED != 0 {
+        // (The frame allocators' blocks: the engine never takes one apart.)
+        crate::error!("mem: the watched memory {:#x}+{:#x} can't be split at {at:#x}", v.start, v.size);
+        sec::split_end();
+        return;
+    }
     if v.slots & sec::LOOSE != 0 {
         // (Private memory: two pieces, empty: its images hold what was in it.)
-        let r = sec::unmap_loose(v.start, v.size).and_then(|_| sec::map_loose(v.start, lo, false)).and_then(|_| sec::map_loose(at, v.end() - at, false));
+        let r = sec::unmap_loose(v.start, v.size).and_then(|_| sec::map_loose(v.start, lo)).and_then(|_| sec::map_loose(at, v.end() - at));
         sec::split_end();
         crate::gpu::resident::settled(v.start, v.size);
         if let Err(e) = r {
@@ -3868,6 +3891,28 @@ impl MemState {
         let addr = self.find_free(self.internal_cursor, size, PAGE, MODULE_BASE).ok_or(MemError::NoSpace)?;
         self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
         self.internal_cursor = addr + size;
+        Ok(addr)
+    }
+
+    /// Address space of the port's own inside [from, to), whole 64 KiB: the first free there. With `loose` memory is there
+    /// as soon as something touches it (`sections::map_loose`); without, only while it is lent (`sections::Loan`).
+    pub fn alloc_addresses(&mut self, from: u64, to: u64, size: u64, loose: bool, name: &str) -> Result<u64, MemError> {
+        const GRAIN: u64 = 64 << 10;
+        if !crate::sections::on() {
+            return Err(MemError::Invalid);
+        }
+        let size = align_up(size, GRAIN);
+        let addr = self.find_free(from, size, GRAIN, to).ok_or(MemError::NoSpace)?;
+        if loose {
+            if let Err(e) = crate::sections::map_loose(addr, size) {
+                crate::warn!("mem: {e}");
+                return Err(MemError::HostFailure(0));
+            }
+        }
+        let prot = PROT_CPU_READ | PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE;
+        self.vmas.insert(addr, Vma { start: addr, size, kind: VmaKind::Internal, prot, phys: 0, mtype: 0, name: name.to_string(), slots: crate::sections::LOOSE, off: 0, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+        self.rg_update(addr, addr + size);
+        bump_gen(addr, addr + size);
         Ok(addr)
     }
 }

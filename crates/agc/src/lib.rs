@@ -21,6 +21,7 @@ pub mod draws;
 pub mod images;
 pub mod keep;
 pub mod programs;
+pub mod quick;
 pub mod regs;
 pub mod samplers;
 pub mod space;

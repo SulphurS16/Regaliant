@@ -539,6 +539,8 @@ pub struct Images {
     _none: Option<Slots>,
     /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go; grown, shrunk.
     pub counts: [AtomicU64; 8],
+    /// How often what can be drawn into was made, replaced or let go (`version`).
+    version: AtomicU64,
     /// How many of their largest levels textures from files are made without (test runs beside other
     /// programs: a quarter of the card's memory for each), 0 none.
     pub without: std::sync::atomic::AtomicU32,
@@ -557,7 +559,20 @@ impl Images {
         if none.is_none() {
             gpu::say(1, "images: the table's first entries were taken before: a descriptor without a number may name an image");
         }
-        Images { gpu, by_base: Mutex::new(BTreeMap::new()), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), without: Default::default() }
+        Images { gpu, by_base: Mutex::new(BTreeMap::new()), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default() }
+    }
+
+    /// Changes whenever a target is made, replaced or let go: what `target_at` said before is right as long as this, read
+    /// before it, stays.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// (With the images held.)
+    fn changed(&self, l: &[Arc<Tex>]) {
+        if l.iter().any(|x| x.target) {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// The image of the texture whose memory begins at `base` (the newest of those there).
@@ -618,6 +633,7 @@ impl Images {
         let keys: Vec<u64> = g.range(a..a + n).map(|(&k, _)| k).collect();
         for k in keys {
             if let Some(v) = g.remove(&k) {
+                self.changed(&v);
                 self.counts[5].fetch_add(v.len() as u64, Relaxed);
             }
         }
@@ -638,6 +654,7 @@ impl Images {
         let mut g = self.by_base.lock();
         let Some(v) = g.get_mut(&t.base) else { return };
         let before = v.len();
+        self.changed(v);
         v.retain(|x| x.first != n);
         self.counts[5].fetch_add((before - v.len()) as u64, Relaxed);
         if v.is_empty() {
@@ -660,6 +677,9 @@ impl Images {
     /// under way may be reading them, so that `old` stays too.
     pub fn grow(&self, old: &Arc<Tex>, drop: u32, levels: &[(u32, u32, u32, &[u8])]) -> Result<Arc<Tex>, String> {
         let drop = drop.max(left_out(&old.t, old.written, self.without.load(Relaxed)));
+        // (Whole levels only, one after another from those it holds.)
+        let whole = |m: &u32| levels.iter().filter(|l| l.0 == *m).map(|l| l.2).sum::<u32>() >= old.layers.max(1);
+        let drop = (drop..old.drop).rev().take_while(whole).last().unwrap_or(old.drop);
         if drop >= old.drop || old.written || old.t.three_d() {
             self.upload(old, levels)?;
             return Ok(old.clone());
@@ -674,7 +694,7 @@ impl Images {
         let staging = self.gpu.staging_buffer(new.iter().map(|l| l.3.len() as u64).sum::<u64>().max(16))?;
         let mut c = self.gpu.commands()?;
         c.image(&image, Access::Nothing, Access::CopyTo);
-        c.image(&old.image, Access::All, Access::CopyFrom);
+        c.image(&old.image, Access::Work, Access::CopyFrom);
         c.barriers();
         for m in old.drop..old.levels {
             let (w, h) = old.size(m);
@@ -689,8 +709,8 @@ impl Images {
             c.copy_to_image(&staging, at, 0, 0, &image, &Region { mip: m - drop, layer, layers, offset: [0; 3], size: [w, h, 1] }, false);
             at += px.len() as u64;
         }
-        c.image(&old.image, Access::CopyFrom, Access::All);
-        c.image(&image, Access::CopyTo, Access::All);
+        c.image(&old.image, Access::CopyFrom, Access::Work);
+        c.image(&image, Access::CopyTo, Access::Work);
         self.gpu.submit(vec![c.finish()], &[], None)?;
         // (After the copies in the queue: work that reads these entries comes later still.)
         own.stand(self.gpu, old.drop);
@@ -734,6 +754,7 @@ impl Images {
     fn replace(&self, old: &Arc<Tex>, new: &Arc<Tex>) {
         if let Some(x) = self.by_base.lock().get_mut(&old.t.base).and_then(|v| v.iter_mut().find(|x| Arc::ptr_eq(x, old))) {
             *x = new.clone();
+            self.changed(std::slice::from_ref(new));
         }
     }
 
@@ -758,6 +779,7 @@ impl Images {
             let mut g = self.by_base.lock();
             let v = g.entry(t.base).or_default();
             v.insert(0, tex.clone());
+            self.changed(v);
             // (Made again and again over the same memory: the oldest let go.)
             v.truncate(16);
         }
@@ -839,7 +861,7 @@ impl Images {
                 c.clear_image(&image, m, 0, layers, [0.0; 4], false);
             }
         }
-        c.image(&image, Access::CopyTo, Access::All);
+        c.image(&image, Access::CopyTo, Access::Work);
         self.gpu.submit(vec![c.finish()], &[], None)?;
         own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
@@ -858,7 +880,7 @@ impl Images {
         let staging = self.gpu.staging_buffer(bytes)?;
         let mut at = 0u64;
         let mut c = self.gpu.commands()?;
-        c.image(&tex.image, Access::All, Access::CopyTo);
+        c.image(&tex.image, Access::Work, Access::CopyTo);
         c.barriers();
         for &(mip, layer, layers, px) in levels.iter().filter(|l| l.0 >= tex.drop) {
             // SAFETY: inside the staging buffer, ours and not in use.
@@ -869,7 +891,7 @@ impl Images {
             at += px.len() as u64;
             self.counts[2].fetch_add(1, Relaxed);
         }
-        c.image(&tex.image, Access::CopyTo, Access::All);
+        c.image(&tex.image, Access::CopyTo, Access::Work);
         self.gpu.submit(vec![c.finish()], &[], None)?;
         self.counts[3].fetch_add(bytes, Relaxed);
         Ok(())

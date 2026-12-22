@@ -64,7 +64,8 @@ pub enum Op {
     Instances(u32),
     /// A base for indirect arguments: 1 draws, 2 dispatches.
     Base { index: u32, addr: u64 },
-    Dispatch { groups: [u32; 3], initiator: u32 },
+    /// (`leaves`: the results it leaves for the processor, `build::leaves`; 0 none.)
+    Dispatch { groups: [u32; 3], initiator: u32, leaves: u32 },
     /// An indirect dispatch: its arguments at `addr` (compute queues name them: `own`), else at the
     /// dispatch base plus `offset`.
     DispatchIndirect { own: bool, offset: u32, addr: u64, initiator: u32 },
@@ -667,7 +668,7 @@ impl Snapshot {
                     Op::IndexSize(n) => [4, n as u64, 0, 0, 0],
                     Op::Instances(n) => [5, n as u64, 0, 0, 0],
                     Op::Base { index, addr } => [6, index as u64, addr, 0, 0],
-                    Op::Dispatch { groups, initiator } => [7, groups[0] as u64, groups[1] as u64, groups[2] as u64, initiator as u64],
+                    Op::Dispatch { groups, initiator, leaves } => [7, groups[0] as u64, groups[1] as u64, groups[2] as u64, initiator as u64 | (leaves as u64) << 32],
                     Op::DispatchIndirect { own, offset, addr, initiator } => [8, own as u64, offset as u64, addr, initiator as u64],
                     Op::Draw { kind, count, offset, initiator, .. } => [9, kind as u64, count as u64, offset as u64, initiator as u64],
                     Op::DrawIndirect { kind, .. } => [10, kind as u64, 0, 0, 0],
@@ -711,7 +712,7 @@ impl Snapshot {
                     4 => Op::IndexSize(t[1] as u32),
                     5 => Op::Instances(t[1] as u32),
                     6 => Op::Base { index: t[1] as u32, addr: t[2] },
-                    7 => Op::Dispatch { groups: [t[1] as u32, t[2] as u32, t[3] as u32], initiator: t[4] as u32 },
+                    7 => Op::Dispatch { groups: [t[1] as u32, t[2] as u32, t[3] as u32], initiator: t[4] as u32, leaves: (t[4] >> 32) as u32 },
                     8 => Op::DispatchIndirect { own: t[1] != 0, offset: t[2] as u32, addr: t[3], initiator: t[4] as u32 },
                     9 => Op::Draw { kind: t[1] as u8, count: t[2] as u32, offset: t[3] as u32, initiator: t[4] as u32, words },
                     10 => Op::DrawIndirect { kind: t[1] as u32, words },
@@ -862,7 +863,7 @@ mod tests {
     fn commands_come_back_in_order_with_their_words() {
         let base = 0x7000_0000_0000u64;
         put(1, base, 3, regs(), &[7]);
-        put(1, base + 12, 5, Op::Dispatch { groups: [4, 1, 1], initiator: 0x41 }, &[]);
+        put(1, base + 12, 5, Op::Dispatch { groups: [4, 1, 1], initiator: 0x41, leaves: 0 }, &[]);
         put(1, base + 32, 2, Op::Effect { op: 0x46, words: Span::default() }, &[0x407]);
         let s = snapshot(&[(base, 10)], &mut none);
         let l = &s.lists[s.top[0]];

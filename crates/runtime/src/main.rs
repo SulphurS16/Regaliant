@@ -931,7 +931,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 };
                 match range {
                     Some((vlo, vhi)) => {
-                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.searched()).map(|m| (m.start, m.end(), m.name.clone())).collect();
                         let mut hits = Vec::new();
                         let t0 = Instant::now();
                         for (lo, hi, name) in &spans {
@@ -1020,7 +1020,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 };
                 match range {
                     Some((vlo, vhi)) => {
-                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.searched()).map(|m| (m.start, m.end(), m.name.clone())).collect();
                         let mut hits = Vec::new();
                         let t0 = Instant::now();
                         for (lo, hi, name) in &spans {
@@ -1235,7 +1235,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     Err("usage: findstr <text>".into())
                 } else {
                     let needle = text.as_bytes();
-                    let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                    let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.searched()).map(|m| (m.start, m.end(), m.name.clone())).collect();
                     let mut hits = Vec::new();
                     let t0 = Instant::now();
                     for (lo, hi, name) in &spans {

@@ -20,7 +20,8 @@
 
 use crate::draws::Gfx;
 use crate::images::{Images, Kind, Tex};
-use crate::programs::{GfxKey, Programs};
+use crate::programs::{GfxKey, Program, Programs, Shader, KEY_WORDS};
+use crate::quick::{Map, Set};
 use crate::regs::Regs;
 use crate::space::Space;
 use crate::tape::{Op, Snapshot};
@@ -28,6 +29,7 @@ use gpu::{Access, Commands, Gpu};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 
@@ -109,12 +111,12 @@ enum Did {
     Dispatch { program: u64, groups: [u32; 3] },
     Indirect { program: u64 },
     /// (`args`: an indirect draw's, `count` of them at most.)
-    Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, args: Option<u64>, state: Box<DrawState> },
+    Draw { vs: u64, ps: u64, count: u32, instances: u32, rect: bool, width: u32, height: u32, colors: u8, depth: bool, indexed: bool, args: Option<u64>, state: u32 },
     ClearDepth { width: u32, height: u32 },
     ClearColor { width: u32, height: u32 },
 }
 
-/// The rest of a recorded draw's state, said with it (read by `Debug` alone).
+/// The rest of a recorded draw's state, said with it (by `Debug` alone, some of it): kept once for those that share it.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct DrawState {
@@ -128,13 +130,13 @@ struct DrawState {
     depth_size: (u32, u32),
 }
 
-impl std::fmt::Display for Did {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl Did {
+    /// In words (`states`: the draws' states of its recording).
+    fn said(&self, states: &[DrawState]) -> String {
         match *self {
-            Did::Dispatch { program, groups } => write!(f, "dispatch of {program:#x}, {}x{}x{} groups", groups[0], groups[1], groups[2]),
-            Did::Indirect { program } => write!(f, "indirect dispatch of {program:#x}"),
-            Did::Draw { vs, ps, count, instances, rect, width, height, colors, depth, indexed, args, ref state } => write!(
-                f,
+            Did::Dispatch { program, groups } => format!("dispatch of {program:#x}, {}x{}x{} groups", groups[0], groups[1], groups[2]),
+            Did::Indirect { program } => format!("indirect dispatch of {program:#x}"),
+            Did::Draw { vs, ps, count, instances, rect, width, height, colors, depth, indexed, args, state } => format!(
                 "{}draw{} of {vs:#x} and {ps:#x}, {}, into {width}x{height} (colour targets {colors:#04b}{}); {:?}",
                 if indexed { "indexed " } else { "" },
                 if rect { " of rects" } else { "" },
@@ -143,16 +145,113 @@ impl std::fmt::Display for Did {
                     None => format!("{count} {} x{instances}", if indexed { "indices" } else { "vertices" }),
                 },
                 if depth { ", depth" } else { "" },
-                state
+                states.get(state as usize)
             ),
-            Did::ClearDepth { width, height } => write!(f, "depth clear of {width}x{height}"),
-            Did::ClearColor { width, height } => write!(f, "colour clear of {width}x{height}"),
+            Did::ClearDepth { width, height } => format!("depth clear of {width}x{height}"),
+            Did::ClearColor { width, height } => format!("colour clear of {width}x{height}"),
         }
     }
 }
 
-/// What the completion thread gets for each submission: its number, the flips it carries, what it holds.
-type Done = (u64, Vec<u64>, Vec<Did>);
+/// What the completion thread gets for each submission: its number, the flips it carries, what it holds with the draws'
+/// states, the card's clock before and after it (`Walker::clock`).
+type Done = (u64, Vec<u64>, Vec<Did>, Vec<DrawState>, Option<(u32, u32)>);
+
+/// One of `Counts` goes up. (The builder's thread alone writes them: no other's word has to be waited for.)
+fn up(a: &AtomicU64, n: u64) {
+    a.store(a.load(Relaxed) + n, Relaxed);
+}
+
+/// How many dwords of a program at `a` may be read.
+fn readable(space: &Space, host: &Arc<dyn Host>, a: u64) -> usize {
+    match space.find(a) {
+        Some(p) => ((p.guest + p.size - a) / 4) as usize,
+        None => host.readable_dwords(a),
+    }
+    .min(crate::programs::MOST_DWORDS)
+}
+
+/// A program known by its place: its first words as they were, the submission they were last looked at in (while one is
+/// carried out its programs stay), the address it is told.
+struct Known<T> {
+    first: [u32; KEY_WORDS],
+    turn: u64,
+    it: T,
+    told: u64,
+}
+
+impl<T> Known<T> {
+    fn new(host: &dyn Host, a: u64, turn: u64, it: T, told: u64) -> Known<T> {
+        let mut first = [0; KEY_WORDS];
+        // (One that can't be read, near a mapping's end: looked up again each time.)
+        let turn = if host.read(a, &mut first) { turn } else { 0 };
+        Known { first, turn, it, told }
+    }
+    fn still(&self, host: &dyn Host, a: u64) -> bool {
+        let mut now = [0; KEY_WORDS];
+        host.read(a, &mut now) && now == self.first
+    }
+}
+
+/// Mappings looked up lately (`Walker::near`), by 4 MiB pieces of the game's addresses.
+const NEAR: usize = 64;
+struct Near {
+    /// The space's version it is right for, the recording that holds its import.
+    version: u64,
+    recording: u64,
+    place: crate::space::Place,
+}
+
+/// What a draw's state is worked out from: the queue, how often its context registers changed, the topology and the indices'
+/// size, the programs (address, RSRC2), the user SGPR an indirect draw names for its start instance, whether it takes indices,
+/// the submission.
+#[derive(Clone, Copy, PartialEq)]
+struct Asked {
+    queue: usize,
+    context: u64,
+    uconfig: [u32; 2],
+    programs: [(u64, u32); 2],
+    instance: Option<Option<u32>>,
+    indexed: bool,
+    turn: u64,
+}
+
+/// A target drawn into: the texture, its view, the level, the slice.
+type Into_ = (Arc<Tex>, Arc<gpu::View>, u32, u32);
+
+/// A draw's state worked out, for it and for those after it that ask for the same.
+struct Ready {
+    asked: Asked,
+    /// The images' version its targets are right for.
+    images: u64,
+    g: Gfx,
+    start: Option<u32>,
+    colors: [Option<Into_>; 8],
+    depth: Option<Into_>,
+    /// The programs, each with the address it is told.
+    vs: (Arc<Shader>, u64),
+    ps: Option<(Arc<Shader>, u64)>,
+    pipe: Arc<gpu::Pipeline>,
+    /// The pass it draws in, and the number of the one that was.
+    pass: PassNow,
+    pass_no: u64,
+    state: DrawState,
+    /// The recording its state is kept in, and where (`Walker::states`).
+    state_at: Option<(u64, u32)>,
+}
+
+impl Ready {
+    fn targets(&self) -> impl Iterator<Item = &Into_> {
+        self.colors.iter().flatten().chain(&self.depth)
+    }
+}
+
+/// What a dispatch leaves for the processor in the results' memory (`Space::results`): `bytes` from `at` on, both multiples of
+/// 16, as one word (`tape::Op::Dispatch`); fewer than `LEAVES_MOST`.
+pub fn leaves(at: u64, bytes: u64) -> u32 {
+    (at / 16) as u32 | ((bytes / 16) as u32) << 20
+}
+pub const LEAVES_MOST: u64 = 16 << 12;
 
 /// Bytes of the ring of commands' SGPR data.
 const RING: u64 = 64 << 20;
@@ -172,6 +271,9 @@ pub struct Counts {
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
     pub barriers: AtomicU64,
+    /// Barriers that show what was written to those who read arguments; passes begun again for one.
+    pub shown: AtomicU64,
+    pub again: AtomicU64,
     pub copies: AtomicU64,
     pub flips: AtomicU64,
     /// Clears of targets the engine asked for (`tape::CLEAR_COLOR`, `CLEAR_DEPTH`).
@@ -181,6 +283,9 @@ pub struct Counts {
     pub skipped: AtomicU64,
     pub gaps: AtomicU64,
     pub card_submissions: AtomicU64,
+    /// Nanoseconds the builder had something to do, and the card worked on what it submitted.
+    pub busy: AtomicU64,
+    pub card: AtomicU64,
 }
 
 pub struct Builder {
@@ -188,7 +293,7 @@ pub struct Builder {
     pub counts: Arc<Counts>,
     pub programs: Arc<Programs>,
     /// The queues' walks parked at waits, for the status report: (queue, what it waits for).
-    parked: Arc<Mutex<Vec<(u32, String)>>>,
+    parked: Arc<Mutex<Vec<(u32, Wait)>>>,
 }
 
 impl Builder {
@@ -199,19 +304,20 @@ impl Builder {
         let (done_tx, done_rx) = mpsc::channel::<Done>();
         let (mut w, record) = Walker::new(host.clone(), space, images, done_tx)?;
         let (counts, programs, parked) = (w.counts.clone(), w.programs.clone(), w.parked.clone());
+        w.clock = true;
         std::thread::Builder::new().name("render-build".into()).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
-        let h = host.clone();
+        let (h, count) = (host.clone(), counts.clone());
         std::thread::Builder::new()
             .name("render-done".into())
             .spawn(move || {
                 let mut told = 0;
-                while let Ok((n, tickets, did)) = done_rx.recv() {
+                while let Ok((n, tickets, did, states, span)) = done_rx.recv() {
                     if !gpu.wait(n) && told < 3 {
                         // (What it held, and the loop watchdog's record: a program stopped there names itself.)
                         told += 1;
                         let mut s = format!("render: the card stopped answering at submission {n}, which holds {} commands", did.len());
                         for (k, d) in did.iter().enumerate().take(48) {
-                            s += &format!("\n    {k}: {d}");
+                            s += &format!("\n    {k}: {}", d.said(&states));
                         }
                         if did.len() > 48 {
                             s += &format!("\n    ({} more)", did.len() - 48);
@@ -225,6 +331,9 @@ impl Builder {
                     }
                     for t in tickets {
                         h.flip_done(t);
+                    }
+                    if let Some((Some(a), Some(b))) = span.map(|(a, b)| (gpu.answer(gpu::Query::Time, a), gpu.answer(gpu::Query::Time, b))) {
+                        count.card.fetch_add((b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
                     }
                     gpu.collect();
                     space.collect();
@@ -249,7 +358,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers, {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -261,6 +370,8 @@ impl Builder {
             l(&c.waits),
             l(&c.waits_parked),
             l(&c.barriers),
+            l(&c.shown),
+            l(&c.again),
             l(&c.copies),
             l(&c.clears),
             l(&c.reports),
@@ -271,7 +382,7 @@ impl Builder {
         );
         let p = self.parked.lock();
         if !p.is_empty() {
-            s += &format!("; parked now: {}", p.iter().map(|(q, w)| format!("queue {q:#x} at {w}")).collect::<Vec<_>>().join(", "));
+            s += &format!("; parked now: {}", p.iter().map(|(q, w)| format!("queue {q:#x} at {w:x?}")).collect::<Vec<_>>().join(", "));
         }
         s
     }
@@ -319,16 +430,28 @@ impl Walker {
             counts: counts.clone(),
             parked: parked.clone(),
             queues: Vec::new(),
-            labels: HashMap::new(),
+            labels: Map::default(),
             round_labels: Vec::new(),
             cmd: None,
             tickets: Vec::new(),
             ring,
             ring_at: 0,
+            ring_free: 0,
             ring_used: VecDeque::new(),
-            round: Vec::new(),
-            round_bytes: 0,
+            seen_done: Cell::new(0),
+            recording: 1,
+            turn: 1,
             held: Vec::new(),
+            header: space.header(),
+            near: std::array::from_fn(|_| None),
+            near_version: 0,
+            compute: Map::default(),
+            shaders: Map::default(),
+            last: None,
+            pass_no: 0,
+            indirect_passes: Set::default(),
+            states: Vec::new(),
+            state_set: (0, 0),
             gds_clear: true,
             cleared: host.cleared(),
             said: HashMap::new(),
@@ -350,14 +473,113 @@ impl Walker {
             lod_report: None,
             keep_due: None,
             starts: HashMap::new(),
-            crew: Self::crew(&host, &programs),
-            asked: Default::default(),
+            crew: Self::crew(&host, space, &programs),
             times: None,
+            order: None,
+            spans: None,
+            clock: false,
+            span: None,
+            sync: Order::default(),
+            whole: false,
             pass_text: String::new(),
             pass_draws: 0,
             until: None,
         };
         Ok((w, record))
+    }
+}
+
+/// What work waits for (docs/native/AGC.md section 8). The game's cache actions, partial flushes and waits are noted, and
+/// carried out as one barrier in front of the work after them, if there was any before them: a frame of the courtyard
+/// has some 365 such places and names each several times over. Its labels are written behind the next barrier, or
+/// at the submission's end: on the console, too, they wait for the work before them and nothing waits for them but
+/// who asks for them.
+///
+/// The arguments of indirect draws and dispatches are left out of these barriers (`gpu::Access::Arguments`: naming them
+/// makes one nine times as dear and more): what was written is shown to them only in front of a command that reads some.
+#[derive(Default)]
+struct Order {
+    /// There is work the last barrier doesn't cover.
+    work: bool,
+    /// It has to be done before anything more.
+    wanted: bool,
+    /// A pass ended since the last barrier: the next one's targets may be the same.
+    pass: bool,
+    /// How many barriers there had been when what was written was last shown to whatever reads arguments: what came after
+    /// that many isn't. (Without a barrier of the game's since, nothing after it waits for anything written since.)
+    told: Option<u64>,
+    /// Barriers carried out so far.
+    barriers: u64,
+    /// The game's labels to be written once the work so far is done.
+    late: Vec<Write>,
+    /// What programs left for the processor and it hasn't got yet: (from, bytes) in the results' memory.
+    left: Vec<(u64, u64)>,
+    /// What its command processor writes otherwise: there for the work after it.
+    early: Vec<Write>,
+    /// Addresses something waited for: labels, whatever writes them.
+    labels: Set<u64>,
+    /// Labels written while there was work no barrier covered: how many barriers there had been.
+    open: Map<u64, u64>,
+}
+
+/// Dwords for the game's memory: the address, its place, the values.
+struct Write {
+    addr: u64,
+    import: Arc<crate::space::Import>,
+    at: u64,
+    vals: Words,
+    /// The process's own memory behind it, where the card has a copy (`Space::twin`): the processor reads that.
+    behind: Option<(Arc<crate::space::Import>, u64)>,
+}
+
+/// A write's dwords: nearly always one or two, in place.
+enum Words {
+    Few([u32; 2], usize),
+    Many(Vec<u32>),
+}
+
+impl Words {
+    fn of(v: &[u32]) -> Words {
+        match *v {
+            [a] => Words::Few([a, 0], 1),
+            [a, b] => Words::Few([a, b], 2),
+            _ => Words::Many(v.to_vec()),
+        }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Words::Few(v, n) => &v[..*n],
+            Words::Many(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Words {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self {
+            Words::Few(v, n) => &mut v[..*n],
+            Words::Many(v) => v,
+        }
+    }
+}
+
+impl Order {
+    /// Another write waits. (Those waiting go out side by side: where two meet, both hold the later one's values, so that
+    /// their order doesn't matter. Nothing on the card could have told the values before apart.)
+    fn write(&mut self, w: Write, label: bool) {
+        let end = |x: &Write| x.addr + 4 * x.vals.len() as u64;
+        for x in self.early.iter_mut().chain(&mut self.late) {
+            for a in (x.addr.max(w.addr)..end(x).min(end(&w))).step_by(4) {
+                x.vals[(a - x.addr) as usize / 4] = w.vals[(a - w.addr) as usize / 4];
+            }
+        }
+        let to = if label { &mut self.late } else { &mut self.early };
+        to.retain(|x| x.addr < w.addr || end(x) > end(&w));
+        to.push(w);
     }
 }
 
@@ -423,7 +645,7 @@ struct Indirect {
 }
 
 /// The targets of the pass under way: each slot's texture, level and slice.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PassNow {
     colors: [Option<(usize, u32, u32)>; 8],
     depth: Option<(usize, u32, u32)>,
@@ -444,24 +666,44 @@ struct Walker {
     left: HashMap<&'static str, u64>,
     programs: Arc<Programs>,
     counts: Arc<Counts>,
-    parked: Arc<Mutex<Vec<(u32, String)>>>,
+    parked: Arc<Mutex<Vec<(u32, Wait)>>>,
     queues: Vec<Queue>,
     /// Labels the recorded work writes, by dword address: the value, and the card's submission that
     /// writes it (`ROUND`: the recording not yet submitted; None: its value is not known until that
     /// submission is done, a copy).
-    labels: HashMap<u64, (Option<u32>, u64)>,
+    labels: Map<u64, (Option<u32>, u64)>,
     /// The labels the current recording writes (their submission set when it is submitted: other
     /// threads submit too, uploads, so its number is known only then).
     round_labels: Vec<u64>,
     cmd: Option<Commands>,
     tickets: Vec<u64>,
     ring: gpu::Buffer,
+    /// Bytes of the ring given out so far, and those the card is done with, counted on for ever (`ring`).
     ring_at: u64,
-    /// The ring's stretches in use: (start, end, the card's submission using them), oldest first.
-    ring_used: VecDeque<(u64, u64, u64)>,
-    /// The current recording's stretches of the ring, and its bytes.
-    round: Vec<(u64, u64)>,
-    round_bytes: u64,
+    ring_free: u64,
+    /// Up to where each submission uses the ring, oldest first: (bytes given out, the submission).
+    ring_used: VecDeque<(u64, u64)>,
+    /// The last submission the card was found to be done with.
+    seen_done: Cell<u64>,
+    /// The number of the recording under way, and of the submission of the game's being carried out.
+    recording: u64,
+    turn: u64,
+    /// The address block's header, the same in every command (`Space::header`).
+    header: [u32; 4],
+    near: [Option<Near>; NEAR],
+    near_version: u64,
+    /// Programs known by their place: compute (address, RSRC2, threads), graphics (address, RSRC2, the start instance's
+    /// SGPR, a pixel program's facts).
+    compute: Map<(u64, u32, [u32; 3]), Known<Arc<Program>>>,
+    shaders: Map<(u64, u32, Option<u32>, Option<crate::draws::PixelFacts>), Known<Arc<Shader>>>,
+    /// The last draw's state.
+    last: Option<Box<Ready>>,
+    /// Passes begun so far; those whose draws read arguments.
+    pass_no: u64,
+    indirect_passes: Set<PassNow>,
+    /// The states of the recording's draws, and the one set in it: (the recording, which).
+    states: Vec<DrawState>,
+    state_set: (u64, u32),
     /// Imports the current recording names, held until it is submitted (`space::Import`).
     held: Vec<Arc<crate::space::Import>>,
     /// The global data share is cleared in the first recording.
@@ -498,13 +740,21 @@ struct Walker {
     keep_due: Option<(std::path::PathBuf, u64)>,
     /// The vertex programs asked about, and their start instance's user SGPR and one (0: none).
     starts: HashMap<u64, u32>,
-    /// Compute programs of submissions taken and not reached yet, made by a crew of threads (`look_ahead`):
-    /// where they are asked for, and those asked for already.
-    crew: Option<mpsc::Sender<Wanted>>,
-    asked: std::collections::HashSet<(u64, u32, [u32; 3])>,
+    /// Compute programs of submissions taken and not reached yet, made by a crew of threads (`look_ahead`).
+    crew: Option<mpsc::Sender<Arc<Snapshot>>>,
     /// The card's clock noted after each piece of work, and what the piece was (`Stepper::time`; empty: a
     /// recording's begin). None: not asked for.
     times: Option<Vec<(u32, String)>>,
+    /// What was carried out, one after another, with every command that makes work wait (`Stepper::order`).
+    order: Option<Vec<String>>,
+    /// The card's clock at each submission's begin and end (`Stepper::busy`). None: not asked for.
+    spans: Option<Vec<(u32, u32)>>,
+    /// The same told to the completion thread (`Counts::card`).
+    clock: bool,
+    span: Option<u32>,
+    sync: Order,
+    /// Every barrier names everything, arguments too (`Stepper::whole`: to compare).
+    whole: bool,
     /// The pass under way, said with its time: its targets, its draws so far.
     pass_text: String,
     pass_draws: u32,
@@ -539,6 +789,7 @@ impl Walker {
     fn run(&mut self, rx: mpsc::Receiver<(u32, Snapshot)>) {
         let mut idle_since: Option<std::time::Instant> = None;
         let mut last_line = std::time::Instant::now();
+        let mut before = [0u64; 3];
         loop {
             // New submissions: wait for one while nothing can go on, but look at parked waits every
             // millisecond (the processor may meet them).
@@ -555,7 +806,11 @@ impl Walker {
             for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                 self.take(q, Arc::new(s));
             }
+            let from = std::time::Instant::now();
             let any = self.drain();
+            if any {
+                up(&self.counts.busy, from.elapsed().as_nanos() as u64);
+            }
             if let Some((dir, flips)) = self.keep_due.take() {
                 self.keep_frames(&rx, dir, flips);
             }
@@ -571,15 +826,21 @@ impl Walker {
             } else {
                 idle_since = None;
             }
+            self.refresh();
             self.check_watchdog();
             if last_line.elapsed() > std::time::Duration::from_secs(5) {
+                let s = last_line.elapsed().as_secs_f64();
                 last_line = std::time::Instant::now();
+                let now = [&self.counts.flips, &self.counts.busy, &self.counts.card].map(|a| a.load(Relaxed));
+                let of = |k: usize| (now[k] - before[k]) as f64 / 1e6 / (now[0] - before[0]).max(1) as f64;
+                let pace = format!("{:.1} flips a second since the last line, the builder at work for {:.1} ms of each, the card for {:.1} ms", (now[0] - before[0]) as f64 / s, of(1), of(2));
+                before = now;
                 let parked: Vec<String> = self.queues.iter().filter_map(|q| q.parked.map(|w| format!("queue {:#x} at {}", q.id, self.describe(w)))).collect();
                 let c = &self.counts;
                 self.host.say(
                     0,
                     &format!(
-                        "render: work so far: {} submissions, {} dispatches, {} draws ({} drawn; left out: {}), {} label writes, {} waits ({} parked), {} flips, {} commands left out; {} queues; {}{}",
+                        "render: {pace}; work so far: {} submissions, {} dispatches, {} draws ({} drawn; left out: {}), {} label writes, {} waits ({} parked), {} flips, {} commands left out; {} queues; {}{}",
                         c.submissions.load(Relaxed),
                         c.dispatches.load(Relaxed),
                         c.draws.load(Relaxed),
@@ -745,7 +1006,7 @@ impl Walker {
             }
             self.queues.push(Queue {
                 id: q.id,
-                regs: Regs { sh: part(&q.sh)?, ctx: part(&q.ctx)?, uconfig: part(&q.uconfig)? },
+                regs: Regs { sh: part(&q.sh)?, ctx: part(&q.ctx)?, uconfig: part(&q.uconfig)?, changes: 0 },
                 ctx_stack: stack,
                 pending: q.pending.iter().cloned().collect(),
                 walk: q.walk.as_ref().map(|(s, stack, top)| Walk { snap: s.clone(), stack: stack.clone(), top: *top }),
@@ -758,7 +1019,9 @@ impl Walker {
         }
         self.labels.clear();
         self.round_labels.clear();
-        self.ring_at = 0;
+        self.last = None;
+        self.compute.clear();
+        self.shaders.clear();
         self.gds_clear = false;
         if k.gds.is_empty() {
             return Ok(());
@@ -791,20 +1054,21 @@ impl Walker {
         }
     }
 
-    /// Threads that make the programs submissions name before the builder gets to them (none with
-    /// `Host::switch("alone")`).
-    fn crew(host: &Arc<dyn Host>, programs: &Arc<Programs>) -> Option<mpsc::Sender<Wanted>> {
+    /// Threads that make the compute programs submissions name before the builder gets to them (none with
+    /// `Host::switch("alone")`): one looks through the submissions, the others make what it finds. (Each list binds its
+    /// programs itself, so the registers before it don't matter.)
+    fn crew(host: &Arc<dyn Host>, space: &'static Space, programs: &Arc<Programs>) -> Option<mpsc::Sender<Arc<Snapshot>>> {
         if host.switch("alone") {
             return None;
         }
-        let (tx, rx) = mpsc::channel::<Wanted>();
-        let rx = Arc::new(Mutex::new(rx));
+        let (want, wanted) = mpsc::channel::<Wanted>();
+        let wanted = Arc::new(Mutex::new(wanted));
         let n = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 12));
         for _ in 0..n {
-            let (rx, host, programs) = (rx.clone(), host.clone(), programs.clone());
+            let (wanted, host, programs) = (wanted.clone(), host.clone(), programs.clone());
             let run = move || {
                 loop {
-                    let next = rx.lock().recv();
+                    let next = wanted.lock().recv();
                     let Ok((a, rsrc2, threads, readable)) = next else { return };
                     programs.compute(a, threads, rsrc2, readable, &|a, out| host.read(a, out));
                 }
@@ -813,33 +1077,67 @@ impl Walker {
                 break;
             }
         }
-        Some(tx)
-    }
-
-    /// The compute programs `s` names, asked of the crew where none asked for them before. (Each list
-    /// binds its programs itself, so the registers before it don't matter.)
-    fn look_ahead(&mut self, s: &Snapshot) {
-        use crate::tape::Space;
-        let Some(crew) = &self.crew else { return };
-        let mut regs = Regs::default();
-        for l in &s.lists {
-            for (e, w) in l.iter() {
-                match e.op {
-                    Op::Set { space: Space::Sh, reg, .. } => regs.set(Space::Sh, reg, w),
-                    Op::Pairs { space: Space::Sh, .. } => regs.pairs(Space::Sh, w),
-                    Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
-                        let r = regs.compute();
-                        if r.address != 0 && r.rsrc2 != 0 && self.asked.insert((r.address, r.rsrc2, r.threads)) {
-                            let readable = self.readable(r.address);
-                            if readable > 0 {
-                                let _ = crew.send((r.address, r.rsrc2, r.threads, readable));
+        let (tx, rx) = mpsc::channel::<Arc<Snapshot>>();
+        let host = host.clone();
+        let look = move || {
+            use crate::tape::Space;
+            let (mut regs, mut asked) = (Regs::default(), crate::quick::Set::default());
+            while let Ok(s) = rx.recv() {
+                regs.sh.fill(0);
+                for (e, w) in s.lists.iter().flat_map(|l| l.iter()) {
+                    match e.op {
+                        Op::Set { space: Space::Sh, reg, .. } => regs.set(Space::Sh, reg, w),
+                        Op::Pairs { space: Space::Sh, .. } => regs.pairs(Space::Sh, w),
+                        Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
+                            let r = regs.compute();
+                            if r.address != 0 && r.rsrc2 != 0 && asked.insert((r.address, r.rsrc2, r.threads)) {
+                                let readable = readable(space, &host, r.address);
+                                if readable > 0 && want.send((r.address, r.rsrc2, r.threads, readable)).is_err() {
+                                    return;
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+        };
+        std::thread::Builder::new().name("render-look".into()).spawn(look).ok().map(|_| tx)
+    }
+
+    /// The compute programs `s` names, asked of the crew.
+    fn look_ahead(&self, s: &Arc<Snapshot>) {
+        if let Some(c) = &self.crew {
+            let _ = c.send(s.clone());
         }
+    }
+
+    /// What was looked up of the game's memory and targets goes once they changed: nothing here keeps what others let go.
+    fn refresh(&mut self) {
+        let v = self.space.version();
+        if v != self.near_version {
+            self.near_version = v;
+            self.near.fill_with(|| None);
+        }
+        if self.last.as_ref().is_some_and(|l| l.images != self.images.version()) {
+            self.last = None;
+        }
+    }
+
+    /// Where game address `a` lies: a number for `self.near`, whose place the recording holds from here on.
+    fn near(&mut self, a: u64) -> Option<usize> {
+        let k = (a >> 22) as usize % NEAR;
+        let version = self.space.version();
+        let old = self.near[k].as_ref().is_some_and(|x| x.version == version && a.wrapping_sub(x.place.guest) < x.place.size);
+        if !old {
+            self.near[k] = Some(Near { version, recording: 0, place: self.space.find(a)? });
+        }
+        let x = self.near[k].as_mut().unwrap();
+        if x.recording != self.recording {
+            x.recording = self.recording;
+            self.held.push(x.place.import.clone());
+        }
+        Some(k)
     }
 
     fn take(&mut self, q: u32, s: Arc<Snapshot>) {
@@ -883,9 +1181,96 @@ impl Walker {
                 c.fill_buffer(&self._gds, 0, rdna::translate::GDS_BYTES as u64, 0);
                 c.buffers(Access::CopyTo, Access::All);
             }
+            if self.spans.is_some() || self.clock {
+                // (Once all before it is done: what it overlaps counts once.)
+                self.span = self.gpu.query(gpu::Query::Time);
+                if let (Some(q), Some(c)) = (self.span, self.cmd.as_mut()) {
+                    c.note_time(q);
+                }
+            }
             self.timed(String::new);
         }
         self.cmd.as_mut().unwrap()
+    }
+
+    /// What was recorded so far has to be done before anything more.
+    fn want(&mut self) {
+        if self.sync.work {
+            self.end_pass();
+            self.sync.wanted = true;
+        }
+    }
+
+    /// In front of work: the barrier asked for since the last work, and behind it the writes that waited for one.
+    /// `arguments`: the work reads its arguments from memory.
+    fn before_work(&mut self, arguments: bool) {
+        let early = !self.sync.early.is_empty();
+        if self.sync.work && (self.sync.wanted || early) {
+            self.barrier();
+            if !self.sync.late.is_empty() {
+                self.bring();
+                for w in std::mem::take(&mut self.sync.late) {
+                    self.put(w);
+                }
+            }
+        }
+        self.sync.wanted = false;
+        if early {
+            for w in std::mem::take(&mut self.sync.early) {
+                self.put(w);
+            }
+            let c = self.cmd();
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+            self.sync.told = None;
+        }
+        if arguments && self.sync.told != Some(self.sync.barriers) {
+            let c = self.cmd();
+            c.buffers(Access::Work, Access::Arguments);
+            c.barriers();
+            up(&self.counts.shown, 1);
+            self.sync.told = Some(self.sync.barriers);
+        }
+        self.sync.work = true;
+    }
+
+    /// Everything before is done before everything after.
+    fn barrier(&mut self) {
+        up(&self.counts.barriers, 1);
+        let all = if self.whole { Access::All } else { Access::Work };
+        let c = self.cmd();
+        c.buffers(all, all);
+        c.barriers();
+        (self.sync.work, self.sync.pass) = (false, false);
+        self.sync.barriers += 1;
+    }
+
+    /// What programs left for the processor goes into its memory (after a barrier), before the labels that say it is there.
+    fn bring(&mut self) {
+        let mut l = std::mem::take(&mut self.sync.left);
+        let Some((here, there)) = self.space.left().filter(|_| !l.is_empty()) else { return };
+        // (One mask follows another: few stretches.)
+        l.sort_unstable();
+        let mut parts: Vec<(u64, u64, u64)> = Vec::new();
+        for (a, n) in l {
+            match parts.last_mut() {
+                Some(p) if a <= p.0 + p.2 => p.2 = p.2.max(a + n - p.0),
+                _ => parts.push((a, a, n)),
+            }
+        }
+        let c = self.cmd();
+        c.copy_buffer_parts(there.buffer(), here.buffer(), &parts);
+        c.buffers(Access::CopyTo, Access::CopyTo);
+        c.barriers();
+    }
+
+    fn put(&mut self, w: Write) {
+        self.cmd().write_buffer(w.import.buffer(), w.at, &w.vals);
+        self.held.push(w.import);
+        if let Some((here, at)) = w.behind {
+            self.cmd().write_buffer(here.buffer(), at, &w.vals);
+            self.held.push(here);
+        }
     }
 
     /// Ends the pass under way, if one is.
@@ -893,9 +1278,10 @@ impl Walker {
         if self.pass.take().is_some() {
             if let Some(c) = self.cmd.as_mut() {
                 c.end();
-                // (What it drew is seen by everything after.)
-                c.buffers(Access::All, Access::All);
             }
+            // (What it drew is seen by what comes after once the game asks for it; only the next pass's targets, which
+            // on the console need nothing, get a barrier of their own.)
+            self.sync.pass = true;
             if self.times.is_some() {
                 let (t, n) = (std::mem::take(&mut self.pass_text), std::mem::take(&mut self.pass_draws));
                 self.timed(|| format!("pass into {t}|{n}"));
@@ -906,21 +1292,50 @@ impl Walker {
     /// Submits what was recorded, with the flips reserved meanwhile.
     fn flush(&mut self) {
         self.end_pass();
-        let Some(c) = self.cmd.take() else { return };
-        let did = std::mem::take(&mut self.did);
-        // (Where the game's memory lies by now, for what is submitted here.)
-        let mut l = Vec::with_capacity(2);
-        match self.space.settle() {
-            Ok(s) => l.extend(s),
-            Err(e) => self.once("settle", 2, &format!("render: {e}")),
+        // (The labels still to be written, once everything is done.)
+        if !self.sync.late.is_empty() || !self.sync.early.is_empty() || !self.sync.left.is_empty() {
+            self.barrier();
+            self.bring();
+            let l: Vec<Write> = self.sync.early.drain(..).chain(self.sync.late.drain(..)).collect();
+            for w in l {
+                self.put(w);
+            }
+            let c = self.cmd();
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
         }
-        l.push(c.finish());
-        match self.gpu.submit(l, &[], None) {
-            Ok(n) => {
-                self.counts.card_submissions.fetch_add(1, Relaxed);
-                for (a, b) in std::mem::take(&mut self.round) {
-                    self.ring_used.push_back((a, b, n));
+        // (What goes in front of the next submission, `Space::submit`, may be arguments.)
+        self.sync.told = None;
+        let Some(mut c) = self.cmd.take() else { return };
+        let mut span = None;
+        if let Some(b) = self.span.take() {
+            match (self.gpu.query(gpu::Query::Time), &mut self.spans) {
+                (Some(e), l) => {
+                    c.note_time(e);
+                    match l {
+                        Some(l) => l.push((b, e)),
+                        None => span = Some((b, e)),
+                    }
                 }
+                (None, _) => {}
+            }
+        }
+        // (The next ones as large at once.)
+        let room = Vec::with_capacity(self.did.len());
+        let did = std::mem::replace(&mut self.did, room);
+        let states = std::mem::take(&mut self.states);
+        self.recording += 1;
+        self.refresh();
+        // (With where the game's memory lies by now, for what is submitted here.)
+        let mut failed = None;
+        let n = self.space.submit(vec![c.finish()], &mut |e| failed = Some(e));
+        if let Some(e) = failed {
+            self.once("settle", 2, &format!("render: {e}"));
+        }
+        match n {
+            Ok(n) => {
+                up(&self.counts.card_submissions, 1);
+                self.ring_used.push_back((self.ring_at, n));
                 for a in std::mem::take(&mut self.round_labels) {
                     if let Some(x) = self.labels.get_mut(&a) {
                         if x.1 == ROUND {
@@ -928,11 +1343,10 @@ impl Walker {
                         }
                     }
                 }
-                let _ = self.done.send((n, std::mem::take(&mut self.tickets), did));
+                let _ = self.done.send((n, std::mem::take(&mut self.tickets), did, states, span));
             }
             Err(e) => {
                 self.host.say(2, &format!("render: submitting: {e}"));
-                self.round.clear();
                 for a in std::mem::take(&mut self.round_labels) {
                     if self.labels.get(&a).is_some_and(|x| x.1 == ROUND) {
                         self.labels.remove(&a);
@@ -943,7 +1357,6 @@ impl Walker {
                 }
             }
         }
-        self.round_bytes = 0;
         // (The imports and textures it named go back now: the device frees them after this submission.)
         self.held.clear();
         self.held_tex.clear();
@@ -953,33 +1366,47 @@ impl Walker {
     /// card where the ring comes round to a stretch an earlier submission still uses.
     fn ring(&mut self, bytes: u64) -> u64 {
         let bytes = bytes.next_multiple_of(16);
-        if self.ring_at + bytes > RING {
-            self.ring_at = 0;
+        // (Counted on for ever: a place is the count within the ring, and none lies across its end.)
+        if self.ring_at % RING + bytes > RING {
+            self.ring_at = self.ring_at.next_multiple_of(RING);
         }
         let (from, to) = (self.ring_at, self.ring_at + bytes);
-        let done = self.gpu.finished();
-        self.ring_used.retain(|x| x.2 > done);
-        if let Some(n) = self.ring_used.iter().filter(|x| x.0 < to && from < x.1).map(|x| x.2).max() {
-            // (The newest stretch it meets: the older ones are done once that is.)
-            if self.gpu.wait(n) {
-                self.ring_used.retain(|x| x.2 > n);
+        while to > self.ring_free + RING {
+            let done = self.gpu.finished();
+            while self.ring_used.front().is_some_and(|x| x.1 <= done) {
+                self.ring_free = self.ring_used.pop_front().unwrap().0;
+            }
+            if to <= self.ring_free + RING {
+                break;
+            }
+            match self.ring_used.front() {
+                Some(x) => {
+                    if !self.gpu.wait(x.1) {
+                        // (It stopped answering: nothing it still reads matters.)
+                        self.ring_free = to;
+                    }
+                }
+                // (One recording that fills it by itself: 64 MiB of commands' data never came.)
+                None => self.ring_free = to,
             }
         }
-        match self.round.last_mut() {
-            Some(r) if r.1 == from => r.1 = to,
-            _ => self.round.push((from, to)),
-        }
-        self.round_bytes += bytes;
         self.ring_at = to;
-        from
+        from % RING
+    }
+
+    /// Whether the card is done with submission `n`. (Asked of it only while the last answer doesn't say so.)
+    fn over_with(&self, n: u64) -> bool {
+        n <= self.seen_done.get() || {
+            self.seen_done.set(self.gpu.finished());
+            n <= self.seen_done.get()
+        }
     }
 
     /// The value of a label as the next recorded work will find it.
     fn label(&self, addr: u64, wide: bool) -> Option<u64> {
-        let done = self.gpu.finished();
         let dword = |a: u64| -> Option<u32> {
             if let Some(&(v, n)) = self.labels.get(&a) {
-                if n > done {
+                if n == ROUND || !self.over_with(n) {
                     return v;
                 }
             }
@@ -1016,6 +1443,9 @@ impl Walker {
             }
             self.queues[i].parked = None;
             self.update_parked();
+            if let Wait::Label { addr, .. } = w {
+                self.waited(addr);
+            }
             moved = true;
         }
         loop {
@@ -1025,6 +1455,7 @@ impl Walker {
                     return moved;
                 }
                 let Some(s) = self.queues[i].pending.pop_front() else { return moved };
+                self.turn += 1;
                 self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
                 moved = true;
             }
@@ -1039,8 +1470,9 @@ impl Walker {
     }
 
     fn update_parked(&mut self) {
-        let l: Vec<(u32, String)> = self.queues.iter().filter_map(|q| q.parked.map(|w| (q.id, self.describe(w)))).collect();
-        *self.parked.lock() = l;
+        let mut l = self.parked.lock();
+        l.clear();
+        l.extend(self.queues.iter().filter_map(|q| q.parked.map(|w| (q.id, w))));
     }
 
     /// Carries out queue `i`'s commands from where its walk is, until it parks or its snapshot ends.
@@ -1066,7 +1498,6 @@ impl Walker {
             let mut parked = false;
             for (e, words) in l.iter().skip(pos) {
                 at += 1;
-                self.counts.commands.fetch_add(1, Relaxed);
                 match self.command(i, &snap, e.op, words) {
                     Do::Next => {}
                     Do::Call(target, chain) => {
@@ -1079,6 +1510,7 @@ impl Walker {
                     }
                 }
             }
+            up(&self.counts.commands, (at - pos) as u64);
             let w = self.queues[i].walk.as_mut().unwrap();
             if let Some(top) = w.stack.last_mut() {
                 top.1 = at;
@@ -1138,19 +1570,24 @@ impl Walker {
             Op::Instances(n) => self.queues[i].instances = n,
             Op::Nop => {}
             Op::Base { index, addr } => self.queues[i].bases[(index & 0xF) as usize] = addr,
-            Op::Dispatch { groups, .. } => self.dispatch(i, Some(groups), None),
+            Op::Dispatch { groups, leaves, .. } => {
+                self.dispatch(i, Some(groups), None);
+                if leaves != 0 && self.space.left().is_some() {
+                    self.sync.left.push(((leaves & 0xF_FFFF) as u64 * 16, (leaves >> 20) as u64 * 16));
+                }
+            }
             Op::DispatchIndirect { own, offset, addr, .. } => {
                 let a = if own { addr } else { self.queues[i].bases[2].wrapping_add(offset as u64) };
                 self.dispatch(i, None, Some(a));
             }
             Op::Draw { kind, count, offset, .. } => {
-                self.counts.draws.fetch_add(1, Relaxed);
+                up(&self.counts.draws, 1);
                 self.draw(i, Args::Direct { kind, count, offset, w });
             }
             Op::DrawIndirect { kind, .. } => {
                 // (A command of several draws counts as that many.)
                 let n = if matches!(kind, 0x2C | 0x38) { w.get(4).copied().unwrap_or(1) as u64 } else { 1 };
-                self.counts.draws.fetch_add(n, Relaxed);
+                up(&self.counts.draws, n);
                 self.draw(i, Args::Indirect { kind, w });
             }
             Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
@@ -1163,17 +1600,9 @@ impl Walker {
         Do::Next
     }
 
-    /// A barrier between everything before and after (the game's cache actions and partial flushes).
-    fn barrier(&mut self) {
-        self.end_pass();
-        self.counts.barriers.fetch_add(1, Relaxed);
-        let c = self.cmd();
-        c.buffers(Access::All, Access::All);
-        c.barriers();
-    }
-
-    /// Writes dwords at game address `addr` after everything recorded before (a label).
-    fn write(&mut self, addr: u64, vals: &[u32]) {
+    /// Writes dwords at game address `addr`: a `label`, once everything recorded before is done; else as the command
+    /// processor's own writes, for the work after it to see.
+    fn write(&mut self, addr: u64, vals: &[u32], label: bool) {
         let Some(p) = self.space.find(addr) else {
             self.once("label-out", 1, &format!("render: a label write at {addr:#x}, which no imported mapping shows"));
             return;
@@ -1182,20 +1611,36 @@ impl Walker {
             self.once("label-odd", 1, &format!("render: a label write of {} dwords at {addr:#x} left out", vals.len()));
             return;
         }
-        self.barrier();
-        let off = p.offset + (addr - p.guest);
+        let at = p.offset + (addr - p.guest);
         self.traced(|| format!("label write at {addr:#x}: {vals:x?}"));
-        self.cmd().write_buffer(p.import.buffer(), off, vals);
-        self.held.push(p.import.clone());
+        let s = &mut self.sync;
+        let label = label || vals.len() <= 2 && s.labels.contains(&addr);
+        s.write(Write { addr, import: p.import.clone(), at, vals: Words::of(vals), behind: self.space.behind(addr) }, label);
+        if s.work {
+            s.open.insert(addr, s.barriers);
+        } else {
+            s.open.remove(&addr);
+        }
         for (k, &v) in vals.iter().enumerate() {
             let a = addr + 4 * k as u64;
             self.labels.insert(a, (Some(v), ROUND));
             self.round_labels.push(a);
         }
-        self.counts.labels.fetch_add(1, Relaxed);
-        // (After the write, what follows waits for it as the command processor's next packet would.)
-        let c = self.cmd();
-        c.buffers(Access::CopyTo, Access::All);
+        up(&self.counts.labels, 1);
+    }
+
+    /// A wait on the label at `addr` that is met: by the time its value was written the work before it was done. If no
+    /// barrier came since, one has to.
+    fn waited(&mut self, addr: u64) {
+        let s = &mut self.sync;
+        s.labels.insert(addr);
+        if let Some(k) = s.early.iter().position(|w| w.addr == addr) {
+            let w = s.early.remove(k);
+            s.late.push(w);
+        }
+        if s.open.get(&addr).is_some_and(|&n| n == s.barriers) {
+            self.want();
+        }
     }
 
     /// Copies `bytes` from game address `src` to `dst` (fills with `fill` when given) after
@@ -1205,7 +1650,8 @@ impl Walker {
             Some(v) => format!("fill of {bytes:#x} bytes at {dst:#x} with {v:#x}"),
             None => format!("copy of {bytes:#x} bytes from {src:#x} to {dst:#x}"),
         });
-        self.barrier();
+        self.want();
+        self.before_work(false);
         let mut done = 0u64;
         while done < bytes {
             let Some(d) = self.space.find(dst + done) else { break };
@@ -1233,32 +1679,44 @@ impl Walker {
         if done < bytes {
             self.once("copy-out", 1, &format!("render: a copy of {bytes:#x} bytes from {src:#x} to {dst:#x}: {done:#x} of them inside imported mappings"));
         }
-        self.counts.copies.fetch_add(1, Relaxed);
-        self.cmd().buffers(Access::CopyTo, Access::All);
+        up(&self.counts.copies, 1);
+        self.want();
     }
 
     fn effect(&mut self, i: usize, op: u32, p: &[u32]) -> Do {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+        if let Some(l) = &mut self.order {
+            let q = self.queues[i].id;
+            l.push(match op {
+                0x49 => format!("{q:x} release event {:#x} select {} at {:#x} value {:#x}", w(0) & 0x3F, w(1) >> 29 & 7, a64(w(2) & !3, w(3)), w(4)),
+                0x37 => format!("{q:x} write at {:#x} value {:#x}", a64(w(1), w(2)), w(3)),
+                0x3C | 0x93 => format!("{q:x} wait at {:#x} function {} reference {:#x}", a64(w(1) & !3, w(2)), w(0) & 7, w(3)),
+                0x46 => format!("{q:x} event {:#x}", w(0) & 0x3F),
+                0x58 => format!("{q:x} acquire {p:x?}"),
+                0x50 => format!("{q:x} dma"),
+                _ => format!("{q:x} op {op:#x}"),
+            });
+        }
         match op {
             // RELEASE_MEM: once the work before is done, a value (DATA_SEL 1: 32 bits, 2: 64).
             0x49 => {
                 let data_sel = (w(1) >> 29) & 7;
                 let a = a64(w(2) & !3, w(3));
                 match data_sel {
-                    1 => self.write(a, &[w(4)]),
-                    2 => self.write(a, &[w(4), w(5)]),
-                    0 => self.barrier(),
+                    1 => self.write(a, &[w(4)], true),
+                    2 => self.write(a, &[w(4), w(5)], true),
+                    0 => self.want(),
                     3 | 4 => {
                         // (The GPU's clock, 100 MHz on the console: the time the work is recorded,
                         // until the card's own timestamps are copied there.)
-                        self.once("timestamp", 0, &format!("render: RELEASE_MEM of a timestamp (DATA_SEL {data_sel}) at {a:#x}: the recording's time written"));
+                        self.once("timestamp", 0, "render: a RELEASE_MEM of a timestamp: the recording's time written");
                         let t = clock_100mhz();
-                        self.write(a, &[t as u32, (t >> 32) as u32]);
+                        self.write(a, &[t as u32, (t >> 32) as u32], true);
                     }
                     _ => {
                         self.left_out(op, "RELEASE_MEM of another kind of value");
-                        self.barrier();
+                        self.want();
                     }
                 }
             }
@@ -1269,7 +1727,7 @@ impl Walker {
                 let no_incr = (c >> 16) & 1 != 0;
                 if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
                     let vals: Vec<u32> = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
-                    self.write(a64(w(1), w(2)), &vals);
+                    self.write(a64(w(1), w(2)), &vals, false);
                 } else {
                     self.left_out(op, "WRITE_DATA to a register");
                 }
@@ -1284,19 +1742,19 @@ impl Walker {
                 let wide = op == 0x93;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
                 let addr = (w(1) & if wide { !7 } else { !3 }) as u64 | (w(2) as u64) << 32;
-                self.counts.waits.fetch_add(1, Relaxed);
+                up(&self.counts.waits, 1);
                 let wait = Wait::Label { addr, wide, func: c & 7, reference, mask };
-                let q = self.queues[i].id;
-                let d = self.describe(wait);
-                self.traced(|| format!("queue {q:#x}: {d}"));
+                if self.trace > 0 {
+                    let (q, d) = (self.queues[i].id, self.describe(wait));
+                    self.traced(|| format!("queue {q:#x}: {d}"));
+                }
                 if !self.met(wait) {
-                    self.counts.waits_parked.fetch_add(1, Relaxed);
+                    up(&self.counts.waits_parked, 1);
                     self.queues[i].parked = Some(wait);
                     self.update_parked();
                     return Do::Park;
                 }
-                // (Met by work recorded before: in order on the one queue, but its writes seen.)
-                self.cmd().buffers(Access::All, Access::All);
+                self.waited(addr);
             }
             // DMA_DATA: a fill (SRC_SEL 2) or a copy between memory.
             0x50 => {
@@ -1329,13 +1787,13 @@ impl Walker {
                     (1 | 2, true) => self.copy(src_v, dst_a, n, None),
                     (5, true) => {
                         let v = [src_v as u32, (src_v >> 32) as u32];
-                        self.write(dst_a, &v[..if wide { 2 } else { 1 }]);
+                        self.write(dst_a, &v[..if wide { 2 } else { 1 }], false);
                     }
                     _ => self.left_out(op, "COPY_DATA of a register or a timestamp"),
                 }
             }
             // ACQUIRE_MEM, EVENT_WRITE: cache actions, partial flushes.
-            0x58 | 0x46 => self.barrier(),
+            0x58 | 0x46 => self.want(),
             // PFP_SYNC_ME.
             0x42 => {}
             _ => self.left_out(op, "a command"),
@@ -1344,7 +1802,7 @@ impl Walker {
     }
 
     fn left_out(&mut self, op: u32, what: &str) {
-        self.counts.skipped.fetch_add(1, Relaxed);
+        up(&self.counts.skipped, 1);
         self.once(&format!("left-{op:x}-{what}"), 1, &format!("render: {what} (opcode {op:#x}) left out"));
     }
 
@@ -1363,7 +1821,7 @@ impl Walker {
                 }
                 self.traced(|| format!("flip {w:x?}"));
                 // (After everything recorded before it.)
-                self.barrier();
+                self.want();
                 if let Some(t) = self.host.flip(w) {
                     self.tickets.push(t);
                 }
@@ -1417,7 +1875,7 @@ impl Walker {
                         self.cleared = c;
                     }
                     2 => match self.queues[i].ctx_stack.pop() {
-                        Some(c) => self.queues[i].regs.ctx = c,
+                        Some(c) => self.queues[i].regs.put_context(c),
                         None => self.once("ctx-pop", 1, "render: a context state pop without a push"),
                     },
                     1 => {}
@@ -1433,7 +1891,7 @@ impl Walker {
             crate::tape::CLEAR_DEPTH if w.len() >= 11 => self.clear(w, true),
             // Draws of the port's own, LOD statistics.
             9 => {
-                self.counts.draws.fetch_add(1, Relaxed);
+                up(&self.counts.draws, 1);
             }
             // The LOD statistics (sceAgcDcbGetLodStats): the buffer's address, its bytes, flags (bit 19 starting again).
             10 if w.len() >= 4 => self.lod_report(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, w[3] & (1 << 19) != 0),
@@ -1464,17 +1922,26 @@ impl Walker {
         if !matches!(self.lod_report, Some(Some(_))) {
             return self.left_out(0x100A, "the LOD statistics");
         }
-        self.barrier();
+        self.want();
+        self.before_work(false);
         let from = self.space.zero().address + rdna::translate::native::NATIVE_LOD_STATS_AT as u64;
-        let dst = place.device(to);
+        // (The processor reads it: in its own memory, where the card has a copy.)
+        let dst = match self.space.behind(to) {
+            Some((here, at)) => {
+                let a = here.buffer().address + at;
+                self.held.push(here);
+                a
+            }
+            None => place.device(to),
+        };
         self.held.push(place.import.clone());
         self.cmd().barriers();
         let (Some(c), Some(Some(p))) = (self.cmd.as_mut(), self.lod_report.as_ref()) else { return };
         c.pipeline(p);
         c.words(0, &[from as u32, (from >> 32) as u32, dst as u32, (dst >> 32) as u32, again as u32]);
         c.dispatch(rdna::kernels::LOD_REPORT_GROUPS, 1, 1);
-        c.buffers(Access::All, Access::All);
-        self.counts.reports.fetch_add(1, Relaxed);
+        self.sync.wanted = true;
+        up(&self.counts.reports, 1);
     }
 
     /// A target cleared (`tape::CLEAR_COLOR`, `tape::CLEAR_DEPTH`: `w` as they say).
@@ -1506,9 +1973,9 @@ impl Walker {
             }
         }
         self.end_pass();
+        self.want();
+        self.before_work(false);
         let c = self.cmd();
-        c.buffers(Access::All, Access::CopyTo);
-        c.barriers();
         for m in m0..=m1.max(m0) {
             let layers = s1.max(s0) - s0 + 1;
             if depth {
@@ -1518,9 +1985,9 @@ impl Walker {
                 c.clear_image(&tex.image, m, s0, layers, color, tex.whole());
             }
         }
-        c.buffers(Access::CopyTo, Access::All);
+        self.sync.wanted = true;
         self.held_tex.push(tex);
-        self.counts.clears.fetch_add(1, Relaxed);
+        up(&self.counts.clears, 1);
         if self.inventory {
             self.inventory_lines.push(format!("clear of the {} target at {base:#x} ({}x{}), slices {s0}-{s1}, levels {m0}-{m1}: {:x?}", if depth { "depth" } else { "colour" }, w[2], w[3], &w[8..]));
         }
@@ -1537,65 +2004,30 @@ impl Walker {
         if let Some(u) = self.until.as_mut().filter(|u| u.0 == r.address) {
             u.1 -= 1;
         }
-        let host = self.host.clone();
-        let readable = match self.space.find(r.address) {
-            Some(place) => ((place.guest + place.size - r.address) / 4) as usize,
-            None => {
-                // (A program of the executable's own: read where it lies; what it reads beside its code
-                // from a copy, `Space::shadow`.)
-                let a = r.address;
-                self.once("prog-exe", 0, &format!("render: a dispatch of a program at {a:#x}, outside the imported memory: its code read where it lies"));
-                host.readable_dwords(a)
-            }
-        }
-        .min(crate::programs::MOST_DWORDS);
-        if readable == 0 {
-            self.once("prog-out", 1, &format!("render: a dispatch of a program at {:#x}, which can't be read", r.address));
-            self.counts.skipped.fetch_add(1, Relaxed);
-            return;
-        }
-        let prog = self.programs.compute(r.address, r.threads, r.rsrc2, readable, &|a, out| host.read(a, out));
+        let Some((prog, told)) = self.compute(&r) else { return up(&self.counts.skipped, 1) };
         let Some(pipe) = prog.pipeline.as_ref() else {
             let e = prog.error.clone().unwrap_or_default();
             self.once(&format!("prog-{:x}", r.address), 1, &format!("render: the compute program at {:#x} left out: {e}", r.address));
-            self.counts.skipped.fetch_add(1, Relaxed);
-            return;
+            return up(&self.counts.skipped, 1);
         };
         if self.programs.dumping() {
             self.say_dispatch_writes(&r, &prog, groups);
         }
+        let user = r.user_sgprs() as usize;
         if self.inventory {
-            let user = &r.user[..r.user_sgprs() as usize];
-            let t = self.tsharps(&prog.res, user, r.address);
+            let t = self.tsharps(&prog.res, &r.user[..user], r.address);
             self.inventory_lines.push(format!("dispatch of {:#x} ({groups:?} groups, indirect {indirect:x?}): {t}", r.address));
         }
         // The command's SGPR data: user data, the program's address, the address block's header.
-        let dwords = prog.sgpr_dwords.max(rdna::translate::SGPR_DATA_USER) as u64;
-        let at = self.ring(dwords * 4);
-        let mut data = vec![0u32; dwords as usize];
-        let user = (r.user_sgprs() as usize).min(16);
-        data[..user].copy_from_slice(&r.user[..user]);
-        let (ca, ha) = (prog.code_at as usize, prog.header_at as usize);
-        if ca + 2 <= data.len() {
-            let a = self.told(r.address);
-            data[ca] = a as u32;
-            data[ca + 1] = (a >> 32) as u32;
-        }
-        if ha + 4 <= data.len() {
-            data[ha..ha + 4].copy_from_slice(&self.space.header());
-        }
-        // SAFETY: inside the ring, a stretch no submission on the card uses (`ring`).
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, data.len()) };
-        let address = self.ring.address + at;
-        let indirect_at = indirect.and_then(|a| self.space.find(a).map(|p| (p.clone(), p.offset + (a - p.guest))));
-        if let Some((p, _)) = &indirect_at {
-            self.held.push(p.import.clone());
-        }
+        let address = self.sgpr_block(prog.sgpr_dwords, &r.user[..user], prog.code_at, prog.header_at, told);
+        let arguments = indirect.and_then(|a| self.near(a));
         self.end_pass();
+        self.before_work(arguments.is_some());
         let q = self.queues[i].id;
         let times = prog.times;
         self.traced(|| format!("queue {q:#x}: dispatch of the program at {:#x} ({:?} groups, indirect {indirect:x?}, {} user SGPRs {:x?}, threads {:?}; translated in {} us, made in {} us), its SGPR data at {address:#x}", r.address, groups, r.user_sgprs(), &r.user[..user], r.threads, times.0, times.1));
-        let c = self.cmd();
+        self.cmd();
+        let (c, near) = (self.cmd.as_mut().unwrap(), &self.near);
         c.barriers();
         // (The program lives in the programs' cache as long as the builder.)
         c.pipeline(pipe);
@@ -1605,24 +2037,27 @@ impl Walker {
                 if g.iter().all(|&x| x > 0) {
                     c.dispatch(g[0], g[1], g[2]);
                 }
-                self.counts.dispatches.fetch_add(1, Relaxed);
+                up(&self.counts.dispatches, 1);
                 self.did.push(Did::Dispatch { program: r.address, groups: g });
             }
-            (None, Some(a)) => match indirect_at {
-                Some((p, off)) => {
-                    c.dispatch_indirect(p.import.buffer(), off);
-                    self.counts.dispatches.fetch_add(1, Relaxed);
-                    self.counts.indirect.fetch_add(1, Relaxed);
+            (None, Some(a)) => match arguments.and_then(|k| near[k].as_ref()) {
+                Some(x) => {
+                    c.dispatch_indirect(x.place.import.buffer(), x.place.offset + (a - x.place.guest));
+                    up(&self.counts.dispatches, 1);
+                    up(&self.counts.indirect, 1);
                     self.did.push(Did::Indirect { program: r.address });
                 }
                 None => {
-                    self.counts.skipped.fetch_add(1, Relaxed);
+                    up(&self.counts.skipped, 1);
                     self.once("indirect-out", 1, &format!("render: an indirect dispatch's arguments at {a:#x}, which no imported mapping shows"));
                 }
             },
             _ => {}
         }
         self.timed(|| format!("dispatch of {:#x}|1", r.address));
+        if let Some(l) = &mut self.order {
+            l.push(format!("{q:x} dispatch {:#x} {}", r.address, groups.map_or("indirect".into(), |g| format!("{g:?}"))));
+        }
         if self.split_on {
             self.flush();
         }
@@ -1631,7 +2066,7 @@ impl Walker {
     /// A draw left out, counted by why.
     fn leave(&mut self, why: &'static str) {
         *self.left.entry(why).or_insert(0) += 1;
-        self.counts.skipped.fetch_add(1, Relaxed);
+        up(&self.counts.skipped, 1);
         if self.inventory {
             self.inventory_lines.push(format!("a draw left out: {why}"));
         }
@@ -1645,24 +2080,29 @@ impl Walker {
     }
 
     /// The device address of a command's SGPR data in the ring: `user` (its first dwords), the
-    /// program's address at `code_at`, the address block's header at `header_at`.
-    fn sgpr_block(&mut self, dwords: u32, user: &[u32], code_at: u32, header_at: u32, address: u64) -> u64 {
+    /// program's address at `code_at` as it is told (`Known::told`), the address block's header at `header_at`.
+    fn sgpr_block(&mut self, dwords: u32, user: &[u32], code_at: u32, header_at: u32, told: u64) -> u64 {
         let dwords = dwords.max(rdna::translate::SGPR_DATA_USER) as usize;
         let at = self.ring(dwords as u64 * 4);
-        let mut data = vec![0u32; dwords];
+        let (mut few, mut many) = ([0u32; 64], Vec::new());
+        let data = if dwords <= few.len() {
+            &mut few[..dwords]
+        } else {
+            many.resize(dwords, 0);
+            &mut many[..]
+        };
         let n = user.len().min(32);
         data[..n].copy_from_slice(&user[..n]);
         let (ca, ha) = (code_at as usize, header_at as usize);
-        if ca + 2 <= data.len() {
-            let a = self.told(address);
-            data[ca] = a as u32;
-            data[ca + 1] = (a >> 32) as u32;
+        if ca + 2 <= dwords {
+            data[ca] = told as u32;
+            data[ca + 1] = (told >> 32) as u32;
         }
-        if ha + 4 <= data.len() {
-            data[ha..ha + 4].copy_from_slice(&self.space.header());
+        if ha + 4 <= dwords {
+            data[ha..ha + 4].copy_from_slice(&self.header);
         }
         // SAFETY: inside the ring, a stretch no submission on the card uses (`ring`).
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, data.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ring.ptr().add(at as usize) as *mut u32, dwords) };
         self.ring.address + at
     }
 
@@ -1678,13 +2118,45 @@ impl Walker {
         }
     }
 
-    /// How many dwords of a program at `a` may be read.
-    fn readable(&self, a: u64) -> usize {
-        match self.space.find(a) {
-            Some(p) => ((p.guest + p.size - a) / 4) as usize,
-            None => self.host.readable_dwords(a),
+    /// The compute program `r` names: known by its place, its first words looked at once a submission.
+    fn compute(&mut self, r: &crate::regs::ComputeRegs) -> Option<(Arc<Program>, u64)> {
+        let key = (r.address, r.rsrc2, r.threads);
+        if let Some(k) = self.compute.get_mut(&key) {
+            if k.turn == self.turn || k.still(&*self.host, r.address) {
+                k.turn = self.turn;
+                return Some((k.it.clone(), k.told));
+            }
         }
-        .min(crate::programs::MOST_DWORDS)
+        if self.space.find(r.address).is_none() {
+            // (A program of the executable's own: read where it lies; what it reads beside its code from a copy, `told`.)
+            self.once("prog-exe", 0, &format!("render: a dispatch of a program at {:#x}, outside the imported memory: its code read where it lies", r.address));
+        }
+        let host = self.host.clone();
+        let readable = readable(self.space, &host, r.address);
+        if readable == 0 {
+            self.once("prog-out", 1, &format!("render: a dispatch of a program at {:#x}, which can't be read", r.address));
+            return None;
+        }
+        let it = self.programs.compute(r.address, r.threads, r.rsrc2, readable, &|a, out| host.read(a, out));
+        let told = self.told(r.address);
+        self.compute.insert(key, Known::new(&*host, r.address, self.turn, it.clone(), told));
+        Some((it, told))
+    }
+
+    /// A graphics stage's program, as `compute` knows them.
+    fn shader(&mut self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>) -> (Arc<Shader>, u64) {
+        let key = (st.address, st.rsrc2, start, pixel.copied());
+        if let Some(k) = self.shaders.get_mut(&key) {
+            if k.turn == self.turn || k.still(&*self.host, st.address) {
+                k.turn = self.turn;
+                return (k.it.clone(), k.told);
+            }
+        }
+        let host = self.host.clone();
+        let it = self.programs.shader(st, pixel, start, readable(self.space, &host, st.address), &|a, out| host.read(a, out));
+        let told = self.told(st.address);
+        self.shaders.insert(key, Known::new(&*host, st.address, self.turn, it.clone(), told));
+        (it, told)
     }
 
     /// An indirect draw's arguments (`Args::Indirect`) as the card reads them: where they lie in the
@@ -1748,53 +2220,107 @@ impl Walker {
         if self.over() {
             return;
         }
-        let g = match Gfx::of(&self.queues[i].regs) {
-            Ok(g) => g,
-            Err(_) => return self.leave("draw of a state not drawn here"),
-        };
-        if g.compression_only {
-            // (Nothing to do: no target here is compressed. What it drew into is read after the barrier its pass's end makes.)
-            *self.left.entry("(the library's passes over compression data, nothing to do)").or_insert(0) += 1;
-            return;
-        }
-        if g.rect && !self.rect_on {
-            return self.leave("rect-list draw (off)");
-        }
-        if g.rect && !self.gpu.caps.geometry {
-            return self.leave("rect-list draw (the device has no geometry stage)");
-        }
-        // A depth or stencil clear made by a draw: the target cleared, nothing drawn.
-        if g.clear_depth.is_some() || g.clear_stencil.is_some() {
-            let Some(d) = g.depth else { return self.leave("clear without a depth target") };
-            let Some(tex) = self.images.target_at(d.base, d.width, d.height, Kind::Depth) else { return self.leave("clear of a depth target with no image") };
-            self.end_pass();
-            let c = self.cmd();
-            c.buffers(Access::All, Access::CopyTo);
-            c.barriers();
-            c.clear_depth(&tex.image, d.mip, d.slice, 1, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
-            c.buffers(Access::CopyTo, Access::All);
-            self.held_tex.push(tex);
-            self.did.push(Did::ClearDepth { width: d.width, height: d.height });
-            if self.inventory {
-                let c = |r: u32| self.queues[i].regs.get(crate::tape::Space::Context, r);
-                use crate::draws::cx;
-                self.inventory_lines.push(format!("clear by a draw of the depth target at {:#x} ({}x{}), slice {}, level {}: depth {:?}, stencil {:?} (programs {:#x} and {:#x}; DB_RENDER_CONTROL {:#x}, DB_DEPTH_CONTROL {:#x}, DB_Z_INFO {:#x})", d.base, d.width, d.height, d.slice, d.mip, g.clear_depth, g.clear_stencil, g.vs.address, g.ps.address, c(cx::DB_RENDER_CONTROL), c(cx::DB_DEPTH_CONTROL), c(cx::DB_Z_INFO)));
-            }
-            return;
-        }
         // What it draws: the arguments in the command, or where the card reads them.
         let indirect = match what {
-            Args::Direct { count: 0, .. } => return,
+            Args::Direct { count: 0, .. } => return self.draws_nothing(i),
             Args::Direct { .. } => None,
             Args::Indirect { kind, w } => match self.indirect(i, kind, w) {
                 Some(x) => Some(x),
-                None => return,
+                None => return self.draws_nothing(i),
             },
         };
         let (kind, count, offset, w) = match (&what, &indirect) {
             (&Args::Direct { kind, count, offset, w }, _) => (kind, count, offset, w),
             (&Args::Indirect { kind, .. }, x) => (kind as u8, x.as_ref().map_or(0, |x| x.most), 0, &[][..]),
         };
+        let indexed = indirect.as_ref().map_or(kind != 0x2D, |x| x.indexed);
+        // Its state: the last draw's where no register it is made of changed since.
+        let r = &self.queues[i].regs;
+        let (vs, ps) = crate::draws::Stage::both(r);
+        let asked = Asked {
+            queue: i,
+            context: r.changes,
+            uconfig: [crate::draws::uc::VGT_PRIMITIVE_TYPE, crate::draws::uc::VGT_INDEX_TYPE].map(|k| r.uconfig[k as usize]),
+            programs: [(vs.address, vs.rsrc2), (ps.address, ps.rsrc2)],
+            instance: indirect.as_ref().map(|x| x.instance),
+            indexed,
+            turn: self.turn,
+        };
+        let mut ready = match self.last.take() {
+            Some(l) if l.asked == asked && l.images == self.images.version() && !self.said_draws() => l,
+            _ => match self.ready(i, asked, kind, count) {
+                Some(l) => Box::new(l),
+                None => return,
+            },
+        };
+        self.issue(i, &mut ready, (&vs, &ps), indirect, (kind, count, offset, w));
+        self.last = Some(ready);
+    }
+
+    /// Whether draws are looked at one by one (`Host::dump`, `Host::frame`).
+    fn said_draws(&self) -> bool {
+        self.inventory || self.programs.dumping()
+    }
+
+    /// A draw of nothing may still clear depth: its state is all it says.
+    fn draws_nothing(&mut self, i: usize) {
+        if let Ok(g) = Gfx::of(&self.queues[i].regs) {
+            if !g.compression_only && (!g.rect || self.rect_on && self.gpu.caps.geometry) {
+                self.clears(i, &g);
+            }
+        }
+    }
+
+    /// A depth or stencil clear made by a draw: the target cleared, nothing drawn. False: it isn't one.
+    fn clears(&mut self, i: usize, g: &Gfx) -> bool {
+        if g.clear_depth.is_none() && g.clear_stencil.is_none() {
+            return false;
+        }
+        let Some(d) = g.depth else {
+            self.leave("clear without a depth target");
+            return true;
+        };
+        let Some(tex) = self.images.target_at(d.base, d.width, d.height, Kind::Depth) else {
+            self.leave("clear of a depth target with no image");
+            return true;
+        };
+        self.end_pass();
+        self.want();
+        self.before_work(false);
+        self.cmd().clear_depth(&tex.image, d.mip, d.slice, 1, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
+        self.sync.wanted = true;
+        self.held_tex.push(tex);
+        self.did.push(Did::ClearDepth { width: d.width, height: d.height });
+        if self.inventory {
+            let c = |r: u32| self.queues[i].regs.get(crate::tape::Space::Context, r);
+            use crate::draws::cx;
+            self.inventory_lines.push(format!("clear by a draw of the depth target at {:#x} ({}x{}), slice {}, level {}: depth {:?}, stencil {:?} (programs {:#x} and {:#x}; DB_RENDER_CONTROL {:#x}, DB_DEPTH_CONTROL {:#x}, DB_Z_INFO {:#x})", d.base, d.width, d.height, d.slice, d.mip, g.clear_depth, g.clear_stencil, g.vs.address, g.ps.address, c(cx::DB_RENDER_CONTROL), c(cx::DB_DEPTH_CONTROL), c(cx::DB_Z_INFO)));
+        }
+        true
+    }
+
+    /// The state the registers of queue `i` ask for: its targets, its programs, the pipeline. None: nothing is drawn (said why).
+    fn ready(&mut self, i: usize, asked: Asked, kind: u8, count: u32) -> Option<Ready> {
+        let images = self.images.version();
+        let left = |me: &mut Self, why: &'static str| -> Option<Ready> {
+            me.leave(why);
+            None
+        };
+        let Ok(g) = Gfx::of(&self.queues[i].regs) else { return left(self, "draw of a state not drawn here") };
+        if g.compression_only {
+            // (Nothing to do: no target here is compressed. What it drew into is read after the barrier its pass's end makes.)
+            *self.left.entry("(the library's passes over compression data, nothing to do)").or_insert(0) += 1;
+            return None;
+        }
+        if g.rect && !self.rect_on {
+            return left(self, "rect-list draw (off)");
+        }
+        if g.rect && !self.gpu.caps.geometry {
+            return left(self, "rect-list draw (the device has no geometry stage)");
+        }
+        if self.clears(i, &g) {
+            return None;
+        }
         // The targets: the engine's textures drawn into.
         let mut colors: [Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>; 8] = Default::default();
         let mut drawn_as = [0u8; 8];
@@ -1839,64 +2365,64 @@ impl Walker {
         let attachless = colors.iter().all(Option::is_none) && depth.is_none();
         if attachless && !self.attachless_on {
             self.say_targetless(i, &g, kind, count);
-            return self.leave("draw with no target (off)");
+            return left(self, "draw with no target (off)");
         }
         // The programs and the pipeline.
-        let host = self.host.clone();
-        let read = |a: u64, out: &mut [u32]| host.read(a, out);
         // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
         // base instance, `Spec::base_instance_sgpr`: the arguments' own, or what the register holds for a direct draw.)
-        let start = indirect.as_ref().and_then(|x| x.instance).or_else(|| self.host.start_instance(g.vs.address)).filter(|&s| s < 32);
+        let start = asked.instance.flatten().or_else(|| self.host.start_instance(g.vs.address)).filter(|&s| s < 32);
         self.starts.entry(g.vs.address).or_insert(start.map_or(0, |s| s + 1));
-        let vs = self.programs.shader(&g.vs, None, start, self.readable(g.vs.address), &read);
+        let (vs, vs_told) = self.shader(&g.vs, None, start);
         if vs.module.is_none() {
             let e = vs.error.clone().unwrap_or_default();
             self.once(&format!("vs-{:x}", g.vs.address), 1, &format!("render: the vertex program at {:#x} left out: {e}", g.vs.address));
-            return self.leave("draw of a vertex program not made");
+            return left(self, "draw of a vertex program not made");
         }
         // (The pixel program only where the console's pixel stage runs: `Gfx::pixel_runs`.)
-        let ps = if g.pixel_runs { Some(self.programs.shader(&g.ps, Some(&g.pixel), None, self.readable(g.ps.address), &read)) } else { None };
-        if let Some(p) = ps.as_ref().filter(|p| p.module.is_none()) {
+        let ps = if g.pixel_runs { Some(self.shader(&g.ps, Some(&g.pixel), None)) } else { None };
+        if let Some((p, _)) = ps.as_ref().filter(|p| p.0.module.is_none()) {
             let e = p.error.clone().unwrap_or_default();
             self.once(&format!("ps-{:x}", g.ps.address), 1, &format!("render: the pixel program at {:#x} left out: {e}", g.ps.address));
-            return self.leave("draw of a pixel program not made");
+            return left(self, "draw of a pixel program not made");
         }
         // (Diagnosis, `Host::dump`: the descriptors read by a program it names, or by a draw into a target it names, with
         // the draw's targets.)
-        let into = colors.iter().flatten().find(|(t, ..)| self.programs.dumps(t.t.base)).map(|(t, ..)| t.t.base);
-        if let Some(base) = into {
-            let n = self.said.entry(format!("into-{base:x}")).or_insert(0);
-            *n += 1;
-            if *n <= 24 {
-                let l: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: number {} at {:#x} {}x{} format {} level {mip} slice {sl}", t.first, t.t.base, t.t.width, t.t.height, t.t.format))).collect();
-                let text = format!("render: dump: a draw into {base:x}: programs {:#x} and {:#x}, {count} ({}), rect {}, targets {}", g.vs.address, g.ps.address, kind, g.rect, l.join("; "));
-                self.host.say(0, &text);
+        if self.programs.dumping() {
+            let into = colors.iter().flatten().find(|(t, ..)| self.programs.dumps(t.t.base)).map(|(t, ..)| t.t.base);
+            if let Some(base) = into {
+                let n = self.said.entry(format!("into-{base:x}")).or_insert(0);
+                *n += 1;
+                if *n <= 24 {
+                    let l: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: number {} at {:#x} {}x{} format {} level {mip} slice {sl}", t.first, t.t.base, t.t.width, t.t.height, t.t.format))).collect();
+                    let text = format!("render: dump: a draw into {base:x}: programs {:#x} and {:#x}, {count} ({}), rect {}, targets {}", g.vs.address, g.ps.address, kind, g.rect, l.join("; "));
+                    self.host.say(0, &text);
+                }
             }
-        }
-        if let Some(p) = ps.as_ref().filter(|_| into.is_some() || self.programs.dumps(g.ps.address)) {
-            self.say_resources("pixel", &g.ps, p);
-        }
-        if self.programs.dumps(g.vs.address) {
-            self.say_resources("vertex", &g.vs, &vs);
+            if let Some((p, _)) = ps.as_ref().filter(|_| into.is_some() || self.programs.dumps(g.ps.address)) {
+                self.say_resources("pixel", &g.ps, p);
+            }
+            if self.programs.dumps(g.vs.address) {
+                self.say_resources("vertex", &g.vs, &vs);
+            }
         }
         // (Nothing it draws would change anything: no colour, no depth or stencil written, no memory. The engine draws such
         // with its programs' outputs masked off.)
+        let pixel_writes = ps.as_ref().is_some_and(|p| p.0.writes);
         let marks = g.raster.stencil && g.raster.stencil_write != 0 && [g.raster.front, g.raster.back].iter().any(|f| f.ops != [0; 3]);
-        let shown = !g.undrawn && (colors.iter().any(Option::is_some) || g.raster.depth_write || marks || ps.as_ref().is_some_and(|p| p.writes));
+        let shown = !g.undrawn && (colors.iter().any(Option::is_some) || g.raster.depth_write || marks || pixel_writes);
         if !attachless && !shown && !vs.writes {
             *self.left.entry("(draws that change nothing)").or_insert(0) += 1;
-            return;
+            return None;
         }
         // (A draw with no target does something only by writing memory.)
-        if attachless && !vs.writes && !ps.as_ref().is_some_and(|p| p.writes) {
+        if attachless && !vs.writes && !pixel_writes {
             self.say_targetless(i, &g, kind, count);
-            return self.leave("draw with no target that writes no memory");
+            return left(self, "draw with no target that writes no memory");
         }
-        let rect = g.rect.then(|| (vs.param_mask, crate::programs::rect_out(vs.param_mask, ps.as_ref().map_or(0, |p| p.in_mask))));
+        let rect = g.rect.then(|| (vs.param_mask, crate::programs::rect_out(vs.param_mask, ps.as_ref().map_or(0, |p| p.0.in_mask))));
         // (Strips begun anew by the largest index: in the pipeline.)
-        let restart = g.restart && indirect.as_ref().map_or(kind != 0x2D, |x| x.indexed);
-        let topology = g.topology | if restart { crate::programs::RESTART } else { 0 };
-        let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.id), topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
+        let topology = g.topology | if g.restart && asked.indexed { crate::programs::RESTART } else { 0 };
+        let mut key = GfxKey { vs: vs.id, ps: ps.as_ref().map_or(0, |p| p.0.id), topology, colors: [0; 8], blend: g.blend, depth: 0, clamp: g.clamp && self.gpu.caps.dynamic_clamp, rect };
         for m in 0..8 {
             match &colors[m] {
                 Some(_) => key.colors[m] = drawn_as[m],
@@ -1906,14 +2432,13 @@ impl Walker {
         if let Some((tex, ..)) = &depth {
             key.depth = tex.image.desc.format.depth().0;
         }
-        let pipe = match self.programs.pipeline(&key, &vs, ps.as_deref()) {
+        let pipe = match self.programs.pipeline(&key, &vs, ps.as_ref().map(|p| &*p.0)) {
             Ok(p) => p,
             Err(e) => {
                 self.once(&format!("pipe-{:x}-{:x}", g.vs.address, g.ps.address), 1, &format!("render: the pipeline of the programs at {:#x} and {:#x} refused: {e}", g.vs.address, g.ps.address));
-                return self.leave("draw whose pipeline was refused");
+                return left(self, "draw whose pipeline was refused");
             }
         };
-        // The pass: begun again where its targets change.
         let ident = |t: &Option<(Arc<Tex>, Arc<gpu::View>, u32, u32)>| t.as_ref().map(|(x, _, m, s)| (Arc::as_ptr(x) as usize, *m, *s));
         let (mut width, mut height) = (u32::MAX, u32::MAX);
         for (tex, _, m, _) in colors.iter().flatten().chain(depth.iter()) {
@@ -1926,84 +2451,126 @@ impl Walker {
             width = ((g.scissor.x.max(0) as u32).saturating_add(g.scissor.width)).clamp(1, 16384);
             height = ((g.scissor.y.max(0) as u32).saturating_add(g.scissor.height)).clamp(1, 16384);
         }
-        let now = PassNow { colors: std::array::from_fn(|m| ident(&colors[m])), depth: ident(&depth), width, height };
-        if self.pass.as_ref() != Some(&now) {
-            self.end_pass();
-            let c = self.cmd();
-            let pass = gpu::Pass {
-                colors: std::array::from_fn(|m| colors[m].as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep))),
-                depth: depth.as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep, gpu::Load::Keep, false)),
-                width,
-                height,
-                layers: 1,
-            };
-            c.begin(&pass);
-            self.pass = Some(now);
-            if self.times.is_some() {
-                let l: Vec<String> = colors.iter().flatten().chain(depth.iter()).map(|(t, _, m, s)| format!("{:#x}.{s}.{m} (format {})", t.t.base, t.t.format)).collect();
-                self.pass_text = format!("{width}x{height} {}", l.join(" "));
-            }
-            for (tex, ..) in colors.iter().flatten().chain(depth.iter()) {
-                self.held_tex.push(tex.clone());
-            }
-        }
+        let pass = PassNow { colors: std::array::from_fn(|m| ident(&colors[m])), depth: ident(&depth), width, height };
         // The state set while recording.
         let sc = g.scissor;
         let (x0, y0) = (sc.x.max(0), sc.y.max(0));
         let x1 = (sc.x + sc.width as i32).min(width as i32);
         let y1 = (sc.y + sc.height as i32).min(height as i32);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let scissor = gpu::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
-        let topo = match g.topology {
-            0 => gpu::Topology::Points,
-            1 => gpu::Topology::Lines,
-            2 => gpu::Topology::LineStrip,
-            4 => gpu::Topology::TriangleStrip,
-            5 => gpu::Topology::TriangleFan,
-            _ => gpu::Topology::Triangles,
-        };
-        let vs_at = self.sgpr_block(vs.sgpr_dwords, &g.vs.user[..g.vs.user_sgprs() as usize], vs.code_at, vs.header_at, g.vs.address);
-        let ps_at = match &ps {
-            Some(p) => self.sgpr_block(p.sgpr_dwords, &g.ps.user[..g.ps.user_sgprs() as usize], p.code_at, p.header_at, g.ps.address),
-            None => 0,
-        };
-        let instances = self.queues[i].instances.max(1);
-        let (index_base, index_size) = match *w {
-            [lo, hi, size] => (lo as u64 | (hi as u64) << 32, size),
-            _ => (self.queues[i].index_base, self.queues[i].index_size),
-        };
-        let indexed = indirect.as_ref().map_or(kind != 0x2D, |x| x.indexed);
-        let index_at = if indexed { self.space.find(index_base).map(|p| (p.clone(), p.offset + (index_base - p.guest), p.guest + p.size - index_base)) } else { None };
-        if indexed && index_at.is_none() {
-            return self.leave("indexed draw whose indices no imported mapping shows");
-        }
-        if let Some((p, ..)) = &index_at {
-            self.held.push(p.import.clone());
-        }
-        let dynamic_clamp = self.gpu.caps.dynamic_clamp;
+        let scissor = gpu::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
         // (No viewport transform: the whole target. Nothing for the rasterizer: both faces culled.)
         let viewport = if g.whole { gpu::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min: 0.0, max: 1.0 } } else { g.viewport };
         let raster = gpu::RasterState { cull_front: g.raster.cull_front || g.undrawn, cull_back: g.raster.cull_back || g.undrawn, ..g.raster };
+        let mut formats = [0u8; 9];
+        formats[..8].copy_from_slice(&key.colors);
+        formats[8] = key.depth;
+        let state = DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size: depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m)) };
+        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, pass, pass_no: 0, state, state_at: None })
+    }
+
+    /// Begins `r`'s pass, unless it is the one under way. `indirect`: the draw reads its arguments from memory.
+    fn pass(&mut self, r: &mut Ready, indirect: bool) {
+        if self.pass.is_some() && (r.pass_no == self.pass_no || self.pass.as_ref() == Some(&r.pass)) {
+            if !indirect || self.sync.told == Some(self.sync.barriers) {
+                r.pass_no = self.pass_no;
+                return;
+            }
+            // (Its first such draw, and no barrier fits into a pass: begun again, and from now on with them shown.)
+            if self.indirect_passes.len() > 4096 {
+                self.indirect_passes.clear();
+            }
+            self.indirect_passes.insert(r.pass.clone());
+            up(&self.counts.again, 1);
+        }
+        self.end_pass();
+        let arguments = indirect || self.indirect_passes.contains(&r.pass);
+        self.before_work(arguments);
+        let after_pass = std::mem::take(&mut self.sync.pass);
         let c = self.cmd();
-        c.pipeline(&pipe);
-        c.viewports(&[viewport], &[scissor]);
-        c.raster(&raster, None);
-        c.topology(topo);
-        c.blend_constants(g.blend_constants);
-        if dynamic_clamp {
-            c.clamp_depth(g.clamp);
+        if after_pass {
+            c.buffers(Access::Color, Access::Color);
+            c.buffers(Access::Depth, Access::Depth);
+        }
+        let pass = gpu::Pass {
+            colors: std::array::from_fn(|m| r.colors[m].as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep))),
+            depth: r.depth.as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep, gpu::Load::Keep, false)),
+            width: r.pass.width,
+            height: r.pass.height,
+            layers: 1,
+        };
+        c.begin(&pass);
+        self.pass = Some(r.pass.clone());
+        self.pass_no += 1;
+        r.pass_no = self.pass_no;
+        if self.times.is_some() {
+            let l: Vec<String> = r.targets().map(|(t, _, m, s)| format!("{:#x}.{s}.{m} (format {})", t.t.base, t.t.format)).collect();
+            self.pass_text = format!("{}x{} {}", r.pass.width, r.pass.height, l.join(" "));
+        }
+        self.held_tex.extend(r.targets().map(|t| t.0.clone()));
+    }
+
+    /// Draws what `what` says (opcode, count, first, the index buffer where the command names it) in `r`'s state, with the
+    /// stages' user data.
+    fn issue(&mut self, i: usize, r: &mut Ready, (vs, ps): (&crate::draws::Stage, &crate::draws::Stage), indirect: Option<Indirect>, (kind, count, offset, w): (u8, u32, u32, &[u32])) {
+        self.pass(r, indirect.is_some());
+        if r.state.scissor.width == 0 || r.state.scissor.height == 0 {
+            return;
+        }
+        let indexed = r.asked.indexed;
+        let q = &self.queues[i];
+        let instances = q.instances.max(1);
+        let (index_base, index_size) = match *w {
+            [lo, hi, size] => (lo as u64 | (hi as u64) << 32, size),
+            _ => (q.index_base, q.index_size),
+        };
+        let index_at = if indexed { self.near(index_base) } else { None };
+        if indexed && index_at.is_none() {
+            self.once("indices", 1, &format!("render: an indexed draw (opcode {kind:#x}) of {:#x} and {:#x} left out: no mapping the card has shows its indices at {index_base:#x} ({index_size} of them)", vs.address, ps.address));
+            return self.leave("indexed draw whose indices no imported mapping shows");
+        }
+        let vs_at = self.sgpr_block(r.vs.0.sgpr_dwords, &vs.user[..vs.user_sgprs() as usize], r.vs.0.code_at, r.vs.0.header_at, r.vs.1);
+        let ps_at = match &r.ps {
+            Some((p, told)) => self.sgpr_block(p.sgpr_dwords, &ps.user[..ps.user_sgprs() as usize], p.code_at, p.header_at, *told),
+            None => 0,
+        };
+        self.cmd();
+        // (Its state, once a recording for draws that share it.)
+        let new = r.state_at.is_none_or(|x| x.0 != self.recording);
+        if new {
+            r.state_at = Some((self.recording, self.states.len() as u32));
+            self.states.push(r.state.clone());
+        }
+        let state = r.state_at.map_or(0, |x| x.1);
+        let c = self.cmd.as_mut().unwrap();
+        if new || self.state_set != (self.recording, state) {
+            self.state_set = (self.recording, state);
+            let topo = match r.g.topology {
+                0 => gpu::Topology::Points,
+                1 => gpu::Topology::Lines,
+                2 => gpu::Topology::LineStrip,
+                4 => gpu::Topology::TriangleStrip,
+                5 => gpu::Topology::TriangleFan,
+                _ => gpu::Topology::Triangles,
+            };
+            c.pipeline(&r.pipe);
+            c.viewports(&[r.state.viewport], &[r.state.scissor]);
+            c.raster(&r.state.raster);
+            c.topology(topo);
+            c.blend_constants(r.g.blend_constants);
+            if self.gpu.caps.dynamic_clamp {
+                c.clamp_depth(r.g.clamp);
+            }
         }
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
         // (A direct draw's first vertex, GE_INDX_OFFSET, and its start instance.)
-        let base_vertex = self.queues[i].regs.get(crate::tape::Space::Uconfig, crate::draws::uc::GE_INDX_OFFSET);
-        let first_instance = start.map_or(0, |s| g.vs.user[s as usize]);
-        let c = self.cmd.as_mut().unwrap();
-        let drawn = match (index_at, &indirect) {
+        let base_vertex = self.queues[i].regs.uconfig[crate::draws::uc::GE_INDX_OFFSET as usize];
+        let first_instance = r.start.map_or(0, |s| vs.user[s as usize]);
+        // (Where the indices lie: the buffer, the offset, the bytes to the mapping's end.)
+        let index = index_at.and_then(|k| self.near[k].as_ref()).map(|x| (x.place.import.buffer(), x.place.offset + (index_base - x.place.guest), x.place.guest + x.place.size - index_base));
+        let drawn = match (index, &indirect) {
             (index, Some(x)) => {
-                if let Some((p, off, _)) = &index {
-                    c.index_buffer(p.import.buffer(), *off, g.wide_indices);
+                if let Some((b, off, _)) = index {
+                    c.index_buffer(b, off, r.g.wide_indices);
                 }
                 match &x.count {
                     Some((p, o)) => c.draw_counted(x.place.import.buffer(), x.at, p.import.buffer(), *o, x.indexed, x.most, x.stride),
@@ -2011,13 +2578,13 @@ impl Walker {
                 }
                 x.most
             }
-            (Some((p, off, left)), None) => {
-                let size = if g.wide_indices { 4 } else { 2 };
+            (Some((b, off, left)), None) => {
+                let size = if r.g.wide_indices { 4 } else { 2 };
                 // (No more indices than the buffer and the mapping hold.)
                 let fit = ((left / size) as u32).min(if index_size > 0 { index_size } else { u32::MAX });
                 let first = if kind == 0x35 { offset } else { 0 };
                 let n = count.min(fit.saturating_sub(first));
-                c.index_buffer(p.import.buffer(), off, g.wide_indices);
+                c.index_buffer(b, off, r.g.wide_indices);
                 c.draw_indexed(n, instances, first, base_vertex as i32, first_instance);
                 n
             }
@@ -2027,62 +2594,70 @@ impl Walker {
             }
         };
         if let Some(x) = &indirect {
-            self.held.push(x.place.import.clone());
-            if let Some((p, _)) = &x.count {
-                self.held.push(p.import.clone());
+            // (Held once where one follows another.)
+            for p in std::iter::once(&x.place).chain(x.count.as_ref().map(|x| &x.0)) {
+                if !self.held.last().is_some_and(|l| Arc::ptr_eq(l, &p.import)) {
+                    self.held.push(p.import.clone());
+                }
             }
         }
-        self.counts.drawn.fetch_add(indirect.as_ref().map_or(1, |x| x.most as u64), Relaxed);
-        if g.rect {
+        up(&self.counts.drawn, indirect.as_ref().map_or(1, |x| x.most as u64));
+        if r.g.rect {
             *self.left.entry("(rect-list draws drawn)").or_insert(0) += 1;
         }
-        let mut formats = [0u8; 9];
-        formats[..8].copy_from_slice(&key.colors);
-        formats[8] = key.depth;
-        let depth_size = depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m));
-        let state = Box::new(DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size });
         if self.inventory {
-            let targets: Vec<String> = colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: {:#x} {}x{} f{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.t.format, t.first))).chain(depth.iter().map(|(t, _, mip, sl)| format!("depth: {:#x} {}x{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.first))).collect();
-            let pt = ps.as_ref().map(|p| self.tsharps(&p.res, &g.ps.user[..g.ps.user_sgprs() as usize], g.ps.address)).unwrap_or_default();
-            let vt = self.tsharps(&vs.res, &g.vs.user[..g.vs.user_sgprs() as usize], g.vs.address);
-            let what = match &indirect {
-                // (The arguments as they lie there now: this frame's culling may not have written them yet.)
-                Some(x) => {
-                    let mut a = vec![0u32; (x.stride as usize / 4) * (x.most as usize - 1).min(3) + if x.indexed { 5 } else { 4 }];
-                    let ok = self.host.read(x.args, &mut a);
-                    format!("indirect, {} at most by the arguments at {:#x} (now {}){}", x.most, x.args, if ok { format!("{a:?}") } else { "unreadable".into() }, if x.count.is_some() { ", counted" } else { "" })
-                }
-                None => format!("{drawn} x{instances}"),
-            };
-            // (Its state in short: the faces culled, the winding of the front, depth test and write, bias, clamp.)
-            let r = &g.raster;
-            let how = format!(
-                "cull {}{} front {}, depth {}{} {:?}, stencil {}, bias {:?}, clamp {}, type {}{}{}{}",
-                if r.cull_front { "f" } else { "" },
-                if r.cull_back { "b" } else { "" },
-                if r.front_ccw { "ccw" } else { "cw" },
-                if r.depth_test { "t" } else { "" },
-                if r.depth_write { "w" } else { "" },
-                r.depth_compare,
-                if r.stencil { format!("{:#x} (read {:#x}, write {:#x}, front {:?} {}, back {:?} {})", r.stencil_ref, r.stencil_read, r.stencil_write, r.front.ops, r.front.compare, r.back.ops, r.back.compare) } else { "off".into() },
-                r.bias,
-                g.clamp,
-                g.topology,
-                if g.restart { "r" } else { "" },
-                if g.undrawn { ", not rasterized" } else { "" },
-                if g.whole { ", no viewport transform" } else { "" }
-            );
-            self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; {how}; view {:?}; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", "), [g.viewport.x, g.viewport.y, g.viewport.width, g.viewport.height, g.viewport.min, g.viewport.max]));
+            self.say_draw(r, vs, ps, &indirect, (index_base, index_size), drawn, instances);
         }
-        let colors = (0..8).filter(|&m| colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
+        let colors = (0..8).filter(|&m| r.colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
         self.pass_draws += 1;
-        if let Some(u) = self.until.as_mut().filter(|u| u.0 == g.vs.address) {
+        if let Some(l) = &mut self.order {
+            l.push(format!("{:x} draw {:#x} {:#x}", self.queues[i].id, vs.address, ps.address));
+        }
+        if let Some(u) = self.until.as_mut().filter(|u| u.0 == vs.address) {
             u.1 -= 1;
         }
-        self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, args: indirect.as_ref().map(|x| x.args), state });
+        self.did.push(Did::Draw { vs: vs.address, ps: ps.address, count: drawn, instances, rect: r.g.rect, width: r.pass.width, height: r.pass.height, colors, depth: r.depth.is_some(), indexed, args: indirect.as_ref().map(|x| x.args), state });
         if self.split_on {
             self.flush();
         }
+    }
+
+    /// A draw for the frame's inventory, with its state in short and what its programs read.
+    #[allow(clippy::too_many_arguments)]
+    fn say_draw(&mut self, r: &Ready, vs: &crate::draws::Stage, ps: &crate::draws::Stage, indirect: &Option<Indirect>, (index_base, index_size): (u64, u32), drawn: u32, instances: u32) {
+        let g = &r.g;
+        let targets: Vec<String> = r.colors.iter().enumerate().filter_map(|(m, c)| c.as_ref().map(|(t, _, mip, sl)| format!("{m}: {:#x} {}x{} f{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.t.format, t.first))).chain(r.depth.iter().map(|(t, _, mip, sl)| format!("depth: {:#x} {}x{} n{} l{mip} s{sl}", t.t.base, t.t.width, t.t.height, t.first))).collect();
+        let pt = r.ps.as_ref().map(|p| self.tsharps(&p.0.res, &ps.user[..ps.user_sgprs() as usize], ps.address)).unwrap_or_default();
+        let vt = self.tsharps(&r.vs.0.res, &vs.user[..vs.user_sgprs() as usize], vs.address);
+        let what = match indirect {
+            // (The arguments as they lie there now: this frame's culling may not have written them yet.)
+            Some(x) => {
+                let mut a = vec![0u32; (x.stride as usize / 4) * (x.most as usize - 1).min(3) + if x.indexed { 5 } else { 4 }];
+                let ok = self.host.read(x.args, &mut a);
+                format!("indirect, {} at most by the arguments at {:#x} (now {}){}", x.most, x.args, if ok { format!("{a:?}") } else { "unreadable".into() }, if x.count.is_some() { ", counted" } else { "" })
+            }
+            None => format!("{drawn} x{instances}"),
+        };
+        // (Its state in short: the faces culled, the winding of the front, depth test and write, bias, clamp.)
+        let s = &g.raster;
+        let how = format!(
+            "cull {}{} front {}, depth {}{} {:?}, stencil {}, bias {:?}, clamp {}, type {}{}{}{}",
+            if s.cull_front { "f" } else { "" },
+            if s.cull_back { "b" } else { "" },
+            if s.front_ccw { "ccw" } else { "cw" },
+            if s.depth_test { "t" } else { "" },
+            if s.depth_write { "w" } else { "" },
+            s.depth_compare,
+            if s.stencil { format!("{:#x} (read {:#x}, write {:#x}, front {:?} {}, back {:?} {})", s.stencil_ref, s.stencil_read, s.stencil_write, s.front.ops, s.front.compare, s.back.ops, s.back.compare) } else { "off".into() },
+            s.bias,
+            g.clamp,
+            g.topology,
+            if g.restart { "r" } else { "" },
+            if g.undrawn { ", not rasterized" } else { "" },
+            if g.whole { ", no viewport transform" } else { "" }
+        );
+        let what = if r.asked.indexed { format!("{what}, indices at {index_base:#x} ({index_size} of {} bytes)", if g.wide_indices { 4 } else { 2 }) } else { what };
+        self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; {how}; view {:?}; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, vs.address, ps.address, if r.ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", "), [g.viewport.x, g.viewport.y, g.viewport.width, g.viewport.height, g.viewport.min, g.viewport.max]));
     }
 
     /// The image and sampler descriptors a program `Host::dump` names reads at a draw, as it would read them now (its
@@ -2273,7 +2848,7 @@ impl Stepper {
     }
 
     /// The compute programs `s` names, made meanwhile by the crew (it need not be submitted).
-    pub fn ahead(&mut self, s: &Snapshot) {
+    pub fn ahead(&mut self, s: &Arc<Snapshot>) {
         self.w.look_ahead(s);
     }
 
@@ -2284,16 +2859,16 @@ impl Stepper {
         self.w.drain();
         let built = t.elapsed();
         let ok = self.w.idle();
-        let mut held = Vec::new();
-        while let Ok((_, tickets, did)) = self.done.try_recv() {
+        let mut held = (Vec::new(), Vec::new());
+        while let Ok((_, tickets, did, states, _)) = self.done.try_recv() {
             for t in tickets {
                 self.w.host.flip_done(t);
             }
-            held = did;
+            held = (did, states);
         }
         self.w.check_watchdog();
         if !ok {
-            return Err(format!("the card stopped answering; the last submission held {} commands:\n    {}", held.len(), held.iter().rev().take(24).map(|d| d.to_string()).collect::<Vec<_>>().join("\n    ")));
+            return Err(format!("the card stopped answering; the last submission held {} commands:\n    {}", held.0.len(), held.0.iter().rev().take(24).map(|d| d.said(&held.1)).collect::<Vec<_>>().join("\n    ")));
         }
         Ok((built, t.elapsed()))
     }
@@ -2311,7 +2886,42 @@ impl Stepper {
 
     /// From here on the card's clock is noted after each dispatch and pass (`times`).
     pub fn time(&mut self) {
-        self.w.times = Some(Vec::new());
+        if self.w.times.is_none() {
+            self.w.times = Some(Vec::new());
+        }
+    }
+
+    /// From here on every barrier names everything there is (as until 2026-12-22), or no more (to compare the two in turns).
+    pub fn whole(&mut self, on: bool) {
+        self.w.whole = on;
+    }
+
+    /// From now on: how long the card is at work on each submission.
+    pub fn busy(&mut self, on: bool) {
+        self.w.spans = on.then(Vec::new);
+    }
+
+    /// Milliseconds the card worked on the submissions since (all of them done).
+    pub fn worked(&mut self) -> f64 {
+        let l = self.w.spans.as_mut().map(std::mem::take).unwrap_or_default();
+        let at = |q: u32| self.w.gpu.answer(gpu::Query::Time, q);
+        l.into_iter().filter_map(|(b, e)| Some(at(e)?.saturating_sub(at(b)?))).sum::<u64>() as f64 * self.w.gpu.caps.timestamps_ns / 1e6
+    }
+
+    /// From now on: everything carried out is noted in order, with every command that makes work wait.
+    pub fn order(&mut self) {
+        self.w.order = Some(Vec::new());
+    }
+
+    /// What was noted since.
+    pub fn ordered(&mut self) -> Vec<String> {
+        self.w.order.take().unwrap_or_default()
+    }
+
+    /// No more of that (after `times`, which gives the marks taken back).
+    pub fn untime(&mut self) {
+        self.times();
+        self.w.times = None;
     }
 
     /// What the work of the last `run` took on the card: each kind of work (a dispatch's program, a pass's targets),

@@ -469,20 +469,67 @@ static ANY_LOOSE: AtomicBool = AtomicBool::new(false);
 /// Pages promised after all because something touched them (64 KiB each), the last address; bytes given back.
 pub static LOOSE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Guest memory [va, va+n) as private memory of the process in place of a view of direct memory: for what stands behind the
-/// card's images only (`render::memory::images_only`), which nobody maps a second time. With `commit` it is there at once;
-/// without, and where it was given back (`loose_done`), only once something touches it (`loose_touch`), as zeros. (Pages of a
-/// section can't be given back while it lives.)
-pub fn map_loose(va: u64, n: u64, commit: bool) -> Result<(), String> {
+/// Guest addresses [va, va+n) as private memory of the process in place of a view of direct memory: for what stands behind the
+/// card's images and buffers only (`render::memory::images_only`, `render::pixels`, `render::buffers`), which nobody maps a
+/// second time. It is there only once something touches it (`loose_touch`), as zeros, and no more once it was given back
+/// (`loose_done`). (Pages of a section can't be given back while it lives.)
+pub fn map_loose(va: u64, n: u64) -> Result<(), String> {
     isolate(va, n)?;
-    let how = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | if commit { MEM_COMMIT } else { 0 };
     // SAFETY: a placeholder of the reserved guest range, exactly as large.
-    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, how, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
+    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
         return err(&format!("private memory at {va:#x}+{n:#x}"));
     }
     LOOSE_RANGES.write().insert(va, va + n);
     ANY_LOOSE.store(true, Ordering::Release);
     Ok(())
+}
+
+/// In `mem`'s alias slots of a mapping: it has no views, it is private memory whose written pages the system knows
+/// (`map_watched`).
+pub const WATCHED: u8 = 0x40;
+
+/// Guest addresses [va, va+n) as private memory of the process, there at once: for what the processor fills anew all the
+/// time and the card has a copy of that follows it (`render::memory`). (A view of a section can't be watched.)
+pub fn map_watched(va: u64, n: u64) -> Result<(), String> {
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    isolate(va, n)?;
+    // SAFETY: a placeholder of the reserved guest range, exactly as large.
+    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
+        return err(&format!("watched memory at {va:#x}+{n:#x}"));
+    }
+    Ok(())
+}
+
+/// The pages of [a, a+n), memory of `map_watched`, written since they were asked for last: (address, bytes) in order,
+/// neighbours as one.
+pub fn written(a: u64, n: u64, out: &mut Vec<(u64, u64)>) {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const RESET: u32 = 1;
+    const MOST: usize = 2048;
+    let mut l = [std::ptr::null_mut::<std::ffi::c_void>(); MOST];
+    let (mut at, end) = (a, a + n);
+    while at < end {
+        let (mut count, mut page) = (MOST, 0u32);
+        // SAFETY: a stretch of watched memory; as many places as said. (Those told of are watched anew.)
+        if unsafe { GetWriteWatch(RESET, at as _, (end - at) as usize, l.as_mut_ptr(), &mut count, &mut page) } != 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::error!("sections: what was written in {a:#x}+{n:#x} can't be told: error {}", unsafe { GetLastError() }));
+            // (All of it, then.)
+            out.push((at, end - at));
+            return;
+        }
+        let page = page.max(0x1000) as u64;
+        for &p in &l[..count] {
+            match out.last_mut() {
+                Some(x) if x.0 + x.1 == p as u64 => x.1 += page,
+                _ => out.push((p as u64, page)),
+            }
+        }
+        if count < MOST {
+            return;
+        }
+        at = l[MOST - 1] as u64 + page;
+    }
 }
 
 /// The private memory at `va` becomes a placeholder again.
@@ -538,6 +585,85 @@ pub fn loose_touch(addr: u64) -> bool {
     LOOSE_COUNTS[1].store(addr, Ordering::Relaxed);
     // SAFETY: inside `map_loose`'s range; pages that are there stay as they are.
     !unsafe { VirtualAlloc(lo as _, (hi - lo) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+}
+
+/// Memory for addresses of the port's own that otherwise have nothing behind them (`mem::alloc_addresses`), for a while: a
+/// section by itself, gone altogether with this. Two views: its alias in slot 0, where the card finds it and where it can
+/// be filled before anyone sees it, and, once `show`n, the guest address: all of it at once.
+pub struct Loan {
+    section: HANDLE,
+    va: u64,
+    n: u64,
+    shown: bool,
+}
+
+// SAFETY: a handle and addresses, used by one thread at a time (`&mut`).
+unsafe impl Send for Loan {}
+
+impl Loan {
+    /// Zeros at first. `va` and `n`: whole 64 KiB.
+    pub fn new(va: u64, n: u64) -> Result<Loan, String> {
+        // SAFETY: a new section of ours.
+        let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, (n >> 32) as u32, n as u32, std::ptr::null()) };
+        if section.is_null() {
+            return err(&format!("a section of {n:#x} bytes"));
+        }
+        let l = Loan { section, va, n, shown: false };
+        l.view(l.host())?;
+        Ok(l)
+    }
+
+    /// The alias, for the card and for filling it.
+    pub fn host(&self) -> u64 {
+        Self::host_of(self.va)
+    }
+
+    pub fn host_of(va: u64) -> u64 {
+        alias_of(va, 0)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.n
+    }
+
+    fn view(&self, at: u64) -> Result<(), String> {
+        isolate(at, self.n)?;
+        // SAFETY: a placeholder of the reserved ranges, exactly as large as the section.
+        let v = unsafe { MapViewOfFile3(self.section, GetCurrentProcess(), at as _, 0, self.n as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0) };
+        if v.Value.is_null() {
+            return err(&format!("a view of {:#x} bytes at {at:#x}", self.n));
+        }
+        Ok(())
+    }
+
+    /// The guest address shows it from now on.
+    pub fn show(&mut self) -> Result<(), String> {
+        if !self.shown {
+            self.view(self.va)?;
+            self.shown = true;
+        }
+        Ok(())
+    }
+
+    /// Nothing is behind the guest address any more: an access there faults.
+    pub fn hide(&mut self) -> Result<(), String> {
+        if self.shown {
+            unmap_view(self.va)?;
+            self.shown = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        let r = self.hide().and_then(|_| unmap_view(self.host()));
+        if let Err(e) = r {
+            crate::warn!("sections: {e}");
+        }
+        // SAFETY: our handle; its views are gone.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.section) };
+    }
 }
 
 /// Whether no alias view in `slot` overlaps guest [a, a+n).
@@ -784,6 +910,83 @@ mod tests {
             windows_sys::Win32::Foundation::CloseHandle(sec);
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree((base + w) as _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The system tells which pages were written since the last look, each once, however many.
+    #[test]
+    fn written_pages_are_told_once() {
+        let (va, n) = (0x5400_0000_0000u64, 40u64 << 20);
+        // SAFETY: an address range nothing else here uses.
+        unsafe {
+            let p = VirtualAlloc2(std::ptr::null_mut(), va as _, n as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            assert!(!p.is_null(), "a placeholder: error {}", GetLastError());
+            map_watched(va, n).unwrap();
+            let put = |a: u64| (a as *mut u32).write_volatile(1);
+            let told = || {
+                let mut l = Vec::new();
+                written(va, n, &mut l);
+                l
+            };
+            told();
+            assert_eq!(told(), vec![]);
+            [0x10, 0x1FFC, 0x5000, 0x3_0008].map(|o| put(va + o));
+            assert_eq!(told(), vec![(va, 0x2000), (va + 0x5000, 0x1000), (va + 0x3_0000, 0x1000)]);
+            assert_eq!(told(), vec![], "each once");
+            // More than one call's worth, every other page, then all of them.
+            for k in 0..5000 {
+                put(va + k * 0x2000);
+            }
+            let l = told();
+            assert_eq!((l.len(), l[4999]), (5000, (va + 4999 * 0x2000, 0x1000)));
+            for k in 0..n >> 12 {
+                put(va + (k << 12));
+            }
+            assert_eq!(told(), vec![(va, n)]);
+            VirtualFree(va as _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Memory lent for addresses with nothing behind them: filled at its alias, there for the guest in one step, away again
+    /// with what it holds, and gone.
+    #[test]
+    fn a_loan_appears_whole_and_goes() {
+        const K64: u64 = 0x1_0000;
+        let (va, n) = (0x5200_0000_0000u64 + 2 * K64, 4 * K64);
+        let there = |a: u64| unsafe {
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(a as _, &mut m, std::mem::size_of_val(&m)) != 0 && m.State == MEM_COMMIT
+        };
+        // SAFETY: address ranges nothing else here uses, read and written only while memory is there.
+        unsafe {
+            for at in [va - 2 * K64, alias_of(va - 2 * K64, 0)] {
+                let p = VirtualAlloc2(std::ptr::null_mut(), at as _, (16 * K64) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+                assert!(!p.is_null(), "a placeholder at {at:#x}: error {}", GetLastError());
+            }
+            let word = |a: u64| (a as *const u64).read_volatile();
+            let put = |a: u64, v: u64| (a as *mut u64).write_volatile(v);
+            let mut l = Loan::new(va, n).unwrap();
+            put(l.host() + 0x2_1000, 0x1234);
+            assert!(there(l.host()) && !there(va), "nobody sees it yet");
+            l.show().unwrap();
+            assert!(there(va) && there(va + n - 1) && !there(va - 1) && !there(va + n));
+            assert_eq!((word(va + 0x2_1000), word(va)), (0x1234, 0));
+            put(va + 8, 77);
+            l.hide().unwrap();
+            assert!(!there(va) && word(l.host() + 8) == 77, "hidden, not lost");
+            // Another right behind it, meanwhile.
+            let mut m = Loan::new(va + n, K64).unwrap();
+            m.show().unwrap();
+            put(va + n, 5);
+            l.show().unwrap();
+            assert_eq!((word(va + 8), word(va + n)), (77, 5));
+            drop(m);
+            assert!(!there(va + n) && there(va + n - 1));
+            drop(l);
+            assert!(!there(va) && !there(alias_of(va, 0)));
+            let mut l = Loan::new(va, 2 * n).unwrap();
+            l.show().unwrap();
+            assert_eq!((word(va + 8), word(va + 0x2_1000), word(va + n)), (0, 0, 0), "zeros again, whatever lay there");
         }
     }
 

@@ -363,6 +363,32 @@ fn upload_3d(x: &Tex, to: u64, el: u32, block: bool) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A streamed texture's levels by the bytes that are there: as its parts come in, never one that isn't whole.
+    #[test]
+    fn the_loaded_levels_follow_the_bytes() {
+        // (2048x2048, BC7, 12 levels, the swizzle of the engine's streamed textures; and an array of three.)
+        for (ty, depth) in [(9u32, 1u32), (13, 3)] {
+            let t = TDesc::decode(&[0x115a0000, 0xcb500000, 0x81ffc1ff, 0x01bb0fac | ty << 28, depth - 1, 0x00b0, 0, 0]);
+            assert_eq!((t.width, t.height, t.levels(), t.layers(), t.sw_mode), (2048, 2048, 12, depth, 27));
+            let lay = crate::gpu::tiling::layout(27, 4, 2048, 2048, 12, true).unwrap();
+            let before = lay.slice_size * (depth as u64 - 1);
+            assert_eq!(first_loaded(&t, bytes(&t)), 0);
+            assert_eq!(first_loaded(&t, 0), 11);
+            for k in 0..12usize {
+                let end = before + end_of(&lay, k);
+                // (Levels in the tail share their block: they come together.)
+                let k0 = (0..=k).find(|&j| end_of(&lay, j) == end_of(&lay, k)).unwrap() as u32;
+                assert_eq!(first_loaded(&t, end), k0, "level {k}");
+                assert!(k0 == 11 || first_loaded(&t, end - 1) > k0, "level {k}, a byte short");
+            }
+        }
+    }
+}
+
 pub fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Relaxed);
     let f = |i: usize| FORMED[i].load(Relaxed);

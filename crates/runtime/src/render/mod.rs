@@ -11,10 +11,19 @@
 //!   (`agc::images`), their pixels detiled and uploaded where they arrive.
 //! - [`makers`]: the other functions of the game that form texture and sampler descriptors, and its
 //!   clears of targets.
+//! - [`buffers`]: the engine's buffers that only the card uses, in the card's own memory.
+//! - [`pixels`]: the memory of its textures, whose pixels are in the images.
+//! - [`results`]: what the card works out for the processor within a frame.
+//! - [`statics`]: which objects of the static world each view sees, worked out on the processor.
 
+pub mod book;
+pub mod buffers;
 pub mod makers;
 pub mod memory;
+pub mod pixels;
 pub mod present;
+pub mod results;
+pub mod statics;
 pub mod textures;
 
 use std::sync::OnceLock;
@@ -290,6 +299,7 @@ pub fn init() {
             if c.name.is_empty() || p.gpu.table_size() < rdna::translate::native::NUMBERS_IMAGE_ENTRIES || p.gpu.samplers_size() < rdna::translate::native::NUMBERS_SAMPLER_ENTRIES {
                 crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
             }
+            p.space.watch(Box::new(crate::sections::written));
             let _ = PARTS.set(p);
             let parts = PARTS.get().unwrap();
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
@@ -378,6 +388,10 @@ pub fn status() -> String {
     s += &memory::status();
     s += &textures::status();
     s += &makers::status();
+    s += &buffers::status();
+    s += &pixels::status();
+    s += &results::status();
+    s += &statics::status();
     s += &present::status();
     s
 }

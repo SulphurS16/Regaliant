@@ -21,6 +21,30 @@ pub struct Commands {
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// Stages and accesses of memory barriers asked for since the last `barriers`.
     memory: vk::MemoryBarrier2<'static>,
+    set: Set,
+}
+
+/// The state a recording has set so far: what is asked for again the same isn't sent again. (Every pipeline leaves all of it
+/// to be set while recording, so that it outlasts a change of pipelines.)
+#[derive(Default)]
+struct Set {
+    /// Graphics, compute.
+    pipelines: [vk::Pipeline; 2],
+    view: Option<(Viewport, Rect)>,
+    raster: Option<RasterState>,
+    topology: Option<Topology>,
+    blend: Option<[u32; 4]>,
+    clamp: Option<bool>,
+    index: Option<(vk::Buffer, u64, bool)>,
+}
+
+/// Whether `now` isn't what is set; it is then.
+fn new<T: PartialEq>(set: &mut Option<T>, now: T) -> bool {
+    let other = set.as_ref() != Some(&now);
+    if other {
+        *set = Some(now);
+    }
+    other
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -73,6 +97,14 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
             A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ | A::TRANSFER_READ | A::TRANSFER_WRITE,
             L::GENERAL,
         ),
+        Access::Arguments => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, L::GENERAL),
+        Access::Indices => (S::INDEX_INPUT, A::INDEX_READ, L::GENERAL),
+        Access::Work => (
+            shaders | tests | S::COLOR_ATTACHMENT_OUTPUT | S::INDEX_INPUT | S::ALL_TRANSFER,
+            A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::INDEX_READ | A::TRANSFER_READ | A::TRANSFER_WRITE
+                | A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            L::GENERAL,
+        ),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
     }
 }
@@ -102,7 +134,7 @@ impl Gpu {
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
+        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), set: Set::default() })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -337,11 +369,17 @@ impl Commands {
     }
 
     pub fn pipeline(&mut self, p: &Pipeline) {
+        if std::mem::replace(&mut self.set.pipelines[p.compute as usize], p.raw) == p.raw {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_bind_pipeline(self.cmd, if p.compute { vk::PipelineBindPoint::COMPUTE } else { vk::PipelineBindPoint::GRAPHICS }, p.raw) };
     }
 
     pub fn topology(&mut self, t: Topology) {
+        if !new(&mut self.set.topology, t) {
+            return;
+        }
         let t = super::pipeline::topology(t);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_set_primitive_topology(self.cmd, t) };
@@ -349,6 +387,11 @@ impl Commands {
 
     /// Viewports and scissors, as many of each. y points up in clip space (Direct3D's way), whatever the interface's own is.
     pub fn viewports(&mut self, v: &[Viewport], s: &[Rect]) {
+        match (v, s) {
+            ([v], [s]) if !new(&mut self.set.view, (*v, *s)) => return,
+            ([_], [_]) => {}
+            _ => self.set.view = None,
+        }
         let mut vs = [vk::Viewport::default(); 16];
         let mut ss = [vk::Rect2D::default(); 16];
         for (i, (v, r)) in v.iter().zip(s).enumerate().take(16) {
@@ -367,7 +410,12 @@ impl Commands {
     }
 
     /// Culling, depth, stencil and bias; what equals `last` isn't recorded again.
-    pub fn raster(&mut self, s: &RasterState, last: Option<&RasterState>) {
+    pub fn raster(&mut self, s: &RasterState) {
+        let last = self.set.raster.replace(*s);
+        let last = last.as_ref();
+        if last == Some(s) {
+            return;
+        }
         let d = &self.gpu.dev;
         let c = self.cmd;
         // SAFETY: recording.
@@ -434,7 +482,7 @@ impl Commands {
             back: face,
             stencil_ref: 0,
         };
-        self.raster(&s, None);
+        self.raster(&s);
         self.blend_constants([0.0; 4]);
         if self.gpu.caps.dynamic_clamp {
             self.clamp_depth(false);
@@ -443,11 +491,17 @@ impl Commands {
 
     /// Depth beyond the viewport's range clamped instead of cut off (`Caps::dynamic_clamp`).
     pub fn clamp_depth(&mut self, on: bool) {
+        if !new(&mut self.set.clamp, on) {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dynamic.cmd_set_depth_clamp_enable(self.cmd, on) };
     }
 
     pub fn blend_constants(&mut self, c: [f32; 4]) {
+        if !new(&mut self.set.blend, c.map(f32::to_bits)) {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_set_blend_constants(self.cmd, &c) };
     }
@@ -461,6 +515,9 @@ impl Commands {
     }
 
     pub fn index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
+        if !new(&mut self.set.index, (b.raw, offset, wide)) {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_bind_index_buffer(self.cmd, b.raw, offset, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 }) };
     }
@@ -501,6 +558,15 @@ impl Commands {
         let r = [vk::BufferCopy { src_offset: at, dst_offset: offset, size }];
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, to.raw, &r) };
+    }
+    /// Several stretches at once: where from, where to, how many bytes.
+    pub fn copy_buffer_parts(&mut self, from: &Buffer, to: &Buffer, parts: &[(u64, u64, u64)]) {
+        let l: Vec<_> = parts.iter().filter(|p| p.2 > 0).map(|&(a, b, n)| vk::BufferCopy { src_offset: a, dst_offset: b, size: n }).collect();
+        // (In calls of a bounded size.)
+        for l in l.chunks(4096) {
+            // SAFETY: recording; the stretches lie inside both.
+            unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, to.raw, l) };
+        }
     }
 
     /// From a buffer whose rows are `row` texels (0: tight) to an image.

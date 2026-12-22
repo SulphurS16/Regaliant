@@ -74,10 +74,10 @@ fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
     let bytes = w as u64 * h as u64 * bpp;
     let back = gpu.readback_buffer(bytes)?;
     let mut c = gpu.commands()?;
-    c.image(&tex.image, Access::All, Access::CopyFrom);
+    c.image(&tex.image, Access::Work, Access::CopyFrom);
     c.barriers();
     c.copy_from_image(&tex.image, &Region { mip: 0, layer: 0, layers: 1, offset: [0, 0, 0], size: [w, h, 1] }, &back, 0, false);
-    c.image(&tex.image, Access::CopyFrom, Access::All);
+    c.image(&tex.image, Access::CopyFrom, Access::Work);
     let n = gpu.submit(vec![c.finish()], &[], None)?;
     if !gpu.wait(n) {
         return Err("the card stopped answering".into());

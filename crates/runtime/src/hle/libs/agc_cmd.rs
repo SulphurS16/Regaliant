@@ -862,7 +862,7 @@ sysv! {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let init = dispatch_initiator(modifier);
-        emit_op(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, init], Op::Dispatch { groups: [x, y, z], initiator: init }, &[])
+        emit_op(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, init], Op::Dispatch { groups: [x, y, z], initiator: init, leaves: crate::render::results::leaves() }, &[])
     }
     fn sceAgcCbDispatchGetSize() -> u64 { 20 }
     fn sceAgcDcbDispatchIndirect(cb: u64, offset: u32, flags: u32) -> u64 {

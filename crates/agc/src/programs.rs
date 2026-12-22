@@ -13,6 +13,7 @@
 //! translator or the driver changes). It holds the game's programs: made on the player's device from the
 //! player's copy, never published. (The plan's form makes them ahead, from the game's files.)
 
+use crate::quick::Map;
 use gpu::{Gpu, Module, Pipeline};
 use crate::keep::{In, Out};
 use parking_lot::{Condvar, Mutex};
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Words of a program the key holds (its address and these identify it).
-const KEY_WORDS: usize = 16;
+pub const KEY_WORDS: usize = 16;
 /// The longest program read (dwords).
 pub const MOST_DWORDS: usize = 1 << 17;
 
@@ -131,7 +132,7 @@ struct ShaderKey {
 }
 
 /// What a graphics pipeline is made of: its programs' numbers and its fixed state.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GfxKey {
     pub vs: u64,
     pub ps: u64,
@@ -144,18 +145,33 @@ pub struct GfxKey {
     pub rect: Option<(u32, u32)>,
 }
 
+impl std::hash::Hash for GfxKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.vs);
+        h.write_u64(self.ps);
+        h.write_u64(self.topology as u64 | (self.depth as u64) << 8 | (self.clamp as u64) << 16 | (self.rect.is_some() as u64) << 17);
+        h.write_u64(u64::from_le_bytes(self.colors));
+        for b in &self.blend {
+            h.write_u64(u64::from_le_bytes([b.enable as u8, b.color[0], b.color[1], b.color[2], b.alpha[0], b.alpha[1], b.alpha[2], b.mask]));
+        }
+        if let Some((a, b)) = self.rect {
+            h.write_u64(a as u64 | (b as u64) << 32);
+        }
+    }
+}
+
 /// In a key's topology: the largest index begins a strip or a fan anew.
 pub const RESTART: u8 = 0x80;
 
 /// Things made once each, by whoever asks first; another who asks meanwhile waits.
 struct Once<K, V> {
-    map: Mutex<HashMap<K, Option<V>>>,
+    map: Mutex<Map<K, Option<V>>>,
     made: Condvar,
 }
 
 impl<K: std::hash::Hash + Eq + Copy, V: Clone> Once<K, V> {
     fn new() -> Once<K, V> {
-        Once { map: Mutex::new(HashMap::new()), made: Condvar::new() }
+        Once { map: Mutex::default(), made: Condvar::new() }
     }
     /// The thing for `k`, and whether `make` made it now.
     fn get(&self, k: K, make: impl FnOnce() -> V) -> (V, bool) {
@@ -233,12 +249,9 @@ fn read_shader(i: &mut In) -> Option<(Vec<u32>, u32, Option<crate::draws::PixelF
             let v = i.u32()?;
             *m = MrtSpec { export_format: v as u8, class: (v >> 8) as u8 };
         }
-        let mut inputs = Vec::new();
-        for _ in 0..i.u32()?.min(64) {
-            let v = i.u32()?;
-            inputs.push(rdna::translate::PsInput { param: v as u8, flat: v >> 8 & 1 != 0, default: (v >> 16).checked_sub(1).map(|d| d as u8) });
-        }
-        Some(crate::draws::PixelFacts { input_addr, inputs, mrt, wave64: bits & 1 != 0, early_tests: bits & 2 != 0, early_ok: bits & 4 != 0 })
+        let n = i.u32()?.min(64);
+        let inputs: Option<crate::draws::Inputs> = (0..n).map(|_| i.u32().map(|v| rdna::translate::PsInput { param: v as u8, flat: v >> 8 & 1 != 0, default: (v >> 16).checked_sub(1).map(|d| d as u8) })).collect();
+        Some(crate::draws::PixelFacts { input_addr, inputs: inputs?, mrt, wave64: bits & 1 != 0, early_tests: bits & 2 != 0, early_ok: bits & 4 != 0 })
     } else {
         None
     };
@@ -280,8 +293,8 @@ pub struct Programs {
     probed: Mutex<Option<(u64, u32, u32)>>,
     windows: bool,
     /// By where they lie: address, first words, the facts beside them.
-    compute: Mutex<HashMap<Key, Arc<Program>>>,
-    shaders: Mutex<HashMap<ShaderKey, Arc<Shader>>>,
+    compute: Mutex<Map<Key, Arc<Program>>>,
+    shaders: Mutex<Map<ShaderKey, Arc<Shader>>>,
     /// By what they are (`digest` of their records).
     compute_made: Once<u128, Arc<Program>>,
     shaders_made: Once<u128, Arc<Shader>>,
@@ -309,8 +322,8 @@ impl Programs {
             gpu,
             probed: Mutex::new(None),
             windows,
-            compute: Mutex::new(HashMap::new()),
-            shaders: Mutex::new(HashMap::new()),
+            compute: Mutex::default(),
+            shaders: Mutex::default(),
             compute_made: Once::new(),
             shaders_made: Once::new(),
             pipelines: Once::new(),
@@ -590,7 +603,7 @@ impl Programs {
         if !read(st.address, &mut first[..n]) {
             return failed(format!("its words at {:#x} could not be read", st.address));
         }
-        let key = ShaderKey { address: st.address, first, rsrc2: st.rsrc2, pixel: pixel.cloned(), start };
+        let key = ShaderKey { address: st.address, first, rsrc2: st.rsrc2, pixel: pixel.copied(), start };
         if let Some(p) = self.shaders.lock().get(&key) {
             return p.clone();
         }
@@ -636,7 +649,7 @@ impl Programs {
         if let Some(f) = pixel {
             spec.wave64 = f.wave64;
             spec.ps_input_addr = f.input_addr;
-            spec.ps_inputs = f.inputs.clone();
+            spec.ps_inputs = f.inputs.to_vec();
             spec.mrt = f.mrt;
             spec.early_tests = f.early_tests;
             spec.early_ok = f.early_ok;
@@ -866,7 +879,7 @@ mod tests {
     fn the_stores_records_come_back() {
         let facts = crate::draws::PixelFacts {
             input_addr: 0x702,
-            inputs: vec![rdna::translate::PsInput { param: 3, flat: true, default: Some(2) }, rdna::translate::PsInput { param: 1, flat: false, default: None }],
+            inputs: [rdna::translate::PsInput { param: 3, flat: true, default: Some(2) }, rdna::translate::PsInput { param: 1, flat: false, default: None }].into_iter().collect(),
             mrt: std::array::from_fn(|m| MrtSpec { export_format: m as u8, class: (m % 3) as u8 }),
             wave64: true,
             early_tests: false,

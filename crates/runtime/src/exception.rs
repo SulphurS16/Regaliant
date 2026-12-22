@@ -1397,6 +1397,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::wait_split(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
+        // A buffer in the card's own memory that the processor uses after all (`render::buffers`).
+        if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::render::buffers::touch(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, (*(*info).ContextRecord).Rip) {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
         // Memory that is only there once something touches it (`sections::map_loose`).
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::loose_touch(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION

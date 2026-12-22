@@ -46,8 +46,9 @@ const SHADOW_BYTES: u64 = 64 << 20;
 /// Copied a piece at a time.
 const SHADOW_PIECE: u64 = 1 << 20;
 
-/// Memory of the process the card sees where it lies.
+/// Memory of the process the card sees where it lies; or memory of the card's own in its place (`Space::own`).
 pub struct Import {
+    /// 0: the card's own.
     pub host: u64,
     pub size: u64,
     buffer: std::mem::ManuallyDrop<Buffer>,
@@ -69,6 +70,9 @@ impl Drop for Import {
     fn drop(&mut self) {
         // SAFETY: dropped once, here; the device frees it after the work recorded so far.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.buffer) };
+        if self.host == 0 {
+            return;
+        }
         // (The buffer went with the submissions counted before this read: the device has let its memory go once it
         // has freed what went 8 submissions past it, `Gpu::retire`.)
         let at = self.gpu.next_submission() - 1 + 8;
@@ -102,20 +106,67 @@ enum Way {
     Pages(Buffer, Buffer),
 }
 
+/// Where in the card's own memory a stretch of the game's has its place while it is lent to the processor
+/// (`Space::share`, `Space::back`).
+#[derive(Clone)]
+pub struct Home(Arc<Import>, u64);
+
 /// What the game mapped or unmapped (offsets from `PT_BASE`) and the card does not know yet.
 struct Change {
     at: u64,
     size: u64,
     /// The import that lies there now and where in it; None: nothing any more.
     to: Option<(Arc<Import>, u64)>,
+    /// What lay there and where in it, copied into what lies there now (`own`).
+    from: Option<(Arc<Import>, u64)>,
     /// What lay there: it stays until the card is told.
     _was: Option<Arc<Import>>,
 }
+
+/// What goes into the card's own memory next (`Space::put`, `Space::clear`), in one submission (`Space::flush`).
+#[derive(Default)]
+struct Pending {
+    /// Zeros: which memory, from where, how many bytes.
+    zeros: Vec<(Arc<Import>, u64, u64)>,
+    /// Bytes: which memory, where in it, where in `from`, how many.
+    bytes: Vec<(Arc<Import>, u64, u64, u64)>,
+    from: Option<Buffer>,
+    /// Bytes of `from` taken.
+    at: u64,
+}
+
+/// `Pending`'s bytes are gathered in buffers of this size.
+const GATHERED: u64 = 4 << 20;
+
+/// Memory of the process the card has a copy of, which its programs use (`Space::twin`): what the processor writes there goes
+/// over before the next submission.
+struct Twin {
+    guest: u64,
+    size: u64,
+    /// The process's, to copy from.
+    here: Arc<Import>,
+    there: Arc<Import>,
+}
+
+/// Bytes of the memory for what programs leave for the processor (`Space::results`).
+pub const RESULTS: u64 = 16 << 20;
+
+/// What the processor wrote in [address, address + bytes) of the process's memory since it was asked last, as stretches
+/// (address, bytes) in order: the system's own knowledge (Windows' write watch).
+pub type Watch = Box<dyn Fn(u64, u64, &mut Vec<(u64, u64)>) + Send + Sync>;
 
 pub struct Space {
     gpu: &'static Gpu,
     way: Way,
     changes: Mutex<Vec<Change>>,
+    pending: Mutex<Pending>,
+    /// Held from the changes' recording to their submission (`Space::submit`).
+    order: Mutex<()>,
+    twins: RwLock<Vec<Twin>>,
+    left: std::sync::OnceLock<(Arc<Import>, Arc<Import>)>,
+    watch: std::sync::OnceLock<Watch>,
+    /// Stretches and bytes sent over for the twins, how often there were any, the microseconds to find and record them.
+    pub sent: [std::sync::atomic::AtomicU64; 4],
     zero: Buffer,
     /// Where programs store what goes nowhere (the table of windows: `mem::place_store`); never read.
     sink: Buffer,
@@ -127,6 +178,8 @@ pub struct Space {
     graves: Arc<Mutex<Vec<(u64, u64, u64)>>>,
     /// The game's mappings the table holds, by guest start.
     places: RwLock<BTreeMap<u64, Place>>,
+    /// How often they changed (`version`).
+    version: std::sync::atomic::AtomicU64,
     /// Copies of memory outside the span, by their piece of the shadow: the address copied.
     shadows: Mutex<BTreeMap<u64, u64>>,
     /// Counts: imports made, bytes, failed; mappings put in the table, taken out; times the
@@ -156,22 +209,30 @@ impl Space {
             c.fill_buffer(&t, 0, t.size, 0);
             Way::Windows(t)
         };
-        c.buffers(Access::CopyTo, Access::All);
+        // (In the card's own memory: nearly every program that reads a texture counts what level it needed behind the
+        // zeros, with atomics, which wait for the bus elsewhere.)
+        let zero = gpu.buffer(ZERO_BYTES)?;
+        c.fill_buffer(&zero, 0, ZERO_BYTES, 0);
+        c.buffers(Access::CopyTo, Access::Work);
         c.barriers();
         gpu.submit(vec![c.finish()], &[], None)?;
-        let zero = gpu.upload_buffer(ZERO_BYTES)?;
-        // SAFETY: ours, mapped, as large, not yet in use.
-        unsafe { std::ptr::write_bytes(zero.ptr(), 0, ZERO_BYTES as usize) };
         Ok(Space {
             gpu,
             way,
             changes: Mutex::new(Vec::new()),
+            pending: Mutex::default(),
+            order: Mutex::new(()),
+            twins: RwLock::new(Vec::new()),
+            left: std::sync::OnceLock::new(),
+            watch: std::sync::OnceLock::new(),
+            sent: Default::default(),
             zero,
             sink: gpu.buffer(64 << 10)?,
             imports: Mutex::new(BTreeMap::new()),
             released: Mutex::new(Vec::new()),
             graves: Arc::new(Mutex::new(Vec::new())),
             places: RwLock::new(BTreeMap::new()),
+            version: Default::default(),
             shadows: Mutex::new(BTreeMap::new()),
             counts: Default::default(),
         })
@@ -229,10 +290,135 @@ impl Space {
         }
     }
 
+    /// Submits `l` with what changed since the last time in front of it, in one go: whoever submits after this finds it done
+    /// (`share` reads back what the changes before it put there). What of that failed goes to `say`.
+    pub fn submit(&self, mut l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+        let _order = self.order.lock();
+        let work = l.len();
+        match self.settle() {
+            Ok(Some(s)) => l.insert(0, s),
+            Ok(None) => {}
+            Err(e) => say(e),
+        }
+        match self.follow() {
+            // (Behind the changes, in front of the work.)
+            Ok(Some(s)) => l.insert(l.len() - work, s),
+            Ok(None) => {}
+            Err(e) => say(e),
+        }
+        self.gpu.submit(l, &[], None)
+    }
+
+    /// How the process's own writes are found out (`twin` needs it).
+    pub fn watch(&self, w: Watch) {
+        let _ = self.watch.set(w);
+    }
+
+    /// Game addresses [guest, guest + size), whole windows where nothing is mapped, show memory of the card's own that follows
+    /// the process's memory at `host`: for what the processor fills anew all the time and programs only read, over and
+    /// over. (What a program writes there stays with the card; labels go to both, `behind`.)
+    ///
+    /// # Safety
+    /// As `import`, and `Watch` has to know that memory.
+    pub unsafe fn twin(&self, guest: u64, host: u64, size: u64) -> Result<(), Said> {
+        if self.watch.get().is_none() {
+            return Err("nobody tells what the processor writes".into());
+        }
+        // SAFETY: the caller's promise.
+        unsafe { self.import(host, size) }?;
+        let here = self.imports.lock().get(&host).cloned().ok_or("the import went at once")?;
+        if let Err(e) = self.own_new(guest, size) {
+            self.release(host);
+            return Err(e);
+        }
+        let (there, _) = self.owned(guest, size)?;
+        self.twins.write().push(Twin { guest, size, here, there });
+        Ok(())
+    }
+
+    /// The process's memory behind a twin at `guest`, and where in it.
+    pub fn behind(&self, guest: u64) -> Option<(Arc<Import>, u64)> {
+        self.twins.read().iter().find(|t| guest >= t.guest && guest < t.guest + t.size).map(|t| (t.here.clone(), guest - t.guest))
+    }
+
+    /// `RESULTS` bytes of the process's memory at `host`, game address `guest`, get a second side in the card's own memory, which
+    /// its programs write: what a dispatch leaves there comes over before the next label (`build::leaves`). (Nothing the processor
+    /// writes there goes the other way.)
+    ///
+    /// # Safety
+    /// As `import`; for good.
+    pub unsafe fn results(&self, guest: u64, host: u64) -> Result<(), Said> {
+        // SAFETY: the caller's promise.
+        unsafe { self.import(host, RESULTS) }?;
+        let here = self.imports.lock().get(&host).cloned().ok_or("the import went at once")?;
+        self.own_new(guest, RESULTS)?;
+        let (there, at) = self.owned(guest, RESULTS)?;
+        if at != 0 {
+            return Err("its place on the card begins elsewhere".into());
+        }
+        self.left.set((here, there)).map_err(|_| "there are some already".to_string())
+    }
+
+    /// The two sides of the results' memory: the process's, the card's.
+    pub fn left(&self) -> Option<&(Arc<Import>, Arc<Import>)> {
+        self.left.get()
+    }
+
+    /// The twins in [guest, guest + size) are no more (with `unmap`).
+    pub fn untwin(&self, guest: u64, size: u64) {
+        let mut l = Vec::new();
+        self.twins.write().retain(|t| {
+            let gone = t.guest < guest + size && guest < t.guest + t.size;
+            if gone {
+                l.push(t.here.host);
+            }
+            !gone
+        });
+        for host in l {
+            self.release(host);
+        }
+    }
+
+    /// What the processor wrote into the twins' memory since the last time, for the card's copies.
+    fn follow(&self) -> Result<Option<Submission>, Said> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let g = self.twins.read();
+        let (Some(watch), false) = (self.watch.get(), g.is_empty()) else { return Ok(None) };
+        let from = std::time::Instant::now();
+        let (mut c, mut runs, mut parts) = (None::<gpu::Commands>, Vec::new(), Vec::new());
+        for t in g.iter() {
+            runs.clear();
+            watch(t.here.host, t.size, &mut runs);
+            if runs.is_empty() {
+                continue;
+            }
+            parts.clear();
+            parts.extend(runs.iter().map(|&(a, n)| (a - t.here.host, a - t.here.host, n)));
+            if c.is_none() {
+                let mut x = self.gpu.commands()?;
+                x.buffers(Access::Work, Access::CopyTo);
+                x.barriers();
+                c = Some(x);
+            }
+            c.as_mut().unwrap().copy_buffer_parts(&t.here.buffer, &t.there.buffer, &parts);
+            self.sent[0].fetch_add(parts.len() as u64, Relaxed);
+            self.sent[1].fetch_add(parts.iter().map(|p| p.2).sum::<u64>(), Relaxed);
+        }
+        let Some(mut c) = c else { return Ok(None) };
+        c.buffers(Access::CopyTo, Access::Work);
+        c.barriers();
+        let s = c.finish();
+        self.sent[2].fetch_add(1, Relaxed);
+        self.sent[3].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
+        Ok(Some(s))
+    }
+
     /// What was mapped and unmapped since the last call, for the card's table: to be submitted in front of the
     /// next programs, in one call with them. None: nothing changed.
     pub fn settle(&self) -> Result<Option<Submission>, Said> {
         use std::sync::atomic::Ordering::Relaxed;
+        // (Submitted at once: whoever reads that memory back finds it there, `share`.)
+        self.flush()?;
         let l = std::mem::take(&mut *self.changes.lock());
         if l.is_empty() {
             return Ok(None);
@@ -242,8 +428,18 @@ impl Space {
         let n: u64 = l.iter().filter(|c| c.to.is_some()).map(|c| c.size >> shift).sum();
         let from = self.gpu.staging_buffer((n * 8).max(16))?;
         let mut c = self.gpu.commands()?;
-        c.buffers(Access::All, Access::CopyTo);
+        c.buffers(Access::Work, Access::CopyTo);
         c.barriers();
+        // (What moves into the card's own memory first.)
+        if l.iter().any(|x| x.from.is_some()) {
+            c.buffers(Access::Work, Access::CopyFrom);
+            c.barriers();
+        }
+        for x in &l {
+            if let (Some((to, a)), Some((from, b))) = (&x.to, &x.from) {
+                c.copy_buffer(&from.buffer, *b, &to.buffer, *a, x.size);
+            }
+        }
         let (mut rest, mut at) = (&l[..], 0);
         while !rest.is_empty() {
             // (Copies to one place have an order only across a barrier: a part ends before a change that comes back
@@ -258,7 +454,7 @@ impl Space {
                 })
                 .unwrap_or(rest.len());
             self.enter(&mut c, &rest[..n], &from, &mut at);
-            c.buffers(Access::CopyTo, Access::All);
+            c.buffers(Access::CopyTo, Access::Work);
             c.barriers();
             rest = &rest[n..];
         }
@@ -321,7 +517,7 @@ impl Space {
         };
         let offset = host - imp.host;
         let fits = self.show(guest - PT_BASE, size, &imp, offset);
-        self.places.write().insert(guest, Place { guest, size, import: imp, offset });
+        self.change().insert(guest, Place { guest, size, import: imp, offset });
         self.counts[3].fetch_add(1, Relaxed);
         fits
     }
@@ -334,8 +530,196 @@ impl Space {
             self.counts[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
-        self.changes.lock().push(Change { at, size, to: Some((imp.clone(), offset)), _was: None });
+        self.changes.lock().push(Change { at, size, to: Some((imp.clone(), offset)), from: None, _was: None });
         true
+    }
+
+    /// Game addresses [guest, guest + size), whole windows where nothing is mapped, show memory of the card's own from the
+    /// next submission on, zeros at first: for buffers only the card uses. The processor has nothing there.
+    pub fn own_new(&self, guest: u64, size: u64) -> Result<(), Said> {
+        let grain = 1u64 << self.table().1;
+        if size == 0 || (guest | size) % grain != 0 || guest < PT_BASE || guest + size > SHADOW {
+            return Err(format!("{guest:#x}+{size:#x} is not in whole windows of the table"));
+        }
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone() });
+        let mut g = self.change();
+        if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
+            return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
+        }
+        self.pending.lock().zeros.push((new.clone(), 0, size));
+        if !self.show(guest - PT_BASE, size, &new, 0) {
+            return Err(format!("{guest:#x}+{size:#x}: the table can't show memory at {:#x}", new.buffer.address));
+        }
+        g.insert(guest, Place { guest, size, import: new, offset: 0 });
+        Ok(())
+    }
+
+    /// What waits to go into the card's own memory, submitted now. (Zeros first: nothing is cleared and filled in one go,
+    /// what was given up rests for some frames before it is used again.)
+    fn flush(&self) -> Result<(), Said> {
+        let mut p = self.pending.lock();
+        self.flushed(&mut p)
+    }
+
+    fn flushed(&self, p: &mut Pending) -> Result<(), Said> {
+        if p.zeros.is_empty() && p.bytes.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.gpu.commands()?;
+        c.buffers(Access::Work, Access::CopyTo);
+        c.barriers();
+        for (own, at, n) in p.zeros.drain(..) {
+            c.fill_buffer(&own.buffer, at, n, 0);
+        }
+        if let Some(from) = p.from.take() {
+            for (own, at, o, n) in p.bytes.drain(..) {
+                c.copy_buffer(&from, o, &own.buffer, at, n);
+            }
+        }
+        p.at = 0;
+        c.buffers(Access::CopyTo, Access::Work);
+        c.barriers();
+        // (Submitted under the lock: in the order it was asked for.)
+        self.gpu.submit(vec![c.finish()], &[], None).map(|_| ())
+    }
+
+    /// Bytes into the card's own memory at `guest`, there for the next `settle`'s submission and all after it.
+    ///
+    /// # Safety
+    /// [from, from + size) is readable.
+    pub unsafe fn put(&self, guest: u64, from: *const u8, size: u64) -> Result<(), Said> {
+        let (own, at) = self.owned(guest, size)?;
+        let mut p = self.pending.lock();
+        // (Copies in multiples of 4 bytes, from places that are.)
+        let whole = size.next_multiple_of(4);
+        if p.from.as_ref().is_some_and(|b| p.at + whole > b.size) {
+            self.flushed(&mut p)?;
+        }
+        if p.from.is_none() {
+            p.from = Some(self.gpu.staging_buffer(whole.max(GATHERED))?);
+        }
+        let o = p.at;
+        let to = p.from.as_ref().unwrap().ptr();
+        // SAFETY: the caller's bytes; a mapped buffer of ours with room for them (above), which nothing reads yet.
+        unsafe { std::ptr::copy_nonoverlapping(from, to.add(o as usize), size as usize) };
+        p.at = o + whole;
+        let whole = whole.min(own.size - at);
+        p.bytes.push((own, at, o, whole));
+        Ok(())
+    }
+
+    /// The card's own memory holding all of [guest, guest + size), and where in it that begins.
+    fn owned(&self, guest: u64, size: u64) -> Result<(Arc<Import>, u64), Said> {
+        match self.find(guest) {
+            Some(x) if x.import.host == 0 && guest + size <= x.guest + x.size => Ok((x.import.clone(), x.offset + (guest - x.guest))),
+            _ => Err(format!("{guest:#x}+{size:#x} is no memory of the card's own")),
+        }
+    }
+
+    /// The card's own memory at [guest, guest + size) holds zeros for the next `settle`'s submission and all after it (dwords).
+    pub fn clear(&self, guest: u64, size: u64) -> Result<(), Said> {
+        let (own, at) = self.owned(guest, size)?;
+        self.pending.lock().zeros.push((own, at, size));
+        Ok(())
+    }
+
+    /// The card's own memory at [guest, guest + size), whole windows, becomes memory of the process at `host`: with
+    /// `contents` what it holds once the work submitted so far is done comes back; `ready` puts the memory there (just
+    /// before it is written), and the card finds it there from the next submission on. (Work recorded but not submitted
+    /// yet still writes where it was: lost, once.) Its place on the card is kept for it (`back`).
+    ///
+    /// # Safety
+    /// [host, host + size) belongs to the caller from `ready` on, and stays until `imported` says no more.
+    pub unsafe fn share(&self, guest: u64, host: u64, size: u64, contents: bool, ready: &dyn Fn() -> bool) -> Result<Home, Said> {
+        let (own, at) = self.owned(guest, size)?;
+        if size == 0 || (guest | size) % (1u64 << self.table().1) != 0 {
+            return Err(format!("{guest:#x}+{size:#x} is not in whole windows"));
+        }
+        let mut held = None;
+        if contents {
+            let back = self.gpu.readback_buffer(size)?;
+            let mut c = self.gpu.commands()?;
+            c.buffers(Access::Work, Access::CopyFrom);
+            c.barriers();
+            c.copy_buffer(&own.buffer, at, &back, 0, size);
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+            let mut failed = None;
+            let n = self.submit(vec![c.finish()], &mut |e| failed = Some(e))?;
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if !self.gpu.wait(n) {
+                return Err("the card stopped answering".into());
+            }
+            held = Some(back);
+        }
+        if !ready() {
+            return Err(format!("no memory at {host:#x}+{size:#x}"));
+        }
+        if let Some(back) = held {
+            // SAFETY: the readback buffer, mapped, as large, the card done with it; the caller's memory.
+            unsafe { std::ptr::copy_nonoverlapping(back.ptr() as *const u8, host as *mut u8, size as usize) };
+        }
+        // SAFETY: the caller's promise.
+        unsafe { self.import(host, size) }?;
+        let imp = self.imports.lock().get(&host).cloned().ok_or("the import went at once")?;
+        let mut g = self.change();
+        self.cut(&mut g, guest, size)?;
+        self.show(guest - PT_BASE, size, &imp, 0);
+        g.insert(guest, Place { guest, size, import: imp, offset: 0 });
+        Ok(Home(own, at))
+    }
+
+    /// Memory of the process lent for [guest, guest + size) goes back to its place on the card from the next submission on,
+    /// with what it holds then. The caller sees to it that the processor writes nothing there any more; the memory has to
+    /// stay until `imported` says no more.
+    pub fn back(&self, guest: u64, size: u64, home: &Home) -> Result<(), Said> {
+        let mut g = self.change();
+        match g.get(&guest) {
+            Some(x) if x.size == size && x.import.host != 0 => {}
+            _ => return Err(format!("{guest:#x}+{size:#x} is not lent")),
+        }
+        let x = self.cut(&mut g, guest, size)?;
+        self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((home.0.clone(), home.1)), from: Some((x.import.clone(), x.offset)), _was: None });
+        g.insert(guest, Place { guest, size, import: home.0.clone(), offset: home.1 });
+        drop(g);
+        self.release(x.import.host);
+        Ok(())
+    }
+
+    /// Takes [guest, guest + size) out of the mapping that holds all of it; the parts before and after stay.
+    fn cut(&self, g: &mut BTreeMap<u64, Place>, guest: u64, size: u64) -> Result<Place, Said> {
+        let end = guest + size;
+        let Some(x) = g.range(..=guest).next_back().map(|p| p.1.clone()).filter(|x| end <= x.guest + x.size) else {
+            return Err(format!("{guest:#x}+{size:#x} is not inside one mapping"));
+        };
+        g.remove(&x.guest);
+        if x.guest < guest {
+            // (Shown again, shorter: its entries say how far it goes on. Those after it say so already.)
+            self.show(x.guest - PT_BASE, guest - x.guest, &x.import, x.offset);
+            g.insert(x.guest, Place { size: guest - x.guest, ..x.clone() });
+        }
+        if x.guest + x.size > end {
+            g.insert(end, Place { guest: end, size: x.guest + x.size - end, offset: x.offset + (end - x.guest), import: x.import.clone() });
+        }
+        Ok(x)
+    }
+
+    /// Game memory [guest, guest + size), whole windows inside one mapping, lies in the card's own memory from the next
+    /// submission on, with what it holds then: for what only the card uses. The processor sees nothing of what the card
+    /// writes there, nor the card what the processor writes.
+    pub fn own(&self, guest: u64, size: u64) -> Result<(), Said> {
+        let grain = 1u64 << self.table().1;
+        if size == 0 || (guest | size) % grain != 0 {
+            return Err(format!("{guest:#x}+{size:#x} is not in whole windows"));
+        }
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone() });
+        let mut g = self.change();
+        let x = self.cut(&mut g, guest, size)?;
+        self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((new.clone(), 0)), from: Some((x.import.clone(), x.offset + (guest - x.guest))), _was: None });
+        g.insert(guest, Place { guest, size, import: new, offset: 0 });
+        Ok(())
     }
 
     /// Game addresses [guest, guest + size) show nothing any more: reads there give zeros, writes are
@@ -345,13 +729,13 @@ impl Space {
         if lo >= hi {
             return;
         }
-        let mut g = self.places.write();
+        let mut g = self.change();
         let keys: Vec<u64> = g.range(..hi).rev().take_while(|(_, x)| x.guest + x.size > lo).map(|(&k, _)| k).collect();
         for k in keys {
             let x = g.remove(&k).unwrap();
             let (a, z) = (x.guest.max(lo) - PT_BASE, (x.guest + x.size).min(hi) - PT_BASE);
             if (a | z) % (1u64 << self.table().1) == 0 {
-                self.changes.lock().push(Change { at: a, size: z - a, to: None, _was: Some(x.import.clone()) });
+                self.changes.lock().push(Change { at: a, size: z - a, to: None, from: None, _was: Some(x.import.clone()) });
             } else {
                 self.counts[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -391,6 +775,18 @@ impl Space {
         }
         self.collect();
         self.released.lock().iter().any(|x| over(x.host, x.size)) || self.graves.lock().iter().any(|g| over(g.0, g.1))
+    }
+
+    /// The places, to change them.
+    fn change(&self) -> parking_lot::RwLockWriteGuard<'_, BTreeMap<u64, Place>> {
+        let g = self.places.write();
+        self.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+        g
+    }
+
+    /// Changes whenever a place does: what `find` said before is right as long as this, read before it, stays.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Every stretch the table holds, by address (each keeps its import while the caller has it).

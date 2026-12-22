@@ -87,14 +87,15 @@ pub struct Stage {
 }
 
 impl Stage {
+    #[inline]
     fn of(r: &Regs, pgm: u32, rsrc2: u32, user: u32) -> Stage {
-        let lo = r.get(Space::Sh, pgm) as u64;
-        let hi = r.get(Space::Sh, pgm + 1) as u64;
-        let mut u = [0u32; 32];
-        for (k, x) in u.iter_mut().enumerate() {
-            *x = r.get(Space::Sh, user + k as u32);
-        }
-        Stage { address: lo << 8 | (hi & 0xFF) << 40, rsrc2: r.get(Space::Sh, rsrc2), user: u }
+        let (lo, hi) = (r.sh[pgm as usize] as u64, r.sh[pgm as usize + 1] as u64);
+        Stage { address: lo << 8 | (hi & 0xFF) << 40, rsrc2: r.sh[rsrc2 as usize], user: r.sh[user as usize..user as usize + 32].try_into().unwrap() }
+    }
+    /// The vertex and the pixel stage's programs, as the registers name them.
+    #[inline]
+    pub fn both(r: &Regs) -> (Stage, Stage) {
+        (Stage::of(r, sh::NGG_PGM_LO, sh::NGG_RSRC2, sh::NGG_USER_DATA_0), Stage::of(r, sh::PS_PGM_LO, sh::PS_RSRC2, sh::PS_USER_DATA_0))
     }
     /// User SGPRs it receives (RSRC2.USER_SGPR, its high bit in bit 27 on RDNA).
     pub fn user_sgprs(&self) -> u16 {
@@ -102,11 +103,67 @@ impl Stage {
     }
 }
 
+/// A pixel program's inputs, in place.
+#[derive(Clone, Copy)]
+pub struct Inputs {
+    n: u8,
+    l: [PsInput; 32],
+}
+
+impl Default for Inputs {
+    fn default() -> Inputs {
+        Inputs { n: 0, l: [PsInput { param: 0, flat: false, default: None }; 32] }
+    }
+}
+
+impl std::ops::Deref for Inputs {
+    type Target = [PsInput];
+    fn deref(&self) -> &[PsInput] {
+        &self.l[..self.n as usize]
+    }
+}
+
+impl FromIterator<PsInput> for Inputs {
+    /// (32 at most.)
+    fn from_iter<T: IntoIterator<Item = PsInput>>(i: T) -> Inputs {
+        let mut o = Inputs::default();
+        for x in i.into_iter().take(32) {
+            o.l[o.n as usize] = x;
+            o.n += 1;
+        }
+        o
+    }
+}
+
+impl std::fmt::Debug for Inputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for Inputs {
+    fn eq(&self, o: &Inputs) -> bool {
+        **self == **o
+    }
+}
+
+impl Eq for Inputs {}
+
+impl std::hash::Hash for Inputs {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        let word = |i: &PsInput| i.param as u32 | (i.flat as u32) << 8 | i.default.map_or(0, |d| d as u32 + 1) << 16;
+        for c in self.chunks(2) {
+            h.write_u64(word(&c[0]) as u64 | c.get(1).map_or(0, |i| word(i) as u64) << 32);
+        }
+        h.write_u8(self.n);
+    }
+}
+
 /// What a pixel program's translation depends on besides its code.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PixelFacts {
     pub input_addr: u32,
-    pub inputs: Vec<PsInput>,
+    pub inputs: Inputs,
     pub mrt: [MrtSpec; 8],
     pub wave64: bool,
     pub early_tests: bool,
@@ -250,19 +307,19 @@ impl Gfx {
     /// with why).
     pub fn of(r: &Regs) -> Result<Gfx, String> {
         let c = |i: u32| r.get(Space::Context, i);
-        let vs = Stage::of(r, sh::NGG_PGM_LO, sh::NGG_RSRC2, sh::NGG_USER_DATA_0);
-        let ps = Stage::of(r, sh::PS_PGM_LO, sh::PS_RSRC2, sh::PS_USER_DATA_0);
+        let (vs, ps) = Stage::both(r);
         if vs.address == 0 {
             return Err("no vertex stage".into());
         }
         // The pixel stage's facts (as main's renderer specified them).
         let in_control = c(cx::SPI_PS_IN_CONTROL);
-        let mut inputs = Vec::new();
-        for n in 0..(in_control & 0x3F).min(32) {
-            let v = c(cx::SPI_PS_INPUT_CNTL_0 + n);
-            let off = v & 0x3F;
-            inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (v >> 10) & 1 != 0, default: (off & 0x20 != 0).then_some(((v >> 8) & 3) as u8) });
-        }
+        let inputs = (0..in_control & 0x3F)
+            .map(|n| {
+                let v = c(cx::SPI_PS_INPUT_CNTL_0 + n);
+                let off = v & 0x3F;
+                PsInput { param: (off & 0x1F) as u8, flat: (v >> 10) & 1 != 0, default: (off & 0x20 != 0).then_some(((v >> 8) & 3) as u8) }
+            })
+            .collect();
         let col = c(cx::SPI_SHADER_COL_FORMAT);
         let mut mrt = [MrtSpec::default(); 8];
         for (m, slot) in mrt.iter_mut().enumerate() {

@@ -116,7 +116,7 @@ pub fn apply(e: &Entry, w: &[u32], regs: &mut Regs, ds: &mut DrawState) -> Optio
             }
             None
         }
-        Op::Dispatch { groups, initiator } => Some(Command::Dispatch { groups, initiator }),
+        Op::Dispatch { groups, initiator, .. } => Some(Command::Dispatch { groups, initiator }),
         Op::DispatchIndirect { own, offset, addr, initiator } => Some(Command::DispatchIndirect { addr: if own { addr } else { ds.bases[2].wrapping_add(offset as u64) }, initiator }),
         Op::Draw { kind, count, offset, initiator, .. } => {
             if let [lo, hi, size] = *w {

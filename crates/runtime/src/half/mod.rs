@@ -109,6 +109,11 @@ pub fn tables() -> Vec<crate::own::Replace> {
     // (The full-native renderer's own: descriptors numbered where they are made, clears as commands.)
     if crate::render::on() {
         t.extend(crate::render::makers::table());
+        t.extend(crate::render::buffers::table());
+        t.extend(crate::render::statics::rows());
+        if !crate::render::memory::import_all() {
+            t.extend(crate::render::pixels::table());
+        }
     }
     // (The allocate only for the frame builder beside the current renderer, or the allocation
     // census: it is called millions of times.)

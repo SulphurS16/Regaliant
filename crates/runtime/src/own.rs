@@ -7,6 +7,8 @@
 //! - `own!` tables (this module): a whole function of the game replaced by ours, with its
 //!   signature: which function, its arguments, ours. The new renderer takes over the engine's PS5
 //!   half this way (PLAN.md section 2).
+//! - Tables of calls (`Call`): one call among the game's code goes to ours, the function it called
+//!   stays for everyone else.
 //! - `titlefix::FIXES`: code of ours run before some instructions of the game (hooks with the
 //!   registers, inserted code), each with the bytes it expects.
 //!
@@ -37,6 +39,17 @@ pub fn all() -> Vec<Replace> {
     crate::half::tables()
 }
 
+/// Every table of calls, likewise.
+pub fn all_calls() -> Vec<Call> {
+    if !crate::half::on() {
+        return Vec::new();
+    }
+    let mut l = crate::render::pixels::calls();
+    l.extend(crate::render::buffers::calls());
+    l.extend(crate::render::results::calls());
+    l
+}
+
 /// Puts the table's functions in; how many it were.
 pub fn install(p: &mut crate::patch::Patcher, table: &[Replace]) -> usize {
     BASE.store(p.base, Release);
@@ -51,6 +64,46 @@ pub fn install(p: &mut crate::patch::Patcher, table: &[Replace]) -> usize {
         }
     }
     n
+}
+
+/// One call among the game's code, and what it calls instead.
+pub struct Call {
+    /// Offset of the call in the game's main module.
+    pub at: u32,
+    /// The function it calls, checked before it is changed.
+    pub of: u32,
+    pub name: &'static str,
+    pub ours: usize,
+}
+
+/// Puts the calls in; how many it were.
+pub fn calls(p: &mut crate::patch::Patcher, table: &[Call]) -> usize {
+    let mut n = 0;
+    for c in table {
+        match call(p, c) {
+            Ok(()) => {
+                n += 1;
+                crate::info!("own: {} (the call at eboot+{:#x} of eboot+{:#x}) is ours", c.name, c.at, c.of);
+            }
+            Err(e) => crate::error!("own: {} (the call at eboot+{:#x}) not replaced: {e}", c.name, c.at),
+        }
+    }
+    n
+}
+
+fn call(p: &mut crate::patch::Patcher, c: &Call) -> Result<(), String> {
+    let o = c.at as usize;
+    let Some(code) = p.image.get(o..o + 5) else { return Err("past the module's end".into()) };
+    let to = c.at as i64 + 5 + i32::from_le_bytes(code[1..5].try_into().unwrap()) as i64;
+    if code[0] != 0xE8 || to != c.of as i64 {
+        return Err(format!("another instruction is there ({code:02x?})"));
+    }
+    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    hop.extend_from_slice(&(c.ours as u64).to_le_bytes());
+    let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
+    let rel = i32::try_from(hop as i64 - (p.base as i64 + c.at as i64 + 5)).map_err(|_| "out of reach")?;
+    p.image[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+    Ok(())
 }
 
 fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
@@ -262,6 +315,35 @@ mod tests {
             assert_eq!(game(0x10)(3, 4), 1011);
             assert_eq!(own::twice().expect("the game's own")(5, 6), 17);
             assert_eq!(game(0x20)(3, 4), 304, "replaced for good");
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// One call goes to ours, the function it called stays; a call of something else is left alone.
+    #[test]
+    fn a_replaced_call_leaves_its_function() {
+        // SAFETY: memory of this test's own, executable, released at the end.
+        unsafe {
+            let size = 0x2000usize;
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let base = mem as u64;
+            let (img, tramp) = std::slice::from_raw_parts_mut(mem, size).split_at_mut(0x1000);
+            img[0x10..0x20].copy_from_slice(&GAME_FN);
+            // push rbp; mov rbp,rsp; call 0x10; pop rbp; ret, twice.
+            for at in [0x40usize, 0x60] {
+                img[at..at + 4].copy_from_slice(&[0x55, 0x48, 0x89, 0xE5]);
+                img[at + 4] = 0xE8;
+                img[at + 5..at + 9].copy_from_slice(&(0x10 - (at as i32 + 9)).to_le_bytes());
+                img[at + 9..at + 11].copy_from_slice(&[0x5D, 0xC3]);
+            }
+            let game = |off: u64| std::mem::transmute::<u64, extern "sysv64" fn(u32, u32) -> u32>(base + off);
+            assert_eq!((game(0x40)(3, 4), game(0x60)(3, 4)), (11, 11));
+            let mut p = crate::patch::Patcher { image: img, base, tls_slot_disp: 0, tramp_base: base + 0x1000, tramp, tramp_used: 0 };
+            let ours = ours_alone as extern "sysv64" fn(u32, u32) -> u32 as usize;
+            let c = |at, of| super::Call { at, of, name: "a call", ours };
+            assert_eq!(super::calls(&mut p, &[c(0x44, 0x10), c(0x64, 0x20), c(0x40, 0x10), c(0xFFE, 0x10)]), 1);
+            assert_eq!((game(0x40)(3, 4), game(0x60)(3, 4), game(0x10)(3, 4)), (304, 11, 11));
             VirtualFree(mem.cast(), 0, MEM_RELEASE);
         }
     }

@@ -137,6 +137,8 @@ pub struct Kept {
     pub steps: Vec<KeptStep>,
     /// Vertex programs asked about, and the user SGPR of their start instance and one (0: none).
     pub starts: Vec<(u64, u32)>,
+    /// Those of `places` that lay in the card's own memory (`Space::own_new`).
+    pub own: Vec<(u64, u64)>,
 }
 
 impl Kept {
@@ -219,6 +221,11 @@ impl Kept {
             o.u64(a);
             o.u32(s);
         }
+        o.u32(self.own.len() as u32);
+        for &(a, n) in &self.own {
+            o.u64(a);
+            o.u64(n);
+        }
         o.0
     }
 
@@ -280,6 +287,10 @@ impl Kept {
         }
         for _ in 0..i.u32()? {
             k.starts.push((i.u64()?, i.u32()?));
+        }
+        // (Frames kept before 2026-12-22 end here.)
+        for _ in 0..i.u32().unwrap_or(0) {
+            k.own.push((i.u64()?, i.u64()?));
         }
         Some(k)
     }
@@ -372,9 +383,17 @@ impl Writer {
         let t1 = t0.elapsed();
         // The memory, without the pixels of textures from files.
         let places = space.places();
-        let mut pages = Vec::new();
+        let (mut pages, mut twins) = (Vec::new(), Vec::new());
         for p in &places {
             kept.places.push((p.guest, p.size));
+            if p.import.host == 0 {
+                kept.own.push((p.guest, p.size));
+                // (What the card holds is kept; of the process's side only what it changes from here on.)
+                if let Some((here, at)) = space.behind(p.guest) {
+                    twins.push(Stretch { guest: p.guest, host: (here.host + at) as usize, size: p.size as usize });
+                }
+                continue;
+            }
             let host = (p.import.host + p.offset) as usize;
             let (mut at, end) = (p.guest, p.guest + p.size);
             for &(a, b) in skip.iter().filter(|s| s.1 > p.guest && s.0 < end) {
@@ -388,8 +407,38 @@ impl Writer {
             }
         }
         let memory = Mutex::new(file("memory.bin")?);
-        let mut hashed: Vec<(Stretch, Vec<u64>)> = pages.into_iter().map(|s| (s, vec![0; s.size / PAGE])).collect();
-        let (raw, written) = store(&memory, &mut hashed, true)?;
+        let blank = |l: Vec<Stretch>| -> Vec<(Stretch, Vec<u64>)> { l.into_iter().map(|s| (s, vec![0; s.size / PAGE])).collect() };
+        let (mut hashed, mut behind) = (blank(pages), blank(twins));
+        let (mut raw, mut written) = store(Some(&memory), &mut hashed, true)?;
+        store(None, &mut behind, true)?;
+        hashed.append(&mut behind);
+        // (What lies in the card's own memory comes back a piece at a time.)
+        let own: Vec<&crate::space::Place> = places.iter().filter(|p| p.import.host == 0).collect();
+        if !own.is_empty() {
+            const PART: u64 = 32 << 20;
+            let back = gpu.readback_buffer(PART)?;
+            for p in own {
+                for at in (0..p.size).step_by(PART as usize) {
+                    let n = PART.min(p.size - at);
+                    let mut c = gpu.commands()?;
+                    c.buffers(Access::All, Access::CopyFrom);
+                    c.barriers();
+                    c.copy_buffer(p.import.buffer(), p.offset + at, &back, 0, n);
+                    c.buffers(Access::CopyTo, Access::All);
+                    c.barriers();
+                    if !gpu.wait(gpu.submit(vec![c.finish()], &[], None)?) {
+                        return Err("the card stopped answering".into());
+                    }
+                    // SAFETY: ours, mapped, as large; the card is done with it.
+                    let b = unsafe { std::slice::from_raw_parts(back.ptr(), n as usize) };
+                    let l: Vec<(u64, &[u8])> = b.chunks(PIECE).enumerate().map(|(k, c)| (p.guest + at + (k * PIECE) as u64, c)).filter(|(_, c)| c.iter().any(|&v| v != 0)).collect();
+                    for (a, c) in l {
+                        written += piece(&memory, a, c).map_err(e)?;
+                        raw = (raw.0 + 1, raw.1 + c.len() as u64);
+                    }
+                }
+            }
+        }
         for &(a, n) in outside {
             // SAFETY: the caller's: code of the process's own, readable.
             let b = unsafe { std::slice::from_raw_parts(a as *const u8, n) };
@@ -413,7 +462,7 @@ impl Writer {
 
     /// A step: the memory changed since the last, and the submissions that came.
     pub fn step(&mut self, came: Vec<(u32, Arc<Snapshot>)>) -> Result<(), String> {
-        let ((pieces, bytes), _) = store(&self.steps, &mut self.pages, false)?;
+        let ((pieces, bytes), _) = store(Some(&self.steps), &mut self.pages, false)?;
         self.said.push(format!("step {}: {} submissions, {} KiB changed", self.kept.steps.len(), came.len(), bytes >> 10));
         self.kept.steps.push(KeptStep { came, pieces });
         Ok(())
@@ -430,9 +479,9 @@ impl Writer {
 }
 
 /// The pages whose hash is not the last one's, stored in pieces (of neighbours): ((pieces, their bytes),
-/// bytes on disk). `whole`: the first time, everything but pages of zeros.
+/// bytes on disk). `whole`: the first time, everything but pages of zeros. Without a file they are only hashed.
 #[allow(clippy::type_complexity)]
-fn store(f: &Mutex<std::io::BufWriter<std::fs::File>>, pages: &mut [(Stretch, Vec<u64>)], whole: bool) -> Result<((u32, u64), u64), String> {
+fn store(f: Option<&Mutex<std::io::BufWriter<std::fs::File>>>, pages: &mut [(Stretch, Vec<u64>)], whole: bool) -> Result<((u32, u64), u64), String> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let zero = hash(&[0u8; PAGE]);
     let (n, raw, disk) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -460,6 +509,7 @@ fn store(f: &Mutex<std::io::BufWriter<std::fs::File>>, pages: &mut [(Stretch, Ve
                             (true, None) => from = Some(k),
                             (false, Some(a)) => {
                                 from = None;
+                                let Some(f) = f else { continue };
                                 match piece(f, s.guest + (a * PAGE) as u64, &b[a * PAGE..k * PAGE]) {
                                     Ok(d) => {
                                         n.fetch_add(1, Relaxed);
@@ -764,7 +814,7 @@ mod tests {
     fn what_is_kept_comes_back() {
         let base = 0x7100_0000_0000u64;
         put(90, base, 4, Op::Pairs { space: crate::tape::Space::Context, n: 1, addr: 0x1234 }, &[]);
-        put(90, base + 16, 5, Op::Dispatch { groups: [4, 2, 1], initiator: 0x41 }, &[]);
+        put(90, base + 16, 5, Op::Dispatch { groups: [4, 2, 1], initiator: 0x41, leaves: 7 }, &[]);
         put(90, base + 36, 3, Op::Effect { op: 0x46, words: Span::default() }, &[0x407, 9]);
         let snap = || {
             Arc::new(snapshot(&[(base, 12)], &mut |a, out| {
@@ -782,9 +832,10 @@ mod tests {
             queues: vec![KeptQueue { id: 7, sh: vec![1; 4], ctx: vec![2; 4], uconfig: vec![3; 4], stack: vec![vec![4; 4]], index_base: 5, instances: 6, walk: Some((snap(), vec![(0, 1)], 1)), pending: vec![snap()], ..Default::default() }],
             steps: vec![KeptStep { pieces: 3, came: vec![(0x20, snap())] }],
             starts: vec![(0x55, 3)],
+            own: vec![(0x17_0000_0000, 1 << 16)],
         };
         let r = Kept::read(&k.write()).expect("read back");
-        assert_eq!((r.card, r.places, r.images, r.samplers, r.cleared, r.gds, r.starts), (k.card, k.places, k.images, k.samplers, k.cleared, k.gds, k.starts));
+        assert_eq!((r.card, r.places, r.images, r.samplers, r.cleared, r.gds, r.starts, r.own), (k.card, k.places, k.images, k.samplers, k.cleared, k.gds, k.starts, k.own));
         let q = &r.queues[0];
         assert_eq!((q.id, &q.sh, &q.stack, q.index_base, q.instances), (7, &vec![1; 4], &vec![vec![4; 4]], 5, 6));
         let (s, stack, top) = q.walk.as_ref().unwrap();
@@ -793,7 +844,7 @@ mod tests {
             let l = &s.lists[s.top[0]];
             let v: Vec<_> = l.iter().map(|(e, w)| (e.at, e.dwords, e.op.span().is_some(), w.to_vec())).collect();
             assert_eq!(v, [(base, 4, false, vec![0x1234, 77]), (base + 16, 5, false, vec![]), (base + 36, 3, true, vec![0x407, 9])]);
-            assert!(matches!(l.iter().nth(1).unwrap().0.op, Op::Dispatch { groups: [4, 2, 1], initiator: 0x41 }));
+            assert!(matches!(l.iter().nth(1).unwrap().0.op, Op::Dispatch { groups: [4, 2, 1], initiator: 0x41, leaves: 7 }));
             assert_eq!(s.by_range(base, 12), Some(0));
         }
     }

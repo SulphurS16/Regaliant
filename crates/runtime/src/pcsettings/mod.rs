@@ -442,6 +442,12 @@ pub fn apply() {
     // in every frame: +9% at the slowest spot, 16 of 16 pairs (NATIVE-FINDINGS.md 2026-12-16).
     // `DS_COUNT_STOP=1`: the title's own.)
     convar::want("cullZeroIndexIndirectCalls", (std::env::var("DS_COUNT_STOP").ok().as_deref() != Some("1")).then_some(0));
+    // (The engine compacts the index buffer of everything in view first, one dispatch an object, some 2,600 in a frame of the
+    // courtyard: work a PC's card does better itself, and the full-native renderer's cost is by the command.
+    // `DS_RENDER_INDEX_CULL=1` leaves it on, to compare.)
+    let culled = !crate::render::on() || std::env::var("DS_RENDER_INDEX_CULL").is_ok_and(|v| v.trim() == "1");
+    convar::want("doIndexBufferCulling", (!culled).then_some(0));
+    convar::want("doSunShadowIndexBufferCulling", (!culled).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));

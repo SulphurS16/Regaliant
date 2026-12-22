@@ -136,6 +136,13 @@ pub enum Access {
     Input,
     /// Everything compute programs do: read and write, their groups counted by the card; and small writes among them.
     Compute,
+    /// Arguments of draws and dispatches the card reads. (A barrier that names them stops NVIDIA's cards whole: 8 us, 40 to 70
+    /// while other programs use the card, where one between everything else takes 0.9: examples/barriers.rs, 2026-12-22.)
+    Arguments,
+    /// Indices.
+    Indices,
+    /// Everything work does but reading its arguments.
+    Work,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

@@ -254,7 +254,7 @@ pub fn menu_top() -> Option<u64> {
 fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
     use std::sync::atomic::Ordering::SeqCst;
     const PIECE: u64 = 1 << 20;
-    let maps: Vec<(u64, u64)> = crate::mem::MEM.lock().vmas.values().filter(|m| m.kind != crate::mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end())).collect();
+    let maps: Vec<(u64, u64)> = crate::mem::MEM.lock().vmas.values().filter(|m| m.searched()).map(|m| (m.start, m.end())).collect();
     for (lo, hi) in maps {
         let mut c = (lo + 7) & !7;
         let mut tries = 0;
