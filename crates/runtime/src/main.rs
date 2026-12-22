@@ -845,6 +845,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 agc::build::NULL.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
+            // `tables [<draws>]`: where the next draws' tables lie, and whose memory that is (`render::memory::tables`).
+            "tables" => {
+                render::memory::tables(parts.next().and_then(|v| v.parse().ok()).unwrap_or(30_000));
+                Ok(())
+            }
             // `keep <name> [<frames>]`: the full-native renderer's next frames (two) kept in local-data/frames/<name>,
             // to be drawn again without the game (`render::keep_frames`).
             "keep" => {

@@ -88,9 +88,11 @@ pub fn uploaded(a: u64, n: u64) {
 
 /// `DS_MAP_CHAINS=1` (diagnosis): who asked for the mappings imported, by the game's call chain: how many, their bytes,
 /// how many are mapped now and their bytes, one of their addresses. Whose memory holds nothing but images needs no import.
-static CHAINS: parking_lot::Mutex<Option<std::collections::HashMap<String, [u64; 5]>>> = parking_lot::Mutex::new(None);
+/// (By return addresses, named only when told: named at each mapping, a start took minutes.)
+static CHAINS: parking_lot::Mutex<Option<std::collections::HashMap<Chain, [u64; 5]>>> = parking_lot::Mutex::new(None);
+type Chain = [u64; 12];
 /// The mappings of `CHAINS`: address -> (size, chain).
-static WHOSE: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, String)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+static WHOSE: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, Chain)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 fn chains() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -98,14 +100,20 @@ fn chains() -> bool {
 }
 
 fn note(guest: u64, size: u64) {
-    let chain = crate::exception::current_guest_frames(12).join(" <- ");
+    // (The memory map's lock is held here, as in `asked_for`.)
+    let l = crate::exception::current_guest_returns(12, &crate::exception::readable);
+    let chain: Chain = std::array::from_fn(|k| l.get(k).copied().unwrap_or(0));
     let mut g = CHAINS.lock();
-    let e = g.get_or_insert_with(Default::default).entry(chain.clone()).or_insert([0, 0, 0, 0, guest]);
+    let e = g.get_or_insert_with(Default::default).entry(chain).or_insert([0, 0, 0, 0, guest]);
     e[0] += 1;
     e[1] += size;
     e[2] += 1;
     e[3] += size;
     WHOSE.lock().insert(guest, (size, chain));
+}
+
+fn named(c: &Chain) -> String {
+    c.iter().filter(|&&a| a != 0).map(|&a| crate::exception::describe(a)).collect::<Vec<_>>().join(" <- ")
 }
 
 fn note_gone(guest: u64, size: u64) {
@@ -120,6 +128,45 @@ fn note_gone(guest: u64, size: u64) {
             }
         }
     }
+}
+
+/// `tables` (control command): the next draws' tables, by who made the memory they lie in: the heap's allocation where it was
+/// kept (`DS_HALF_ALLOCS=1`), else the mapping (`DS_MAP_CHAINS=1`).
+pub fn tables(draws: i64) {
+    use agc::build::{LOOK, SEEN};
+    SEEN.lock().clear();
+    LOOK.store(draws, Relaxed);
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if LOOK.load(Relaxed) <= 0 {
+                break;
+            }
+        }
+        let seen = std::mem::take(&mut *SEEN.lock());
+        let mut by: std::collections::BTreeMap<String, (u32, u32, std::collections::BTreeSet<u64>, u64)> = Default::default();
+        for (a, n) in seen {
+            let who = if super::buffers::is_ours(a) {
+                "the card's own memory".into()
+            } else if let Some((b, s, c)) = crate::half::allocs::holding(a) {
+                format!("allocation {b:#x}+{s:#x} by {c}")
+            } else if let Some((b, (s, c))) = WHOSE.lock().range(..=a).next_back().filter(|x| a < x.0 + x.1 .0).map(|(b, x)| (*b, x.clone())) {
+                format!("mapping {b:#x}+{s:#x} by {}", named(&c))
+            } else {
+                format!("nobody known, the MiB {:#x}", a >> 20 << 20)
+            };
+            let e = by.entry(who).or_insert((0, 0, Default::default(), a));
+            e.0 += n;
+            e.1 += 1;
+            e.2.insert(a >> 16);
+        }
+        let mut l: Vec<_> = by.into_iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+        crate::info!("render: tables of {draws} draws, {} makers:", l.len());
+        for (who, (n, places, windows, a)) in l.iter().take(60) {
+            crate::info!("render: tables: read by {n}, {places} places of 256 bytes in {} windows, one at {a:#x}: {who}", windows.len());
+        }
+    });
 }
 
 /// A new mapping [guest, guest + size), its alias view in `slot` (`mem::section_commit`): imported and
@@ -210,7 +257,7 @@ pub fn status() -> String {
         let mut l: Vec<_> = g.iter().collect();
         l.sort_by_key(|x| std::cmp::Reverse(x.1[3]));
         for (who, e) in l.iter().take(60) {
-            s += &format!("    render: memory: mapped for {who}: {} now ({:.1} MiB), {} in all ({:.1} MiB), one at {:#x}\n", e[2], e[3] as f64 / 1048576.0, e[0], e[1] as f64 / 1048576.0, e[4]);
+            s += &format!("    render: memory: mapped for {}: {} now ({:.1} MiB), {} in all ({:.1} MiB), one at {:#x}\n", named(who), e[2], e[3] as f64 / 1048576.0, e[0], e[1] as f64 / 1048576.0, e[4]);
         }
     }
     s

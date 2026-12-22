@@ -449,7 +449,7 @@ impl Tex {
             return Err("more than 512 ways to read one image".into());
         }
         let gpu = self.image.gpu();
-        let slots = slots(gpu, look.last_level.min(self.levels - 1) + 1, at)?;
+        let slots = slots(gpu, look.last_level.min(self.levels - 1) + 1, at, self.kind == Kind::Depth && !stencil)?;
         let e = entries(&self.image, &look, self.levels, self.layers, slots, self.drop, u32::MAX)?;
         e.stand(gpu, u32::MAX);
         let n = e.first;
@@ -458,10 +458,14 @@ impl Tex {
     }
 }
 
-/// A row of `count` entries, from entry `at` on where a number asks for it.
-fn slots(gpu: &'static Gpu, count: u32, at: Option<u32>) -> Result<Arc<Slots>, String> {
+const _: () = assert!(rdna::translate::native::NUMBERS_IMAGE_ENTRIES - rdna::translate::native::NUMBERS_DEPTH_FROM == gpu::HIGH_ENTRIES);
+
+/// A row of `count` entries, from entry `at` on where a number asks for it. A `depth` image's lie at the table's upper end: a
+/// program knows by that that the card compares its texels itself (`rdna::translate::native::NUMBERS_DEPTH_FROM`).
+fn slots(gpu: &'static Gpu, count: u32, at: Option<u32>, depth: bool) -> Result<Arc<Slots>, String> {
     match at {
         Some(first) => gpu.slots_at(first, count),
+        None if depth => gpu.slots_high(count),
         None => gpu.slots(count),
     }
     .map(Arc::new)
@@ -846,7 +850,7 @@ impl Images {
         };
         let use_ = image.desc.usage;
         let look = Look { format, last_level: levels - 1, first_slice: 0, slices: layers, ..Look::of(t, false).ok_or("a type not read here")? };
-        let own = entries(&image, &look, levels, layers, slots(self.gpu, levels, at)?, drop, u32::MAX)?;
+        let own = entries(&image, &look, levels, layers, slots(self.gpu, levels, at, depth)?, drop, u32::MAX)?;
         // (Its descriptor's look, as `Tex::number` compares: the T#'s own format.)
         let look = Look { format: format_of(t.format).unwrap_or(format), slices: if look.ty == 9 { 1 } else { layers }, ..look };
         // Into the general layout, cleared.

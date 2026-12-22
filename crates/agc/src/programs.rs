@@ -855,7 +855,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         reg_vars: true,
         lane_guards: true,
         mip_views: true,
-        lod_stats: std::env::var("AGC_NO_LOD").is_err(),
+        lod_stats: true,
         lod_lean: false,
         early_tests: false,
         early_ok: false,

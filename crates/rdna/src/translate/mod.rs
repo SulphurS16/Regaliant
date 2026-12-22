@@ -1360,6 +1360,8 @@ pub(crate) struct T<'a> {
     /// The native binding model's LOD statistics, by device address past the zero page
     /// (`native::NATIVE_LOD_STATS_AT`; `lod_stats_var` then None).
     pub lod_stats_native: bool,
+    /// `Spec::numbers`: whether this lane measures this time, and the round's phase (`native::LOD_PHASES`).
+    pub lod_turn: Option<(Word, Word)>,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
@@ -2588,6 +2590,32 @@ impl<'a> T<'a> {
     }
 }
 
+impl T<'_> {
+    /// The block `at`, with what `f` works out in it, up to `merge`; where it ends (`f` may open blocks).
+    fn way(&mut self, at: Word, merge: Word, f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<(Vec<Word>, Word)> {
+        e(self.b.begin_block(Some(at)))?;
+        self.scopes.push(self.scope_next);
+        self.scope_next += 1;
+        let v = f(self);
+        self.scopes.pop();
+        let end = self.current_label()?;
+        ok(self.b.branch(merge))?;
+        Ok((v?, end))
+    }
+
+    /// The values `f` works out where `cond` holds, else those of `g`, each of its type in `ty`.
+    pub fn either(&mut self, cond: Word, ty: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
+        let (own, other, merge) = (self.b.id(), self.b.id(), self.b.id());
+        ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(self.b.branch_conditional(cond, own, other, []))?;
+        let a = self.way(own, merge, f)?;
+        let b = self.way(other, merge, g)?;
+        let ways = [a, b];
+        e(self.b.begin_block(Some(merge)))?;
+        (0..ty.len()).map(|k| e(self.b.phi(ty[k], None, [(ways[0].0[k], ways[0].1), (ways[1].0[k], ways[1].1)]))).collect()
+    }
+}
+
 /// Lane reads (v_readlane / v_readfirstlane) of a value an atomic has just
 /// returned: the wave-aggregated atomic (a ballot counts the lanes, one lane
 /// adds the count, every lane takes the old value from that lane and adds
@@ -3371,6 +3399,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         dump_buf: None,
         lod_stats_var: None,
         lod_stats_native: false,
+        lod_turn: None,
         helper_var: None,
         wg_id: None,
         w2_held: None,
@@ -3863,6 +3892,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.zero_addr = Some(mem::zero_page_addr(&mut tr)?);
     }
     mem::stage_inputs(&mut tr)?;
+    if tr.lod_stats_native && spec.numbers {
+        mem::lod_turn(&mut tr)?;
+    }
     if tr.w2 {
         // The wave as one subgroup: lane s of the low dword, lane s + 32 of the high.
         let s = tr.subgroup_lane()?;

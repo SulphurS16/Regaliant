@@ -37,7 +37,10 @@ const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 
 /// Bytes the zero page's buffer holds: the page, programs' LOD statistics past it
 /// (`rdna::translate::native::NATIVE_LOD_STATS_AT`), rounded up.
-const ZERO_BYTES: u64 = (rdna::translate::native::NATIVE_LOD_STATS_AT as u64 + rdna::translate::LOD_STATS_DWORDS as u64 * 4).next_multiple_of(64 << 10);
+const ZERO_BYTES: u64 = {
+    use rdna::translate::native::{LOD_PHASE_DWORDS, LOD_PHASES, NATIVE_LOD_STATS_AT};
+    (NATIVE_LOD_STATS_AT as u64 + (LOD_PHASES * LOD_PHASE_DWORDS) as u64 * 4).next_multiple_of(64 << 10)
+};
 
 /// Game addresses programs that lie outside the table's span are seen at (`Space::shadow`): the last
 /// 64 MiB of the span, which the game's memory never reaches (its highest address seen: 0x14_7810_0000).

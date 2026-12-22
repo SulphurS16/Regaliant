@@ -15,7 +15,7 @@ pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
-pub use resources::{Buffer, GLOBALS_BYTES, Image, SHARED_BUFFERS, Slots, View};
+pub use resources::{Buffer, GLOBALS_BYTES, HIGH_ENTRIES, Image, SHARED_BUFFERS, Slots, View};
 pub use swapchain::{Present, Presented, Surface, Swapchain};
 
 use crate::{Caps, gpu_log};
@@ -295,6 +295,9 @@ impl Gpu {
             }
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
+            const LOOSE: &CStr = c"VK_EXT_dynamic_rendering_unused_attachments";
+            let loose = dhas(LOOSE) && !without("loose");
+            let mut f_loose = Switch::new(1000499000);
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
             // (`GPU_COLD=1` tries a first start: nothing kept is used.)
             let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && BINARIES.lock().is_some() && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
@@ -308,6 +311,10 @@ impl Gpu {
             if layout {
                 f_layout.next = chain;
                 chain = &raw mut f_layout as *mut _;
+            }
+            if loose {
+                f_loose.next = chain;
+                chain = &raw mut f_loose as *mut _;
             }
             if keep {
                 f_binary.next = chain;
@@ -400,6 +407,7 @@ impl Gpu {
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
+                loose_targets: f_loose.on != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 geometry_shader: caps.geometry as u32,
@@ -501,7 +509,7 @@ impl Gpu {
             if host {
                 names.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
-            let (mut w_meet, mut w_layout) = (Switch::new(1000434000), Switch::new(1000527000));
+            let (mut w_meet, mut w_layout, mut w_loose) = (Switch::new(1000434000), Switch::new(1000527000), Switch::new(1000499000));
             let (mut w_binary, mut w_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             let keep = keep && f_binary.on != 0 && f_m5.on != 0;
             let mut w_cache = Switch::new(binary::INTERNAL_CACHE);
@@ -510,7 +518,7 @@ impl Gpu {
                 w_cache.next = info.p_next as *mut _;
                 info.p_next = &raw const w_cache as *const _;
             }
-            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (keep, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
+            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (caps.loose_targets, LOOSE, &mut w_loose), (keep, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
                 if on {
                     names.push(name.as_ptr());
                     w.on = 1;

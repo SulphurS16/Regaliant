@@ -1051,7 +1051,12 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         tr.addr_vals.insert(r, (base, range));
     }
     let zlo = tr.addr_header(0)?;
-    let zhi = tr.addr_header(1)?;
+    let mut zhi = tr.addr_header(1)?;
+    if tr.spec.numbers {
+        // (Above the address: `lod_turn`.)
+        let m = tr.u(0xFFFF);
+        zhi = e(tr.b.bitwise_and(tr.t.u32, None, zhi, m))?;
+    }
     tr.zero_addr = Some(u64_of(tr, zlo, zhi)?);
     if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 || tr.spec.numbers {
         let lo = tr.addr_header(2)?;
@@ -3802,6 +3807,47 @@ fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -
     e(tr.b.f_mul(f, None, l, half))
 }
 
+/// Works out in the entry block whether this lane measures the levels it samples this time (`native::LOD_PHASES`).
+pub fn lod_turn(tr: &mut T) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let hi = tr.addr_header(1)?;
+    let k16 = tr.u(16);
+    let phase = e(tr.b.shift_right_logical(u, None, hi, k16))?;
+    let at: Vec<Word> = match tr.spec.stage {
+        Stage::Fragment => {
+            let fc = tr.frag_coord.ok_or("a pixel program without its position")?;
+            let fc = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
+            let k3 = tr.u(3);
+            (0..2)
+                .map(|k| {
+                    let x = e(tr.b.composite_extract(tr.t.f32, None, fc, [k]))?;
+                    let x = e(tr.b.convert_f_to_u(u, None, x))?;
+                    e(tr.b.shift_right_logical(u, None, x, k3))
+                })
+                .collect::<R<_>>()?
+        }
+        Stage::Compute => {
+            let w = tr.wg_id.ok_or("a compute program without its group")?;
+            (0..3).map(|k| e(tr.b.composite_extract(u, None, w, [k]))).collect::<R<_>>()?
+        }
+        _ => {
+            tr.lod_turn = Some((tr.bool_c(true), phase));
+            return Ok(());
+        }
+    };
+    let mut n = at[0];
+    for (x, by) in at[1..].iter().zip([3, 5]) {
+        let by = tr.u(by);
+        let x = e(tr.b.i_mul(u, None, *x, by))?;
+        n = e(tr.b.i_add(u, None, n, x))?;
+    }
+    let m = tr.u(super::native::LOD_PHASES - 1);
+    let n = e(tr.b.bitwise_and(u, None, n, m))?;
+    let mine = e(tr.b.i_equal(b, None, n, phase))?;
+    tr.lod_turn = Some((mine, phase));
+    Ok(())
+}
+
 /// Hardware LOD statistics (`Spec::lod_stats`): when the sampled T# enables
 /// counting ([`super::LOD_INFO_ENABLED`]), adds the active, non-helper lanes
 /// to its counter bank: the finest mip they sample (the level of detail
@@ -3836,7 +3882,10 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler):
     // computes, keeps its query ahead of the guard.)
     if table.is_none() {
         let ken = tr.u(super::LOD_INFO_ENABLED);
-        let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
+        let mut enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
+        if let Some((mine, _)) = tr.lod_turn {
+            enabled = e(tr.b.logical_and(bt, None, enabled, mine))?;
+        }
         let mut how = Some(how);
         return tr.guarded(enabled, &mut |tr| {
             let how = how.take().ok_or_else(|| "record_lod: the guarded count made twice".to_string())?;
@@ -3980,6 +4029,14 @@ fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
     let u64t = tr.t.u64;
     let k2 = tr.u(2);
     let at = tr.u(super::native::NATIVE_LOD_STATS_AT);
+    let idx = match tr.lod_turn {
+        Some((_, phase)) => {
+            let n = tr.u(super::native::LOD_PHASE_DWORDS);
+            let o = e(tr.b.i_mul(u, None, phase, n))?;
+            e(tr.b.i_add(u, None, idx, o))?
+        }
+        None => idx,
+    };
     let off = e(tr.b.shift_left_logical(u, None, idx, k2))?;
     let off = e(tr.b.i_add(u, None, off, at))?;
     let off = e(tr.b.u_convert(u64t, None, off))?;
@@ -4378,7 +4435,35 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         // A gather's offset operand (samples had theirs folded into coord).
         let goff = if gather && mask.contains(ImageOperands::OFFSET) { operands.last().cloned() } else { None };
         let arrayed = matches!(rdim, ImageDim::D1Array | ImageDim::D2Array);
-        compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff)?
+        if tr.spec.numbers && matches!(rdim, ImageDim::D2 | ImageDim::D2Array) {
+            // (A depth image, which its number tells: the card compares. By hand it takes 160 of its instructions, of which the
+            // fog's program has 21, the lighting's 8.)
+            let at = super::native::image_index(tr, None)?;
+            let from = tr.u(super::native::NUMBERS_DEPTH_FROM);
+            let depth = e(tr.b.u_greater_than_equal(tr.t.bool_, None, at, from))?;
+            let v4 = tr.t.v4f;
+            tr.either(
+                depth,
+                &[v4],
+                &mut |tr| {
+                    let ph = super::native::sampler_placeholder(tr, sidx, true)?;
+                    let s = super::native::load_sampler(tr, ph)?;
+                    let both = e(tr.b.sampled_image(si_ty, None, image, s))?;
+                    if gather {
+                        return Ok(vec![e(tr.b.image_dref_gather(v4, None, both, coord, zf, goff.clone().map(|_| ImageOperands::OFFSET), goff.clone()))?]);
+                    }
+                    let r = if explicit { e(tr.b.image_sample_dref_explicit_lod(f, None, both, coord, zf, mask, operands.clone()))? } else { e(tr.b.image_sample_dref_implicit_lod(f, None, both, coord, zf, m, operands.clone()))? };
+                    let (z, one) = (tr.f(0.0), tr.f(1.0));
+                    Ok(vec![e(tr.b.composite_construct(v4, None, [r, z, z, one]))?])
+                },
+                &mut |tr| {
+                    let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
+                    Ok(vec![compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff.clone())?])
+                },
+            )?[0]
+        } else {
+            compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff)?
+        }
     } else if gather {
         let comp = tr.u(match ins.mimg_dmask() {
             2 => 1,

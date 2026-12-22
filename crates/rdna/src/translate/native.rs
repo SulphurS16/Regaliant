@@ -314,6 +314,9 @@ pub const SAMPLER_VARIANTS: u32 = 4;
 /// device (run 20261221-152913).
 pub const NUMBERS_IMAGE_ENTRIES: u32 = 1 << 17;
 pub const NUMBERS_SAMPLER_ENTRIES: u32 = 2048;
+/// `Spec::numbers`: the entries from this one on name depth images alone, whose texels the card compares itself
+/// (`mem::sample`); one that got no room there is compared by the program, as any image of colours.
+pub const NUMBERS_DEPTH_FROM: u32 = NUMBERS_IMAGE_ENTRIES - 4096;
 
 /// The entries a native module's image table spans (main's binding takes
 /// [`super::IMAGE_TABLE_LEN`]): the specular IBL's probe cubes are a 256-entry
@@ -529,6 +532,13 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
 /// block's header holds; the executor keeps them there (the zero page's buffer is that much
 /// larger), copies them out at the title's GetLodStats and starts them again.
 pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
+
+/// `Spec::numbers`: the statistics are measured by an eighth of the lanes at a time, 8x8 pixels of the picture or a group of a
+/// dispatch together, each eighth once in so many rounds: a round's phase stands in the address block's header (dword 1
+/// from bit 16 on), and each phase has its own 512 dwords (the finest mips, the counts). The report joins them all
+/// (`kernels::lod_report`). Measured by every lane they were 144 of the 157 machine instructions of a texture's sample.
+pub const LOD_PHASES: u32 = 8;
+pub const LOD_PHASE_DWORDS: u32 = 512;
 
 /// `Spec::exec_counts` (diagnosis): the execution counts past the LOD statistics, four dwords a
 /// slot (the subgroup's executions of a block and their lanes, each a 64-bit sum, low dword
@@ -783,33 +793,7 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
     let (arr, at) = *heap(tr)?.images.get(&ph).ok_or("image without its heap placeholder")?;
     let u = tr.t.u32;
     if tr.spec.numbers {
-        // The T# in the instruction's SGPRs names the texture (a table's entry too: the program
-        // loaded that entry's T# into them), its base level the entry of that level.
-        let (rs, short) = (heap(tr)?.sharps.0, heap(tr)?.short_tsharp);
-        let w1 = tr.sreg(rs + 1)?;
-        let w3 = tr.sreg(rs + 3)?;
-        let sh = tr.u(TEXTURE_NUMBER_SHIFT);
-        let m = tr.u(TEXTURE_NUMBER_PART);
-        let lo = e(tr.b.shift_right_logical(u, None, w1, sh))?;
-        let mut first = e(tr.b.bitwise_and(u, None, lo, m))?;
-        if !short {
-            let w5 = tr.sreg(rs + 5)?;
-            let hi = e(tr.b.shift_right_logical(u, None, w5, sh))?;
-            let hi = e(tr.b.bitwise_and(u, None, hi, m))?;
-            let k12b = tr.u(12);
-            let hi = e(tr.b.shift_left_logical(u, None, hi, k12b))?;
-            first = e(tr.b.bitwise_or(u, None, first, hi))?;
-        }
-        let k12 = tr.u(12);
-        let k15 = tr.u(15);
-        let bl = e(tr.b.shift_right_logical(u, None, w3, k12))?;
-        let bl = e(tr.b.bitwise_and(u, None, bl, k15))?;
-        let mut idx = e(tr.b.i_add(u, None, first, bl))?;
-        if let Some(l) = mip {
-            idx = e(tr.b.i_add(u, None, idx, l))?;
-        }
-        let lim = tr.u(NUMBERS_IMAGE_ENTRIES - 1);
-        let idx = e(tr.b.bitwise_and(u, None, idx, lim))?;
+        let idx = image_index(tr, mip)?;
         return nonuniform_image(tr, arr, img_ty, idx);
     }
     let idx = match entry {
@@ -839,6 +823,37 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
         tr.b.decorate(img, Decoration::NonUniform, []);
     }
     Ok(img)
+}
+
+/// `Spec::numbers`: the table's entry the T# in the instruction's SGPRs names (a table's entry too: the program
+/// loaded that entry's T# into them): the texture's number and its base level, `mip` further.
+pub(crate) fn image_index(tr: &mut T, mip: Option<Word>) -> R<Word> {
+    let u = tr.t.u32;
+    let (rs, short) = (heap(tr)?.sharps.0, heap(tr)?.short_tsharp);
+    let w1 = tr.sreg(rs + 1)?;
+    let w3 = tr.sreg(rs + 3)?;
+    let sh = tr.u(TEXTURE_NUMBER_SHIFT);
+    let m = tr.u(TEXTURE_NUMBER_PART);
+    let lo = e(tr.b.shift_right_logical(u, None, w1, sh))?;
+    let mut first = e(tr.b.bitwise_and(u, None, lo, m))?;
+    if !short {
+        let w5 = tr.sreg(rs + 5)?;
+        let hi = e(tr.b.shift_right_logical(u, None, w5, sh))?;
+        let hi = e(tr.b.bitwise_and(u, None, hi, m))?;
+        let k12b = tr.u(12);
+        let hi = e(tr.b.shift_left_logical(u, None, hi, k12b))?;
+        first = e(tr.b.bitwise_or(u, None, first, hi))?;
+    }
+    let k12 = tr.u(12);
+    let k15 = tr.u(15);
+    let bl = e(tr.b.shift_right_logical(u, None, w3, k12))?;
+    let bl = e(tr.b.bitwise_and(u, None, bl, k15))?;
+    let mut idx = e(tr.b.i_add(u, None, first, bl))?;
+    if let Some(l) = mip {
+        idx = e(tr.b.i_add(u, None, idx, l))?;
+    }
+    let lim = tr.u(NUMBERS_IMAGE_ENTRIES - 1);
+    e(tr.b.bitwise_and(u, None, idx, lim))
 }
 
 /// `Spec::numbers`: the LOD information (`super::LOD_INFO_ENABLED`) of the T# in the SGPRs of the

@@ -139,6 +139,9 @@ pub const SHARED_BUFFERS: u32 = 3;
 pub const GLOBALS_BYTES: u64 = 4096;
 const MAX_SAMPLERS: u32 = 2048;
 
+/// Entries of the table's upper end, for rows a program knows by their numbers (`Gpu::slots_high`).
+pub const HIGH_ENTRIES: u32 = 4096;
+
 /// Free runs of entries by size, and the end of those ever used.
 struct Places {
     next: u32,
@@ -146,10 +149,25 @@ struct Places {
     free: HashMap<u32, Vec<u32>>,
 }
 
+impl Places {
+    fn take(&mut self, count: u32) -> Option<u32> {
+        match self.free.get_mut(&count).and_then(|l| l.pop()) {
+            Some(f) => Some(f),
+            None if self.next + count <= self.max => {
+                self.next += count;
+                Some(self.next - count)
+            }
+            None => None,
+        }
+    }
+}
+
 pub(crate) struct Table {
     pub layout: vk::DescriptorSetLayout,
     pub set: vk::DescriptorSet,
     images: Mutex<Places>,
+    /// The entries from `size - HIGH_ENTRIES` on.
+    high: Mutex<Places>,
     samplers: Mutex<(u32, HashMap<SamplerDesc, u32>)>,
     /// Entries of the table of images.
     pub size: u32,
@@ -190,12 +208,16 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = [layout];
             let set = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?[0];
-            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()), version: AtomicU64::new(1) })
+            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()), version: AtomicU64::new(1) })
         }
     }
 
     pub fn free(&self, first: u32, count: u32) {
-        self.images.lock().free.entry(count).or_default().push(first);
+        self.of(first).lock().free.entry(count).or_default().push(first);
+    }
+
+    fn of(&self, first: u32) -> &Mutex<Places> {
+        if first >= self.size - HIGH_ENTRIES.min(self.size / 2) { &self.high } else { &self.images }
     }
 
     pub fn version(&self) -> u64 {
@@ -207,21 +229,22 @@ impl Gpu {
     /// A row of `count` entries of the table of images, empty.
     pub fn slots(&'static self, count: u32) -> Result<Slots, String> {
         let mut p = self.table.images.lock();
-        let first = match p.free.get_mut(&count).and_then(|l| l.pop()) {
-            Some(f) => f,
-            None if p.next + count <= p.max => {
-                p.next += count;
-                p.next - count
-            }
-            None => return Err(format!("the table of images is full ({} entries)", p.max)),
-        };
+        let first = p.take(count).ok_or_else(|| format!("the table of images is full ({} entries)", p.max))?;
         Ok(Slots { gpu: self, first, count })
+    }
+
+    /// The same among the last `HIGH_ENTRIES` of the table (elsewhere once those are taken).
+    pub fn slots_high(&'static self, count: u32) -> Result<Slots, String> {
+        match self.table.high.lock().take(count) {
+            Some(first) => Ok(Slots { gpu: self, first, count }),
+            None => self.slots(count),
+        }
     }
 
     /// The row of `count` entries from `first` on, free or never used yet (a kept frame's images made again under their
     /// numbers, before any other).
     pub fn slots_at(&'static self, first: u32, count: u32) -> Result<Slots, String> {
-        let mut p = self.table.images.lock();
+        let mut p = self.table.of(first).lock();
         if first + count > p.max {
             return Err(format!("entries {first} to {} are past the table's {}", first + count, p.max));
         }

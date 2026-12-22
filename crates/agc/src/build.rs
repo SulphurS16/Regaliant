@@ -22,13 +22,13 @@
 use crate::images::Images;
 use crate::programs::Programs;
 use crate::quick::Map;
-use crate::record::{Done, Effect, Part, Piece, Recorder, Shared, State, Words, label_place};
+use crate::record::{Done, Effect, Part, Piece, Recorder, Shared, State, Words, label_place, next_round};
 use crate::regs::Regs;
 use crate::space::Space;
 use crate::tape::{Op, Snapshot};
 use gpu::{Access, Gpu};
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc;
@@ -120,6 +120,11 @@ pub fn leaves(at: u64, bytes: u64) -> u32 {
     (at / 16) as u32 | ((bytes / 16) as u32) << 20
 }
 pub const LEAVES_MOST: u64 = 16 << 12;
+
+/// So many draws more are looked at for where their tables lie: 256-byte places in the game's memory, and how many draws read
+/// through each (diagnosis; the runtime's control command `tables`).
+pub static LOOK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static SEEN: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
 
 /// No draw and no dispatch is recorded while this is on, labels and flips go on (diagnosis: how fast the engine itself goes).
 pub static NULL: AtomicBool = AtomicBool::new(false);
@@ -341,6 +346,8 @@ impl Walker {
             targets: [0; 3],
             number: 1,
             clean: false,
+            round: 0,
+            piece_round: 0,
             tickets: Vec::new(),
             taken: 0,
             parked: Arc::default(),
@@ -410,6 +417,9 @@ struct Walker {
     targets: [u32; 3],
     number: u64,
     clean: bool,
+    /// Which lanes measure what textures need now, and where the piece under way begins (`Piece::round`).
+    round: u32,
+    piece_round: u32,
     tickets: Vec<u64>,
     /// Submissions of the game's taken.
     taken: u64,
@@ -553,7 +563,8 @@ impl Walker {
         if self.piece.is_empty() && self.tickets.is_empty() {
             return;
         }
-        let p = Piece { number: self.number, parts: std::mem::take(&mut self.piece), clean: self.clean, closes, tickets: std::mem::take(&mut self.tickets), news: self.taken };
+        let p = Piece { number: self.number, parts: std::mem::take(&mut self.piece), clean: self.clean, closes, tickets: std::mem::take(&mut self.tickets), news: self.taken, round: self.piece_round };
+        self.piece_round = self.round;
         self.number += 1;
         self.clean = closes;
         self.work = 0;
@@ -1060,6 +1071,8 @@ impl Walker {
                     }
                     return Do::Flipped;
                 }
+                // The textures' statistics, started again (`Recorder::lod_report`).
+                10 if w.len() >= 4 && w[3] & 1 << 19 != 0 => self.round = next_round(self.round),
                 // WaitUntilSafeForRendering: handle, index.
                 2 if w.len() >= 2 => {
                     let wait = Wait::Safe([w[0], w[1]]);
@@ -1206,9 +1219,7 @@ impl Stepper {
 
     /// This program's dispatches are left out from here on (one that runs wild in a looped replay, over what the last round left).
     pub fn skip(&mut self, program: u64) {
-        if let Some(r) = self.here() {
-            r.skip = program;
-        }
+        self.w.shared.skip.store(program, Relaxed);
     }
 
     /// From here on only the draws into the targets with this one among them (the engine's geometry pass) are carried out: the

@@ -159,6 +159,10 @@ pub fn bytes() -> u64 {
     BYTES.load(Relaxed)
 }
 
+pub fn is_ours(a: u64) -> bool {
+    ours(a)
+}
+
 fn ours(a: u64) -> bool {
     a >= FROM && a < END.load(Relaxed)
 }

@@ -25,8 +25,14 @@ fn min_bytes() -> u64 {
 
 /// The allocations kept: address -> (size, the call chain's key).
 static KEPT: Mutex<Option<std::collections::BTreeMap<u64, (u64, u32)>>> = Mutex::new(None);
-/// Call chains by key: (the chain, allocations, bytes).
-static CHAINS: Mutex<Option<HashMap<String, (u32, u64, u64)>>> = Mutex::new(None);
+/// Call chains (the game's return addresses) and their key, allocations and bytes. (Named only when they are told: named at each
+/// allocation of 1 KiB or more, a start took minutes.)
+static CHAINS: Mutex<Option<HashMap<Chain, (u32, u64, u64)>>> = Mutex::new(None);
+type Chain = [u64; 6];
+
+fn named(c: &Chain) -> String {
+    c.iter().filter(|&&a| a != 0).map(|&a| crate::exception::describe(a)).collect::<Vec<_>>().join(" <- ")
+}
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Whose memory went to the frame builder's card: a call chain's key, or the MiB where no allocation
@@ -61,7 +67,7 @@ pub fn copied_status(frames: u64) -> Vec<String> {
     let Some(g) = COPIED.lock().take() else { return Vec::new() };
     let mut v: Vec<_> = g.into_iter().collect();
     v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-    let names: HashMap<u32, String> = CHAINS.lock().as_ref().map(|g| g.iter().map(|(c, e)| (e.0, c.clone())).collect()).unwrap_or_default();
+    let names: HashMap<u32, String> = CHAINS.lock().as_ref().map(|g| g.iter().map(|(c, e)| (e.0, named(c))).collect()).unwrap_or_default();
     v.iter()
         .take(24)
         .map(|(w, (n, b, a))| {
@@ -87,7 +93,8 @@ extern "sysv64" fn alloc(size: u64, tag: u64, align: u32, flags: u32) -> u64 {
     if p == 0 || size < min_bytes() {
         return p;
     }
-    let chain = crate::exception::current_guest_frames(6).join(" <- ");
+    let l = crate::exception::current_guest_returns(6, &crate::exception::readable);
+    let chain: Chain = std::array::from_fn(|k| l.get(k).copied().unwrap_or(0));
     let key = {
         let mut g = CHAINS.lock();
         let g = g.get_or_insert_with(Default::default);
@@ -117,7 +124,7 @@ pub fn holding(addr: u64) -> Option<(u64, u64, String)> {
         }
         (b, s, k)
     };
-    let chain = CHAINS.lock().as_ref()?.iter().find(|(_, v)| v.0 == key).map(|(c, _)| c.clone())?;
+    let chain = CHAINS.lock().as_ref()?.iter().find(|(_, v)| v.0 == key).map(|(c, _)| named(c))?;
     Some((base, size, chain))
 }
 
@@ -129,11 +136,11 @@ pub fn status(hot: &[u64]) -> String {
     }
     let mut s = String::new();
     if let Some(g) = CHAINS.lock().as_ref() {
-        let mut v: Vec<(&String, &(u32, u64, u64))> = g.iter().collect();
+        let mut v: Vec<(&Chain, &(u32, u64, u64))> = g.iter().collect();
         v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
         s += &format!("    half: allocations: {} calls, {} of {} KiB or more by {} call chains; by bytes:\n", CALLS.load(Relaxed), v.iter().map(|e| e.1 .1).sum::<u64>(), min_bytes() >> 10, v.len());
         for (c, (_, n, b)) in v.iter().take(12) {
-            s += &format!("      {} MiB in {n}: {c}\n", b >> 20);
+            s += &format!("      {} MiB in {n}: {}\n", b >> 20, named(c));
         }
     }
     for &a in hot {

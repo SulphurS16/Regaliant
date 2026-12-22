@@ -2111,9 +2111,10 @@ pub const LOD_REPORT_GROUPS: u32 = 4;
 
 /// The LOD statistics as the title reads them (`sceAgcDcbGetLodStats`), written by the GPU: each of
 /// the 256 counter banks' finest mip and count of sampling lanes, as translated programs measured
-/// them (`translate::LOD_STATS_DWORDS`: mips in dwords 0-255, counts in 256-511; slot 0 alone), into
-/// the title's buffer's 8-byte entry at 0x40 + 8 * bank: bits 56-59 the mip (15: not sampled), bits
-/// 32-55 the count. With `flags` bit 0 the measurements start again (mip 15, count 0). Push constants
+/// them (`translate::native::LOD_PHASES` rounds of 512 dwords: mips in dwords 0-255, counts in 256-511,
+/// an eighth of the lanes each: the finest and the sum of all), into the title's buffer's 8-byte entry at
+/// 0x40 + 8 * bank: bits 56-59 the mip (15: not sampled), bits 32-55 the count. With `flags` bit 0 the
+/// measurements of round `flags >> 8` start again (mip 15, count 0): the next one, the oldest. Push constants
 /// `{statistics (low, high), buffer (low, high), flags}`: device addresses; no bindings.
 pub fn lod_report() -> Vec<u32> {
     build_lod_report().expect("LOD report kernel")
@@ -2179,10 +2180,21 @@ fn build_lod_report() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.convert_u_to_ptr(p_dev, None, a)
     };
     let aligned = || [lit(4)];
-    let p_mip = place(&mut b, stats, k[2], k[0])?;
-    let p_count = place(&mut b, stats, k[2], c400)?;
-    let mip = b.load(u32t, None, p_mip, Some(MemoryAccess::ALIGNED), aligned())?;
-    let count = b.load(u32t, None, p_count, Some(MemoryAccess::ALIGNED), aligned())?;
+    // (A round nothing was counted in says nothing, whatever its mip.)
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    let (mut mip, mut count) = (c15, k[0]);
+    for round in 0..crate::translate::native::LOD_PHASES {
+        let at = 4 * crate::translate::native::LOD_PHASE_DWORDS * round;
+        let (m, n) = (c(&mut b, at), c(&mut b, at + 0x400));
+        let p_mip = place(&mut b, stats, k[2], m)?;
+        let p_count = place(&mut b, stats, k[2], n)?;
+        let m = b.load(u32t, None, p_mip, Some(MemoryAccess::ALIGNED), aligned())?;
+        let n = b.load(u32t, None, p_count, Some(MemoryAccess::ALIGNED), aligned())?;
+        let some = b.i_not_equal(bool_, None, n, k[0])?;
+        let m = b.select(u32t, None, some, m, c15)?;
+        mip = b.ext_inst(u32t, None, glsl, spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(mip), Operand::IdRef(m)])?;
+        count = b.i_add(u32t, None, count, n)?;
+    }
     let any = b.i_not_equal(bool_, None, count, k[0])?;
     let fine = b.u_less_than(bool_, None, mip, c15)?;
     let sampled = b.logical_and(bool_, None, any, fine)?;
@@ -2202,6 +2214,13 @@ fn build_lod_report() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.selection_merge(l_end, SelectionControl::NONE)?;
     b.branch_conditional(again, l_again, l_end, [])?;
     b.begin_block(Some(l_again))?;
+    let c8 = c(&mut b, 8);
+    let round = b.shift_right_logical(u32t, None, p[4], c8)?;
+    let bytes = c(&mut b, 4 * crate::translate::native::LOD_PHASE_DWORDS);
+    let m = b.i_mul(u32t, None, round, bytes)?;
+    let n = b.i_add(u32t, None, m, c400)?;
+    let p_mip = place(&mut b, stats, k[2], m)?;
+    let p_count = place(&mut b, stats, k[2], n)?;
     b.store(p_mip, c15, Some(MemoryAccess::ALIGNED), aligned())?;
     b.store(p_count, k[0], Some(MemoryAccess::ALIGNED), aligned())?;
     b.branch(l_end)?;

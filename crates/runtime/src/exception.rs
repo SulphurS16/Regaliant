@@ -693,7 +693,7 @@ fn in_guest(addr: u64) -> bool {
     }
 }
 
-fn describe(addr: u64) -> String {
+pub fn describe(addr: u64) -> String {
     if crate::loader::MODULES.try_read().is_some() && crate::loader::STUBS.try_lock().is_some() {
         crate::loader::describe_addr(addr)
     } else {

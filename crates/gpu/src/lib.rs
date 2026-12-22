@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, Gpu, Image, MappedRange, SHARED_BUFFERS, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, MappedRange, SHARED_BUFFERS, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
 };
 
 /// What a device can do beyond the base path.
@@ -55,6 +55,8 @@ pub struct Caps {
     pub import: u64,
     /// Images may stay in one layout for every use at no cost.
     pub one_layout: bool,
+    /// A pass may have targets a pipeline of its draws knows nothing of (`Format::NONE` in its place): they stay as they are.
+    pub loose_targets: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

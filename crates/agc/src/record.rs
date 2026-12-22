@@ -268,6 +268,11 @@ impl Order {
     }
 }
 
+/// The round after `n` (`rdna::translate::native::LOD_PHASES`): each report that starts the measuring again begins one.
+pub(crate) fn next_round(n: u32) -> u32 {
+    (n + 1) % rdna::translate::native::LOD_PHASES
+}
+
 /// A 100 MHz clock from the builder's start (the console GPU's timestamp rate).
 fn clock_100mhz() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -406,6 +411,48 @@ struct PassNow {
     height: u32,
 }
 
+impl PassNow {
+    /// Whether draws into `o`'s targets can go into this one: it has them all, each in its place.
+    fn holds(&self, o: &PassNow) -> bool {
+        (self.width, self.height, &self.depth) == (o.width, o.height, &o.depth) && self.colors.iter().zip(&o.colors).all(|(a, b)| b.is_none() || a == b)
+    }
+
+    /// One for the draws of both: every target in the place both know it at, no image twice.
+    fn with(&self, o: &PassNow) -> Option<PassNow> {
+        if (self.width, self.height, &self.depth) != (o.width, o.height, &o.depth) || self.colors.iter().zip(&o.colors).any(|(a, b)| a.is_some() && b.is_some() && a != b) {
+            return None;
+        }
+        let colors: [_; 8] = std::array::from_fn(|m| self.colors[m].or(o.colors[m]));
+        let twice = (0..8).any(|m| colors[m].is_some() && colors[..m].contains(&colors[m]));
+        (!twice).then(|| PassNow { colors, ..self.clone() })
+    }
+}
+
+/// The targets of a pass as it is begun: those of its draws, and what others next to them draw into too. (The game's lists change
+/// between two sets with every other draw: the moving objects draw into the motion's target as well. Each change was a pass begun
+/// again behind a barrier for the targets' sake, 53 of a frame's 56 geometry passes in the courtyard, 2026-12-22.)
+#[derive(Clone)]
+struct Wide {
+    now: PassNow,
+    colors: [Option<Into_>; 8],
+    depth: Option<Into_>,
+}
+
+impl Wide {
+    fn of(r: &Ready) -> Wide {
+        Wide { now: r.pass.clone(), colors: r.colors.clone(), depth: r.depth.clone() }
+    }
+
+    fn with(&self, o: &Wide) -> Option<Wide> {
+        let now = self.now.with(&o.now)?;
+        Some(Wide { now, colors: std::array::from_fn(|m| self.colors[m].clone().or_else(|| o.colors[m].clone())), depth: self.depth.clone() })
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &Into_> {
+        self.colors.iter().flatten().chain(&self.depth)
+    }
+}
+
 /// A queue's state between two commands.
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -490,6 +537,8 @@ pub(crate) struct Piece {
     pub tickets: Vec<u64>,
     /// How many submissions of the game's had come when the last of its commands did (`Space::follow`).
     pub news: u64,
+    /// Which lanes measure what textures need where it begins (`rdna::translate::native::LOD_PHASES`).
+    pub round: u32,
 }
 
 /// A piece recorded.
@@ -579,6 +628,8 @@ pub(crate) struct Shared {
     pub came: AtomicU64,
     /// The card's clock is noted around each piece.
     pub clock: AtomicBool,
+    /// This program's dispatches are left out (`Stepper::skip`; 0: none).
+    pub skip: AtomicU64,
     /// Rect-list draws drawn (`Host::switch("rect")`: on unless turned off since the card's hang with them was found, a pixel
     /// program run where the console's pixel stage does not run, `Gfx::pixel_runs`); draws with no target that write memory
     /// drawn (`attachless`).
@@ -613,6 +664,7 @@ impl Shared {
             finished: AtomicU64::new(0),
             came: AtomicU64::new(0),
             clock: AtomicBool::new(false),
+            skip: AtomicU64::new(0),
             rect_on: host.switch("rect"),
             attachless_on: host.switch("attachless"),
             host,
@@ -816,8 +868,10 @@ pub(crate) struct Recorder {
     /// The number of the piece under way, and of the submission of the game's being carried out.
     recording: u64,
     turn: u64,
-    /// The address block's header, the same in every command (`Space::header`).
+    /// The address block's header, the same in every command (`Space::header`) but for the round above the first address
+    /// (`Piece::round`, `rdna::translate::native::LOD_PHASES`).
     header: [u32; 4],
+    round: u32,
     near: [Option<Near>; NEAR],
     near_version: u64,
     /// Programs known by their place: compute (address, RSRC2, threads), graphics (address, RSRC2, the start instance's
@@ -831,6 +885,10 @@ pub(crate) struct Recorder {
     /// Passes begun so far; those whose draws read arguments.
     pass_no: u64,
     indirect_passes: Set<PassNow>,
+    /// The targets of the pass under way, and sets known to be drawn into with more (`Wide`), right for this version of the images.
+    wide: Option<Wide>,
+    wider: Map<PassNow, Wide>,
+    wider_for: u64,
     /// The states of the recording's draws, and the one set in it: (the recording, which).
     states: Vec<DrawState>,
     state_set: (u64, u32),
@@ -857,8 +915,6 @@ pub(crate) struct Recorder {
     /// This program's dispatches each by itself in it (2: the draws into five targets).
     pub detail: u64,
     pass_pipe: usize,
-    /// This program's dispatches are left out (`Stepper::skip`).
-    pub skip: u64,
     /// Only draws into this target are carried out, and nothing else (`Stepper::only`; 0: all).
     pub only: u64,
     /// Passes and dispatches carry their names, for profilers (`GPU_LABELS=1`).
@@ -895,6 +951,7 @@ impl Recorder {
             recording: 0,
             turn: 0,
             header: shared.space.header(),
+            round: 0,
             near: std::array::from_fn(|_| None),
             near_version: 0,
             compute: Map::default(),
@@ -904,6 +961,9 @@ impl Recorder {
             last: None,
             pass_no: 0,
             indirect_passes: Set::default(),
+            wide: None,
+            wider: Map::default(),
+            wider_for: 0,
             states: Vec::new(),
             state_set: (0, 0),
             held: Vec::new(),
@@ -920,7 +980,6 @@ impl Recorder {
             times: None,
             detail: 0,
             pass_pipe: 0,
-            skip: 0,
             only: 0,
             named: shared.gpu.labels(),
             order: None,
@@ -949,6 +1008,7 @@ impl Recorder {
     pub fn run(&mut self, p: Piece) -> Finished {
         let from = std::time::Instant::now();
         self.recording = p.number;
+        self.measure(p.round);
         self.sync = Order { work: !p.clean, pass: !p.clean, ..Order::default() };
         self.cleared = self.shared.cleared.lock().clone();
         self.refresh();
@@ -993,6 +1053,12 @@ impl Recorder {
             }
         }
         f
+    }
+
+    /// Another eighth of the lanes measures from here on.
+    fn measure(&mut self, round: u32) {
+        self.round = round;
+        self.header[1] = self.header[1] & 0xFFFF | round << 16;
     }
 
     /// Ends the recording: its labels, once everything is done; `closes`: behind a barrier whatever it holds.
@@ -1494,10 +1560,14 @@ impl Recorder {
         };
         self.held.push(place.import.clone());
         self.cmd().barriers();
+        let next = next_round(self.round);
         let Some(c) = self.cmd.as_mut() else { return };
         c.pipeline(p);
-        c.words(0, &[from as u32, (from >> 32) as u32, dst as u32, (dst >> 32) as u32, again as u32]);
+        c.words(0, &[from as u32, (from >> 32) as u32, dst as u32, (dst >> 32) as u32, again as u32 | next << 8]);
         c.dispatch(rdna::kernels::LOD_REPORT_GROUPS, 1, 1);
+        if again {
+            self.measure(next);
+        }
         self.sync.wanted = true;
         self.tally.reports += 1;
     }
@@ -1556,7 +1626,7 @@ impl Recorder {
     /// address `indirect`.
     fn dispatch(&mut self, groups: Option<[u32; 3]>, indirect: Option<u64>) {
         let r = self.q.regs.compute();
-        if self.over() || self.only != 0 || self.skip == r.address && r.address != 0 {
+        if self.over() || self.only != 0 || r.address != 0 && self.shared.skip.load(Relaxed) == r.address {
             return;
         }
         if let Some(u) = self.until.as_mut().filter(|u| u.0 == r.address) {
@@ -2079,20 +2149,46 @@ impl Recorder {
 
     /// Begins `r`'s pass, unless it is the one under way. `indirect`: the draw reads its arguments from memory.
     fn pass(&mut self, r: &mut Ready, indirect: bool) {
-        if self.pass.is_some() && (r.pass_no == self.pass_no || self.pass.as_ref() == Some(&r.pass)) {
-            if !indirect || self.sync.told == Some(self.sync.barriers) {
-                r.pass_no = self.pass_no;
-                return;
+        let loose = self.gpu.caps.loose_targets;
+        let mut w = None;
+        if let Some(p) = &self.pass {
+            if r.pass_no == self.pass_no || *p == r.pass || loose && p.holds(&r.pass) {
+                if !indirect || self.sync.told == Some(self.sync.barriers) {
+                    r.pass_no = self.pass_no;
+                    return;
+                }
+                // (Its first such draw, and no barrier fits into a pass: begun again, and from now on with them shown.)
+                if self.indirect_passes.len() > 4096 {
+                    self.indirect_passes.clear();
+                }
+                self.indirect_passes.insert(p.clone());
+                self.tally.again += 1;
+                w = self.wide.take();
+            } else if loose {
+                // (Nothing had to be waited for in between: both sets are drawn into side by side from here on.)
+                if let (Some(b), here) = (self.wide.take(), Wide::of(r)) {
+                    if let Some(u) = b.with(&here) {
+                        if self.wider.len() > 256 {
+                            self.wider.clear();
+                        }
+                        self.wider.insert(b.now, u.clone());
+                        self.wider.insert(here.now, u.clone());
+                        w = Some(u);
+                    }
+                }
             }
-            // (Its first such draw, and no barrier fits into a pass: begun again, and from now on with them shown.)
-            if self.indirect_passes.len() > 4096 {
-                self.indirect_passes.clear();
-            }
-            self.indirect_passes.insert(r.pass.clone());
-            self.tally.again += 1;
         }
+        if loose && w.is_none() {
+            let v = self.images.version();
+            if self.wider_for != v {
+                self.wider_for = v;
+                self.wider.clear();
+            }
+            w = self.wider.get(&r.pass).cloned();
+        }
+        let w = w.unwrap_or_else(|| Wide::of(r));
         self.end_pass();
-        let arguments = indirect || self.indirect_passes.contains(&r.pass);
+        let arguments = indirect || self.indirect_passes.contains(&w.now);
         self.before_work(arguments);
         let after_pass = std::mem::take(&mut self.sync.pass);
         let named = self.named;
@@ -2102,25 +2198,30 @@ impl Recorder {
             c.buffers(Access::Depth, Access::Depth);
         }
         let pass = gpu::Pass {
-            colors: std::array::from_fn(|m| r.colors[m].as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep))),
-            depth: r.depth.as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep, gpu::Load::Keep, false)),
-            width: r.pass.width,
-            height: r.pass.height,
+            colors: std::array::from_fn(|m| w.colors[m].as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep))),
+            depth: w.depth.as_ref().map(|(_, v, ..)| (&**v, gpu::Load::Keep, gpu::Load::Keep, false)),
+            width: w.now.width,
+            height: w.now.height,
             layers: 1,
         };
         if named {
-            let l: Vec<String> = r.targets().map(|(t, ..)| format!("{:x}.{}", t.t.base >> 16, t.t.format)).collect();
+            let l: Vec<String> = w.targets().map(|(t, ..)| format!("{:x}.{}", t.t.base >> 16, t.t.format)).collect();
             c.label(&format!("pass {}x{} {}", r.pass.width, r.pass.height, l.join(" ")));
         }
         c.begin(&pass);
-        self.pass = Some(r.pass.clone());
+        if let Some(o) = &mut self.order {
+            let l: Vec<String> = w.targets().map(|(t, _, m, s)| format!("{:#x}.{s}.{m}", t.t.base)).collect();
+            o.push(format!("{:x} == pass {}x{} into {}", self.q.id, r.pass.width, r.pass.height, l.join(" ")));
+        }
+        self.pass = Some(w.now.clone());
         self.pass_no += 1;
         r.pass_no = self.pass_no;
         if self.times.is_some() {
-            let l: Vec<String> = r.targets().map(|(t, _, m, s)| format!("{:#x}.{s}.{m} (format {})", t.t.base, t.t.format)).collect();
+            let l: Vec<String> = w.targets().map(|(t, _, m, s)| format!("{:#x}.{s}.{m} (format {})", t.t.base, t.t.format)).collect();
             self.pass_text = format!("{}x{} {}", r.pass.width, r.pass.height, l.join(" "));
         }
-        self.held_tex.extend(r.targets().map(|t| t.0.clone()));
+        self.held_tex.extend(w.targets().map(|t| t.0.clone()));
+        self.wide = Some(w);
     }
 
     /// Draws what `what` says (opcode, count, first, the index buffer where the command names it) in `r`'s state, with the
@@ -2184,17 +2285,9 @@ impl Recorder {
                 if let Some(b) = index {
                     c.index_buffer(b.buffer(), b.at, r.g.wide_indices);
                 }
-                static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let mut a = vec![0u32; 5 * x.most.min(64) as usize];
-                if *DIRECT.get_or_init(|| std::env::var("AGC_DIRECT").is_ok()) && x.args >= 0x17_5000_0000 && x.args < 0x17_F000_0000 && x.count.is_none() && x.indexed && x.stride == 20 && x.most <= 64 && self.host.read(x.args, &mut a) {
-                    for d in a.chunks(5) {
-                        c.draw_indexed(d[0], d[1], d[2], d[3] as i32, d[4]);
-                    }
-                } else {
                 match &x.count {
                     Some(n) => c.draw_counted(x.at.buffer(), x.at.at, n.buffer(), n.at, x.indexed, x.most, x.stride),
                     None => c.draw_indirect(x.at.buffer(), x.at.at, x.indexed, x.most, x.stride),
-                }
                 }
                 x.most
             }
@@ -2219,6 +2312,9 @@ impl Recorder {
         }
         if self.inventory {
             self.say_draw(r, vs, ps, &indirect, (index_base, index_size), drawn, instances);
+        }
+        if crate::build::LOOK.load(Relaxed) > 0 && crate::build::LOOK.fetch_sub(1, Relaxed) > 0 {
+            self.look(r, vs, ps);
         }
         let colors = (0..8).filter(|&m| r.colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
         self.pass_draws += 1;
@@ -2317,13 +2413,41 @@ impl Recorder {
         self.host.say(0, &s);
     }
 
+    /// Notes where the tables lie that a draw's programs take their descriptors from (`crate::build::LOOK`).
+    fn look(&self, r: &Ready, vs: &crate::draws::Stage, ps: &crate::draws::Stage) {
+        let host = self.host.clone();
+        let through = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let read = |a: u64, out: &mut [u32]| {
+            through.borrow_mut().insert(a & !0xFF);
+            host.read(a, out)
+        };
+        let of = |res: &[rdna::analysis::Resource], s: &crate::draws::Stage| {
+            for p in res.iter().flat_map(|r| &r.dwords) {
+                crate::programs::eval_prov(p, &s.user[..s.user_sgprs() as usize], s.address, &read);
+            }
+        };
+        of(&r.vs.0.res, vs);
+        if let Some(p) = &r.ps {
+            of(&p.0.res, ps);
+        }
+        let mut g = crate::build::SEEN.lock();
+        for a in through.into_inner() {
+            *g.entry(a).or_insert(0) += 1;
+        }
+    }
+
     /// The image descriptors a program reads, as it would read them now, each with whether its number names the image
     /// made at its memory (the frame inventory): `ok`, `no image` (none made there: a texture made outside the makers,
     /// or memory read as one), `number n, the image there m` (a number the makers did not write), or `unresolved`.
     fn tsharps(&self, res: &[rdna::analysis::Resource], user: &[u32], code: u64) -> String {
         use rdna::analysis::ResKind;
         let host = self.host.clone();
-        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        // (Where its tables lie: every place a descriptor or a pointer to one came from.)
+        let through = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let read = |a: u64, out: &mut [u32]| {
+            through.borrow_mut().insert(a & !0xFF);
+            host.read(a, out)
+        };
         let mut out = Vec::new();
         for (k, r) in res.iter().enumerate() {
             if !matches!(r.kind, ResKind::Image | ResKind::ImageTable | ResKind::Buffer) {
@@ -2356,7 +2480,7 @@ impl Recorder {
             };
             out.push(format!("r{k}{wr} {:#x} f{} {}x{} t{} {status}", d.base, d.format, d.width, d.height, d.ty));
         }
-        out.join(", ")
+        format!("{} through [{}]", out.join(", "), through.borrow().iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "))
     }
 
     /// A dispatch that writes an image whose memory `Host::dump` names, said with every image its program reads and
