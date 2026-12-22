@@ -3062,7 +3062,7 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     let yp = b.i_add(i32t, None, y, i1)?;
     let yp = b.ext_inst(i32t, None, glsl, G::SMin as u32, [Operand::IdRef(yp), Operand::IdRef(ymax)])?;
     let simg = b.load(img, None, src, None, [])?;
-    let mut fetch = |b: &mut Builder, px: Word, py: Word| -> Result<Word, rspirv::dr::Error> {
+    let fetch = |b: &mut Builder, px: Word, py: Word| -> Result<Word, rspirv::dr::Error> {
         let at = b.composite_construct(v2i, None, [px, py])?;
         b.image_read(v4f, None, simg, at, None, [])
     };

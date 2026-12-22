@@ -518,7 +518,8 @@ pub struct Spec {
     /// addresses outside the span read 0, and their reads are not counted.
     /// GPU-resolved scalar loads read the mirror too (its address in the
     /// address block's header, dwords 2-3), outside the span the zero page,
-    /// uncounted (`report_miss`).
+    /// uncounted (`report_miss`). With `numbers`: every buffer, GLOBAL base and scalar load is looked
+    /// up once, in the table of windows ([`NUMBERS_WINDOWS`]), and its accesses add to what that says.
     pub pt_linear: bool,
     /// Diagnosis (vertex stage): (a threshold as f32 bits, the program's code hash): every
     /// vertex whose exported position is finite with |x|, |y| or |w| above the threshold counts
@@ -628,10 +629,21 @@ pub fn sgpr_ptr_offset(stage: Stage) -> u32 {
 /// `Spec::numbers`: the descriptor set of everything a program binds (the table of the `gpu`
 /// layer: images at [`native::HEAP_SAMPLED`], [`native::HEAP_STORAGE`], samplers at
 /// [`native::HEAP_SAMPLERS`]) and the bindings of the buffers every program shares there: the
-/// global data share ([`GDS_BYTES`]) and the loop watchdog's record ([`WATCHDOG_DWORDS`]).
+/// global data share ([`GDS_BYTES`]), the loop watchdog's record ([`WATCHDOG_DWORDS`]) and, with
+/// `pt_linear`, the table of windows.
 pub const NUMBERS_SET: u32 = 0;
 pub const NUMBERS_GDS: u32 = 6;
 pub const NUMBERS_WATCHDOG: u32 = 7;
+/// The table of windows: a u64 for each 64 KiB of the game's addresses in [PT_BASE, PT_END): bits 0-47
+/// the device address its first byte lies at, bits 48-63 how many windows from this one on lie there in
+/// one piece (0: nothing is mapped). One more entry stays 0, for every address outside the span. The
+/// game maps each of its resources and pools by itself, so what a V# or pointer reaches lies in one piece
+/// (a frame's 7,888 buffers: none reaches past its mapping, 2026-12-22), and one look does for all of it.
+pub const NUMBERS_WINDOWS: u32 = 8;
+pub const WINDOW_SHIFT: u32 = 16;
+pub const WINDOWS: u32 = ((PT_END - PT_BASE) >> WINDOW_SHIFT) as u32;
+/// The most windows an entry can say lie in one piece.
+pub const WINDOWS_MOST: u64 = 0xFFFF;
 
 /// As derived, except that `base_instance_sgpr`, `sgpr_pc` and the later
 /// switches are hashed only when set: translations and pipelines keyed by
@@ -770,6 +782,9 @@ impl std::hash::Hash for Spec {
         }
         if self.numbers {
             0x4E55_4D42u32.hash(state);
+            if self.pt_linear {
+                0x5749_4E44u32.hash(state);
+            }
         }
     }
 }
@@ -864,6 +879,8 @@ pub enum BindingKind {
     Debug,
     /// u32 array of WATCHDOG_DWORDS: the loop watchdog's record (see [`LOOP_LIMIT`]).
     Watchdog,
+    /// u64 array: the table of windows ([`NUMBERS_WINDOWS`]).
+    Windows,
     /// u32 array of LOD_STATS_DWORDS: the LOD statistics (`Spec::lod_stats`).
     LodStats,
     /// A buffer resource read through its device address (`Spec::addresses`):
@@ -1318,6 +1335,15 @@ pub(crate) struct T<'a> {
     pub pt_addr: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
     pub consts64: HashMap<u64, Word>,
+    /// The table of windows, and the places looked up there that may be used again (`mem::known`) in
+    /// the guest block being emitted.
+    pub windows: Option<Word>,
+    pub(crate) known: HashMap<mem::Seen, mem::Known>,
+    /// The conditional parts being emitted, outermost first (`guarded`; the block itself is 0), and the
+    /// next one's name; how often each SGPR was written.
+    pub scopes: Vec<u32>,
+    pub scope_next: u32,
+    pub sreg_writes: Vec<u32>,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -1331,6 +1357,9 @@ pub(crate) struct RtVsharp {
     pub stride: Word,
     pub limit: Word,
     pub range: Word,
+    /// Looked up in the table of windows: the device address of `base`; `range` ends where that piece
+    /// of memory does.
+    pub dev: Option<Word>,
 }
 
 pub type R<T> = Result<T, String>;
@@ -1528,6 +1557,9 @@ impl<'a> T<'a> {
         }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
             self.active_cache = None;
+        }
+        if let Some(n) = self.sreg_writes.get_mut(idx as usize) {
+            *n += 1;
         }
         let p = self.sreg_ptr(idx)?;
         ok(self.b.store(p, v, None, []))
@@ -2000,6 +2032,19 @@ impl<'a> T<'a> {
         self.global_var(pt, StorageClass::Uniform)
     }
 
+    /// The table of windows, `struct { uvec2 windows[]; }` (types of its own: the vector views decorate
+    /// theirs).
+    fn windows_var(&mut self) -> Word {
+        let (rta, st) = (self.b.id(), self.b.id());
+        self.b.type_runtime_array_id(Some(rta), self.t.v2u);
+        self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(8)]);
+        self.b.type_struct_id(Some(st), [rta]);
+        self.b.decorate(st, Decoration::Block, []);
+        self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let pt = self.b.type_pointer(None, StorageClass::StorageBuffer, st);
+        self.global_var(pt, StorageClass::StorageBuffer)
+    }
+
     /// Storage buffer `struct { uint data[]; }` variable.
     fn sb_var(&mut self) -> Word {
         // rspirv deduplicates identical types: create and decorate the block type once.
@@ -2449,7 +2494,11 @@ impl<'a> T<'a> {
         ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(self.b.branch_conditional(cond, body, merge, []))?;
         e(self.b.begin_block(Some(body)))?;
-        f(self)?;
+        self.scopes.push(self.scope_next);
+        self.scope_next += 1;
+        let r = f(self);
+        self.scopes.pop();
+        r?;
         ok(self.b.branch(merge))?;
         e(self.b.begin_block(Some(merge)))?;
         Ok(())
@@ -3257,6 +3306,11 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         pt_addr: None,
         rt_vsharp: None,
         consts64: HashMap::default(),
+        windows: None,
+        known: HashMap::default(),
+        scopes: vec![0],
+        scope_next: 1,
+        sreg_writes: vec![0; 128],
     };
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
@@ -3291,6 +3345,13 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let bnd = if spec.numbers { tr.shared_binding(BindingKind::Gds, NUMBERS_GDS) } else { tr.alloc_binding(BindingKind::Gds) };
         tr.decorate_binding(v, bnd);
         tr.gds = Some(v);
+    }
+    if spec.numbers && spec.pt_linear && (!plan.resources.is_empty() || code.iter().any(|i| i.enc == Enc::Smem)) {
+        let v = tr.windows_var();
+        let bnd = tr.shared_binding(BindingKind::Windows, NUMBERS_WINDOWS);
+        tr.decorate_binding(v, bnd);
+        tr.b.decorate(v, Decoration::NonWritable, []);
+        tr.windows = Some(v);
     }
     if spec.write_marks && plan.resources.iter().any(|r| r.written) {
         let v = tr.sb_var();
@@ -4235,8 +4296,9 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
 }
 
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
-    // LDS accesses of other blocks are unknown here.
+    // LDS accesses of other blocks are unknown here, and what they looked up.
     tr.lds_state = 3;
+    tr.known.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
     let mut first = None;

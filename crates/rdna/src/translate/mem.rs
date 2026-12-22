@@ -382,9 +382,14 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
     let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
-    let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
-    let (dev, mapped) = pt_translate(tr, ga, Some(v.r))?;
-    let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
+    let (dev, inr) = match v.dev {
+        Some(d) => (e(tr.b.i_add(u64t, None, d, o))?, inr),
+        None => {
+            let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
+            let (dev, mapped) = pt_translate(tr, ga, Some(v.r))?;
+            (dev, e(tr.b.logical_and(b, None, inr, mapped))?)
+        }
+    };
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
@@ -392,8 +397,158 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
     Ok((p, inr))
 }
 
+/// What was looked up in the table of windows, by what it came from: 0 a V#, 1 a GLOBAL instruction's base,
+/// 2 a scalar load's; its first SGPR; the offset added before.
+pub(super) type Seen = (u8, u32, i32);
+
+/// A place looked up, where in the program (`T::scopes`), and how often its SGPRs had been written.
+pub(super) struct Known {
+    v: super::RtVsharp,
+    scope: u32,
+    writes: [u32; 4],
+}
+
+/// Whether the game's addresses go through the table of windows (`super::NUMBERS_WINDOWS`).
+fn windowed(tr: &T) -> bool {
+    tr.spec.numbers && tr.spec.pt_linear
+}
+
+fn writes_of(tr: &T, sr: u32, n: u32) -> [u32; 4] {
+    std::array::from_fn(|j| if (j as u32) < n { tr.sreg_writes.get(sr as usize + j).copied().unwrap_or(0) } else { 0 })
+}
+
+/// The place `k` as looked up before, where that still holds: none of its `n` SGPRs was written since, and it
+/// was worked out on every way that leads here. (Not in programs that reach their registers through M0.)
+fn known(tr: &T, k: Seen, n: u32) -> Option<super::RtVsharp> {
+    let s = tr.known.get(&k).filter(|_| !tr.sregs.is_empty())?;
+    (tr.scopes.contains(&s.scope) && s.writes == writes_of(tr, k.1, n)).then_some(s.v)
+}
+
+fn remember(tr: &mut T, k: Seen, n: u32, v: super::RtVsharp) {
+    let (scope, writes) = (tr.scopes.last().copied().unwrap_or(0), writes_of(tr, k.1, n));
+    tr.known.insert(k, Known { v, scope, writes });
+}
+
+/// Where game address {`lo`, `hi` (16 bits)} lies for the card, and how many bytes from it on lie there in one
+/// piece (0: nothing is mapped).
+fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
+    let table = tr.windows.ok_or("the table of windows is not declared")?;
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let sh = tr.u(super::WINDOW_SHIFT);
+    // (The window's index in 32 bits: addresses have 48. Those below the span come out beyond its end.)
+    let (h, l) = (e(tr.b.shift_left_logical(u, None, hi, sh))?, e(tr.b.shift_right_logical(u, None, lo, sh))?);
+    let w = e(tr.b.bitwise_or(u, None, h, l))?;
+    let first = tr.u((super::PT_BASE >> super::WINDOW_SHIFT) as u32);
+    let w = e(tr.b.i_sub(u, None, w, first))?;
+    let none = tr.u(super::WINDOWS);
+    let inside = e(tr.b.u_less_than(b, None, w, none))?;
+    let w = e(tr.b.select(u, None, inside, w, none))?;
+    let v2 = tr.t.v2u;
+    let pt = tr.b.type_pointer(None, StorageClass::StorageBuffer, v2);
+    let z = tr.u(0);
+    let p = e(tr.b.access_chain(pt, None, table, [z, w]))?;
+    let entry = e(tr.b.load(v2, None, p, None, []))?;
+    let e0 = e(tr.b.composite_extract(u, None, entry, [0]))?;
+    let e1 = e(tr.b.composite_extract(u, None, entry, [1]))?;
+    let m16 = tr.u(0xFFFF);
+    let dhi = e(tr.b.bitwise_and(u, None, e1, m16))?;
+    let low = e(tr.b.bitwise_and(u, None, lo, m16))?;
+    let dev = u64_of(tr, e0, dhi)?;
+    let o = e(tr.b.u_convert(tr.t.u64, None, low))?;
+    let dev = e(tr.b.i_add(tr.t.u64, None, dev, o))?;
+    let n = e(tr.b.shift_right_logical(u, None, e1, sh))?;
+    let bytes = e(tr.b.shift_left_logical(u, None, n, sh))?;
+    let some = e(tr.b.i_not_equal(b, None, n, z))?;
+    let left = e(tr.b.i_sub(u, None, bytes, low))?;
+    let left = e(tr.b.select(u, None, some, left, z))?;
+    Ok((dev, left))
+}
+
+/// `v` as looked up in the table of windows at its base {`lo`, `hi`}: nothing of it past the end of that piece
+/// of memory.
+fn placed(tr: &mut T, v: super::RtVsharp, lo: Word, hi: Word) -> R<super::RtVsharp> {
+    let (dev, left) = window(tr, lo, hi)?;
+    let less = e(tr.b.u_less_than(tr.t.bool_, None, left, v.range))?;
+    let range = e(tr.b.select(tr.t.u32, None, less, left, v.range))?;
+    Ok(super::RtVsharp { range, dev: Some(dev), ..v })
+}
+
+/// The scalar load of `gpu_smem` through the table of windows: one look for its base, one check for all its
+/// dwords (0 where they reach past the piece of memory the base lies in). Address and offsets count without
+/// their two low bits.
+fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let sb = ins.smem_sbase() as u32;
+    let imm = ins.smem_offset() & !3;
+    // (An offset below the base is added before the look, others after: loads from one base share it.)
+    let before = imm.min(0);
+    let k: Seen = (2, sb, before);
+    let v = match known(tr, k, 2) {
+        Some(v) => v,
+        None => {
+            let lo = tr.sreg(sb)?;
+            let hi = tr.sreg(sb + 1)?;
+            let (m16, m30) = (tr.u(0xFFFF), tr.u(!3));
+            let mut hi = e(tr.b.bitwise_and(u, None, hi, m16))?;
+            let mut lo = e(tr.b.bitwise_and(u, None, lo, m30))?;
+            if before != 0 {
+                let a = u64_of(tr, lo, hi)?;
+                let o = tr.u64c(before as i64 as u64);
+                let a = e(tr.b.i_add(u64t, None, a, o))?;
+                let a = e(tr.b.bitcast(tr.t.v2u, None, a))?;
+                lo = e(tr.b.composite_extract(u, None, a, [0]))?;
+                hi = e(tr.b.composite_extract(u, None, a, [1]))?;
+                hi = e(tr.b.bitwise_and(u, None, hi, m16))?;
+            }
+            let (dev, left) = window(tr, lo, hi)?;
+            let z = tr.u(0);
+            let v = super::RtVsharp { r: usize::MAX, base: dev, bias: z, stride: z, limit: z, range: left, dev: Some(dev) };
+            remember(tr, k, 2, v);
+            v
+        }
+    };
+    let dev = v.dev.ok_or("a place without its address")?;
+    let mut off = tr.u(imm.max(0) as u32);
+    if ins.smem_soffset() != crate::OP_NULL {
+        let so = tr.operand(ins, ins.smem_soffset())?;
+        let m30 = tr.u(!3);
+        let so = e(tr.b.bitwise_and(u, None, so, m30))?;
+        off = e(tr.b.i_add(u, None, off, so))?;
+    }
+    let bytes = tr.u(4 * n);
+    let fits = e(tr.b.u_greater_than_equal(b, None, v.range, bytes))?;
+    let last = e(tr.b.i_sub(u, None, v.range, bytes))?;
+    let le = e(tr.b.u_less_than_equal(b, None, off, last))?;
+    let inr = e(tr.b.logical_and(b, None, fits, le))?;
+    let o = e(tr.b.u_convert(u64t, None, off))?;
+    let at = e(tr.b.i_add(u64t, None, dev, o))?;
+    let z = zero_page(tr)?;
+    let at = e(tr.b.select(u64t, None, inr, at, z))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    // (Read whole before any is written: the load may write its own base.)
+    let mut words = Vec::new();
+    for j in 0..n {
+        let a = if j == 0 {
+            at
+        } else {
+            let o = tr.u64c(4 * j as u64);
+            e(tr.b.i_add(u64t, None, at, o))?
+        };
+        let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+        let (ma, ops) = aligned(4);
+        words.push(e(tr.b.load(u, None, p, ma, ops))?);
+    }
+    for (j, w) in words.into_iter().enumerate() {
+        tr.set_sreg(d + j as u32, w)?;
+    }
+    Ok(())
+}
+
 /// A GPU-resolved resource's V# from the four SGPRs at `sr` (`Spec::gpu_res`).
 fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
+    if let Some(v) = known(tr, (0, sr, 0), 4) {
+        return Ok(super::RtVsharp { r, ..v });
+    }
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let w0 = tr.sreg(sr)?;
     let w1 = tr.sreg(sr + 1)?;
@@ -430,12 +585,21 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
     let extent = e(tr.b.i_add(u, None, extent, bias))?;
     let range = e(tr.b.select(u, None, unchecked, all, extent))?;
-    Ok(super::RtVsharp { r, base, bias, stride, limit, range })
+    let v = super::RtVsharp { r, base, bias, stride, limit, range, dev: None };
+    if !windowed(tr) {
+        return Ok(v);
+    }
+    let v = placed(tr, v, lo_al, hi)?;
+    remember(tr, (0, sr, 0), 4, v);
+    Ok(v)
 }
 
 /// `Spec::numbers`: a GLOBAL instruction's base, the 64-bit address in the SGPR pair at `sr` with the
 /// instruction's own offset added, as a range without an end (its lanes add 32 bits to it).
 fn rt_global(tr: &mut T, r: usize, sr: u32, offset: i32) -> R<super::RtVsharp> {
+    if let Some(v) = known(tr, (1, sr, offset), 2) {
+        return Ok(super::RtVsharp { r, ..v });
+    }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let lo = tr.sreg(sr)?;
     let hi = tr.sreg(sr + 1)?;
@@ -452,7 +616,17 @@ fn rt_global(tr: &mut T, r: usize, sr: u32, offset: i32) -> R<super::RtVsharp> {
     let base = e(tr.b.bitwise_and(u64t, None, base, nk15))?;
     let all = tr.u(u32::MAX);
     let z = tr.u(0);
-    Ok(super::RtVsharp { r, base, bias, stride: z, limit: all, range: all })
+    let v = super::RtVsharp { r, base, bias, stride: z, limit: all, range: all, dev: None };
+    if !windowed(tr) {
+        return Ok(v);
+    }
+    let a = e(tr.b.bitcast(tr.t.v2u, None, base))?;
+    let lo = e(tr.b.composite_extract(u, None, a, [0]))?;
+    let hi = e(tr.b.composite_extract(u, None, a, [1]))?;
+    let hi = e(tr.b.bitwise_and(u, None, hi, m16))?;
+    let v = placed(tr, v, lo, hi)?;
+    remember(tr, (1, sr, offset), 2, v);
+    Ok(v)
 }
 
 /// GPU-resolved chains: counts a read through a page the table does not
@@ -499,7 +673,7 @@ fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
 /// A GPU-resolved resource's first byte through the page table: a read of
 /// its range would miss when the table does not map the page (counted).
 fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
-    // (Read from the mirror: no table entry to miss, `Spec::pt_linear`.)
+    // (Read from the mirror, or looked up already: no table entry to miss, `Spec::pt_linear`.)
     if tr.spec.pt_linear {
         return Ok(());
     }
@@ -524,6 +698,9 @@ fn gpu_resolved(tr: &T, r: usize) -> bool {
 /// dwords on pages the table does not map read 0. A load spans at most two
 /// pages.
 fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
+    if windowed(tr) {
+        return window_smem(tr, ins, d, n);
+    }
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let sb = ins.smem_sbase() as u32;
     let lo = tr.sreg(sb)?;

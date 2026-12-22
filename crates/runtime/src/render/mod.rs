@@ -260,7 +260,9 @@ pub fn init() {
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = gpulayer::Gpu::new(&compiled, validate, None).and_then(|gpu| {
         default_samplers(gpu)?;
-        agc::space::Space::new(gpu).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
+        // (`DS_RENDER_TABLE=1`: every access looked up in a table of 4 KiB pages, to compare with the windows.)
+        let table = std::env::var("DS_RENDER_TABLE").is_ok_and(|v| v.trim() == "1");
+        agc::space::Space::new(gpu, table).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
     });
     match made {
         Ok(p) => {

@@ -589,7 +589,6 @@ impl Reader {
 
     /// Where the memory kept lies: every piece's address and length.
     pub fn held(&self) -> Result<Vec<(u64, u64)>, String> {
-        use std::io::Seek;
         let f = std::fs::File::open(self.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
         let mut f = std::io::BufReader::new(f);
         let mut l = Vec::new();

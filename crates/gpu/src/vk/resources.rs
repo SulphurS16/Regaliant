@@ -133,7 +133,7 @@ const IMAGES_ARRAYS: u32 = 4;
 const STORAGE_ARRAYS: u32 = 5;
 /// Storage buffers every program sees, set once before any work (`Gpu::set_shared`): bindings `SHARED` on.
 const SHARED: u32 = 6;
-pub const SHARED_BUFFERS: u32 = 2;
+pub const SHARED_BUFFERS: u32 = 3;
 /// Bytes of the uniform buffer every program sees.
 pub const GLOBALS_BYTES: u64 = 4096;
 const MAX_SAMPLERS: u32 = 2048;
@@ -161,21 +161,23 @@ impl Table {
     /// `most`: how many images the device takes in one table.
     pub fn new(dev: &ash::Device, most: u32) -> Result<Table, String> {
         let n = (most / 2).min(1 << 17);
-        let kinds = [
+        let mut kinds = vec![
             (vk::DescriptorType::SAMPLED_IMAGE, n),
             (vk::DescriptorType::STORAGE_IMAGE, n),
             (vk::DescriptorType::SAMPLER, MAX_SAMPLERS),
             (vk::DescriptorType::UNIFORM_BUFFER, 1),
             (vk::DescriptorType::SAMPLED_IMAGE, n),
             (vk::DescriptorType::STORAGE_IMAGE, n),
-            (vk::DescriptorType::STORAGE_BUFFER, 1),
-            (vk::DescriptorType::STORAGE_BUFFER, 1),
         ];
-        let binds: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(k.0).descriptor_count(k.1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let f = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
         // (The shared buffers are set before any work, but may stay unset: partly bound.)
         let none = vk::DescriptorBindingFlags::empty();
-        let flags = [f, f, f, none, f, f, vk::DescriptorBindingFlags::PARTIALLY_BOUND, vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+        let mut flags = vec![f, f, f, none, f, f];
+        for _ in 0..SHARED_BUFFERS {
+            kinds.push((vk::DescriptorType::STORAGE_BUFFER, 1));
+            flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND);
+        }
+        let binds: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(k.0).descriptor_count(k.1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         // SAFETY: plain object creation.
         unsafe {
@@ -465,7 +467,7 @@ impl Gpu {
     fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
         // SAFETY: the buffer was made for it.
         let address = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
-        self.fault.made(address, size, what);
+        self.fault.made(address, size, what, self.next_submission() - 1);
         Buffer { gpu: self, raw, memory, size, address }
     }
 

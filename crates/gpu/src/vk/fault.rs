@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 #[derive(Default)]
 pub(crate) struct Fault {
     get: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
-    /// Buffers with addresses: where, how long, of which kind.
-    there: Mutex<BTreeMap<u64, (u64, &'static str)>>,
-    gone: Mutex<VecDeque<(u64, u64, &'static str)>>,
+    /// Buffers with addresses: where, how long, of which kind, how many submissions there were when each was made.
+    there: Mutex<BTreeMap<u64, (u64, &'static str, u64)>>,
+    gone: Mutex<VecDeque<(u64, u64, &'static str, u64)>>,
     said: AtomicBool,
 }
 
@@ -24,18 +24,18 @@ impl Fault {
         // SAFETY: the name's own type.
         Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), ..Default::default() }
     }
-    pub fn made(&self, address: u64, size: u64, what: &'static str) {
+    pub fn made(&self, address: u64, size: u64, what: &'static str, submitted: u64) {
         if address != 0 {
-            self.there.lock().insert(address, (size, what));
+            self.there.lock().insert(address, (size, what, submitted));
         }
     }
     pub fn freed(&self, address: u64) {
         if address == 0 {
             return;
         }
-        if let Some((size, what)) = self.there.lock().remove(&address) {
+        if let Some((size, what, n)) = self.there.lock().remove(&address) {
             let mut g = self.gone.lock();
-            g.push_back((address, size, what));
+            g.push_back((address, size, what, n));
             if g.len() > 2000 {
                 g.pop_front();
             }
@@ -43,14 +43,15 @@ impl Fault {
     }
     fn what(&self, a: u64) -> String {
         let l = self.there.lock();
-        let before = l.range(..=a).next_back().map(|(b, (n, w))| (*b, *n, *w));
-        if let Some((b, n, w)) = before.filter(|x| a < x.0 + x.1) {
-            return format!("byte {} of a buffer of {n} ({w})", a - b);
+        let before = l.range(..=a).next_back().map(|(b, (n, w, s))| (*b, *n, *w, *s));
+        // (Made after the submission that stopped: a program under way came to it too early.)
+        if let Some((b, n, w, s)) = before.filter(|x| a < x.0 + x.1) {
+            return format!("byte {} of a buffer of {n} ({w}), made after submission {s}", a - b);
         }
         if let Some(x) = self.gone.lock().iter().rev().find(|x| (x.0..x.0 + x.1).contains(&a)) {
-            return format!("byte {} of a buffer of {} that is gone ({})", a - x.0, x.1, x.2);
+            return format!("byte {} of a buffer of {} that is gone ({}), made after submission {}", a - x.0, x.1, x.2, x.3);
         }
-        before.map_or("before all buffers".into(), |(b, n, w)| format!("{} bytes behind the end of a buffer of {n} ({w})", a - b - n))
+        before.map_or("before all buffers".into(), |(b, n, w, _)| format!("{} bytes behind the end of a buffer of {n} ({w})", a - b - n))
     }
 }
 

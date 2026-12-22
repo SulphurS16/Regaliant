@@ -276,6 +276,7 @@ fn read_pipeline(i: &mut In) -> Option<GfxKey> {
 
 pub struct Programs {
     gpu: &'static Gpu,
+    windows: bool,
     /// By where they lie: address, first words, the facts beside them.
     compute: Mutex<HashMap<Key, Arc<Program>>>,
     shaders: Mutex<HashMap<ShaderKey, Arc<Shader>>>,
@@ -300,9 +301,11 @@ pub struct Programs {
 }
 
 impl Programs {
-    pub fn new(gpu: &'static Gpu, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
+    /// `windows`: programs find the game's addresses through the table of windows (`crate::space::Space::windows`).
+    pub fn new(gpu: &'static Gpu, windows: bool, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
         Programs {
             gpu,
+            windows,
             compute: Mutex::new(HashMap::new()),
             shaders: Mutex::new(HashMap::new()),
             compute_made: Once::new(),
@@ -531,6 +534,7 @@ impl Programs {
         let user = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze(&insts, user, 0);
         let mut spec = plain_spec(Stage::Compute);
+        spec.pt_linear = self.windows;
         spec.user_sgprs = user;
         spec.wave64 = wave64(&insts);
         spec.cs_local_size = threads;
@@ -602,6 +606,7 @@ impl Programs {
         let user_base = if pixel.is_some() { 0 } else { 8 };
         let plan = rdna::analysis::analyze(&insts, user, user_base);
         let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
+        spec.pt_linear = self.windows;
         spec.user_sgprs = user;
         spec.user_base = user_base;
         spec.wave64 = wave64(&insts);

@@ -3,9 +3,23 @@
 //! Every block of the game's GPU memory is imported where it lies, the moment the system maps it and
 //! before the game touches it (`import`): the card reads what the processor wrote and the processor
 //! reads what the card wrote, nothing is copied and nothing is watched. (The released renderer's random
-//! crashes came from importing pages already in use.) Programs find a game address in a table of 4 KiB
-//! pages from the game's addresses to the card's (`rdna::translate::PT_BASE`, the translator's
-//! `Spec::numbers`); the processor finds it with `find`.
+//! crashes came from importing pages already in use.)
+//!
+//! Programs find a game address in a table of 64 KiB windows, one look for each buffer or pointer they use
+//! (`rdna::translate::NUMBERS_WINDOWS`): where the window lies for the card, and how far from there on the
+//! game's memory lies in one piece. The game maps each of its resources and pools by itself, so everything
+//! a buffer reaches lies in one import, and accesses only add to what the look said. The processor finds a
+//! place with `find`.
+//!
+//! What the game maps and unmaps reaches the table in order with the card's work (`settle`): work already
+//! submitted never sees a change. Programs under way may come to addresses the game has let go of (a stale
+//! pointer, harmless on the console), and memory that has only just been imported isn't there for the card
+//! yet, whatever a table says. (Entries written at once, where programs under way could read them, are the
+//! likely end of run 20261221-233940: a read of an import's 4 KiB, while a level's memory was streamed in,
+//! stopped the card.)
+//!
+//! (Not one range of the card's addresses with the imports bound into it, which would need no look at all:
+//! NVIDIA's driver lets a buffer with empty parts hold the card's own memory only, 621.40, 2026-12-22.)
 //!
 //! Imports follow the host memory they are made of (the system's views of the game's memory), the
 //! table follows the game's mappings of it: a mapping may show part of an import, and an import may
@@ -13,9 +27,9 @@
 //! an import its buffer goes back to the device, and only when the device has really let it go
 //! (`gpu::Gpu::freed_through`) is its memory no longer `imported`: the system's view of it may go then.
 
-use gpu::{Buffer, Gpu};
+use gpu::{Access, Buffer, Gpu, Submission};
 use parking_lot::{Mutex, RwLock};
-use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
+use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT, WINDOWS, WINDOWS_MOST, WINDOW_SHIFT};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -79,9 +93,29 @@ impl Place {
     }
 }
 
+/// How programs come to a game address.
+enum Way {
+    /// One look for each buffer or pointer, in the table of 64 KiB windows.
+    Windows(Buffer),
+    /// A look for each access, in a table of 4 KiB pages; and where programs count what it did not map
+    /// (`rdna::translate::PT_FEEDBACK`). To compare with.
+    Pages(Buffer, Buffer),
+}
+
+/// What the game mapped or unmapped (offsets from `PT_BASE`) and the card does not know yet.
+struct Change {
+    at: u64,
+    size: u64,
+    /// The import that lies there now and where in it; None: nothing any more.
+    to: Option<(Arc<Import>, u64)>,
+    /// What lay there: it stays until the card is told.
+    _was: Option<Arc<Import>>,
+}
+
 pub struct Space {
     gpu: &'static Gpu,
-    table: Buffer,
+    way: Way,
+    changes: Mutex<Vec<Change>>,
     zero: Buffer,
     /// Live imports by host start; they never overlap.
     imports: Mutex<BTreeMap<u64, Arc<Import>>>,
@@ -91,32 +125,45 @@ pub struct Space {
     graves: Arc<Mutex<Vec<(u64, u64, u64)>>>,
     /// The game's mappings the table holds, by guest start.
     places: RwLock<BTreeMap<u64, Place>>,
-    /// Copies of memory outside the span, by their piece of the shadow: the address copied, its buffer
-    /// (None: nothing readable there).
-    shadows: Mutex<BTreeMap<u64, (u64, Option<Buffer>)>>,
-    /// Counts: imports made, bytes, failed; mappings put in the table, taken out.
-    pub counts: [std::sync::atomic::AtomicU64; 5],
+    /// Copies of memory outside the span, by their piece of the shadow: the address copied.
+    shadows: Mutex<BTreeMap<u64, u64>>,
+    /// Counts: imports made, bytes, failed; mappings put in the table, taken out; times the
+    /// card was told of them, what it was told, the microseconds that took; mappings the table can't show.
+    pub counts: [std::sync::atomic::AtomicU64; 9],
 }
 
 /// What could not be imported or entered, said by the caller.
 pub type Said = String;
 
 impl Space {
-    pub fn new(gpu: &'static Gpu) -> Result<Space, String> {
+    /// `pages`: every access through the table of 4 KiB pages (to compare with).
+    pub fn new(gpu: &'static Gpu, pages: bool) -> Result<Space, String> {
         if gpu.caps.import == 0 {
             return Err("the device can't use the process's own memory (VK_EXT_external_memory_host)".into());
         }
-        let entries = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
-        let table = gpu.upload_buffer(PT_FEEDBACK + 64)?;
+        let mut c = gpu.commands()?;
+        let way = if pages {
+            let (t, misses) = (gpu.buffer(PT_FEEDBACK + 64)?, gpu.readback_buffer(64)?);
+            // SAFETY: ours, mapped, as large, not yet in use.
+            unsafe { std::ptr::write_bytes(misses.ptr(), 0, 64) };
+            c.fill_buffer(&t, 0, PT_FEEDBACK, 0);
+            c.write_buffer(&t, PT_FEEDBACK, &[misses.address as u32, (misses.address >> 32) as u32, 0, 0]);
+            Way::Pages(t, misses)
+        } else {
+            let t = gpu.buffer((WINDOWS as u64 + 1) * 8)?;
+            c.fill_buffer(&t, 0, t.size, 0);
+            Way::Windows(t)
+        };
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+        gpu.submit(vec![c.finish()], &[], None)?;
         let zero = gpu.upload_buffer(ZERO_BYTES)?;
-        // SAFETY: both are ours, mapped and not yet in use.
-        unsafe {
-            std::ptr::write_bytes(table.ptr(), 0, (entries * 8 + 64) as usize);
-            std::ptr::write_bytes(zero.ptr(), 0, ZERO_BYTES as usize);
-        }
+        // SAFETY: ours, mapped, as large, not yet in use.
+        unsafe { std::ptr::write_bytes(zero.ptr(), 0, ZERO_BYTES as usize) };
         Ok(Space {
             gpu,
-            table,
+            way,
+            changes: Mutex::new(Vec::new()),
             zero,
             imports: Mutex::new(BTreeMap::new()),
             released: Mutex::new(Vec::new()),
@@ -132,10 +179,90 @@ impl Space {
     }
 
     /// The address block's header programs read (`rdna::translate::ADDR_HEADER_DWORDS`): the zero
-    /// page's address, the page table's.
+    /// page's address, and the table's of pages.
     pub fn header(&self) -> [u32; 4] {
-        let (z, t) = (self.zero.address, self.table.address);
+        let z = self.zero.address;
+        let t = match &self.way {
+            Way::Windows(_) => 0,
+            Way::Pages(t, _) => t.address,
+        };
         [z as u32, (z >> 32) as u32, t as u32, (t >> 32) as u32]
+    }
+
+    /// The table of windows, where programs come to the game's addresses through it (`Spec::pt_linear`).
+    pub fn windows(&self) -> Option<&Buffer> {
+        match &self.way {
+            Way::Windows(t) => Some(t),
+            Way::Pages(..) => None,
+        }
+    }
+
+    /// The table, and what its entries stand for: 1 << shift bytes each.
+    fn table(&self) -> (&Buffer, u32) {
+        match &self.way {
+            Way::Windows(t) => (t, WINDOW_SHIFT),
+            Way::Pages(t, _) => (t, PT_PAGE_SHIFT),
+        }
+    }
+
+    /// Records changes that don't overlap into the table, with their entries in `from` from `at` on.
+    fn enter(&self, c: &mut gpu::Commands, l: &[Change], from: &Buffer, at: &mut u64) {
+        let (table, shift) = self.table();
+        for x in l {
+            let (to, n) = ((x.at >> shift) * 8, x.size >> shift);
+            let Some((imp, offset)) = &x.to else {
+                c.fill_buffer(table, to, n * 8, 0);
+                continue;
+            };
+            let first = imp.buffer.address + offset;
+            for k in 0..n {
+                // (How many windows from this one on lie in one piece: `rdna::translate::NUMBERS_WINDOWS`.)
+                let more = if shift == WINDOW_SHIFT { (n - k).min(WINDOWS_MOST) << 48 } else { 0 };
+                // SAFETY: the staging buffer, mapped, with room for every entry (`settle`), not yet in use.
+                unsafe { (from.ptr() as *mut u64).add((*at + k) as usize).write(first + (k << shift) | more) };
+            }
+            c.copy_buffer(from, *at * 8, table, to, n * 8);
+            *at += n;
+        }
+    }
+
+    /// What was mapped and unmapped since the last call, for the card's table: to be submitted in front of the
+    /// next programs, in one call with them. None: nothing changed.
+    pub fn settle(&self) -> Result<Option<Submission>, Said> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let l = std::mem::take(&mut *self.changes.lock());
+        if l.is_empty() {
+            return Ok(None);
+        }
+        let t = std::time::Instant::now();
+        let shift = self.table().1;
+        let n: u64 = l.iter().filter(|c| c.to.is_some()).map(|c| c.size >> shift).sum();
+        let from = self.gpu.staging_buffer((n * 8).max(16))?;
+        let mut c = self.gpu.commands()?;
+        c.buffers(Access::All, Access::CopyTo);
+        c.barriers();
+        let (mut rest, mut at) = (&l[..], 0);
+        while !rest.is_empty() {
+            // (Copies to one place have an order only across a barrier: a part ends before a change that comes back
+            // to a place.)
+            let mut taken = BTreeMap::new();
+            let n = rest
+                .iter()
+                .position(|c| {
+                    let over = taken.range(..c.at + c.size).next_back().is_some_and(|(&a, &n): (&u64, &u64)| a + n > c.at);
+                    taken.insert(c.at, c.size);
+                    over
+                })
+                .unwrap_or(rest.len());
+            self.enter(&mut c, &rest[..n], &from, &mut at);
+            c.buffers(Access::CopyTo, Access::All);
+            c.barriers();
+            rest = &rest[n..];
+        }
+        self.counts[5].fetch_add(1, Relaxed);
+        self.counts[6].fetch_add(l.len() as u64, Relaxed);
+        self.counts[7].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        Ok(Some(c.finish()))
     }
 
     /// The zero page's buffer (its LOD statistics past the page).
@@ -175,9 +302,10 @@ impl Space {
         Ok(())
     }
 
-    /// Game addresses [guest, guest + size) now show host memory [host, ..): the table points them at
-    /// the import that holds it. False: no import holds all of it.
+    /// Game addresses [guest, guest + size) now show host memory [host, ..): the card finds them at
+    /// the import that holds it. False: no import holds all of it, or the card can't have it there.
     pub fn map(&self, guest: u64, host: u64, size: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         if guest < PT_BASE || guest + size > PT_END || guest % PAGE != 0 || size % PAGE != 0 {
             return false;
         }
@@ -188,36 +316,45 @@ impl Space {
                 _ => return false,
             }
         };
-        let base = imp.device(host);
-        let entries = self.table.ptr() as *mut u64;
-        let first = (guest - PT_BASE) >> PT_PAGE_SHIFT;
-        for k in 0..size >> PT_PAGE_SHIFT {
-            // SAFETY: inside the table (the span is checked above); programs under way see the old or the new entry.
-            unsafe { entries.add((first + k) as usize).write_volatile(base + (k << PT_PAGE_SHIFT)) };
-        }
         let offset = host - imp.host;
+        let fits = self.show(guest - PT_BASE, size, &imp, offset);
         self.places.write().insert(guest, Place { guest, size, import: imp, offset });
-        self.counts[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.counts[3].fetch_add(1, Relaxed);
+        fits
+    }
+
+    /// Bytes [at, at + size) of the span show `imp` from `offset` on. False: the table can't say so.
+    fn show(&self, at: u64, size: u64, imp: &Arc<Import>, offset: u64) -> bool {
+        let grain = 1u64 << self.table().1;
+        // (An entry has 48 bits for the device's address.)
+        if (at | size) % grain != 0 || imp.buffer.address + offset + size > 1 << 48 {
+            self.counts[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        self.changes.lock().push(Change { at, size, to: Some((imp.clone(), offset)), _was: None });
         true
     }
 
-    /// Game addresses [guest, guest + size) show nothing any more: their entries cleared (reads there
-    /// give the zero page's zeros, writes are dropped). Mappings partly inside keep the rest.
+    /// Game addresses [guest, guest + size) show nothing any more: reads there give zeros, writes are
+    /// dropped. Mappings partly inside keep the rest.
     pub fn unmap(&self, guest: u64, size: u64) {
         let (lo, hi) = (guest.max(PT_BASE), (guest + size).min(PT_END));
         if lo >= hi {
             return;
         }
-        let entries = self.table.ptr() as *mut u64;
-        for p in (lo & !(PAGE - 1)..hi).step_by(PAGE as usize) {
-            // SAFETY: inside the table.
-            unsafe { entries.add(((p - PT_BASE) >> PT_PAGE_SHIFT) as usize).write_volatile(0) };
-        }
         let mut g = self.places.write();
         let keys: Vec<u64> = g.range(..hi).rev().take_while(|(_, x)| x.guest + x.size > lo).map(|(&k, _)| k).collect();
         for k in keys {
             let x = g.remove(&k).unwrap();
+            let (a, z) = (x.guest.max(lo) - PT_BASE, (x.guest + x.size).min(hi) - PT_BASE);
+            if (a | z) % (1u64 << self.table().1) == 0 {
+                self.changes.lock().push(Change { at: a, size: z - a, to: None, _was: Some(x.import.clone()) });
+            } else {
+                self.counts[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if x.guest < lo {
+                // (Shown again, shorter: its entries say how far it goes on.)
+                self.show(x.guest - PT_BASE, lo - x.guest, &x.import, x.offset);
                 g.insert(x.guest, Place { size: lo - x.guest, ..x.clone() });
             }
             if x.guest + x.size > hi {
@@ -279,33 +416,33 @@ impl Space {
         let first = a & !(SHADOW_PIECE - 1);
         for from in [first, first + SHADOW_PIECE] {
             let at = from % SHADOW_BYTES;
-            if let Some((was, _)) = g.get(&at) {
+            if let Some(was) = g.get(&at) {
                 if *was != from {
                     return Err(format!("{from:#x} and {was:#x} would share one place"));
                 }
                 continue;
             }
+            let layout = std::alloc::Layout::from_size_align(SHADOW_PIECE as usize, self.gpu.caps.import.max(PAGE) as usize).map_err(|e| e.to_string())?;
+            // SAFETY: a layout of some size; it stays for good, as programs and their copies do.
+            let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut u32;
+            if p.is_null() {
+                return Err(format!("no memory for a copy of {from:#x}"));
+            }
+            // SAFETY: just allocated, zeroed, ours alone.
+            let words = unsafe { std::slice::from_raw_parts_mut(p, SHADOW_PIECE as usize / 4) };
             // (Page by page: what can't be read stays zeros.)
-            let mut words = vec![0u32; SHADOW_PIECE as usize / 4];
             let mut any = false;
             for (k, p) in words.chunks_mut(PAGE as usize / 4).enumerate() {
                 any |= read(from + k as u64 * PAGE, p);
             }
-            let b = if any {
-                let b = self.gpu.upload_buffer(SHADOW_PIECE)?;
-                // SAFETY: ours, mapped, as large, not yet in use.
-                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), b.ptr() as *mut u32, words.len()) };
-                let entries = self.table.ptr() as *mut u64;
-                let page = (SHADOW + at - PT_BASE) >> PT_PAGE_SHIFT;
-                for k in 0..SHADOW_PIECE >> PT_PAGE_SHIFT {
-                    // SAFETY: inside the table: the shadow is the span's last part.
-                    unsafe { entries.add((page + k) as usize).write_volatile(b.address + (k << PT_PAGE_SHIFT)) };
-                }
-                Some(b)
-            } else {
-                None
-            };
-            g.insert(at, (from, b));
+            if any {
+                let host = p as u64;
+                // SAFETY: filled already, never written or freed again.
+                unsafe { self.import(host, SHADOW_PIECE) }?;
+                let imp = self.imports.lock().get(&host).cloned().ok_or("the copy's import is gone")?;
+                self.show(SHADOW + at - PT_BASE, SHADOW_PIECE, &imp, 0);
+            }
+            g.insert(at, from);
         }
         Ok(SHADOW + a % SHADOW_BYTES)
     }
@@ -316,12 +453,13 @@ impl Space {
     }
 
     /// Reads through pages the table did not map, and the last such address (the table's feedback
-    /// words, where programs count them).
+    /// words, where programs count them; none are counted with the table of windows).
     pub fn misses(&self) -> (u32, u64) {
-        // SAFETY: inside the table's buffer; the device may write them meanwhile.
+        let Way::Pages(_, misses) = &self.way else { return (0, 0) };
+        // SAFETY: the words' own buffer, mapped; the device may write them meanwhile.
         unsafe {
-            let w = (self.table.ptr() as *const u8).add(PT_FEEDBACK as usize) as *const u32;
-            (w.read_volatile(), w.add(1).read_volatile() as u64 | (w.add(2).read_volatile() as u64) << 32)
+            let w = misses.ptr() as *const u32;
+            (w.read_volatile(), w.add(2).read_volatile() as u64 | (w.add(3).read_volatile() as u64) << 32)
         }
     }
 
@@ -330,8 +468,9 @@ impl Space {
         use std::sync::atomic::Ordering::Relaxed;
         let c = |i: usize| self.counts[i].load(Relaxed);
         let live: u64 = self.imports.lock().values().map(|x| x.size).sum();
+        let told = format!("through the table of {}, told {} times of {} changes in {} ms ({} it can't show)", if self.windows().is_some() { "windows" } else { "pages" }, c(5), c(6), c(7) / 1000, c(8));
         format!(
-            "{} imports live ({} MiB), {} made in all ({} MiB), {} failed; {} mappings in the table ({} entered, {} taken out); {} imports waiting to go",
+            "{} imports live ({} MiB), {} made in all ({} MiB), {} failed; {} mappings ({} entered, {} taken out) {told}; {} imports waiting to go",
             self.imports.lock().len(),
             live >> 20,
             c(0),

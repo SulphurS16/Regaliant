@@ -114,7 +114,8 @@ enum Did {
     ClearColor { width: u32, height: u32 },
 }
 
-/// The rest of a recorded draw's state, said with it.
+/// The rest of a recorded draw's state, said with it (read by `Debug` alone).
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct DrawState {
     viewport: gpu::Viewport,
@@ -281,7 +282,7 @@ impl Walker {
     fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, done: mpsc::Sender<Done>) -> Result<(Walker, usize), String> {
         let gpu = space.gpu();
         let counts = Arc::new(Counts::default());
-        let programs = Arc::new(Programs::new(gpu, host.dump()));
+        let programs = Arc::new(Programs::new(gpu, space.windows().is_some(), host.dump()));
         if let Some((path, threads)) = host.store() {
             programs.warm(&path, threads.max(1));
         }
@@ -294,6 +295,9 @@ impl Walker {
         unsafe { std::ptr::write_bytes(watchdog.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         gpu.set_shared(0, &gds);
         gpu.set_shared(1, &watchdog);
+        if let Some(b) = space.windows() {
+            gpu.set_shared(2, b);
+        }
         // (The watchdog's record, read by the completion thread too: the buffer lives as long as the builder.)
         let record = watchdog.ptr() as usize;
         let w = Walker {
@@ -735,7 +739,10 @@ impl Walker {
         self.round_labels.clear();
         self.ring_at = 0;
         self.gds_clear = false;
-        let from = self.gpu.staging_buffer(4 * k.gds.len().max(4) as u64)?;
+        if k.gds.is_empty() {
+            return Ok(());
+        }
+        let from = self.gpu.staging_buffer(4 * k.gds.len() as u64)?;
         // SAFETY: ours, mapped, not in use.
         unsafe { std::ptr::copy_nonoverlapping(k.gds.as_ptr(), from.ptr() as *mut u32, k.gds.len()) };
         let mut c = self.gpu.commands()?;
@@ -865,7 +872,14 @@ impl Walker {
         self.end_pass();
         let Some(c) = self.cmd.take() else { return };
         let did = std::mem::take(&mut self.did);
-        match self.gpu.submit(vec![c.finish()], &[], None) {
+        // (Where the game's memory lies by now, for what is submitted here.)
+        let mut l = Vec::with_capacity(2);
+        match self.space.settle() {
+            Ok(s) => l.extend(s),
+            Err(e) => self.once("settle", 2, &format!("render: {e}")),
+        }
+        l.push(c.finish());
+        match self.gpu.submit(l, &[], None) {
             Ok(n) => {
                 self.counts.card_submissions.fetch_add(1, Relaxed);
                 for (a, b) in std::mem::take(&mut self.round) {
@@ -2187,6 +2201,11 @@ impl Stepper {
 
     pub fn submit(&mut self, q: u32, s: Arc<Snapshot>) {
         self.w.take(q, s);
+    }
+
+    /// The compute programs `s` names, made meanwhile by the crew (it need not be submitted).
+    pub fn ahead(&mut self, s: &Snapshot) {
+        self.w.look_ahead(s);
     }
 
     /// Everything submitted carried out as far as it goes, the card idle after: the time taken to build
