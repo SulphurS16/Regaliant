@@ -292,7 +292,13 @@ impl Space {
 
     /// Submits `l` with what changed since the last time in front of it, in one go: whoever submits after this finds it done
     /// (`share` reads back what the changes before it put there). What of that failed goes to `say`.
-    pub fn submit(&self, mut l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+    pub fn submit(&self, l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+        self.submit_with(l, true, say)
+    }
+
+    /// The same; `follow`: what the processor wrote into the twins' memory goes over (looked for in all of it: a third of a
+    /// millisecond). Without it the caller knows that nothing `l` reads there is newer than the last time.
+    pub fn submit_with(&self, mut l: Vec<Submission>, follow: bool, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
         let _order = self.order.lock();
         let work = l.len();
         match self.settle() {
@@ -300,7 +306,7 @@ impl Space {
             Ok(None) => {}
             Err(e) => say(e),
         }
-        match self.follow() {
+        match if follow { self.follow() } else { Ok(None) } {
             // (Behind the changes, in front of the work.)
             Ok(Some(s)) => l.insert(l.len() - work, s),
             Ok(None) => {}

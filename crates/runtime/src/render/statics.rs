@@ -26,7 +26,7 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use crate::own::{rd, wr};
 
@@ -381,6 +381,49 @@ fn decals(decals: &[Decal], c: &Camera, planes: &[[f32; 4]], much: f32, out: &mu
 
 /// The sets by the engine's own object of each.
 static SETS: RwLock<Option<HashMap<u64, Arc<Mutex<Set>>>>> = RwLock::new(None);
+/// Their decals, likewise.
+static DECALS: RwLock<Option<HashMap<u64, Arc<Mutex<Decals>>>>> = RwLock::new(None);
+
+/// A set's decals as they are here: where the engine has their records, and those as they were taken in (`loose`: the
+/// processor may have changed them since, as with a set's).
+struct Decals {
+    list: u64,
+    records: Vec<Decal>,
+    loose: bool,
+}
+
+impl Decals {
+    fn again(&mut self) {
+        // SAFETY: the engine's records of a set it uses, as many as when they were taken in.
+        self.records = unsafe { records(self.list, self.records.len()) };
+    }
+}
+
+/// The decals of a set of the engine's, taken in where they are not yet.
+///
+/// # Safety
+/// `set` is one the engine uses now, with decals (its +0x40).
+unsafe fn decals_of(set: u64) -> Option<Arc<Mutex<Decals>>> {
+    // SAFETY: the caller's promise.
+    let (n, list) = unsafe {
+        let data = rd::<u64>(set + 0x40);
+        (rd::<u32>(data) as usize, rd::<u64>(data + 0x28))
+    };
+    if n == 0 || list == 0 {
+        return None;
+    }
+    if let Some(d) = DECALS.read().as_ref().and_then(|g| g.get(&set)) {
+        let g = d.lock();
+        if g.list == list && g.records.len() == n {
+            drop(g);
+            return Some(d.clone());
+        }
+    }
+    // SAFETY: the engine's records, as many as it says.
+    let d = Arc::new(Mutex::new(Decals { list, records: unsafe { records(list, n) }, loose: true }));
+    DECALS.write().get_or_insert_default().insert(set, d.clone());
+    Some(d)
+}
 /// The masks worked out here for (set, slot), while the card's are used: which frame's block they belong to, their words.
 type Kept = HashMap<(u64, u32), (u64, Vec<u32>)>;
 static OURS: Mutex<Option<Kept>> = Mutex::new(None);
@@ -391,12 +434,10 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 /// Compared so far: masks; bits set in them; bits only the card's shadow masks have, only ours; bits the card's main masks have
 /// that ours lack (one would be an object lost), bits only ours have (hidden, the card says).
 static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Masks that weren't the same and were said one by one.
+static SAID: AtomicU64 = AtomicU64::new(0);
 /// Masks used; nanoseconds for all views' and for the levels; sets taken in; views; sets whose records had changed.
 static DID: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// The camera's constants the engine copied last (`copied`).
-static CAMERA: Mutex<Option<Camera>> = Mutex::new(None);
-/// Where in its view the engine keeps the camera's place and its scale (0: not found yet), and how often that was right.
-static PLACE: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 thread_local! {
     /// The job under way uses these masks (`begin`): the same for all of a frame.
@@ -405,6 +446,13 @@ thread_local! {
 
 /// The memory [lo, hi) is the processor's from now on (`buffers`): records of a set there may change from here on.
 pub fn touched(lo: u64, hi: u64) {
+    let l: Vec<_> = DECALS.read().as_ref().map(|g| g.values().cloned().collect()).unwrap_or_default();
+    for d in l {
+        let mut d = d.lock();
+        if (lo..hi).contains(&d.list) {
+            d.loose = true;
+        }
+    }
     let Some(l) = SETS.read().as_ref().map(|g| g.values().cloned().collect::<Vec<_>>()) else { return };
     for s in l {
         let mut s = s.lock();
@@ -419,6 +467,14 @@ pub fn touched(lo: u64, hi: u64) {
 /// The memory [lo, hi) is about to be the card's alone: a set's records there are taken in as they are now. False: one is being
 /// worked with, not now.
 pub fn settled(lo: u64, hi: u64) -> bool {
+    let l: Vec<_> = DECALS.read().as_ref().map(|g| g.values().cloned().collect()).unwrap_or_default();
+    for d in l {
+        let Some(mut d) = d.try_lock() else { return false };
+        if d.loose && (lo..hi).contains(&d.list) {
+            d.again();
+            d.loose = false;
+        }
+    }
     let Some(l) = SETS.read().as_ref().map(|g| g.values().cloned().collect::<Vec<_>>()) else { return true };
     for s in l {
         // (Never waited for: who works with it may be waiting for this memory.)
@@ -493,56 +549,29 @@ extern "sysv64" fn init(set: u64, meshes: u64, decals: u64, held: u64) -> u64 {
     let r = own::init().map_or(0, |game| game(set, meshes, decals, held));
     if on() {
         learn(set);
+        // SAFETY: the set the engine has just made.
+        unsafe {
+            if rd::<u64>(set + 0x40) != 0 {
+                decals_of(set);
+            }
+        }
     }
     r
 }
 
-/// The compute copy (0x914e10): to where, how many dwords, from where. The camera's constants (796 dwords) go through it.
-extern "sysv64" fn copied(context: u64, to: u64, n: u32, from: u64, m: u32) -> u64 {
-    if n == 796 && on() {
-        // SAFETY: what the engine has just written to be copied.
-        let c = unsafe {
-            let f = |o: u64| rd::<f32>(from + o);
-            Camera { at: [f(0x2d0), f(0x2d4), f(0x2d8)], scale: f(0x2ec), size: f(0x2f0), level: rd::<i32>(from + 0x2fc) }
-        };
-        *CAMERA.lock() = Some(c);
-    }
-    own::copied().map_or(0, |game| game(context, to, n, from, m))
-}
-
-/// The camera of the frame context `x` records. The engine's constants for the programs may be copied later than this is
-/// asked: they are read where it keeps them, a place found once by what they were.
+/// The camera of the job whose context is `x`, from the constants the engine made for its programs: 0xa00eb0 makes them in the
+/// frame's memory, has the card copy them to where the programs look (the backend's +0x678) and leaves their address in the
+/// context, which every job started after it gets a copy of. So these are the ones the job's own list finds there.
 fn camera(x: u64) -> Option<Camera> {
-    const SPAN: u64 = 0x1000;
-    let last = (*CAMERA.lock())?;
-    // SAFETY: the engine's own view of this frame (`main` reads its planes from it).
-    let view = unsafe { rd::<u64>(x + 0x50) };
-    if view == 0 || !crate::mem::readable(view, SPAN) {
-        return None;
-    }
-    // SAFETY: readable, as just asked.
-    let f = |o: u64| unsafe { rd::<f32>(view + o) };
-    let [at, scale, sure] = [0, 1, 2].map(|i| PLACE[i].load(Relaxed));
-    let here = |at: u64| [f(at), f(at + 4), f(at + 8)] == last.at;
-    if sure < 60 {
-        // (Until it was right sixty times: with a camera that moved in between, or it wouldn't tell.)
-        static BEFORE: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
-        let moved = std::mem::replace(&mut *BEFORE.lock(), last.at) != last.at;
-        if at != 0 && here(at as u64) {
-            PLACE[2].fetch_add(moved as u32, Relaxed);
-        } else if moved {
-            let l: Vec<u64> = (4..SPAN - 12).step_by(4).filter(|&o| here(o)).collect();
-            let s: Vec<u64> = (4..SPAN - 4).step_by(4).filter(|&o| f(o) == last.scale).collect();
-            if let Some(&o) = l.first() {
-                crate::info!("render: masks: the camera at {:?} lies at {l:x?} of the engine's view, its scale {} at {s:x?}", last.at, last.scale);
-                PLACE[0].store(o as u32, Relaxed);
-                PLACE[1].store(s.first().copied().unwrap_or(0) as u32, Relaxed);
-                PLACE[2].store(0, Relaxed);
-            }
+    // SAFETY: a context of the engine's, whole; its constants are its own memory until the frame is over.
+    unsafe {
+        let at = rd::<u64>(x + 0x100) & 0xFFFF_FFFF_FFFF;
+        if at == 0 {
+            return None;
         }
-        return Some(last);
+        let f = |o: u64| rd::<f32>(at + o);
+        Some(Camera { at: [f(0x2d0), f(0x2d4), f(0x2d8)], scale: f(0x2ec), size: f(0x2f0), level: rd::<i32>(at + 0x2fc) })
     }
-    Some(Camera { at: [f(at as u64), f(at as u64 + 4), f(at as u64 + 8)], scale: if scale != 0 { f(scale as u64) } else { last.scale }, ..last })
 }
 
 /// The levels of a set's objects for this frame (0xa1f600): the shape all of them fade out over, the set, the job's context.
@@ -711,16 +740,19 @@ extern "sysv64" fn decal_set(much: f32, set: u64, x: u64, view: u64, v: u64) -> 
             return r;
         }
         let t = std::time::Instant::now();
-        let n = rd::<u32>(data) as usize;
-        let list = rd::<u64>(data + 0x28);
-        let (Some(c), false) = (camera(x), n == 0 || list == 0) else {
+        let (Some(c), Some(of)) = (camera(x), decals_of(set)) else {
             // (Nothing to draw either way; without a camera the card's masks are waited for, `NOW` is off until there is one.)
             return r;
         };
+        let mut of = of.lock();
+        if of.loose {
+            of.again();
+        }
+        let of = &of.records[..];
+        let n = of.len();
         let words = n.div_ceil(32).next_multiple_of(2);
         let place = rd::<u64>(x + 0x58) + rd::<u32>(set + 0x198) as u64 * 0x2d0;
         let l = planes(v);
-        let of = std::slice::from_raw_parts(list as *const Decal, n);
         if NOW.get() {
             let at = room(1, words);
             if at != 0 {
@@ -785,13 +817,13 @@ extern "sysv64" fn all_shadows(x: u64) -> u64 {
     r
 }
 extern "sysv64" fn all_main(x: u64) -> u64 {
-    NOW.set(USED.load(Relaxed));
+    NOW.set(USED.load(Relaxed) && camera(x).is_some());
     let r = own::all_main().map_or(0, |game| game(x));
     there(x, 0x1c0);
     r
 }
 extern "sysv64" fn main_alone(x: u64) -> u64 {
-    NOW.set(USED.load(Relaxed));
+    NOW.set(USED.load(Relaxed) && camera(x).is_some());
     let r = own::main_alone().map_or(0, |game| game(x));
     there(x, 0x1c0);
     r
@@ -850,6 +882,10 @@ unsafe fn compare(set: u64, block: u64, slot: u32, n: usize) {
         c[1] += (x & !y).count_ones() as u64;
         c[2] += (y & !x).count_ones() as u64;
     }
+    let shadow = slot >= 4 && slot != 0x2c;
+    if (c[1] != 0 || shadow && c[2] != 0) && SAID.fetch_add(1, Relaxed) < 12 {
+        crate::info!("render: masks: set {set:#x}, slot {slot:#x}, {n} instances: {} seen by the card, {} by it alone, {} here alone; first words {:x?} and {:x?}", c[0], c[1], c[2], (0..n.div_ceil(32).min(6)).map(|k| unsafe { rd::<u32>(card + 4 * k as u64) }).collect::<Vec<_>>(), &ours[..n.div_ceil(32).min(6)]);
+    }
     SEEN[0].fetch_add(1, Relaxed);
     SEEN[1].fetch_add(c[0], Relaxed);
     let to = if slot < 4 || slot == 0x2c { 4 } else { 2 };
@@ -865,7 +901,7 @@ fn decide() {
         return;
     }
     let wrong = c(2) + c(3) + c(4);
-    if wrong * 20_000 > c(1) || PLACE[2].load(Relaxed) < 60 && PLACE[0].load(Relaxed) == 0 {
+    if wrong * 20_000 > c(1) {
         return never(&format!("they are not the same: {}", said()));
     }
     if !USED.swap(true, Relaxed) {
@@ -881,7 +917,6 @@ fn said() -> String {
 
 crate::own::own! {
     init (also): 0xa1ed10, fn(u64, u64, u64, u64) -> u64, init;
-    copied (also): 0x914e10, fn(u64, u64, u32, u64, u32) -> u64, copied;
     levels (also): 0xa1f600, fn(f32, u64, u64) -> u64, levels;
     shadow (also): 0xa20750, fn(u64, u64, i32, u64, u64, u32) -> u64, shadow;
     main (also): 0xa1f930, fn(u64, u64, u64, u64) -> u64, main;

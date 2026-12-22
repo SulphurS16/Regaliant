@@ -64,14 +64,16 @@ const MESHES: u64 = 0xaa118f;
 ///   counters (+0x910), 112 MiB of indices (+0xde8). (Two more beside them, +0xdf0 and +0xdf8, the processor writes
 ///   every frame: left where they were.)
 /// - `CRenderer::TryCreateMesh` (0x9d7fc0): a skinned mesh's vertices as they are on screen.
-/// - The static world's instances (0xa22f80, 0xa234a0, 0xa23810, 0xa23ea0): bounds, matrices, arguments; filled by the
-///   processor right after.
+/// - The static world's instances (0xa22f80, 0xa234a0, 0xa23810, 0xa23ea0): bounds, matrices, how far each has faded, its
+///   levels, arguments; and one block for all of a set's decals (0xadcf4d in 0xadc560: descriptors, 160 and 80 bytes each).
+///   Filled by the processor right after. The card's programs write the fades every frame, in the PC's memory each word
+///   by itself over the bus: 6 of 17 ms of a frame of the courtyard (2026-12-22).
 ///
 /// (Not 0xb8ed1f, the programs' code, which our builder reads, nor 0xac6418, the textures' statistics.)
 const ALLOCATE: u32 = 0x7f9cf0;
 const ALLOCATE_SHORT: u32 = 0x80a520;
 const HEAP: [(u32, u32); 5] = [(0x902bb4, ALLOCATE_SHORT), (0x902bef, ALLOCATE_SHORT), (0x902e3b, ALLOCATE), (0x902e6d, ALLOCATE), (0x9d8977, ALLOCATE)];
-const FILLED: [u32; 9] = [0xa2304d, 0xa2312b, 0xa2352c, 0xa235e0, 0xa236a6, 0xa2373c, 0xa239b8, 0xa23ed4, 0xa23fc1];
+const FILLED: [u32; 11] = [0xa2304d, 0xa2312b, 0xa2352c, 0xa2354a, 0xa235e0, 0xa236a6, 0xa2373c, 0xa239b8, 0xa23ed4, 0xa23fc1, 0xadcf4d];
 
 /// What is lent goes back after this long without another one of its kind being taken; every time it comes again, after
 /// four times as long; after so many times it stays.

@@ -29,6 +29,9 @@ pub const KEY_WORDS: usize = 16;
 /// The longest program read (dwords).
 pub const MOST_DWORDS: usize = 1 << 17;
 
+/// `dump`'s modules name the game's instruction before each one's operations (diagnosis, one thread making programs).
+pub static LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A program ready for its commands: its pipeline and where its SGPR data's parts go.
 pub struct Program {
     pub pipeline: Option<Pipeline>,
@@ -45,7 +48,13 @@ pub struct Program {
     /// Its resources as the analysis found them (diagnosis: the descriptors a dispatch reads, said
     /// for a program or an image `dump` names, and in a frame's inventory).
     pub res: Vec<rdna::analysis::Resource>,
+    /// It is the engine's copy (`COPY`).
+    pub copies: bool,
 }
+
+/// The engine's copy, by the digest of its words: dword i of its second buffer becomes dword i % n of its first, for i below the
+/// first dword of its third, n the second one there (0x912e60 and 0x914e10 bind it). The recorder has the card copy by itself.
+const COPY: u128 = 0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -205,6 +214,10 @@ fn digest(b: &[u8]) -> u128 {
         h
     };
     half(0x8EBC_6AF0_9C88_C6E3) as u128 | (half(0x5899_65CC_7537_4CC3) as u128) << 64
+}
+
+fn digest_words(w: &[u32]) -> u128 {
+    digest(&w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
 }
 
 /// What the store keeps, as bytes: a compute program, a graphics stage's, a pipeline.
@@ -452,7 +465,7 @@ impl Programs {
 
     /// A program's words and translation written out where `dump` asks for them: each translation of it in files of its
     /// own (`-1`, `-2`, ...: a pixel program is translated again for other pixel facts, named at the text's top).
-    fn dump(&self, address: u64, stage: &str, insts: &[rdna::Inst], spirv: &[u32], facts: Option<&crate::draws::PixelFacts>) {
+    fn dump(&self, address: u64, stage: &str, code: &[u32], insts: &[rdna::Inst], spirv: &[u32], facts: Option<&crate::draws::PixelFacts>) {
         let (list, Some(dir)) = (&self.dump.0, &self.dump.1) else { return };
         if !list.contains(&address) {
             return;
@@ -460,10 +473,25 @@ impl Programs {
         static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = MADE.fetch_add(1, Relaxed) + 1;
         let mut text = facts.map(|f| format!("; {f:?}\n")).unwrap_or_default();
+        text += &format!("; digest {:#x}\n", digest_words(code));
         text.extend(insts.iter().map(|i| rdna::disasm(i) + "\n"));
         let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.txt")), text);
         let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         let _ = std::fs::write(dir.join(format!("program-{address:x}-{stage}-{n}.spv")), bytes);
+    }
+
+    /// `f` translates the program at `address`: with the game's instructions named in the module where it is one written out and
+    /// `LINES` asks for it (the others stay as they are, and the driver finds them compiled).
+    fn translated<R>(&self, address: u64, f: impl FnOnce() -> R) -> R {
+        let named = LINES.load(Relaxed) && self.dump.0.contains(&address);
+        if named {
+            rdna::translate::DEBUG_LINES.store(true, Relaxed);
+        }
+        let r = f();
+        if named {
+            rdna::translate::DEBUG_LINES.store(false, Relaxed);
+        }
+        r
     }
 
     /// The words of the program at `address`, to its end (its last instruction; all that can be read, at
@@ -500,7 +528,7 @@ impl Programs {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
         if !read(address, &mut first[..n]) {
-            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new() });
+            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false });
         }
         let key = Key { address, first, rsrc2, threads };
         if let Some(p) = self.compute.lock().get(&key) {
@@ -555,7 +583,7 @@ impl Programs {
 
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Program {
         let t0 = std::time::Instant::now();
-        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new() };
+        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
         }
@@ -576,11 +604,11 @@ impl Programs {
         // (The wave as one subgroup where the device runs 32 lanes, as the checks translated them.)
         let lanes = self.gpu.caps.lanes;
         spec.wave_sg = (lanes.0..=lanes.1).contains(&32);
-        let (out, _layout) = match rdna::translate::native::translate_native(&insts, &plan, &spec) {
+        let (out, _layout) = match self.translated(address, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
-        self.dump(address, "cs", &insts, &out.spirv, None);
+        self.dump(address, "cs", code, &insts, &out.spirv, None);
         self.warned(address, "compute", code, &out.warnings);
         let t1 = std::time::Instant::now();
         let made = self.gpu.module(&out.spirv).and_then(|m| self.gpu.compute(&m, if spec.wave_sg { 32 } else { 0 }));
@@ -588,8 +616,8 @@ impl Programs {
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res },
-            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies: digest_words(code) == COPY },
+            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false },
         }
     }
 
@@ -654,12 +682,12 @@ impl Programs {
             spec.early_tests = f.early_tests;
             spec.early_ok = f.early_ok;
         }
-        let (out, _layout) = match rdna::translate::native::translate_native(&insts, &plan, &spec) {
+        let (out, _layout) = match self.translated(address, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
         self.warned(address, if pixel.is_some() { "pixel" } else { "vertex" }, code, &out.warnings);
-        self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, &insts, &out.spirv, pixel);
+        self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, code, &insts, &out.spirv, pixel);
         let t1 = std::time::Instant::now();
         let module = self.gpu.module(&out.spirv);
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
@@ -827,7 +855,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         reg_vars: true,
         lane_guards: true,
         mip_views: true,
-        lod_stats: true,
+        lod_stats: std::env::var("AGC_NO_LOD").is_err(),
         lod_lean: false,
         early_tests: false,
         early_ok: false,

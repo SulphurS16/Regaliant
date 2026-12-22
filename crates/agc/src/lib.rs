@@ -9,8 +9,8 @@
 //! - [`space`]: the game's addresses as the card sees them (the full-native renderer, docs/native/
 //!   PLAN.md section 3): its GPU memory imported where it lies as it is mapped, and the page table
 //!   translated programs read it through.
-//! - [`build`]: the submissions carried out on the card, on one queue in label order (WAITS.md), with
-//!   [`regs`] (the registers the commands set) and [`programs`] (the game's programs translated in
+//! - [`build`]: the submissions carried out on the card, on one queue in label order (WAITS.md), cut into pieces a
+//!   crew records side by side (`record`), with [`regs`] (the registers the commands set) and [`programs`] (the game's programs translated in
 //!   the full-native binding and made into pipelines).
 //! - [`images`]: the game's textures as native images, numbered in their descriptors, and [`samplers`],
 //!   its samplers the same way.
@@ -22,6 +22,7 @@ pub mod images;
 pub mod keep;
 pub mod programs;
 pub mod quick;
+mod record;
 pub mod regs;
 pub mod samplers;
 pub mod space;

@@ -839,6 +839,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            // rendernull <0|1>: the new renderer records no draw and no dispatch while it is on (labels and flips go on): how
+            // fast the engine itself would go.
+            "rendernull" => {
+                agc::build::NULL.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // `keep <name> [<frames>]`: the full-native renderer's next frames (two) kept in local-data/frames/<name>,
             // to be drawn again without the game (`render::keep_frames`).
             "keep" => {

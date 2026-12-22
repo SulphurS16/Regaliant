@@ -412,6 +412,11 @@ impl Writer {
         let (mut raw, mut written) = store(Some(&memory), &mut hashed, true)?;
         store(None, &mut behind, true)?;
         hashed.append(&mut behind);
+        // (What the processor wrote there since the last submission goes over first, as it would in front of the next one:
+        // without it the first step read constants and labels that were not there yet, and the card stopped, 2026-12-22.)
+        if !gpu.wait(space.submit(Vec::new(), &mut |_| {})?) {
+            return Err("the card stopped answering".into());
+        }
         // (What lies in the card's own memory comes back a piece at a time.)
         let own: Vec<&crate::space::Place> = places.iter().filter(|p| p.import.host == 0).collect();
         if !own.is_empty() {

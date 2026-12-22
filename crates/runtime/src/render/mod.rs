@@ -113,6 +113,10 @@ impl agc::build::Host for GameHost {
             _ => v.as_deref() == Some("1"),
         }
     }
+    fn crew(&self) -> Option<usize> {
+        // (`DS_RENDER_CREW=<n>`: so many threads record beside the builder's; 0: its own does.)
+        std::env::var("DS_RENDER_CREW").ok().and_then(|v| v.trim().parse().ok()).map(|n: usize| n.min(32))
+    }
     fn trace(&self) -> u64 {
         // (`DS_RENDER_TRACE=<n>`: the builder's first n commands that do work, said.)
         std::env::var("DS_RENDER_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)

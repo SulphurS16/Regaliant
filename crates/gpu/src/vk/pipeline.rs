@@ -34,6 +34,24 @@ impl Drop for Pipeline {
     }
 }
 
+impl Pipeline {
+    /// What the driver says of its programs (`GPU_STATS=1`): each program's figures by name.
+    pub fn stats(&self) -> String {
+        let Some(d) = &self.gpu.stats else { return String::new() };
+        let mut out = Vec::new();
+        // SAFETY: a pipeline made with its statistics kept.
+        unsafe {
+            for (i, x) in d.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(self.raw)).unwrap_or_default().iter().enumerate() {
+                let name = x.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                let l = d.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(self.raw).executable_index(i as u32)).unwrap_or_default();
+                let l: Vec<String> = l.iter().map(|s| format!("{} {}", s.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(), if s.format == vk::PipelineExecutableStatisticFormatKHR::FLOAT64 { s.value.f64.to_string() } else { s.value.u64.to_string() })).collect();
+                out.push(format!("{name}: {}", l.join(", ")));
+            }
+        }
+        out.join("; ")
+    }
+}
+
 /// A part of pipelines, made before what it is joined with is known (`Caps::parts`).
 pub struct Part {
     gpu: &'static Gpu,
@@ -151,6 +169,9 @@ impl Gpu {
         let mut run = move |extra: u64| {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
+            if self.stats.is_some() {
+                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+            }
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
             if extra != 0 {
                 f2.p_next = i.p_next;
@@ -276,6 +297,9 @@ impl Gpu {
         let mut run = move |extra: u64| {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
+            if self.stats.is_some() {
+                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+            }
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
             if extra != 0 {
                 f2.p_next = i.p_next;

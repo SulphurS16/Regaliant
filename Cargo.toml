@@ -17,6 +17,14 @@ panic = "abort"
 debug = "line-tables-only"
 panic = "abort"
 
+# For test runs between two changes: optimized like `release`, but only what changed is compiled again (less is inlined
+# across the parts: speed is measured with `release`): `scripts/cargo.ps1 build --profile quick -p dsport`, run with
+# DSPORT_PROFILE=quick (scripts/gpu-run.ps1).
+[profile.quick]
+inherits = "release"
+incremental = true
+codegen-units = 256
+
 # Whole-program optimization for measurement and release builds (slower to
 # build; `release` stays the daily build): `scripts/cargo.ps1 build --profile
 # release-lto`, run with DSPORT_PROFILE=release-lto (scripts/gpu-run.ps1).

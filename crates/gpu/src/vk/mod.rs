@@ -35,6 +35,7 @@ pub struct Gpu {
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
+    pub(crate) stats: Option<khr::pipeline_executable_properties::Device>,
     pub(crate) surface: khr::surface::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) debug_dev: Option<ash::ext::debug_utils::Device>,
@@ -517,6 +518,13 @@ impl Gpu {
                     info.p_next = w as *const Switch as *const _;
                 }
             }
+            // (`GPU_STATS=1`: the driver says how large each program came out, `Pipeline::stats`; nothing comes from a store then.)
+            let stats = dhas(khr::pipeline_executable_properties::NAME) && std::env::var("GPU_STATS").is_ok_and(|v| v == "1");
+            let mut w_stats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
+            if stats {
+                names.push(khr::pipeline_executable_properties::NAME.as_ptr());
+                info = info.push_next(&mut w_stats);
+            }
             if caps.custom_border {
                 names.push(ash::ext::custom_border_color::NAME.as_ptr());
                 info = info.push_next(&mut w_border);
@@ -541,7 +549,7 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
-            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
+            let binaries = if keep && !stats { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
@@ -575,6 +583,7 @@ impl Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
+                stats: stats.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev)),
                 surface: khr::surface::Instance::new(&entry, &instance),
                 debug_dev: labels.then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
