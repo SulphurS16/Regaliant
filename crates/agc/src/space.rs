@@ -117,6 +117,8 @@ pub struct Space {
     way: Way,
     changes: Mutex<Vec<Change>>,
     zero: Buffer,
+    /// Where programs store what goes nowhere (the table of windows: `mem::place_store`); never read.
+    sink: Buffer,
     /// Live imports by host start; they never overlap.
     imports: Mutex<BTreeMap<u64, Arc<Import>>>,
     /// Imports no longer wanted, until nothing else holds them (`collect`).
@@ -165,6 +167,7 @@ impl Space {
             way,
             changes: Mutex::new(Vec::new()),
             zero,
+            sink: gpu.buffer(64 << 10)?,
             imports: Mutex::new(BTreeMap::new()),
             released: Mutex::new(Vec::new()),
             graves: Arc::new(Mutex::new(Vec::new())),
@@ -179,11 +182,11 @@ impl Space {
     }
 
     /// The address block's header programs read (`rdna::translate::ADDR_HEADER_DWORDS`): the zero
-    /// page's address, and the table's of pages.
+    /// page's address, and the sink's or the table's of pages.
     pub fn header(&self) -> [u32; 4] {
         let z = self.zero.address;
         let t = match &self.way {
-            Way::Windows(_) => 0,
+            Way::Windows(_) => self.sink.address,
             Way::Pages(t, _) => t.address,
         };
         [z as u32, (z >> 32) as u32, t as u32, (t >> 32) as u32]

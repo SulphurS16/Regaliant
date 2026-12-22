@@ -217,6 +217,7 @@ fn kind_code(k: BindingKind) -> (u8, usize) {
         BindingKind::Address(i) => (14, i),
         BindingKind::Marks => (15, 0),
         BindingKind::Windows => (16, 0),
+        BindingKind::Formats => (17, 0),
     }
 }
 
@@ -239,6 +240,7 @@ fn kind_of(tag: u8, i: usize) -> Option<BindingKind> {
         14 => BindingKind::Address(i),
         15 => BindingKind::Marks,
         16 => BindingKind::Windows,
+        17 => BindingKind::Formats,
         _ => return None,
     })
 }

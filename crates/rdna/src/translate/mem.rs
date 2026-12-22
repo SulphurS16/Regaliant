@@ -382,8 +382,8 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
     let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
-    let (dev, inr) = match v.dev {
-        Some(d) => (e(tr.b.i_add(u64t, None, d, o))?, inr),
+    let (dev, inr) = match v.place {
+        Some(p) => (e(tr.b.i_add(u64t, None, p.dev, o))?, inr),
         None => {
             let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
             let (dev, mapped) = pt_translate(tr, ga, Some(v.r))?;
@@ -429,6 +429,135 @@ fn remember(tr: &mut T, k: Seen, n: u32, v: super::RtVsharp) {
     tr.known.insert(k, Known { v, scope, writes });
 }
 
+/// How a component of a typed load is read (`super::format_table`), the V#'s DST_SEL applied; and where in the
+/// program that was worked out, as [`Known`].
+#[derive(Clone, Copy)]
+pub(super) struct KnownFormat {
+    f: Decode,
+    scope: u32,
+    writes: [u32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Decode {
+    /// Where its bits begin in the element, and how many they are.
+    at: Word,
+    width: Word,
+    /// Booleans: signed; a whole number that becomes a float; a half float; a constant.
+    signed: Word,
+    scaled: Word,
+    half: Word,
+    constant: Word,
+    /// The factor and the least value (floats), the half's shift, the constant.
+    by: Word,
+    least: Word,
+    shift: Word,
+    value: Word,
+}
+
+/// Component `k` of a typed load through the V# at SGPR `sr`.
+fn decode(tr: &mut T, sr: u32, k: u32) -> R<Decode> {
+    if let Some(x) = tr.known_formats.get(&(sr, k)).filter(|x| !tr.sregs.is_empty() && tr.scopes.contains(&x.scope) && x.writes == writes_of(tr, sr, 4)) {
+        return Ok(x.f);
+    }
+    let table = tr.formats.ok_or("the table of formats is not declared")?;
+    let (u, f, b) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let w3 = tr.sreg(sr + 3)?;
+    let c = |tr: &mut T, v: u32| tr.u(v);
+    let (z, one, k3, k7) = (c(tr, 0), c(tr, 1), c(tr, 3), c(tr, 7));
+    let sh = c(tr, 3 * k);
+    let sel = e(tr.b.shift_right_logical(u, None, w3, sh))?;
+    let sel = e(tr.b.bitwise_and(u, None, sel, k7))?;
+    // (4-7 name X-W, 0 zero, 1 one; other values this component.)
+    let k4 = c(tr, 4);
+    let named = e(tr.b.u_greater_than_equal(b, None, sel, k4))?;
+    let own = c(tr, k);
+    let low = e(tr.b.bitwise_and(u, None, sel, k3))?;
+    let comp = e(tr.b.select(u, None, named, low, own))?;
+    let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
+    let id = e(tr.b.shift_right_logical(u, None, w3, k12))?;
+    let id = e(tr.b.bitwise_and(u, None, id, k7f))?;
+    let row = e(tr.b.shift_left_logical(u, None, id, one))?;
+    let second = e(tr.b.shift_right_logical(u, None, comp, one))?;
+    let row = e(tr.b.bitwise_or(u, None, row, second))?;
+    let v4 = tr.t.v4u;
+    let pt = tr.b.type_pointer(None, StorageClass::Uniform, v4);
+    let p = e(tr.b.access_chain(pt, None, table, [z, row]))?;
+    let x = e(tr.b.load(v4, None, p, None, []))?;
+    let x: Vec<Word> = (0..4).map(|j| e(tr.b.composite_extract(u, None, x, [j]))).collect::<R<_>>()?;
+    let odd = e(tr.b.bitwise_and(u, None, comp, one))?;
+    let odd = e(tr.b.i_not_equal(b, None, odd, z))?;
+    let what = e(tr.b.select(u, None, odd, x[2], x[0]))?;
+    let with = e(tr.b.select(u, None, odd, x[3], x[1]))?;
+    let bit = |tr: &mut T, m: u32| -> R<Word> {
+        let m = tr.u(m);
+        let v = e(tr.b.bitwise_and(u, None, what, m))?;
+        e(tr.b.i_not_equal(b, None, v, z))
+    };
+    let at = e(tr.b.bitwise_and(u, None, what, k7f))?;
+    let (k8, k6, k24) = (c(tr, 8), c(tr, 6), c(tr, 24));
+    let width = e(tr.b.bit_field_u_extract(u, None, what, k8, k6))?;
+    let shift = e(tr.b.bit_field_u_extract(u, None, what, k24, k4))?;
+    let signed = bit(tr, super::FORMAT_SIGNED)?;
+    let scaled = bit(tr, super::FORMAT_SCALED)?;
+    let half = bit(tr, super::FORMAT_HALF)?;
+    let clamped = bit(tr, super::FORMAT_CLAMPED)?;
+    let whole = bit(tr, super::FORMAT_WHOLE)?;
+    let nothing = bit(tr, super::FORMAT_CONSTANT)?;
+    // DST_SEL 0 and 1 are constants too.
+    let fixed = e(tr.b.u_less_than_equal(b, None, sel, one))?;
+    let constant = e(tr.b.logical_or(b, None, nothing, fixed))?;
+    let onef = c(tr, 1f32.to_bits());
+    let a_one = e(tr.b.select(u, None, whole, one, onef))?;
+    let is1 = e(tr.b.i_equal(b, None, sel, one))?;
+    let is0 = e(tr.b.i_equal(b, None, sel, z))?;
+    let value = e(tr.b.select(u, None, is1, a_one, with))?;
+    let value = e(tr.b.select(u, None, is0, z, value))?;
+    let (m1, lowest) = (tr.f(-1.0), tr.f(f32::MIN));
+    let least = e(tr.b.select(f, None, clamped, m1, lowest))?;
+    let by = tr.to_f(with)?;
+    let d = Decode { at, width, signed, scaled, half, constant, by, least, shift, value };
+    let (scope, writes) = (tr.scopes.last().copied().unwrap_or(0), writes_of(tr, sr, 4));
+    tr.known_formats.insert((sr, k), KnownFormat { f: d, scope, writes });
+    Ok(d)
+}
+
+/// The first `n` components of a typed load at byte `addr` of a place, through the V# at SGPR `sr`: each from the
+/// dword its bits lie in (elements lie on multiples of their components' sizes, so that one holds them all).
+fn place_load_format(tr: &mut T, p: super::Place, sr: u32, addr: Word, n: usize) -> R<[Word; 4]> {
+    let (u, f) = (tr.t.u32, tr.t.f32);
+    let (z, k3, k31, k5, k2) = (tr.u(0), tr.u(3), tr.u(31), tr.u(5), tr.u(2));
+    let low = e(tr.b.bitwise_and(u, None, addr, k3))?;
+    let low = e(tr.b.shift_left_logical(u, None, low, k3))?;
+    let mut out = [z; 4];
+    for (k, slot) in out.iter_mut().enumerate().take(n) {
+        let d = decode(tr, sr, k as u32)?;
+        let t = e(tr.b.i_add(u, None, low, d.at))?;
+        let o = e(tr.b.shift_right_logical(u, None, t, k5))?;
+        let o = e(tr.b.shift_left_logical(u, None, o, k2))?;
+        let o = e(tr.b.i_add(u, None, addr, o))?;
+        let dw = place_load(tr, p, o, 1)?[0];
+        let at = e(tr.b.bitwise_and(u, None, t, k31))?;
+        let raw = e(tr.b.bit_field_u_extract(u, None, dw, at, d.width))?;
+        let sx = e(tr.b.bit_field_s_extract(u, None, dw, at, d.width))?;
+        let whole = e(tr.b.select(u, None, d.signed, sx, raw))?;
+        let fu = e(tr.b.convert_u_to_f(f, None, raw))?;
+        let fs = e(tr.b.convert_s_to_f(f, None, sx))?;
+        let x = e(tr.b.select(f, None, d.signed, fs, fu))?;
+        let x = e(tr.b.f_mul(f, None, x, d.by))?;
+        let x = tr.glsl2(f, GLOp::FMax, x, d.least)?;
+        let x = tr.to_u(x)?;
+        let h = e(tr.b.shift_left_logical(u, None, raw, d.shift))?;
+        let h = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
+        let h = e(tr.b.composite_extract(f, None, h, [0]))?;
+        let h = tr.to_u(h)?;
+        let v = e(tr.b.select(u, None, d.scaled, x, whole))?;
+        let v = e(tr.b.select(u, None, d.half, h, v))?;
+        *slot = e(tr.b.select(u, None, d.constant, d.value, v))?;
+    }
+    Ok(out)
+}
+
 /// Where game address {`lo`, `hi` (16 bits)} lies for the card, and how many bytes from it on lie there in one
 /// piece (0: nothing is mapped).
 fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
@@ -467,10 +596,99 @@ fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
 /// `v` as looked up in the table of windows at its base {`lo`, `hi`}: nothing of it past the end of that piece
 /// of memory.
 fn placed(tr: &mut T, v: super::RtVsharp, lo: Word, hi: Word) -> R<super::RtVsharp> {
+    let u = tr.t.u32;
     let (dev, left) = window(tr, lo, hi)?;
-    let less = e(tr.b.u_less_than(tr.t.bool_, None, left, v.range))?;
-    let range = e(tr.b.select(tr.t.u32, None, less, left, v.range))?;
-    Ok(super::RtVsharp { range, dev: Some(dev), ..v })
+    let range = tr.glsl2(u, GLOp::UMin, left, v.range)?;
+    let whole = tr.u(!3);
+    let end = e(tr.b.bitwise_and(u, None, range, whole))?;
+    Ok(super::RtVsharp { range, place: Some(super::Place { dev, left, end }), ..v })
+}
+
+/// The place of the buffer a placeholder stands for, where the instruction being translated looked it up.
+fn place_of(tr: &T, var: Word) -> Option<super::Place> {
+    let r = addressed(tr, var)?;
+    tr.rt_vsharp.filter(|v| v.r == r)?.place
+}
+
+/// The device address of byte `off` of a place where `c` holds, else `other`.
+fn place_at(tr: &mut T, p: super::Place, off: Word, c: Word, other: Word) -> R<Word> {
+    let u64t = tr.t.u64;
+    let o = e(tr.b.u_convert(u64t, None, off))?;
+    let a = e(tr.b.i_add(u64t, None, p.dev, o))?;
+    e(tr.b.select(u64t, None, c, a, other))
+}
+
+/// The type of `n` dwords (1..=4) together.
+fn dwords_type(tr: &T, n: u32) -> Word {
+    [tr.t.u32, tr.t.v2u, tr.t.v3u, tr.t.v4u][n as usize - 1]
+}
+
+/// `n` dwords (1..=4) at byte `off` of a place (its two low bits don't count), by one check and one load. Those
+/// past the buffer's range read 0; all of them do where the piece of memory itself ends among them.
+fn place_load(tr: &mut T, p: super::Place, off: Word, n: u32) -> R<Vec<Word>> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let whole = tr.u(!3);
+    let off = e(tr.b.bitwise_and(u, None, off, whole))?;
+    let end = if n == 1 {
+        p.end
+    } else {
+        // (With nothing mapped `left` wraps, and `end` is 0.)
+        let k = tr.u(4 * (n - 1));
+        let l = e(tr.b.i_sub(u, None, p.left, k))?;
+        tr.glsl2(u, GLOp::UMin, p.end, l)?
+    };
+    let c = e(tr.b.u_less_than(b, None, off, end))?;
+    let zero = zero_page(tr)?;
+    let a = place_at(tr, p, off, c, zero)?;
+    let ty = dwords_type(tr, n);
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
+    let q = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+    let (ma, ops) = aligned(4);
+    let x = e(tr.b.load(ty, None, q, ma, ops))?;
+    if n == 1 {
+        return Ok(vec![x]);
+    }
+    let more = e(tr.b.i_sub(u, None, p.end, off))?;
+    let z = tr.u(0);
+    let mut out = Vec::new();
+    for k in 0..n {
+        let mut v = e(tr.b.composite_extract(u, None, x, [k]))?;
+        if k > 0 {
+            let at = tr.u(4 * k);
+            let there = e(tr.b.u_greater_than(b, None, more, at))?;
+            v = e(tr.b.select(u, None, there, v, z))?;
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Dwords (1..=4) stored at byte `off` of a place (its two low bits don't count) by one check and one store:
+/// all of them where they lie in the buffer's range and `act` holds, else into the sink.
+fn place_store(tr: &mut T, p: super::Place, off: Word, vals: &[Word], act: Word) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let n = vals.len() as u32;
+    let whole = tr.u(!3);
+    let off = e(tr.b.bitwise_and(u, None, off, whole))?;
+    let end = if n == 1 {
+        p.end
+    } else {
+        let k = tr.u(4 * (n - 1));
+        let k = tr.glsl2(u, GLOp::UMin, p.end, k)?;
+        e(tr.b.i_sub(u, None, p.end, k))?
+    };
+    let mut c = e(tr.b.u_less_than(b, None, off, end))?;
+    if act != tr.bool_c(true) {
+        c = e(tr.b.logical_and(b, None, c, act))?;
+    }
+    let sink = tr.pt_addr.ok_or("the sink's address is not loaded")?;
+    let a = place_at(tr, p, off, c, sink)?;
+    let ty = dwords_type(tr, n);
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
+    let q = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+    let v = if n == 1 { vals[0] } else { e(tr.b.composite_construct(ty, None, vals.to_vec()))? };
+    let (ma, ops) = aligned(4);
+    ok(tr.b.store(q, v, ma, ops))
 }
 
 /// The scalar load of `gpu_smem` through the table of windows: one look for its base, one check for all its
@@ -502,12 +720,12 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
             }
             let (dev, left) = window(tr, lo, hi)?;
             let z = tr.u(0);
-            let v = super::RtVsharp { r: usize::MAX, base: dev, bias: z, stride: z, limit: z, range: left, dev: Some(dev) };
+            let v = super::RtVsharp { r: usize::MAX, base: dev, bias: z, stride: z, limit: z, range: left, place: Some(super::Place { dev, left, end: left }) };
             remember(tr, k, 2, v);
             v
         }
     };
-    let dev = v.dev.ok_or("a place without its address")?;
+    let dev = v.place.ok_or("a place without its address")?.dev;
     let mut off = tr.u(imm.max(0) as u32);
     if ins.smem_soffset() != crate::OP_NULL {
         let so = tr.operand(ins, ins.smem_soffset())?;
@@ -524,19 +742,28 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     let at = e(tr.b.i_add(u64t, None, dev, o))?;
     let z = zero_page(tr)?;
     let at = e(tr.b.select(u64t, None, inr, at, z))?;
-    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     // (Read whole before any is written: the load may write its own base.)
     let mut words = Vec::new();
-    for j in 0..n {
+    for j in (0..n).step_by(4) {
         let a = if j == 0 {
             at
         } else {
             let o = tr.u64c(4 * j as u64);
             e(tr.b.i_add(u64t, None, at, o))?
         };
+        let m = (n - j).min(4);
+        let ty = dwords_type(tr, m);
+        let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
         let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
         let (ma, ops) = aligned(4);
-        words.push(e(tr.b.load(u, None, p, ma, ops))?);
+        let x = e(tr.b.load(ty, None, p, ma, ops))?;
+        if m == 1 {
+            words.push(x);
+            continue;
+        }
+        for k in 0..m {
+            words.push(e(tr.b.composite_extract(u, None, x, [k]))?);
+        }
     }
     for (j, w) in words.into_iter().enumerate() {
         tr.set_sreg(d + j as u32, w)?;
@@ -585,7 +812,7 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
     let extent = e(tr.b.i_add(u, None, extent, bias))?;
     let range = e(tr.b.select(u, None, unchecked, all, extent))?;
-    let v = super::RtVsharp { r, base, bias, stride, limit, range, dev: None };
+    let v = super::RtVsharp { r, base, bias, stride, limit, range, place: None };
     if !windowed(tr) {
         return Ok(v);
     }
@@ -616,7 +843,7 @@ fn rt_global(tr: &mut T, r: usize, sr: u32, offset: i32) -> R<super::RtVsharp> {
     let base = e(tr.b.bitwise_and(u64t, None, base, nk15))?;
     let all = tr.u(u32::MAX);
     let z = tr.u(0);
-    let v = super::RtVsharp { r, base, bias, stride: z, limit: all, range: all, dev: None };
+    let v = super::RtVsharp { r, base, bias, stride: z, limit: all, range: all, place: None };
     if !windowed(tr) {
         return Ok(v);
     }
@@ -813,7 +1040,8 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
 /// page's address (`T::addr_vals`); call in the entry block, after the SGPR
 /// data's base is known.
 pub fn preload_addresses(tr: &mut T) -> R<()> {
-    let mut rs: Vec<usize> = tr.buffer_res.values().copied().collect();
+    // (`Spec::numbers`: no buffer has an address block, all are looked up when they are used.)
+    let mut rs: Vec<usize> = if tr.spec.numbers { Vec::new() } else { tr.buffer_res.values().copied().collect() };
     rs.sort_unstable();
     for r in rs {
         let lo = tr.addr_info(r, 0)?;
@@ -852,6 +1080,11 @@ fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
 }
 
 fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
+    if let Some(p) = place_of(tr, var) {
+        let two = tr.u(2);
+        let off = e(tr.b.shift_left_logical(tr.t.u32, None, idx, two))?;
+        return Ok(place_load(tr, p, off, 1)?[0]);
+    }
     let (p, inr) = dword_ref(tr, var, idx)?;
     if inr.is_some() {
         let (ma, ops) = aligned(4);
@@ -861,6 +1094,12 @@ fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
 }
 
 fn store_dword(tr: &mut T, var: Word, idx: Word, v: Word) -> R<()> {
+    if let Some(p) = place_of(tr, var) {
+        let two = tr.u(2);
+        let off = e(tr.b.shift_left_logical(tr.t.u32, None, idx, two))?;
+        let act = tr.bool_c(true);
+        return place_store(tr, p, off, &[v], act);
+    }
     let (p, inr) = dword_ref(tr, var, idx)?;
     match inr {
         Some(c) => tr.guarded(c, &mut |tr| {
@@ -896,6 +1135,9 @@ fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>>
 /// address is aligned to it (n = 2 or 4), else dword by dword (`bytes`:
 /// unaligned-safe byte loads instead of dword-truncated addresses).
 fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
+    if let Some(p) = place_of(tr, var).filter(|_| !bytes && (1..=4).contains(&n)) {
+        return place_load(tr, p, addr, n);
+    }
     let u = tr.t.u32;
     let scalar = |tr: &mut T| -> R<Vec<Word>> {
         let mut v = Vec::new();
@@ -964,6 +1206,10 @@ fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<
 
 /// Stores dwords at byte address `addr` (one 8/16-byte store when aligned).
 fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
+    if let Some(p) = place_of(tr, var).filter(|_| (1..=4).contains(&vals.len())) {
+        let act = tr.bool_c(true);
+        return place_store(tr, p, addr, vals, act);
+    }
     let u = tr.t.u32;
     let n = vals.len() as u32;
     let scalar = |tr: &mut T| -> R<()> {
@@ -1015,6 +1261,15 @@ fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
 fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
     let u = tr.t.u32;
     let two = tr.u(2);
+    if nbytes == 1 && place_of(tr, var).is_some() {
+        // (A byte lies in one dword.)
+        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        let x = load_dword(tr, var, idx)?;
+        let (k3, k8) = (tr.u(3), tr.u(8));
+        let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+        let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
+        return e(tr.b.bit_field_u_extract(u, None, x, sh, k8));
+    }
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
     let lo = load_dword(tr, var, idx)?;
     let one = tr.u(1);
@@ -1422,6 +1677,19 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         if gpu_resolved(tr, r) {
             // The V# in the base SGPRs, as the instruction reads it.
             let v = rt_vsharp(tr, r, ins.smem_sbase() as u32)?;
+            if let Some(p) = v.place {
+                let off = e(tr.b.i_add(u, None, off, v.bias))?;
+                let mut words = Vec::new();
+                for j in (0..n).step_by(4) {
+                    let k = tr.u(4 * j);
+                    let o = if j == 0 { off } else { e(tr.b.i_add(u, None, off, k))? };
+                    words.extend(place_load(tr, p, o, (n - j).min(4))?);
+                }
+                for (j, w) in words.into_iter().enumerate() {
+                    tr.set_sreg(d + j as u32, w)?;
+                }
+                return Ok(());
+            }
             check_rt_base(tr, v)?;
             let ut = tr.t.u32;
             for j in 0..n {
@@ -2727,7 +2995,9 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
             return Ok(());
         }
         let n = comps.len();
-        let v = if fmt == super::FORMAT_RT as u16 {
+        let v = if let Some(p) = place_of(tr, var).filter(|_| fmt == super::FORMAT_RT as u16) {
+            place_load_format(tr, p, ins.buf_srsrc() as u32, addr, n)?
+        } else if fmt == super::FORMAT_RT as u16 {
             load_formatted_rt(tr, var, addr, n)?
         } else {
             let v = load_formatted(tr, var, addr, fmt)?;
@@ -2829,6 +3099,11 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
     }
     if let Some(kind) = name.strip_prefix("buffer_store_") {
         let act = tr.active()?;
+        if let (Some(p), Some(n)) = (place_of(tr, var), ["dword", "dwordx2", "dwordx3", "dwordx4"].iter().position(|&k| k == kind)) {
+            // (Looked up already: one store, inactive lanes' into the sink, no branch.)
+            let vals = (0..=n as u32).map(|k| tr.store_vreg(vd + k)).collect::<R<Vec<_>>>()?;
+            return place_store(tr, p, addr, &vals, act);
+        }
         let mut unsupported = false;
         tr.guarded(act, &mut |tr| {
             match kind {

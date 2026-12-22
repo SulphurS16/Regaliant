@@ -298,6 +298,13 @@ impl Walker {
         if let Some(b) = space.windows() {
             gpu.set_shared(2, b);
         }
+        // (The formats of typed buffers, `rdna::translate::NUMBERS_FORMATS`.)
+        let table = rdna::translate::format_table();
+        let formats = gpu.upload_buffer(gpu::GLOBALS_BYTES)?;
+        assert!(table.len() as u64 * 4 <= gpu::GLOBALS_BYTES);
+        // SAFETY: ours, mapped, as large, not yet in use.
+        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr(), formats.ptr() as *mut u32, table.len()) };
+        gpu.set_globals(&formats);
         // (The watchdog's record, read by the completion thread too: the buffer lives as long as the builder.)
         let record = watchdog.ptr() as usize;
         let w = Walker {
@@ -326,6 +333,7 @@ impl Walker {
             cleared: host.cleared(),
             said: HashMap::new(),
             _gds: gds,
+            _formats: formats,
             watchdog,
             watchdog_seen: 0,
             trace: host.trace(),
@@ -458,6 +466,7 @@ struct Walker {
     /// Messages said, by kind, and how often.
     said: HashMap<String, u64>,
     _gds: gpu::Buffer,
+    _formats: gpu::Buffer,
     watchdog: gpu::Buffer,
     watchdog_seen: u32,
     /// The first commands that do work still to say (`Host::trace`, diagnosis).

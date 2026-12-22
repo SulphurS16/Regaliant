@@ -204,6 +204,69 @@ pub fn rt_format_entry(id: u16) -> u32 {
     e | class << 24 | 1 << 31
 }
 
+/// An entry of [`format_table`]: bits 0-6 where the component's bits begin in the element, 8-13 how many
+/// they are, then what they are:
+pub const FORMAT_SIGNED: u32 = 1 << 16;
+/// a whole number that becomes a float, times the entry's second dword;
+pub const FORMAT_SCALED: u32 = 1 << 17;
+/// a half float, or a smaller one without a sign (its bits shifted left by bits 24-27 of the entry);
+pub const FORMAT_HALF: u32 = 1 << 18;
+/// nothing: the component is the entry's second dword;
+pub const FORMAT_CONSTANT: u32 = 1 << 19;
+/// never below -1 (SNORM);
+pub const FORMAT_CLAMPED: u32 = 1 << 20;
+/// of a format of whole numbers, whose one is 1 and not 1.0.
+pub const FORMAT_WHOLE: u32 = 1 << 31;
+
+/// The formats of typed buffers as programs decode them when they run (`Spec::numbers` with `pt_linear`,
+/// a uniform buffer of vec4s at [`NUMBERS_FORMATS`]): for each unified format (a V#'s 7 bits) and component
+/// two dwords, {[`FORMAT_SIGNED`] and the others, the factor (a float) or the constant}. What the decoder
+/// doesn't read (block-compressed, sRGB, shared exponents, components across dwords) reads zero.
+pub fn format_table() -> Vec<u32> {
+    use crate::format::Num;
+    let mut t = Vec::with_capacity(1024);
+    for id in 0..128u16 {
+        let f = crate::format::gfx10(id).filter(|f| !f.block && f.components() > 0 && f.num != Num::Srgb);
+        let mut e = [[FORMAT_CONSTANT, 0u32]; 4];
+        let good = f.is_some_and(|f| {
+            let whole = matches!(f.num, Num::Uint | Num::Sint);
+            let mut at = 0u32;
+            for (c, &w) in f.bits.iter().enumerate() {
+                let w = w as u32;
+                if w == 0 {
+                    // (An absent component: 0, the fourth one.)
+                    e[c] = [FORMAT_CONSTANT | if whole { FORMAT_WHOLE } else { 0 }, if c < 3 { 0 } else if whole { 1 } else { 1f32.to_bits() }];
+                    continue;
+                }
+                let most = |bits: u32| ((1u64 << bits) - 1) as f32;
+                let (what, by) = match f.num {
+                    Num::Unorm => (FORMAT_SCALED, 1.0 / most(w)),
+                    Num::Snorm => (FORMAT_SCALED | FORMAT_SIGNED | FORMAT_CLAMPED, 1.0 / most(w - 1)),
+                    Num::Uscaled => (FORMAT_SCALED, 1.0),
+                    Num::Sscaled => (FORMAT_SCALED | FORMAT_SIGNED, 1.0),
+                    Num::Uint => (FORMAT_WHOLE, 0.0),
+                    Num::Sint => (FORMAT_WHOLE | FORMAT_SIGNED, 0.0),
+                    Num::Float if w == 32 => (0, 0.0),
+                    // (5 bits of exponent like a half's, fewer below them and no sign.)
+                    Num::Float if matches!(w, 10 | 11 | 16) => (FORMAT_HALF | if w < 16 { 15 - w } else { 0 } << 24, 0.0),
+                    _ => return false,
+                };
+                if at / 32 != (at + w - 1) / 32 {
+                    return false;
+                }
+                e[c] = [at | w << 8 | what, by.to_bits()];
+                at += w;
+            }
+            true
+        });
+        if !good {
+            e = [[FORMAT_CONSTANT, 0]; 4];
+        }
+        t.extend(e.iter().flatten());
+    }
+    t
+}
+
 /// Per-resource specialization resolved from descriptors at draw time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResSpec {
@@ -630,8 +693,9 @@ pub fn sgpr_ptr_offset(stage: Stage) -> u32 {
 /// layer: images at [`native::HEAP_SAMPLED`], [`native::HEAP_STORAGE`], samplers at
 /// [`native::HEAP_SAMPLERS`]) and the bindings of the buffers every program shares there: the
 /// global data share ([`GDS_BYTES`]), the loop watchdog's record ([`WATCHDOG_DWORDS`]) and, with
-/// `pt_linear`, the table of windows.
+/// `pt_linear`, the table of windows and the uniform buffer of formats ([`format_table`]).
 pub const NUMBERS_SET: u32 = 0;
+pub const NUMBERS_FORMATS: u32 = 3;
 pub const NUMBERS_GDS: u32 = 6;
 pub const NUMBERS_WATCHDOG: u32 = 7;
 /// The table of windows: a u64 for each 64 KiB of the game's addresses in [PT_BASE, PT_END): bits 0-47
@@ -881,6 +945,8 @@ pub enum BindingKind {
     Watchdog,
     /// u64 array: the table of windows ([`NUMBERS_WINDOWS`]).
     Windows,
+    /// uvec4 array, a uniform buffer: [`format_table`].
+    Formats,
     /// u32 array of LOD_STATS_DWORDS: the LOD statistics (`Spec::lod_stats`).
     LodStats,
     /// A buffer resource read through its device address (`Spec::addresses`):
@@ -1039,7 +1105,8 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
 pub const ADDR_INFO_DWORDS: u32 = 4;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
-/// table's.
+/// table's (with the table of windows the sink's: stores out of range and of
+/// inactive lanes go there, 16 bytes nobody reads).
 pub const ADDR_HEADER_DWORDS: u32 = 4;
 
 /// Dword offset of the address block in the SGPR data buffer, after the
@@ -1339,6 +1406,10 @@ pub(crate) struct T<'a> {
     /// the guest block being emitted.
     pub windows: Option<Word>,
     pub(crate) known: HashMap<mem::Seen, mem::Known>,
+    /// [`format_table`]'s uniform buffer, and the components read from it that may be used again, by their
+    /// V#'s first SGPR.
+    pub formats: Option<Word>,
+    pub(crate) known_formats: HashMap<(u32, u32), mem::KnownFormat>,
     /// The conditional parts being emitted, outermost first (`guarded`; the block itself is 0), and the
     /// next one's name; how often each SGPR was written.
     pub scopes: Vec<u32>,
@@ -1357,9 +1428,19 @@ pub(crate) struct RtVsharp {
     pub stride: Word,
     pub limit: Word,
     pub range: Word,
-    /// Looked up in the table of windows: the device address of `base`; `range` ends where that piece
-    /// of memory does.
-    pub dev: Option<Word>,
+    /// Looked up in the table of windows (`range` ends where that piece of memory does).
+    pub place: Option<Place>,
+}
+
+/// Where the table of windows says a buffer lies.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    /// The device address of its base (u64).
+    pub dev: Word,
+    /// Bytes from the base on that lie there in one piece, and those of them in the buffer's range, whole
+    /// dwords (both 0: nothing is mapped).
+    pub left: Word,
+    pub end: Word,
 }
 
 pub type R<T> = Result<T, String>;
@@ -3308,6 +3389,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         consts64: HashMap::default(),
         windows: None,
         known: HashMap::default(),
+        formats: None,
+        known_formats: HashMap::default(),
         scopes: vec![0],
         scope_next: 1,
         sreg_writes: vec![0; 128],
@@ -3352,6 +3435,12 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.decorate_binding(v, bnd);
         tr.b.decorate(v, Decoration::NonWritable, []);
         tr.windows = Some(v);
+        if code.iter().any(|i| i.name().is_some_and(|n| n.contains("buffer_load_format"))) {
+            let v = tr.sgpr_ubo_var(1024);
+            let bnd = tr.shared_binding(BindingKind::Formats, NUMBERS_FORMATS);
+            tr.decorate_binding(v, bnd);
+            tr.formats = Some(v);
+        }
     }
     if spec.write_marks && plan.resources.iter().any(|r| r.written) {
         let v = tr.sb_var();
@@ -3576,7 +3665,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         }
         tr.uniformity.set_lockstep();
     }
-    if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_RT, .. })) {
+    // (Not with the table of windows, whose loads read the uniform buffer, but for its stores.)
+    let decodes = tr.windows.is_none() || code.iter().any(|i| i.name().is_some_and(|n| n.contains("buffer_store_format")));
+    if decodes && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_RT, .. })) {
         let n = tr.u(128);
         let arr = tr.b.type_array(tr.t.u32, n);
         let entries: Vec<Word> = (0..128u16).map(|id| tr.u(rt_format_entry(id))).collect();
@@ -4299,6 +4390,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here, and what they looked up.
     tr.lds_state = 3;
     tr.known.clear();
+    tr.known_formats.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
     let mut first = None;
