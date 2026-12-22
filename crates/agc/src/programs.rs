@@ -276,6 +276,8 @@ fn read_pipeline(i: &mut In) -> Option<GfxKey> {
 
 pub struct Programs {
     gpu: &'static Gpu,
+    /// `probe`.
+    probed: Mutex<Option<(u64, u32, u32)>>,
     windows: bool,
     /// By where they lie: address, first words, the facts beside them.
     compute: Mutex<HashMap<Key, Arc<Program>>>,
@@ -305,6 +307,7 @@ impl Programs {
     pub fn new(gpu: &'static Gpu, windows: bool, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
         Programs {
             gpu,
+            probed: Mutex::new(None),
             windows,
             compute: Mutex::new(HashMap::new()),
             shaders: Mutex::new(HashMap::new()),
@@ -470,6 +473,13 @@ impl Programs {
         code
     }
 
+    /// The compute program at `address` stores what register `reg` (`rdna::translate::Spec::probe`) holds after the
+    /// instruction at `pc` in place of all it stores, from its next making on (diagnosis).
+    pub fn probe(&self, address: u64, pc: u32, reg: u32) {
+        *self.probed.lock() = Some((address, pc, reg));
+        self.compute.lock().retain(|k, _| k.address != address);
+    }
+
     /// The compute program at `address` with its group's threads and COMPUTE_PGM_RSRC2; `readable`
     /// dwords from there on may be read (`read`: the game's memory, false where it can't), its first
     /// words always, the rest only to make it.
@@ -484,6 +494,12 @@ impl Programs {
             return p.clone();
         }
         let code = Self::code(address, readable, read);
+        if self.probed.lock().is_some_and(|p| p.0 == address) {
+            // (Not shared: it is another program.)
+            let p = self.compute_counted(address, &code, threads, rsrc2);
+            self.compute.lock().insert(key, p.clone());
+            return p;
+        }
         let r = compute_record(&code, threads, rsrc2);
         let (p, new) = self.compute_made.get(digest(&r), || self.compute_counted(address, &code, threads, rsrc2));
         if new {
@@ -527,6 +543,9 @@ impl Programs {
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Program {
         let t0 = std::time::Instant::now();
         let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new() };
+        if threads.contains(&0) {
+            return failed(format!("its groups have no threads ({threads:?})"));
+        }
         let insts = match rdna::decode_program(code) {
             Ok(i) => i,
             Err(e) => return failed(format!("decoding: {}", e.0)),
@@ -534,6 +553,7 @@ impl Programs {
         let user = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze(&insts, user, 0);
         let mut spec = plain_spec(Stage::Compute);
+        spec.probe = self.probed.lock().filter(|p| p.0 == address).map(|p| (p.1, p.2));
         spec.pt_linear = self.windows;
         spec.user_sgprs = user;
         spec.wave64 = wave64(&insts);

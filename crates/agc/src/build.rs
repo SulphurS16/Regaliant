@@ -352,6 +352,10 @@ impl Walker {
             starts: HashMap::new(),
             crew: Self::crew(&host, &programs),
             asked: Default::default(),
+            times: None,
+            pass_text: String::new(),
+            pass_draws: 0,
+            until: None,
         };
         Ok((w, record))
     }
@@ -498,6 +502,14 @@ struct Walker {
     /// where they are asked for, and those asked for already.
     crew: Option<mpsc::Sender<Wanted>>,
     asked: std::collections::HashSet<(u64, u32, [u32; 3])>,
+    /// The card's clock noted after each piece of work, and what the piece was (`Stepper::time`; empty: a
+    /// recording's begin). None: not asked for.
+    times: Option<Vec<(u32, String)>>,
+    /// The pass under way, said with its time: its targets, its draws so far.
+    pass_text: String,
+    pass_draws: u32,
+    /// Nothing is recorded any more after so many more dispatches of this program (`Stepper::until`).
+    until: Option<(u64, u32)>,
 }
 
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
@@ -850,6 +862,16 @@ impl Walker {
         self.queues[i].pending.push_back(s);
     }
 
+    /// Notes the card's clock once everything recorded so far is done, as the end of what `what` says.
+    fn timed(&mut self, what: impl FnOnce() -> String) {
+        if self.times.is_none() {
+            return;
+        }
+        let Some(q) = self.gpu.query(gpu::Query::Time) else { return };
+        self.cmd().note_time(q);
+        self.times.as_mut().unwrap().push((q, what()));
+    }
+
     fn cmd(&mut self) -> &mut Commands {
         if self.cmd.is_none() {
             match self.gpu.commands() {
@@ -861,6 +883,7 @@ impl Walker {
                 c.fill_buffer(&self._gds, 0, rdna::translate::GDS_BYTES as u64, 0);
                 c.buffers(Access::CopyTo, Access::All);
             }
+            self.timed(String::new);
         }
         self.cmd.as_mut().unwrap()
     }
@@ -872,6 +895,10 @@ impl Walker {
                 c.end();
                 // (What it drew is seen by everything after.)
                 c.buffers(Access::All, Access::All);
+            }
+            if self.times.is_some() {
+                let (t, n) = (std::mem::take(&mut self.pass_text), std::mem::take(&mut self.pass_draws));
+                self.timed(|| format!("pass into {t}|{n}"));
             }
         }
     }
@@ -1452,6 +1479,9 @@ impl Walker {
 
     /// A target cleared (`tape::CLEAR_COLOR`, `tape::CLEAR_DEPTH`: `w` as they say).
     fn clear(&mut self, w: &[u32], depth: bool) {
+        if self.over() {
+            return;
+        }
         let base = w[0] as u64 | (w[1] as u64) << 32;
         let kind = if depth { Kind::Depth } else { Kind::Color };
         let Some(tex) = self.images.target_at(base, w[2], w[3], kind) else {
@@ -1501,6 +1531,12 @@ impl Walker {
     /// address `indirect`.
     fn dispatch(&mut self, i: usize, groups: Option<[u32; 3]>, indirect: Option<u64>) {
         let r = self.queues[i].regs.compute();
+        if self.over() {
+            return;
+        }
+        if let Some(u) = self.until.as_mut().filter(|u| u.0 == r.address) {
+            u.1 -= 1;
+        }
         let host = self.host.clone();
         let readable = match self.space.find(r.address) {
             Some(place) => ((place.guest + place.size - r.address) / 4) as usize,
@@ -1586,6 +1622,7 @@ impl Walker {
             },
             _ => {}
         }
+        self.timed(|| format!("dispatch of {:#x}|1", r.address));
         if self.split_on {
             self.flush();
         }
@@ -1701,8 +1738,16 @@ impl Walker {
         Some(Indirect { args, place, at, indexed, most, stride, count, instance: (instance >= crate::draws::sh::NGG_USER_DATA_0).then(|| instance - crate::draws::sh::NGG_USER_DATA_0) })
     }
 
+    /// Whether `until` was reached: what comes after isn't recorded.
+    fn over(&self) -> bool {
+        self.until.is_some_and(|u| u.1 == 0)
+    }
+
     /// A draw of queue `i`.
     fn draw(&mut self, i: usize, what: Args) {
+        if self.over() {
+            return;
+        }
         let g = match Gfx::of(&self.queues[i].regs) {
             Ok(g) => g,
             Err(_) => return self.leave("draw of a state not drawn here"),
@@ -1730,6 +1775,11 @@ impl Walker {
             c.buffers(Access::CopyTo, Access::All);
             self.held_tex.push(tex);
             self.did.push(Did::ClearDepth { width: d.width, height: d.height });
+            if self.inventory {
+                let c = |r: u32| self.queues[i].regs.get(crate::tape::Space::Context, r);
+                use crate::draws::cx;
+                self.inventory_lines.push(format!("clear by a draw of the depth target at {:#x} ({}x{}), slice {}, level {}: depth {:?}, stencil {:?} (programs {:#x} and {:#x}; DB_RENDER_CONTROL {:#x}, DB_DEPTH_CONTROL {:#x}, DB_Z_INFO {:#x})", d.base, d.width, d.height, d.slice, d.mip, g.clear_depth, g.clear_stencil, g.vs.address, g.ps.address, c(cx::DB_RENDER_CONTROL), c(cx::DB_DEPTH_CONTROL), c(cx::DB_Z_INFO)));
+            }
             return;
         }
         // What it draws: the arguments in the command, or where the card reads them.
@@ -1889,6 +1939,10 @@ impl Walker {
             };
             c.begin(&pass);
             self.pass = Some(now);
+            if self.times.is_some() {
+                let l: Vec<String> = colors.iter().flatten().chain(depth.iter()).map(|(t, _, m, s)| format!("{:#x}.{s}.{m} (format {})", t.t.base, t.t.format)).collect();
+                self.pass_text = format!("{width}x{height} {}", l.join(" "));
+            }
             for (tex, ..) in colors.iter().flatten().chain(depth.iter()) {
                 self.held_tex.push(tex.clone());
             }
@@ -2003,22 +2057,28 @@ impl Walker {
             // (Its state in short: the faces culled, the winding of the front, depth test and write, bias, clamp.)
             let r = &g.raster;
             let how = format!(
-                "cull {}{} front {}, depth {}{} {:?}, stencil {}, bias {:?}, clamp {}, type {}{}",
+                "cull {}{} front {}, depth {}{} {:?}, stencil {}, bias {:?}, clamp {}, type {}{}{}{}",
                 if r.cull_front { "f" } else { "" },
                 if r.cull_back { "b" } else { "" },
                 if r.front_ccw { "ccw" } else { "cw" },
                 if r.depth_test { "t" } else { "" },
                 if r.depth_write { "w" } else { "" },
                 r.depth_compare,
-                r.stencil,
+                if r.stencil { format!("{:#x} (read {:#x}, write {:#x}, front {:?} {}, back {:?} {})", r.stencil_ref, r.stencil_read, r.stencil_write, r.front.ops, r.front.compare, r.back.ops, r.back.compare) } else { "off".into() },
                 r.bias,
                 g.clamp,
                 g.topology,
-                if g.restart { "r" } else { "" }
+                if g.restart { "r" } else { "" },
+                if g.undrawn { ", not rasterized" } else { "" },
+                if g.whole { ", no viewport transform" } else { "" }
             );
             self.inventory_lines.push(format!("draw{} of {:#x} and {:#x}{}, {what}, into [{}]; {how}; view {:?}; pixel reads {pt}; vertex reads {vt}", if g.rect { " of rects" } else { "" }, g.vs.address, g.ps.address, if ps.is_none() { " (no pixel stage)" } else { "" }, targets.join(", "), [g.viewport.x, g.viewport.y, g.viewport.width, g.viewport.height, g.viewport.min, g.viewport.max]));
         }
         let colors = (0..8).filter(|&m| colors[m].is_some()).fold(0u8, |a, m| a | 1 << m);
+        self.pass_draws += 1;
+        if let Some(u) = self.until.as_mut().filter(|u| u.0 == g.vs.address) {
+            u.1 -= 1;
+        }
         self.did.push(Did::Draw { vs: g.vs.address, ps: g.ps.address, count: drawn, instances, rect: g.rect, width, height, colors, depth: depth.is_some(), indexed, args: indirect.as_ref().map(|x| x.args), state });
         if self.split_on {
             self.flush();
@@ -2236,6 +2296,44 @@ impl Stepper {
             return Err(format!("the card stopped answering; the last submission held {} commands:\n    {}", held.len(), held.iter().rev().take(24).map(|d| d.to_string()).collect::<Vec<_>>().join("\n    ")));
         }
         Ok((built, t.elapsed()))
+    }
+
+    /// The work ends with the `n`th dispatch of `program` (or draw of that vertex program): what comes after is taken but not recorded, so that images
+    /// stay as they were then.
+    pub fn until(&mut self, program: u64, n: u32) {
+        self.w.until = Some((program, n.max(1)));
+    }
+
+    /// `Programs::probe`.
+    pub fn probe(&mut self, program: u64, pc: u32, reg: u32) {
+        self.w.programs.probe(program, pc, reg);
+    }
+
+    /// From here on the card's clock is noted after each dispatch and pass (`times`).
+    pub fn time(&mut self) {
+        self.w.times = Some(Vec::new());
+    }
+
+    /// What the work of the last `run` took on the card: each kind of work (a dispatch's program, a pass's targets),
+    /// how often it came, how many draws or dispatches, microseconds in all; the longest first. A piece ends when all
+    /// before it is done, so that barriers count to the work after them.
+    pub fn times(&mut self) -> Vec<(String, u32, u32, f64)> {
+        let l = self.w.times.replace(Vec::new()).unwrap_or_default();
+        let ns = self.w.gpu.caps.timestamps_ns;
+        let mut by: HashMap<String, (u32, u32, f64)> = HashMap::new();
+        let mut before = None;
+        for (q, what) in l {
+            let Some(at) = self.w.gpu.answer(gpu::Query::Time, q) else { continue };
+            if let (Some(b), false) = (before, what.is_empty()) {
+                let (name, n) = what.rsplit_once('|').unwrap_or((&what, "1"));
+                let x = by.entry(name.to_string()).or_default();
+                *x = (x.0 + 1, x.1 + n.parse::<u32>().unwrap_or(1), x.2 + at.saturating_sub(b) as f64 * ns / 1e3);
+            }
+            before = Some(at);
+        }
+        let mut l: Vec<_> = by.into_iter().map(|(k, (a, b, c))| (k, a, b, c)).collect();
+        l.sort_by(|a, b| b.3.total_cmp(&a.3));
+        l
     }
 
     /// What was left out, by why, and what the queues wait for.

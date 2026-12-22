@@ -312,11 +312,21 @@ impl Look {
     }
 }
 
-/// A look's entries of the table, one a level from level 0 on.
+/// A look's entries of the table, one a level from level 0 on, and the views of one image that stand in them.
 struct Entries {
     first: u32,
-    _views: Vec<View>,
-    _slots: Slots,
+    views: Vec<View>,
+    /// (Entry, its view, to be written.)
+    put: Vec<(u32, usize, bool)>,
+    slots: Arc<Slots>,
+}
+
+impl Entries {
+    /// Puts the views of the levels below `upto` into their entries, which no work under way may be reading.
+    fn stand(&self, gpu: &Gpu, upto: u32) {
+        let l: Vec<(u32, &View, bool)> = self.put.iter().filter(|p| p.0 - self.first < upto).map(|&(e, i, s)| (e, &self.views[i], s)).collect();
+        gpu.put(&l);
+    }
 }
 
 /// A texture as an image, its views and its entries of the table.
@@ -336,13 +346,15 @@ pub struct Tex {
     pub stencil: Option<u64>,
     /// Its programs may write it (`How::written`).
     pub written: bool,
-    /// Largest levels its image lacks: a kept frame's file textures made small (`restore`). Always 0 in
-    /// the game.
+    /// Largest levels its image lacks: those of a file's texture the game hasn't loaded (`Images::grow` brings them),
+    /// or that a test run leaves out.
     pub drop: u32,
+    /// The smaller image this one grew from: the entries of the levels it holds are still its own.
+    under: Option<Arc<Tex>>,
     /// Its maker's descriptor (its number's place empty).
     words: [u32; 8],
     look: Look,
-    _own: Entries,
+    own: Entries,
     /// Its other looks, by what a descriptor asked for, with the first such descriptor.
     looks: Mutex<HashMap<Look, (Entries, [u32; 8])>>,
     /// Views to draw into, by (level, slice, format), made when a draw first asks.
@@ -371,6 +383,11 @@ impl Tex {
         let v = Arc::new(self.image.gpu().view(&self.image, &d)?);
         g.insert((mip, slice, f), v.clone());
         Ok((v, f))
+    }
+
+    /// The card's memory it takes, with the smaller images it grew from.
+    pub fn bytes(&self) -> u64 {
+        self.image.bytes() + self.under.as_ref().map_or(0, |u| u.bytes())
     }
 
     /// The size of level `mip`.
@@ -411,6 +428,7 @@ impl Tex {
             stencil: self.stencil.unwrap_or(0),
             first: self.first,
             looks: self.looks.lock().iter().map(|(l, (e, w))| (*w, l.stencil, e.first)).collect(),
+            drop: self.drop,
         }
     }
 
@@ -430,18 +448,31 @@ impl Tex {
         if g.len() >= 512 {
             return Err("more than 512 ways to read one image".into());
         }
-        let e = entries(self.image.gpu(), &self.image, &look, self.levels, self.layers, at, self.drop)?;
+        let gpu = self.image.gpu();
+        let slots = slots(gpu, look.last_level.min(self.levels - 1) + 1, at)?;
+        let e = entries(&self.image, &look, self.levels, self.layers, slots, self.drop, u32::MAX)?;
+        e.stand(gpu, u32::MAX);
         let n = e.first;
         g.insert(look, (e, renumbered(w, 0)));
         Ok(n)
     }
 }
 
-/// The entries of `look` over `image` (`levels` and `layers` of it): one for each level from 0 to the
-/// look's last, with its views to be read (from that level on) and to be written (that level alone);
-/// from entry `at` on where a number asks for it. `drop`: the image lacks that many of its largest
-/// levels: their entries begin at the largest there is.
-fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u32, at: Option<u32>, drop: u32) -> Result<Entries, String> {
+/// A row of `count` entries, from entry `at` on where a number asks for it.
+fn slots(gpu: &'static Gpu, count: u32, at: Option<u32>) -> Result<Arc<Slots>, String> {
+    match at {
+        Some(first) => gpu.slots_at(first, count),
+        None => gpu.slots(count),
+    }
+    .map(Arc::new)
+}
+
+/// The entries of `look` over `image` (`levels` and `layers` of the texture) in the row `slots`: one for each level from
+/// 0 to the look's last, those below `upto` here, with its views to be read (from that level on) and to be written (that
+/// level alone). `drop`: the image lacks that many of its largest levels: their entries begin at the largest there is.
+/// (`Entries::stand` puts them into the table.)
+fn entries(image: &Image, look: &Look, levels: u32, layers: u32, slots: Arc<Slots>, drop: u32, upto: u32) -> Result<Entries, String> {
+    let gpu = image.gpu();
     let d = &image.desc;
     let last = look.last_level.min(levels - 1);
     if look.first_slice >= layers {
@@ -468,15 +499,11 @@ fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u
         _ => look.format,
     };
     let stored = d.usage & usage::STORAGE != 0 && !depth && !look.stencil && !write.is_block() && gpu.supports(write, usage::STORAGE);
-    let slots = match at {
-        Some(first) => gpu.slots_at(first, last + 1)?,
-        None => gpu.slots(last + 1)?,
-    };
     let first = slots.first;
     let sw = swizzle(look.dst_sel);
     let mut views = Vec::new();
     let mut put: Vec<(u32, usize, bool)> = Vec::new();
-    for k in 0..=last {
+    for k in drop.min(last)..=last.min(upto.saturating_sub(1)) {
         let mip = k.saturating_sub(drop);
         let mips = if blocks { 1 } else { (last + 1).saturating_sub(drop + mip).max(1) };
         let v = |kind: ViewKind, format: Format, layers: u32, mips: u32, usage: u32, swizzle: [u8; 4]| ViewDesc { kind, format, mip, mips, layer: look.first_slice, layers, stencil: look.stencil, swizzle, usage };
@@ -492,9 +519,12 @@ fn entries(gpu: &'static Gpu, image: &Image, look: &Look, levels: u32, layers: u
             }
         }
     }
-    let l: Vec<(u32, &View, bool)> = put.iter().map(|&(e, i, s)| (e, &views[i], s)).collect();
-    gpu.put(&l);
-    Ok(Entries { first, _views: views, _slots: slots })
+    // (The levels that aren't there: the views of the largest that is.)
+    let largest: Vec<_> = put.iter().filter(|p| p.0 == first + drop.min(last)).copied().collect();
+    for k in 0..drop.min(last) {
+        put.extend(largest.iter().map(|&(_, i, s)| (first + k, i, s)));
+    }
+    Ok(Entries { first, views, put, slots })
 }
 
 pub struct Images {
@@ -507,8 +537,18 @@ pub struct Images {
     /// The first entries of the table, kept empty: number 0 (a descriptor nobody numbered) and the
     /// levels after it name nothing.
     _none: Option<Slots>,
-    /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go.
-    pub counts: [AtomicU64; 6],
+    /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go; grown, shrunk.
+    pub counts: [AtomicU64; 8],
+    /// How many of their largest levels textures from files are made without (test runs beside other
+    /// programs: a quarter of the card's memory for each), 0 none.
+    pub without: std::sync::atomic::AtomicU32,
+}
+
+/// How many of its largest levels texture `t` is made without where `drop` are to go: none of what the card
+/// writes, of volumes, of small ones.
+fn left_out(t: &TDesc, written: bool, drop: u32) -> u32 {
+    let small = written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
+    if small { 0 } else { drop }
 }
 
 impl Images {
@@ -517,7 +557,7 @@ impl Images {
         if none.is_none() {
             gpu::say(1, "images: the table's first entries were taken before: a descriptor without a number may name an image");
         }
-        Images { gpu, by_base: Mutex::new(BTreeMap::new()), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default() }
+        Images { gpu, by_base: Mutex::new(BTreeMap::new()), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), without: Default::default() }
     }
 
     /// The image of the texture whose memory begins at `base` (the newest of those there).
@@ -606,17 +646,101 @@ impl Images {
     }
 
     /// The image for T# `w` (a texture the engine made, `how`), made now and cleared, beside any
-    /// image of the same memory. Its number is `Tex::first`.
-    pub fn make(&self, w: &[u32; 8], how: How) -> Result<Arc<Tex>, String> {
-        self.make_at(w, how, None, 0)
+    /// image of the same memory. Its number is `Tex::first`. `missing`: so many of its largest levels aren't loaded
+    /// (a file's texture): the image is made without them, and `grow` brings them.
+    pub fn make(&self, w: &[u32; 8], how: How, missing: u32) -> Result<Arc<Tex>, String> {
+        let t = TDesc::decode(w);
+        let drop = left_out(&t, how.written, self.without.load(Relaxed)).max(missing).min(t.levels().saturating_sub(1));
+        self.make_at(w, how, None, drop)
+    }
+
+    /// More of a file's texture is loaded: its levels from `drop` on, the pixels of the new ones in `levels` (as `upload`
+    /// takes them). A larger image under the same numbers: the new levels' entries name it, which nothing read before
+    /// (the engine's descriptors begin at a loaded level); the entries of the levels `old` holds stay with it, since work
+    /// under way may be reading them, so that `old` stays too.
+    pub fn grow(&self, old: &Arc<Tex>, drop: u32, levels: &[(u32, u32, u32, &[u8])]) -> Result<Arc<Tex>, String> {
+        let drop = drop.max(left_out(&old.t, old.written, self.without.load(Relaxed)));
+        if drop >= old.drop || old.written || old.t.three_d() {
+            self.upload(old, levels)?;
+            return Ok(old.clone());
+        }
+        let d = ImageDesc { width: (old.t.width >> drop).max(1), height: (old.t.height >> drop).max(1), mips: old.levels - drop, ..old.image.desc };
+        let image = self.gpu.image(&d)?;
+        let more = |look: &Look, e: &Entries| entries(&image, look, old.levels, old.layers, e.slots.clone(), drop, old.drop);
+        let own = more(&Look { format: d.format, slices: old.layers, ..old.look }, &old.own)?;
+        let looks = old.looks.lock().iter().map(|(l, (e, w))| Ok((*l, (more(l, e)?, *w)))).collect::<Result<HashMap<_, _>, String>>()?;
+        // What the smaller one holds from it, the new levels from their pixels.
+        let new: Vec<_> = levels.iter().filter(|l| (drop..old.drop).contains(&l.0)).collect();
+        let staging = self.gpu.staging_buffer(new.iter().map(|l| l.3.len() as u64).sum::<u64>().max(16))?;
+        let mut c = self.gpu.commands()?;
+        c.image(&image, Access::Nothing, Access::CopyTo);
+        c.image(&old.image, Access::All, Access::CopyFrom);
+        c.barriers();
+        for m in old.drop..old.levels {
+            let (w, h) = old.size(m);
+            let r = |d: u32| Region { mip: m - d, layer: 0, layers: old.layers.max(1), offset: [0; 3], size: [w, h, 1] };
+            c.copy_image(&old.image, &r(old.drop), &image, &r(drop));
+        }
+        let mut at = 0u64;
+        for &&(m, layer, layers, px) in &new {
+            // SAFETY: inside the staging buffer, ours and not in use.
+            unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), staging.ptr().add(at as usize), px.len()) };
+            let (w, h) = old.size(m);
+            c.copy_to_image(&staging, at, 0, 0, &image, &Region { mip: m - drop, layer, layers, offset: [0; 3], size: [w, h, 1] }, false);
+            at += px.len() as u64;
+        }
+        c.image(&old.image, Access::CopyFrom, Access::All);
+        c.image(&image, Access::CopyTo, Access::All);
+        self.gpu.submit(vec![c.finish()], &[], None)?;
+        // (After the copies in the queue: work that reads these entries comes later still.)
+        own.stand(self.gpu, old.drop);
+        for (e, _) in looks.values() {
+            e.stand(self.gpu, old.drop);
+        }
+        self.counts[2].fetch_add(new.len() as u64, Relaxed);
+        self.counts[3].fetch_add(at, Relaxed);
+        self.counts[6].fetch_add(1, Relaxed);
+        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, drop, under: Some(old.clone()), words: old.words, look: old.look, own, looks: Mutex::new(looks), targets: Mutex::new(HashMap::new()) });
+        self.replace(old, &tex);
+        Ok(tex)
+    }
+
+    /// The engine lets go of a file texture's largest levels: those from `drop` on stay, and nothing reads the others any
+    /// more. The image goes back to the smaller one it grew from, as long as that holds them all.
+    pub fn shrink(&self, tex: &Arc<Tex>, drop: u32) -> Arc<Tex> {
+        let mut x = tex.clone();
+        while let Some(u) = x.under.clone().filter(|u| u.drop <= drop) {
+            {
+                let (mine, its) = (x.looks.lock(), u.looks.lock());
+                // (A way to read it that came since has its entries here alone.)
+                if mine.keys().any(|l| !its.contains_key(l)) {
+                    break;
+                }
+                u.own.stand(self.gpu, u.drop);
+                for (e, _) in its.values() {
+                    e.stand(self.gpu, u.drop);
+                }
+            }
+            self.counts[7].fetch_add(1, Relaxed);
+            x = u;
+        }
+        if !Arc::ptr_eq(&x, tex) {
+            self.replace(tex, &x);
+        }
+        x
+    }
+
+    /// `new` takes the place of `old` among the images of its memory.
+    fn replace(&self, old: &Arc<Tex>, new: &Arc<Tex>) {
+        if let Some(x) = self.by_base.lock().get_mut(&old.t.base).and_then(|v| v.iter_mut().find(|x| Arc::ptr_eq(x, old))) {
+            *x = new.clone();
+        }
     }
 
     /// A kept frame's image made again, with its numbers (`keep`; its pixels come after). `drop`: a file's
     /// texture without that many of its largest levels, where it has more and is large.
     pub fn restore(&self, k: &crate::keep::KeptImage, drop: u32) -> Result<Arc<Tex>, String> {
-        let t = TDesc::decode(&k.t);
-        let small = k.written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
-        let drop = if small { 0 } else { drop };
+        let drop = left_out(&TDesc::decode(&k.t), k.written, drop).max(k.drop);
         let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
         let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil) }, Some(k.first), drop)?;
         for (w, stencil, n) in &k.looks {
@@ -700,7 +824,7 @@ impl Images {
         };
         let use_ = image.desc.usage;
         let look = Look { format, last_level: levels - 1, first_slice: 0, slices: layers, ..Look::of(t, false).ok_or("a type not read here")? };
-        let own = entries(self.gpu, &image, &look, levels, layers, at, drop)?;
+        let own = entries(&image, &look, levels, layers, slots(self.gpu, levels, at)?, drop, u32::MAX)?;
         // (Its descriptor's look, as `Tex::number` compares: the T#'s own format.)
         let look = Look { format: format_of(t.format).unwrap_or(format), slices: if look.ty == 9 { 1 } else { layers }, ..look };
         // Into the general layout, cleared.
@@ -717,15 +841,17 @@ impl Images {
         }
         c.image(&image, Access::CopyTo, Access::All);
         self.gpu.submit(vec![c.finish()], &[], None)?;
+        own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, words: renumbered(w, 0), look, _own: own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, under: None, words: renumbered(w, 0), look, own, looks: Mutex::new(HashMap::new()), targets: Mutex::new(HashMap::new()) })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements
     /// (texels, or 4x4 blocks of compressed formats) in `pixels`, written into its image after
     /// everything submitted before.
     pub fn upload(&self, tex: &Tex, levels: &[(u32, u32, u32, &[u8])]) -> Result<(), String> {
-        let bytes: u64 = levels.iter().map(|l| l.3.len() as u64).sum();
+        // (Not those the image was made without.)
+        let bytes: u64 = levels.iter().filter(|l| l.0 >= tex.drop).map(|l| l.3.len() as u64).sum();
         if bytes == 0 {
             return Ok(());
         }
@@ -734,12 +860,12 @@ impl Images {
         let mut c = self.gpu.commands()?;
         c.image(&tex.image, Access::All, Access::CopyTo);
         c.barriers();
-        for &(mip, layer, layers, px) in levels {
+        for &(mip, layer, layers, px) in levels.iter().filter(|l| l.0 >= tex.drop) {
             // SAFETY: inside the staging buffer, ours and not in use.
             unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), staging.ptr().add(at as usize), px.len()) };
             let (w, h) = ((tex.t.width >> mip).max(1), (tex.t.height >> mip).max(1));
             let depth = if tex.t.three_d() { (tex.t.depth >> mip).max(1) } else { 1 };
-            c.copy_to_image(&staging, at, 0, 0, &tex.image, &Region { mip, layer, layers, offset: [0, 0, 0], size: [w, h, depth] }, false);
+            c.copy_to_image(&staging, at, 0, 0, &tex.image, &Region { mip: mip - tex.drop, layer, layers, offset: [0, 0, 0], size: [w, h, depth] }, false);
             at += px.len() as u64;
             self.counts[2].fetch_add(1, Relaxed);
         }
@@ -751,11 +877,16 @@ impl Images {
 
     pub fn line(&self) -> String {
         let c = |i: usize| self.counts[i].load(Relaxed);
-        let (live, looks) = {
-            let g = self.by_base.lock();
-            (g.values().map(|v| v.len()).sum::<usize>(), g.values().flatten().map(|x| x.looks.lock().len()).sum::<usize>())
-        };
-        format!("{} images made ({live} live, {} let go), {} refused; {looks} other ways to read them; {} descriptors that fit no image at their memory; {} levels uploaded ({} MiB)", c(0), c(5), c(1), c(4), c(2), c(3) >> 20)
+        let (mut live, mut looks, mut bytes) = (0, 0, [0u64; 2]);
+        for x in self.by_base.lock().values().flatten() {
+            live += 1;
+            looks += x.looks.lock().len();
+            bytes[(x.written || x.target) as usize] += x.bytes();
+        }
+        format!(
+            "{} images made ({live} live: {} MiB of files' textures, {} MiB of others; {} let go), {} refused; {} grown as more of them came, {} shrunk; {looks} other ways to read them; {} descriptors that fit no image at their memory; {} levels uploaded ({} MiB)",
+            c(0), bytes[0] >> 20, bytes[1] >> 20, c(5), c(1), c(6), c(7), c(4), c(2), c(3) >> 20
+        )
     }
 }
 

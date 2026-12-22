@@ -296,7 +296,7 @@ impl Gpu {
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
             // (`GPU_COLD=1` tries a first start: nothing kept is used.)
-            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
+            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && BINARIES.lock().is_some() && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             // (Structures this version of the bindings doesn't know: put in front of the chain by hand.)
             let mut chain = f2.p_next;
@@ -331,8 +331,16 @@ impl Gpu {
             if parts {
                 p2 = p2.push_next(&mut p_parts);
             }
+            let mut p_binary = binary::Properties::new();
+            if keep {
+                p_binary.next = p2.p_next;
+                p2.p_next = &raw mut p_binary as *mut _;
+            }
             instance.get_physical_device_properties2(pdev, &mut p2);
             let limits = p2.properties.limits;
+            // (Which driver and card compiled what: the mark of the store of compiled pipelines.)
+            let p = &p2.properties;
+            let identity = [&p.vendor_id.to_le_bytes()[..], &p.device_id.to_le_bytes(), &p.driver_version.to_le_bytes(), &p.pipeline_cache_uuid].concat();
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
@@ -495,6 +503,12 @@ impl Gpu {
             let (mut w_meet, mut w_layout) = (Switch::new(1000434000), Switch::new(1000527000));
             let (mut w_binary, mut w_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             let keep = keep && f_binary.on != 0 && f_m5.on != 0;
+            let mut w_cache = Switch::new(binary::INTERNAL_CACHE);
+            if keep && p_binary.control != 0 {
+                w_cache.on = 1;
+                w_cache.next = info.p_next as *mut _;
+                info.p_next = &raw const w_cache as *const _;
+            }
             for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (keep, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
                 if on {
                     names.push(name.as_ptr());
@@ -527,7 +541,7 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
-            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone()) } else { None };
+            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);

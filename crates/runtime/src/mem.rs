@@ -3007,6 +3007,7 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
+    crate::sections::loose_here(base, len);
     // (No import of the range meanwhile, `importgate`.)
     let _gate = into_guest.then(|| crate::native_rt::importgate::io(base, len));
     const TRIES: u32 = 8;
@@ -3284,6 +3285,16 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     use crate::sections::{self as sec, Sec};
     crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     repaged(addr, size);
+    // (Memory behind the card's images alone, with the full-native renderer: private, there only where it is written.)
+    if let Some(filled) = (kind == VmaKind::Direct).then(|| crate::render::memory::images_only(size)).flatten() {
+        match sec::map_loose(addr, size, filled) {
+            Ok(()) => {
+                crate::gpu::resident::settled(addr, size);
+                return Ok((sec::LOOSE, 0));
+            }
+            Err(e) => crate::warn!("mem: {e}: mapped as other memory"),
+        }
+    }
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
     let _arm = crate::gpu::resident::remap_guard();
@@ -3319,7 +3330,8 @@ fn section_release(v: &Vma) {
     {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard();
-        if let Err(e) = crate::sections::unmap_view(v.start) {
+        let r = if v.slots & crate::sections::LOOSE != 0 { crate::sections::unmap_loose(v.start, v.size) } else { crate::sections::unmap_view(v.start) };
+        if let Err(e) = r {
             crate::warn!("mem: {e}");
         }
         crate::gpu::resident::settled(v.start, v.size);
@@ -3462,6 +3474,16 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     let _arm = crate::gpu::resident::remap_guard();
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
+    if v.slots & sec::LOOSE != 0 {
+        // (Private memory: two pieces, empty: its images hold what was in it.)
+        let r = sec::unmap_loose(v.start, v.size).and_then(|_| sec::map_loose(v.start, lo, false)).and_then(|_| sec::map_loose(at, v.end() - at, false));
+        sec::split_end();
+        crate::gpu::resident::settled(v.start, v.size);
+        if let Err(e) = r {
+            crate::error!("mem: splitting the private memory {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
+        }
+        return;
+    }
     let r = sec::unmap_view(v.start)
         .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
         .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));

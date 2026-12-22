@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Textures made, refused; descriptors numbered, found numbered by something else; uploads
-/// left out (layouts not detiled here).
+/// left out (layouts not detiled here, memory that isn't there).
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Descriptors formed outside the makers of textures: numbered, left without (no image fits), images
 /// made for one.
@@ -67,7 +67,7 @@ pub fn number_at(at: u64, what: &str, make: bool) {
     }
     let n = match im.number_for(&w) {
         Some(Ok(n)) => n,
-        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None }) {
+        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None }, 0) {
             Ok(x) => {
                 FORMED[2].fetch_add(1, Relaxed);
                 x.first
@@ -112,15 +112,15 @@ pub fn gone(t: u64) {
     }
 }
 
-/// Makes the image of the T# at game address `at` (an object of the engine's, made as `how` says) and
-/// writes its number into it.
-fn make_at(at: u64, how: How, what: &str) -> Option<Arc<Tex>> {
+/// Makes the image of the T# at game address `at` (an object of the engine's, made as `how` says), without
+/// its `missing` largest levels, and writes its number into it.
+fn make_at(at: u64, how: How, missing: u32, what: &str) -> Option<Arc<Tex>> {
     let im = images()?;
     let w: [u32; 8] = rd(at)?;
     if TDesc::decode(&w).base == 0 {
         return None;
     }
-    match im.make(&w, how) {
+    match im.make(&w, how, missing) {
         Ok(tex) => {
             match agc::images::numbered(&w, tex.first) {
                 Some(v) => {
@@ -158,7 +158,7 @@ pub fn created(t: u64, usage: u32, name: &str) {
     // (A depth target's stencil plane, by its description's register pairs: 1 DB_STENCIL_INFO, 3 and 7 the plane's address.)
     let pair = |k: u64| rd::<u32>(t + DEPTH_TARGET + 8 * k + 4).unwrap_or(0);
     let stencil = (kind == Kind::Depth && pair(1) & 1 != 0).then(|| (pair(3) as u64) << 8 | ((pair(7) & 0xFF) as u64) << 40).filter(|&b| b != 0);
-    make_at(t + DESCRIPTOR, How { kind, written: true, stencil }, if name.is_empty() { "a texture" } else { name });
+    make_at(t + DESCRIPTOR, How { kind, written: true, stencil }, 0, if name.is_empty() { "a texture" } else { name });
 }
 
 /// The descriptor of a texture object `tex` the engine changed (a streamed part raised or lowered):
@@ -177,33 +177,65 @@ fn renumber(tex: u64) {
     }
 }
 
-/// A texture file's object `tex` (`half::streaming`, eboot+0x8fe750): its image made and numbered,
-/// its resident pixels (its memory's first `resident` bytes) uploaded.
+/// A texture file's object `tex` (`half::streaming`, eboot+0x8fe750): its image made and numbered, with
+/// the levels that are resident (its memory's first `resident` bytes) and their pixels. The engine loads the
+/// larger ones only where they are seen from near: whole, the courtyard's textures took 6.7 GiB of the card's
+/// memory for 1.3 GiB loaded (until 2026-12-22).
 pub fn filed(tex: u64) {
     if !super::on() {
         return;
     }
-    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None }, "a texture file") else { return };
     let resident = rd::<u32>(tex + 0x27c).unwrap_or(0) as u64;
+    let missing = rd::<[u32; 8]>(tex + DESCRIPTOR).map_or(0, |w| first_loaded(&TDesc::decode(&w), resident));
+    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None }, missing, "a texture file") else { return };
     upload(&x, 0, resident, None);
+    super::memory::uploaded(x.t.base, resident);
 }
 
 /// A streamed texture's part raised (`half::streaming`, `SetCurrentStreamingChunk`): the levels in
-/// its memory's [off, off + size) uploaded, all of [0, off + size) being resident now.
+/// its memory's [off, off + size) are resident now, as all before them: its image grows by them.
 pub fn raised(tex: u64, base: u64, off: u64, size: u64) {
     if !super::on() {
         return;
     }
     renumber(tex);
-    let Some(x) = images().and_then(|im| im.at(base)) else { return };
-    upload(&x, off, off + size, None);
+    let Some(im) = images() else { return };
+    let Some(x) = im.at(base) else { return lost("a streamed part", base) };
+    let Some(px) = pixels(&x, off, off + size, None) else { return };
+    if let Err(e) = im.grow(&x, first_loaded(&x.t, off + size), &px.iter().map(|(k, s, p)| (*k, *s, 1, &p[..])).collect::<Vec<_>>()) {
+        crate::warn!("render: textures: the texture at {base:#x} ({}x{}, format {}) could not take its next part: {e}", x.t.width, x.t.height, x.t.format);
+        return;
+    }
+    super::memory::uploaded(base + off, size);
 }
 
-/// A part lowered: the descriptor kept numbered.
-pub fn lowered(tex: u64) {
-    if super::on() {
-        renumber(tex);
+/// A part lowered: the first `resident` bytes of its memory at `base` stay. The descriptor kept numbered, the image
+/// without the levels that went.
+pub fn lowered(tex: u64, base: u64, resident: u64) {
+    if !super::on() {
+        return;
     }
+    renumber(tex);
+    if let Some((im, x)) = images().and_then(|im| Some((im, im.at(base)?))) {
+        im.shrink(&x, first_loaded(&x.t, resident));
+    }
+}
+
+/// The first level of texture `t` whose bytes lie in the first `resident` of its memory (the chain is laid out smallest
+/// first), 0 where its layout isn't known here; the last where none does.
+fn first_loaded(t: &TDesc, resident: u64) -> u32 {
+    let Some(el) = crate::gpu::images::elem_log2(t.format).filter(|_| !t.three_d() && t.sw_mode != 0) else { return 0 };
+    let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
+    let Some(lay) = crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block) else { return 0 };
+    // (Of an array the last slice's: they lie one after another.)
+    let before = lay.slice_size * t.layers().saturating_sub(1) as u64;
+    (0..lay.mips.len()).find(|&k| before + end_of(&lay, k) <= resident).unwrap_or(lay.mips.len().saturating_sub(1)) as u32
+}
+
+/// Where level `k`'s bytes end in a slice: at the next larger level's (the chain is laid out smallest first, the largest
+/// last).
+fn end_of(lay: &crate::gpu::tiling::Layout, k: usize) -> u64 {
+    lay.mips[..k].iter().map(|m| m.offset).filter(|&o| o > lay.mips[k].offset).min().unwrap_or(lay.slice_size)
 }
 
 /// A texture file put into slices [slice, slice + faces) of the array object `pool` (`half::
@@ -214,66 +246,92 @@ pub fn into_pool(pool: u64, slice: u32, faces: u32) {
     }
     let Some(w) = rd::<[u32; 8]>(pool + 0xbc) else { return };
     let base = TDesc::decode(&w).base;
-    let Some(x) = images().and_then(|im| im.at(base)) else { return };
+    let Some(x) = images().and_then(|im| im.at(base)) else { return lost("a file put into an array's slice", base) };
     upload(&x, 0, u64::MAX, Some((slice, faces)));
+    let n = bytes(&x.t) / x.layers.max(1) as u64;
+    super::memory::uploaded(base + slice as u64 * n, faces as u64 * n);
 }
 
-/// Uploads the levels of `x` whose bytes lie in [from, to) of its memory (all slices, or `slices`),
-/// read from the game's memory (only [0, to) of it may be read).
+/// Pixels for memory that has no image, said the first times.
+fn lost(what: &str, base: u64) {
+    let n = COUNTS[4].fetch_add(1, Relaxed);
+    if n < 16 {
+        crate::warn!("render: textures: {what} came for the memory at {base:#x}, which has no image: left out");
+    }
+}
+
+/// An upload to `x` left out, said the first times.
+fn left_out(x: &Tex, why: &str) {
+    let n = COUNTS[4].fetch_add(1, Relaxed);
+    if n < 16 {
+        let t = &x.t;
+        crate::warn!("render: textures: pixels of the texture at {:#x} ({}x{}, format {}, type {}, {} slices, {} levels, swizzle mode {}) left out: {why}", t.base, t.width, t.height, t.format, t.ty, x.layers, x.levels, t.sw_mode);
+    }
+}
+
+/// Uploads the levels of `x` whose bytes lie in [from, to) of its memory, read from the game's memory
+/// (only [0, to) of it may be read), or the slices named, all their levels: only theirs may be read (the
+/// engine gives an array's slices their memory one by one, as files go into them).
 fn upload(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) {
     let t = &x.t;
-    let Some(el) = crate::gpu::images::elem_log2(t.format) else { return };
-    let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
     if t.three_d() {
-        return upload_3d(x, to, el, block);
+        let Some(el) = crate::gpu::images::elem_log2(t.format) else { return left_out(x, "a format whose texels' size isn't known") };
+        return upload_3d(x, to, el, rdna::format::gfx10(t.format).is_some_and(|f| f.block));
     }
+    let Some(px) = pixels(x, from, to, slices) else { return };
+    let l: Vec<(u32, u32, u32, &[u8])> = px.iter().map(|(k, s, p)| (*k, *s, 1, &p[..])).collect();
+    if let Err(e) = images().unwrap().upload(x, &l) {
+        crate::warn!("render: textures: an upload to the texture at {:#x}: {e}", t.base);
+    }
+}
+
+/// `upload`'s pixels, detiled: (level, slice, its rows). None: left out (said), or nothing there.
+#[allow(clippy::type_complexity)]
+fn pixels(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    let t = &x.t;
+    let out = |why: &str| {
+        left_out(x, why);
+        None
+    };
+    let Some(el) = crate::gpu::images::elem_log2(t.format) else { return out("a format whose texels' size isn't known") };
+    let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
     if t.sw_mode == 0 {
-        let n = COUNTS[4].fetch_add(1, Relaxed);
-        if n < 8 {
-            crate::warn!("render: textures: the pixels of a linear texture at {:#x} ({}x{}, format {}) are not read here yet", t.base, t.width, t.height, t.format);
-        }
-        return;
+        return out("a linear texture's aren't read here yet");
     }
     let Some(lay) = crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, x.levels, block) else {
-        COUNTS[4].fetch_add(1, Relaxed);
-        return;
+        return out("a layout not known here");
     };
-    let total = lay.size(x.layers);
-    let to = to.min(total);
-    if to == 0 || !crate::mem::readable(t.base, to) {
-        return;
+    let (s0, s1, to) = match slices {
+        Some((s, n)) => (s, (s + n).min(x.layers), u64::MAX),
+        None => (0, x.layers, to.min(lay.size(x.layers))),
+    };
+    // (The slices read: those named, or as many as [0, to) reaches into.)
+    let first = s0 as u64 * lay.slice_size;
+    let bytes = (s1 as u64 * lay.slice_size).min(to).saturating_sub(first);
+    if bytes == 0 {
+        return None;
+    }
+    if !crate::mem::readable(t.base + first, bytes) {
+        return out(&format!("{bytes:#x} bytes from {first:#x} on aren't all there"));
     }
     // SAFETY: readable memory of the game's (checked above), read while its maker holds it.
-    let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, to as usize) };
-    let (s0, s1) = match slices {
-        Some((s, n)) => (s, (s + n).min(x.layers)),
-        None => (0, x.layers),
-    };
-    // A level's bytes in a slice: from its offset to the next larger level's (the chain is laid out
-    // smallest first, the largest last).
-    let end_of = |k: usize| -> u64 { lay.mips[..k].iter().map(|m| m.offset).filter(|&o| o > lay.mips[k].offset).min().unwrap_or(lay.slice_size) };
-    let mut pixels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let src = unsafe { std::slice::from_raw_parts((t.base + first) as *const u8, bytes as usize) };
+    let mut l: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     for s in s0..s1 {
         let at = s as u64 * lay.slice_size;
         for k in 0..lay.mips.len() {
-            let (a, b) = (at + lay.mips[k].offset, at + end_of(k));
-            // (Whole levels inside [from, to): a slice's levels when the slices were named.)
-            if (slices.is_none() && (b > to || b <= from)) || b > to {
+            let b = at + end_of(&lay, k);
+            // (Whole levels that end inside [from, to).)
+            if (slices.is_none() && b <= from) || b > to {
                 continue;
             }
             let m = &lay.mips[k];
             let mut px = vec![0u8; (m.width as usize * m.height as usize) << el];
-            lay.detile_into(src, k, s, &mut px);
-            pixels.push((k as u32, s, px));
+            lay.detile_slice(&src[(at - first) as usize..], k, s, &mut px);
+            l.push((k as u32, s, px));
         }
     }
-    if pixels.is_empty() {
-        return;
-    }
-    let l: Vec<(u32, u32, u32, &[u8])> = pixels.iter().map(|(k, s, p)| (*k, *s, 1, &p[..])).collect();
-    if let Err(e) = images().unwrap().upload(x, &l) {
-        crate::warn!("render: textures: an upload to the texture at {:#x}: {e}", t.base);
-    }
+    (!l.is_empty()).then_some(l)
 }
 
 /// The bytes the memory of texture `t` takes, by its layout (0: a layout not known here).
@@ -291,17 +349,10 @@ pub fn bytes(t: &TDesc) -> u64 {
 fn upload_3d(x: &Tex, to: u64, el: u32, block: bool) {
     let t = &x.t;
     let lay = (x.levels == 1 && !block && crate::gpu::tiling::is_thick_3d(t.sw_mode)).then(|| crate::gpu::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth)).flatten();
-    let Some(lay) = lay else {
-        let n = COUNTS[4].fetch_add(1, Relaxed);
-        if n < 8 {
-            crate::warn!("render: textures: the pixels of a 3D texture at {:#x} ({}x{}x{}, {} levels, format {}, swizzle mode {}) are not read here yet", t.base, t.width, t.height, t.depth, x.levels, t.format, t.sw_mode);
-        }
-        return;
-    };
+    let Some(lay) = lay else { return left_out(x, "a 3D texture of a kind not read here yet") };
     let size = lay.size();
     if to < size || !crate::mem::readable(t.base, size) {
-        COUNTS[4].fetch_add(1, Relaxed);
-        return;
+        return left_out(x, "a 3D texture whose memory isn't all there");
     }
     // SAFETY: readable memory of the game's (checked above), read while its maker holds it.
     let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };

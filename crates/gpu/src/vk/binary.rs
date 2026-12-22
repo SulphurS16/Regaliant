@@ -5,11 +5,25 @@
 //! mended by the order in which the helpers work). Correction of 2026-12-21: the pipeline cache handed to the driver does hold the parts
 //! (`gnm/examples/partcache.rs`: 600 parts 45 ms each cold, 0.11 ms each with our cache file, 1.97 ms with only NVIDIA's own disk cache);
 //! the "parts" milliseconds in the 2 s lines are summed over 16 threads that wait for each other in the driver.
-//! Here each pipeline made is asked for its binaries, which go into a file of ours (`native-binaries.bin` beside the pipeline cache); the next
-//! time the same pipeline is wanted it is made from them, without compiling.
+//! Here each pipeline made is asked for its binaries, which go into a file of ours (`pipelines.kept` in the renderer's cache); the next time the
+//! same pipeline is wanted it is made from them, without compiling.
 //!
-//! The file: "SOTCBINS", the driver's global key (its size, 32 bytes), then records: the pipeline's key (its size, 32 bytes), how many binaries, and
-//! each binary's key (its size, 32 bytes), its length (u64) and its data. Another driver (another global key) starts the file anew.
+//! The file: "PIPESET2", which driver and card (its size, 32 bytes at most: `identity`), then records, each beginning with its kind (u32):
+//! 1, a binary: its key (its size, 32 bytes at most), its length (u64) and its data; 2, a pipeline: its key, how many binaries, the key of each.
+//! Another driver starts the file anew. A binary several pipelines name is held once, given to the driver once and kept.
+//!
+//! **NVIDIA's dictionary** (`plain`). NVIDIA's driver packs programs of more than ~64 KiB with a dictionary (zstd's, 2 MiB), which it hands out as a
+//! binary beside each, always under the same key ("_NVDICT_" in it). But its content isn't always the same: three different ones within an hour,
+//! another for another program's name (2026-12-22). A driver that has made itself another one meanwhile takes no notice of ours, can't unpack what
+//! was packed with it, and refuses the pipelines (VK_PIPELINE_COMPILE_REQUIRED): all 1,036 were compiled again, a minute on twelve threads. So a
+//! program is unpacked with the dictionary it came with and packed again without one, as the driver itself does with smaller programs, and
+//! the dictionary isn't kept. Tried under a program's name the driver had never seen: every pipeline made from the store, 1.8 ms each.
+//!
+//! The driver's own cache is turned off for the device where it can be (`INTERNAL_CACHE`): nothing here needs it, and what the port compiles doesn't
+//! push other programs' work out of it.
+//!
+//! (The extension's own mark of the driver, its global key, isn't asked for: NVIDIA's 621.40 comes back from that call with the lower half of rdi
+//! zeroed, a register it has to leave as it was (2026-12-22, looked at register by register): a crash wherever the compiler keeps something there.)
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -19,6 +33,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 pub(crate) const NAME: &std::ffi::CStr = c"VK_KHR_pipeline_binary";
 pub(crate) const FEATURES: i32 = 1000483000;
+const PROPERTIES: i32 = 1000483004;
+/// VkDevicePipelineBinaryInternalCacheControlKHR.
+pub(crate) const INTERNAL_CACHE: i32 = 1000483008;
 const CREATE_INFO: i32 = 1000483001;
 const INFO: i32 = 1000483002;
 const KEY: i32 = 1000483003;
@@ -28,9 +45,30 @@ const PIPELINE_CREATE_INFO: i32 = 1000483007;
 const HANDLES: i32 = 1000483009;
 /// VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR.
 pub(crate) const CAPTURE: u64 = 0x8000_0000;
-const MAGIC: &[u8; 8] = b"SOTCBINS";
+const MAGIC: &[u8; 8] = b"PIPESET2";
+/// The kinds of records.
+const BINARY: u32 = 1;
+const PIPELINE: u32 = 2;
 
 type Handle = u64;
+
+/// VkPhysicalDevicePipelineBinaryPropertiesKHR: what the driver's own cache does.
+#[repr(C)]
+pub(crate) struct Properties {
+    ty: i32,
+    pub next: *mut c_void,
+    internal_cache: u32,
+    /// The driver's own cache can be turned off for a device.
+    pub control: u32,
+    prefers_internal: u32,
+    precompiled_internal: u32,
+    compressed: u32,
+}
+impl Properties {
+    pub(crate) fn new() -> Properties {
+        Properties { ty: PROPERTIES, next: std::ptr::null_mut(), internal_cache: 0, control: 0, prefers_internal: 0, precompiled_internal: 0, compressed: 0 }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -105,10 +143,15 @@ type GetKey = unsafe extern "system" fn(vk::Device, *const PipelineCreateInfo, *
 type GetData = unsafe extern "system" fn(vk::Device, *const DataInfo, *mut Key, *mut usize, *mut c_void) -> vk::Result;
 type ReleaseData = unsafe extern "system" fn(vk::Device, *const Release, *const c_void) -> vk::Result;
 
+#[derive(Default)]
 struct File {
     file: Option<std::fs::File>,
-    /// Pipeline key -> where its record lies and how long it is.
-    index: HashMap<Vec<u8>, (u64, u32)>,
+    /// A binary's key -> where its data lies, how long it is.
+    binaries: HashMap<Vec<u8>, (u64, u64)>,
+    /// How many pipelines name each binary.
+    uses: HashMap<Vec<u8>, u32>,
+    /// A pipeline's key -> its binaries' keys.
+    pipelines: HashMap<Vec<u8>, Vec<Vec<u8>>>,
     end: u64,
 }
 
@@ -120,6 +163,12 @@ pub(crate) struct Binaries {
     data: GetData,
     release: ReleaseData,
     file: Mutex<File>,
+    /// Binaries several pipelines name, made once and kept, by their keys.
+    shared: Mutex<HashMap<Vec<u8>, Handle>>,
+    /// The driver's dictionaries met, by their numbers (`plain`).
+    dictionaries: Mutex<HashMap<u32, std::sync::Arc<Vec<u8>>>>,
+    /// Pipelines whose kept binaries the driver refused, said the first times.
+    refused: std::sync::atomic::AtomicU32,
     /// Made from binaries, compiled and kept, compiled and not kept.
     pub(crate) counts: [std::sync::atomic::AtomicU64; 3],
 }
@@ -129,9 +178,11 @@ unsafe impl Send for Binaries {}
 unsafe impl Sync for Binaries {}
 
 impl Binaries {
+    /// `identity`: which driver and card made what the file holds.
+    ///
     /// # Safety
     /// `dev` has the extension and its feature on.
-    pub(crate) unsafe fn new(instance: &ash::Instance, dev: &ash::Device, path: Option<std::path::PathBuf>) -> Option<Binaries> {
+    pub(crate) unsafe fn new(instance: &ash::Instance, dev: &ash::Device, path: Option<std::path::PathBuf>, identity: &[u8]) -> Option<Binaries> {
         let f = |n: &std::ffi::CStr| unsafe { (instance.fp_v1_0().get_device_proc_addr)(dev.handle(), n.as_ptr()) };
         // SAFETY: the functions of the extension, by their names, in the shapes the specification gives them.
         let b = unsafe {
@@ -142,17 +193,15 @@ impl Binaries {
                 key: std::mem::transmute::<_, GetKey>(f(c"vkGetPipelineKeyKHR")?),
                 data: std::mem::transmute::<_, GetData>(f(c"vkGetPipelineBinaryDataKHR")?),
                 release: std::mem::transmute::<_, ReleaseData>(f(c"vkReleaseCapturedPipelineDataKHR")?),
-                file: Mutex::new(File { file: None, index: HashMap::new(), end: 0 }),
+                file: Default::default(),
+                shared: Default::default(),
+                dictionaries: Default::default(),
+                refused: Default::default(),
                 counts: Default::default(),
             }
         };
-        let mut global = Key::new();
-        // SAFETY: the device's global key.
-        if unsafe { (b.key)(b.device, std::ptr::null(), &mut global) } != vk::Result::SUCCESS {
-            return None;
-        }
         if let Some(p) = path {
-            *b.file.lock() = open(&p, global.bytes());
+            *b.file.lock() = open(&p, identity);
         }
         Some(b)
     }
@@ -160,7 +209,7 @@ impl Binaries {
     /// How many pipelines the file holds, and its size in bytes.
     pub(crate) fn held(&self) -> (usize, u64) {
         let f = self.file.lock();
-        (f.index.len(), f.end)
+        (f.pipelines.len(), f.end)
     }
 
     /// Makes a pipeline from its create info (`info`: a pointer to the Vk*PipelineCreateInfo whose `next` this may change; `next`: where that
@@ -178,70 +227,99 @@ impl Binaries {
             self.counts[2].fetch_add(1, Relaxed);
             return make(0);
         }
-        let kept = self.read(key.bytes());
-        if let Some(record) = kept {
-            if let Some(p) = unsafe { self.from(&record, next, make) } {
-                self.counts[0].fetch_add(1, Relaxed);
-                return Ok(p);
-            }
+        // SAFETY: the caller's create info.
+        if let Some(p) = unsafe { self.from(key.bytes(), next, make) } {
+            self.counts[0].fetch_add(1, Relaxed);
+            return Ok(p);
         }
         let p = make(CAPTURE)?;
         // SAFETY: a pipeline made with its data captured.
-        match unsafe { self.capture(p) } {
-            Some(record) => {
-                self.write(key.bytes(), &record);
-                self.counts[1].fetch_add(1, Relaxed);
-            }
-            None => {
-                self.counts[2].fetch_add(1, Relaxed);
-            }
-        }
+        let kept = unsafe { self.capture(p) }.is_some_and(|l| self.write(key.bytes(), &l));
+        self.counts[if kept { 1 } else { 2 }].fetch_add(1, Relaxed);
         Ok(p)
     }
 
-    /// A pipeline made from the binaries of a record. None: they didn't do (the record is taken for wrong).
-    unsafe fn from(&self, record: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
-        let mut keys = Vec::new();
-        let mut data = Vec::new();
-        let mut at = 0usize;
-        let mut take = |n: usize| -> Option<&[u8]> {
-            let s = record.get(at..at + n)?;
-            at += n;
-            Some(s)
-        };
-        let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
-        for _ in 0..count {
-            let size = u32::from_le_bytes(take(4)?.try_into().ok()?);
-            let mut k = Key::new();
-            k.size = size.min(32);
-            k.key[..k.size as usize].copy_from_slice(take(size as usize)?.get(..k.size as usize)?);
-            let n = u64::from_le_bytes(take(8)?.try_into().ok()?) as usize;
-            let d = take(n)?;
-            keys.push(k);
-            data.push(Data { size: n, data: d.as_ptr() as *const c_void });
+    /// A pipeline made from the binaries kept for `key`. None: there are none, or they didn't do.
+    unsafe fn from(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
+        let names = self.file.lock().pipelines.get(key)?.clone();
+        // (Its own ones go once the pipeline is made; those it shares stay.)
+        let (mut handles, mut own) = (Vec::with_capacity(names.len()), Vec::new());
+        let mut whole = true;
+        let mut why = String::new();
+        for name in &names {
+            if let Some(&h) = self.shared.lock().get(name) {
+                handles.push(h);
+                continue;
+            }
+            // SAFETY: as `make`.
+            let made = match self.read(name) {
+                // SAFETY: as `make`.
+                Some((d, uses)) => unsafe { self.make(name, &d) }.map(|h| (h, uses)).map_err(|e| format!("{e} for a binary of {} bytes", d.len())),
+                None => Err("a binary can't be read".into()),
+            };
+            match made {
+                Ok((h, uses)) if uses > 1 => {
+                    // (Another thread may have made it meanwhile: the first stays.)
+                    let kept = *self.shared.lock().entry(name.clone()).or_insert(h);
+                    if kept != h {
+                        own.push(h);
+                    }
+                    handles.push(kept);
+                }
+                Ok((h, _)) => {
+                    own.push(h);
+                    handles.push(h);
+                }
+                Err(e) => {
+                    (whole, why) = (false, e);
+                    break;
+                }
+            }
         }
-        let kd = KeysAndData { count, keys: keys.as_ptr(), data: data.as_ptr() };
-        let info = CreateInfo { ty: CREATE_INFO, next: std::ptr::null(), keys_and_data: &kd, pipeline: vk::Pipeline::null(), create_info: std::ptr::null() };
-        let mut handles = vec![0 as Handle; count as usize];
-        let mut h = Handles { ty: HANDLES, next: std::ptr::null(), count, binaries: handles.as_mut_ptr() };
-        // SAFETY: keys and data as the driver handed them out before.
-        if unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut h) } != vk::Result::SUCCESS {
-            return None;
-        }
-        let bi = BinaryInfo { ty: INFO, next: unsafe { *next }, count, binaries: handles.as_ptr() };
-        // SAFETY: the caller's create info, its chain lengthened for the call.
-        let old = unsafe { std::mem::replace(&mut *next, &bi as *const BinaryInfo as *const c_void) };
-        let p = make(0);
-        unsafe { *next = old };
-        for b in handles {
+        let p = whole.then(|| {
+            let bi = BinaryInfo { ty: INFO, next: unsafe { *next }, count: handles.len() as u32, binaries: handles.as_ptr() };
+            // SAFETY: the caller's create info, its chain lengthened for the call.
+            let old = unsafe { std::mem::replace(&mut *next, &bi as *const BinaryInfo as *const c_void) };
+            let p = make(0);
+            unsafe { *next = old };
+            p.map_err(|e| why = format!("{e} for the pipeline of {} binaries", handles.len())).ok()
+        });
+        for b in own {
             // SAFETY: ours, used.
             unsafe { (self.destroy)(self.device, b, std::ptr::null()) };
         }
-        p.ok()
+        let p = p.flatten();
+        if p.is_none() {
+            let n = self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 6 {
+                crate::gpu_log!(1, "a kept pipeline is compiled again: {why}");
+            }
+            // (Forgotten: what is compiled now is kept in their place.)
+            self.file.lock().forget(key);
+        }
+        p
     }
 
-    /// The binaries of a pipeline made with its data captured, as a record's body; the captured data let go.
-    unsafe fn capture(&self, p: vk::Pipeline) -> Option<Vec<u8>> {
+    /// One binary from its key and data, as the driver handed them out before.
+    unsafe fn make(&self, name: &[u8], d: &[u8]) -> Result<Handle, vk::Result> {
+        let mut k = Key::new();
+        k.size = name.len().min(32) as u32;
+        k.key[..k.size as usize].copy_from_slice(&name[..k.size as usize]);
+        let data = Data { size: d.len(), data: d.as_ptr() as *const c_void };
+        let kd = KeysAndData { count: 1, keys: &k, data: &data };
+        let info = CreateInfo { ty: CREATE_INFO, next: std::ptr::null(), keys_and_data: &kd, pipeline: vk::Pipeline::null(), create_info: std::ptr::null() };
+        let mut one: Handle = 0;
+        let mut h = Handles { ty: HANDLES, next: std::ptr::null(), count: 1, binaries: &mut one };
+        // SAFETY: the structures above, alive through the call.
+        match unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut h) } {
+            vk::Result::SUCCESS => Ok(one),
+            e => Err(e),
+        }
+    }
+
+    /// The binaries of a pipeline made with its data captured, by their keys (the data only of those not held yet), without the driver's dictionary;
+    /// the captured data let go.
+    unsafe fn capture(&self, p: vk::Pipeline) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let info = CreateInfo { ty: CREATE_INFO, next: std::ptr::null(), keys_and_data: std::ptr::null(), pipeline: p, create_info: std::ptr::null() };
         let mut h = Handles { ty: HANDLES, next: std::ptr::null(), count: 0, binaries: std::ptr::null_mut() };
         let mut out = None;
@@ -251,25 +329,10 @@ impl Binaries {
                 let mut handles = vec![0 as Handle; h.count as usize];
                 h.binaries = handles.as_mut_ptr();
                 if (self.create)(self.device, &info, std::ptr::null(), &mut h) == vk::Result::SUCCESS {
-                    let mut r = Vec::new();
-                    r.extend_from_slice(&h.count.to_le_bytes());
-                    let mut ok = true;
-                    for &b in &handles[..h.count as usize] {
-                        let di = DataInfo { ty: DATA_INFO, next: std::ptr::null(), binary: b };
-                        let mut k = Key::new();
-                        let mut n = 0usize;
-                        ok &= (self.data)(self.device, &di, &mut k, &mut n, std::ptr::null_mut()) == vk::Result::SUCCESS;
-                        let mut d = vec![0u8; n];
-                        ok &= ok && (self.data)(self.device, &di, &mut k, &mut n, d.as_mut_ptr() as *mut c_void) == vk::Result::SUCCESS;
-                        r.extend_from_slice(&k.size.to_le_bytes());
-                        r.extend_from_slice(k.bytes());
-                        r.extend_from_slice(&(n as u64).to_le_bytes());
-                        r.extend_from_slice(&d[..n.min(d.len())]);
-                    }
+                    out = self.taken(&handles[..h.count as usize]);
                     for &b in &handles[..h.count as usize] {
                         (self.destroy)(self.device, b, std::ptr::null());
                     }
-                    out = ok.then_some(r);
                 }
             }
             let rel = Release { ty: RELEASE, next: std::ptr::null(), pipeline: p };
@@ -278,71 +341,371 @@ impl Binaries {
         out
     }
 
-    fn read(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut f = self.file.lock();
-        let &(at, n) = f.index.get(key)?;
-        let file = f.file.as_mut()?;
-        let mut r = vec![0u8; n as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut r).ok()?;
-        Some(r)
+    /// `capture`'s binaries out of the driver's hands.
+    unsafe fn taken(&self, handles: &[Handle]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        // (Key and size first: the dictionary's 2 MiB are asked for only when a program needs one not met yet.)
+        let ask = |b: Handle, d: Option<usize>| -> Option<(Vec<u8>, usize, Vec<u8>)> {
+            let di = DataInfo { ty: DATA_INFO, next: std::ptr::null(), binary: b };
+            let (mut k, mut n) = (Key::new(), d.unwrap_or(0));
+            let mut v = vec![0u8; n];
+            // SAFETY: the driver's binary, and room for as much as it said.
+            let r = unsafe { (self.data)(self.device, &di, &mut k, &mut n, if d.is_some() { v.as_mut_ptr() as *mut c_void } else { std::ptr::null_mut() }) };
+            v.truncate(n);
+            (r == vk::Result::SUCCESS && k.size > 0).then(|| (k.bytes().to_vec(), n, v))
+        };
+        let all = handles.iter().map(|&b| ask(b, None).map(|(k, n, _)| (b, k, n))).collect::<Option<Vec<_>>>()?;
+        let mut l: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (b, k, n) in all.iter().filter(|x| !is_dictionary(&x.1)) {
+            if self.file.lock().binaries.contains_key(k) {
+                l.push((k.clone(), Vec::new()));
+                continue;
+            }
+            let d = ask(*b, Some(*n))?.2;
+            let d = match packed_with(&d) {
+                None => d,
+                Some(id) => {
+                    if !self.dictionaries.lock().contains_key(&id) {
+                        for (b, _, n) in all.iter().filter(|x| is_dictionary(&x.1)) {
+                            let x = ask(*b, Some(*n))?.2;
+                            if let Some(id) = dictionary_number(&x) {
+                                self.dictionaries.lock().insert(id, std::sync::Arc::new(x));
+                            }
+                        }
+                    }
+                    let dictionary = self.dictionaries.lock().get(&id).cloned()?;
+                    plain(&d, &dictionary)?
+                }
+            };
+            l.push((k.clone(), d));
+        }
+        (!l.is_empty()).then_some(l)
     }
 
-    fn write(&self, key: &[u8], body: &[u8]) {
+    /// A binary's data, and how many pipelines name it.
+    fn read(&self, name: &[u8]) -> Option<(Vec<u8>, u32)> {
         let mut f = self.file.lock();
-        let end = f.end;
-        let Some(file) = f.file.as_mut() else { return };
-        let mut head = Vec::with_capacity(40);
-        head.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        head.extend_from_slice(key);
-        head.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        let ok = file.seek(SeekFrom::Start(end)).is_ok() && file.write_all(&head).is_ok() && file.write_all(body).is_ok();
-        if ok {
-            let at = end + head.len() as u64;
-            f.index.insert(key.to_vec(), (at, body.len() as u32));
-            f.end = at + body.len() as u64;
-        } else {
+        let &(at, n) = f.binaries.get(name)?;
+        let uses = f.uses.get(name).copied().unwrap_or(0);
+        let file = f.file.as_mut()?;
+        let mut d = vec![0u8; n as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut d).ok()?;
+        Some((d, uses))
+    }
+
+    /// A pipeline's binaries kept: the new ones, then which they are. Whether all of it is in the file.
+    fn write(&self, key: &[u8], l: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        let mut f = self.file.lock();
+        let f = &mut *f;
+        let Some(file) = f.file.as_mut() else { return false };
+        let named = |k: &[u8], to: &mut Vec<u8>| {
+            to.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            to.extend_from_slice(k);
+        };
+        let mut r = Vec::new();
+        let mut new = Vec::new();
+        for (k, d) in l {
+            if f.binaries.contains_key(k) || new.iter().any(|(x, ..): &(Vec<u8>, u64, u64)| x == k) {
+                continue;
+            }
+            // (Held when it was asked for, forgotten since.)
+            if d.is_empty() {
+                return false;
+            }
+            r.extend_from_slice(&BINARY.to_le_bytes());
+            named(k, &mut r);
+            r.extend_from_slice(&(d.len() as u64).to_le_bytes());
+            new.push((k.clone(), f.end + r.len() as u64, d.len() as u64));
+            r.extend_from_slice(d);
+        }
+        r.extend_from_slice(&PIPELINE.to_le_bytes());
+        named(key, &mut r);
+        r.extend_from_slice(&(l.len() as u32).to_le_bytes());
+        for (k, _) in l {
+            named(k, &mut r);
+        }
+        if file.seek(SeekFrom::Start(f.end)).is_err() || file.write_all(&r).is_err() {
             f.file = None;
+            return false;
+        }
+        f.end += r.len() as u64;
+        for (k, at, n) in new {
+            f.binaries.insert(k, (at, n));
+        }
+        f.name(key.to_vec(), l.iter().map(|x| x.0.clone()).collect());
+        true
+    }
+}
+
+impl File {
+    /// Pipeline `key` is made of these binaries (and no longer of those named before).
+    fn name(&mut self, key: Vec<u8>, l: Vec<Vec<u8>>) {
+        for k in &l {
+            *self.uses.entry(k.clone()).or_insert(0) += 1;
+        }
+        let before = self.pipelines.insert(key, l).unwrap_or_default();
+        self.fewer(&before);
+    }
+
+    fn fewer(&mut self, l: &[Vec<u8>]) {
+        for k in l {
+            if let Some(n) = self.uses.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.uses.remove(k);
+                }
+            }
+        }
+    }
+
+    /// Pipeline `key` and its binaries are looked for no more.
+    fn forget(&mut self, key: &[u8]) {
+        let l = self.pipelines.remove(key).unwrap_or_default();
+        self.fewer(&l);
+        for k in l {
+            self.binaries.remove(&k);
         }
     }
 }
 
+/// The key NVIDIA's driver gives its dictionary, whatever that holds.
+fn is_dictionary(key: &[u8]) -> bool {
+    key.windows(8).any(|w| w == b"_NVDICT_")
+}
+
+/// A zstd dictionary's number.
+fn dictionary_number(d: &[u8]) -> Option<u32> {
+    (d.get(..4)? == [0x37, 0xA4, 0x30, 0xEC]).then(|| u32::from_le_bytes(d[4..8].try_into().unwrap()))
+}
+
+/// The number of the dictionary a program is packed with: {its size unpacked (u32), a zstd frame whose header names one}. None: with none, or it
+/// isn't of that form.
+fn packed_with(d: &[u8]) -> Option<u32> {
+    let f = d.get(4..)?;
+    if f.get(..4)? != [0x28, 0xB5, 0x2F, 0xFD] {
+        return None;
+    }
+    // (The header's first byte: bits 0-1 how long the number is, bit 5 whether a window's byte is left out before it.)
+    let h = *f.get(4)?;
+    let n = [0usize, 1, 2, 4][(h & 3) as usize];
+    let at = 5 + (h & 0x20 == 0) as usize;
+    let id = f.get(at..at + n)?.iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
+    (id != 0).then_some(id)
+}
+
+/// The same program packed without a dictionary.
+fn plain(d: &[u8], dictionary: &[u8]) -> Option<Vec<u8>> {
+    let n = u32::from_le_bytes(d.get(..4)?.try_into().ok()?);
+    let x = zstd::bulk::Decompressor::with_dictionary(dictionary).ok()?.decompress(&d[4..], n as usize).ok().filter(|x| x.len() == n as usize)?;
+    let mut o = n.to_le_bytes().to_vec();
+    o.extend(zstd::bulk::compress(&x, 6).ok()?);
+    Some(o)
+}
+
+/// The records of a file from `at` on, as far as they are whole and name only what stands before them.
+fn records(r: &mut (impl Read + Seek), len: u64, f: &mut File) {
+    fn word(r: &mut impl Read, at: &mut u64) -> Option<u32> {
+        let mut w = [0u8; 4];
+        r.read_exact(&mut w).ok()?;
+        *at += 4;
+        Some(u32::from_le_bytes(w))
+    }
+    fn key(r: &mut impl Read, at: &mut u64) -> Option<Vec<u8>> {
+        let n = word(r, at).filter(|n| (1..=32).contains(n))?;
+        let mut k = vec![0u8; n as usize];
+        r.read_exact(&mut k).ok()?;
+        *at += n as u64;
+        Some(k)
+    }
+    loop {
+        let mut at = f.end;
+        let whole = (|| {
+            let kind = word(r, &mut at)?;
+            let k = key(r, &mut at)?;
+            match kind {
+                BINARY => {
+                    let mut w = [0u8; 8];
+                    r.read_exact(&mut w).ok()?;
+                    at += 8;
+                    let n = u64::from_le_bytes(w);
+                    if n > len - at.min(len) {
+                        return None;
+                    }
+                    r.seek(SeekFrom::Current(n as i64)).ok()?;
+                    f.binaries.insert(k, (at, n));
+                    at += n;
+                }
+                PIPELINE => {
+                    let n = word(r, &mut at).filter(|&n| n <= 64)?;
+                    let l = (0..n).map(|_| key(r, &mut at)).collect::<Option<Vec<_>>>()?;
+                    if l.iter().all(|b| f.binaries.contains_key(b)) {
+                        f.name(k, l);
+                    }
+                }
+                _ => return None,
+            }
+            Some(())
+        })();
+        if whole.is_none() {
+            return;
+        }
+        f.end = at;
+    }
+}
+
 /// Opens the file of binaries, reading where its records lie; a new one for another driver.
-fn open(p: &std::path::Path, global: &[u8]) -> File {
+fn open(p: &std::path::Path, identity: &[u8]) -> File {
     let mut head = MAGIC.to_vec();
-    head.extend_from_slice(&(global.len() as u32).to_le_bytes());
-    head.extend_from_slice(global);
-    let none = File { file: None, index: HashMap::new(), end: 0 };
-    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p) else { return none };
+    head.extend_from_slice(&(identity.len() as u32).to_le_bytes());
+    head.extend_from_slice(identity);
+    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p) else { return File::default() };
     let len = file.metadata().map_or(0, |m| m.len());
-    let mut index = HashMap::new();
-    let mut end = head.len() as u64;
+    let mut f = File { end: head.len() as u64, ..Default::default() };
     let mut first = vec![0u8; head.len()];
     if file.read_exact(&mut first).is_ok() && first == head {
-        let mut r = std::io::BufReader::with_capacity(1 << 16, &mut file);
-        let mut at = end;
-        let mut word = [0u8; 4];
-        loop {
-            if r.read_exact(&mut word).is_err() {
-                break;
-            }
-            let k = u32::from_le_bytes(word) as usize;
-            let mut key = vec![0u8; k.min(64)];
-            if k > 64 || r.read_exact(&mut key).is_err() || r.read_exact(&mut word).is_err() {
-                break;
-            }
-            let n = u32::from_le_bytes(word) as u64;
-            let body = at + 8 + k as u64;
-            if body + n > len || r.seek_relative(n as i64).is_err() {
-                break;
-            }
-            index.insert(key, (body, n as u32));
-            at = body + n;
-            end = at;
-        }
+        records(&mut std::io::BufReader::with_capacity(1 << 16, &mut file), len, &mut f);
     } else if file.set_len(0).is_err() || file.seek(SeekFrom::Start(0)).is_err() || file.write_all(&head).is_err() {
-        return none;
+        return File::default();
     }
     // (What a run that stopped half way left behind a last record is written over.)
-    File { file: Some(file), index, end }
+    f.file = Some(file);
+    // Mostly binaries the driver refused, written again since: what counts written into a file of its own that takes its place.
+    let live: u64 = f.binaries.iter().filter(|b| f.uses.contains_key(b.0)).map(|b| b.1 .1).sum();
+    if f.end > 2 * live + (64 << 20) {
+        if let Some(l) = swept(&mut f) {
+            let next = p.with_extension("new");
+            let whole = [head, l].concat();
+            f.file = None;
+            if std::fs::write(&next, whole).and_then(|_| std::fs::rename(&next, p)).is_ok() {
+                return open(p, identity);
+            }
+            return File::default();
+        }
+    }
+    f
+}
+
+/// The records that count, one after another.
+fn swept(f: &mut File) -> Option<Vec<u8>> {
+    let mut o = Vec::new();
+    let file = f.file.as_mut()?;
+    let named = |o: &mut Vec<u8>, kind: u32, k: &[u8]| {
+        o.extend_from_slice(&kind.to_le_bytes());
+        o.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        o.extend_from_slice(k);
+    };
+    for (k, &(at, n)) in f.binaries.iter().filter(|b| f.uses.contains_key(b.0)) {
+        named(&mut o, BINARY, k);
+        o.extend_from_slice(&n.to_le_bytes());
+        let i = o.len();
+        o.resize(i + n as usize, 0);
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut o[i..]).ok()?;
+    }
+    for (k, l) in &f.pipelines {
+        named(&mut o, PIPELINE, k);
+        o.extend_from_slice(&(l.len() as u32).to_le_bytes());
+        for b in l {
+            o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            o.extend_from_slice(b);
+        }
+    }
+    Some(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two pipelines that share a binary, read back; a record cut short left out and written over; another driver.
+    #[test]
+    fn a_binary_is_kept_once() {
+        let p = std::env::temp_dir().join(format!("pipelines-{}.kept", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let put = |f: File, key: &[u8], l: &[(&[u8], &[u8])]| {
+            unsafe extern "system" fn no() {}
+            // SAFETY: never called: only the file is used.
+            let b = unsafe {
+                Binaries {
+                    device: vk::Device::null(),
+                    create: std::mem::transmute::<unsafe extern "system" fn(), CreateBinaries>(no),
+                    destroy: std::mem::transmute::<unsafe extern "system" fn(), DestroyBinary>(no),
+                    key: std::mem::transmute::<unsafe extern "system" fn(), GetKey>(no),
+                    data: std::mem::transmute::<unsafe extern "system" fn(), GetData>(no),
+                    release: std::mem::transmute::<unsafe extern "system" fn(), ReleaseData>(no),
+                    file: Mutex::new(f),
+                    shared: Default::default(),
+                    dictionaries: Default::default(),
+                    refused: Default::default(),
+                    counts: Default::default(),
+                }
+            };
+            assert!(b.write(key, &l.iter().map(|(k, d)| (k.to_vec(), d.to_vec())).collect::<Vec<_>>()));
+            let all = l.iter().all(|(k, _)| b.read(k).is_some());
+            assert!(all);
+            (b.read(b"dictionary"), b.file.into_inner())
+        };
+        let big = vec![7u8; 5000];
+        let (_, f) = put(open(&p, b"driver 1"), b"one", &[(b"dictionary", &big), (b"a", b"first")]);
+        let (d, f) = put(f, b"two", &[(b"dictionary", b""), (b"b", b"second")]);
+        assert_eq!(d, Some((big.clone(), 2)));
+        let size = f.end;
+        assert!(size < 5300, "{size}");
+        drop(f);
+        // Cut short: the last record is gone, what stood before stays, and the next goes in its place.
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(size - 3).unwrap();
+        let f = open(&p, b"driver 1");
+        assert_eq!((f.pipelines.len(), f.binaries.len()), (1, 3));
+        let (d, f) = put(f, b"two", &[(b"dictionary", b""), (b"b", b"")]);
+        assert_eq!((d, f.end), (Some((big, 2)), size));
+        drop(f);
+        let mut f = open(&p, b"driver 1");
+        assert_eq!((f.pipelines.len(), f.pipelines[&b"two"[..]].len(), f.end), (2, 2, size));
+        // Binaries the driver refused: kept again, and the newer ones found from then on.
+        f.forget(b"one");
+        let (d, f) = put(f, b"one", &[(b"dictionary", b"other"), (b"a", b"again")]);
+        assert_eq!(d, Some((b"other".to_vec(), 2)));
+        drop(f);
+        let f = open(&p, b"driver 1");
+        assert_eq!((f.pipelines.len(), f.binaries[&b"dictionary"[..]].1), (2, 5));
+        drop(f);
+        let f = open(&p, b"driver 2");
+        assert_eq!((f.pipelines.len(), f.binaries.len()), (0, 0));
+        // Mostly dead: swept at the next start.
+        let large = vec![1u8; 50 << 20];
+        let (_, mut f) = put(f, b"one", &[(b"big", &large), (b"b", b"second")]);
+        f.forget(b"one");
+        let (_, mut f) = put(f, b"one", &[(b"big", &large), (b"b", b"other")]);
+        f.forget(b"one");
+        let (_, f) = put(f, b"one", &[(b"big", b"small"), (b"b", b"third")]);
+        assert!(f.end > 100 << 20);
+        drop(f);
+        let f = open(&p, b"driver 2");
+        assert_eq!((f.pipelines.len(), f.binaries.len()), (1, 2));
+        assert!(f.end < 200, "{}", f.end);
+        let (_, f) = put(f, b"two", &[(b"b", b"")]);
+        drop(f);
+        assert_eq!(open(&p, b"driver 2").uses[&b"b"[..]], 2);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A program packed with a dictionary, as NVIDIA's driver hands it out, is the same one after `plain`, without it.
+    #[test]
+    fn a_program_is_kept_without_the_dictionary() {
+        let sample = |k: usize| -> Vec<u8> { (0..4000usize).flat_map(|i| format!("program {} word {} of {k};", i % 97, i * k % 1013).into_bytes()).collect() };
+        let l: Vec<Vec<u8>> = (1..40).map(sample).collect();
+        let dictionary = zstd::dict::from_samples(&l, 64 << 10).unwrap();
+        let id = dictionary_number(&dictionary).unwrap();
+        let x = sample(77);
+        let mut d = (x.len() as u32).to_le_bytes().to_vec();
+        d.extend(zstd::bulk::Compressor::with_dictionary(3, &dictionary).unwrap().compress(&x).unwrap());
+        assert_eq!(packed_with(&d), Some(id));
+        let o = plain(&d, &dictionary).unwrap();
+        assert_eq!((packed_with(&o), &o[..4]), (None, &d[..4]));
+        assert_eq!(zstd::bulk::decompress(&o[4..], x.len()).unwrap(), x);
+        assert!(plain(&d, &dictionary[..100]).is_none());
+        // What isn't of that form is left as it is.
+        assert_eq!((packed_with(b"\0\0\0\0anything"), packed_with(b""), dictionary_number(b"")), (None, None, None));
+        assert!(is_dictionary(b"\x23\x4d_NVDICT_\xff") && !is_dictionary(b"\x23\x4d"));
+    }
 }

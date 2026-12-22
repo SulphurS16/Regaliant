@@ -6,6 +6,7 @@ use crate::{Compare, Filter, Format, FormatClass, ImageDesc, ImageKind, SamplerD
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Vulkan's format of each DXGI number.
 #[rustfmt::skip]
@@ -155,6 +156,9 @@ pub(crate) struct Table {
     /// Held while the table's entries are written: the set is one object, written from several
     /// threads (textures made on the game's, entries emptied on the cleaner's).
     writes: Mutex<()>,
+    /// How often its fixed buffers were set (`Gpu::set_shared`, `set_globals`): their bindings may not change
+    /// under a recording the set is bound in, so that those begun before are begun again.
+    version: AtomicU64,
 }
 
 impl Table {
@@ -186,12 +190,16 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = [layout];
             let set = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?[0];
-            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()) })
+            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()), version: AtomicU64::new(1) })
         }
     }
 
     pub fn free(&self, first: u32, count: u32) {
         self.images.lock().free.entry(count).or_default().push(first);
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 }
 
@@ -261,21 +269,29 @@ impl Gpu {
         self.table.size
     }
 
-    /// Sets shared storage buffer `i` (below `SHARED_BUFFERS`) every program sees (binding 6 + `i`), once, before any work.
+    /// Sets shared storage buffer `i` (below `SHARED_BUFFERS`) every program sees (binding 6 + `i`), before any work that
+    /// uses it: recordings under way on other threads must not (those begun ahead are begun again).
     pub fn set_shared(&self, i: u32, b: &Buffer) {
         assert!(i < SHARED_BUFFERS);
         let info = [vk::DescriptorBufferInfo { buffer: b.raw, offset: 0, range: b.size }];
-        let w = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SHARED + i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
-        // SAFETY: nothing uses the table yet.
-        unsafe { self.dev.update_descriptor_sets(&w, &[]) };
+        self.set_fixed(vk::WriteDescriptorSet::default().dst_binding(SHARED + i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info));
     }
 
-    /// Sets the uniform buffer every program sees (binding 3), once, before any work.
+    /// Sets the uniform buffer every program sees (binding 3), as `set_shared`.
     pub fn set_globals(&self, b: &Buffer) {
         let info = [vk::DescriptorBufferInfo { buffer: b.raw, offset: 0, range: b.size.min(GLOBALS_BYTES) }];
-        let w = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(GLOBALS).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)];
-        // SAFETY: nothing uses the table yet.
-        unsafe { self.dev.update_descriptor_sets(&w, &[]) };
+        self.set_fixed(vk::WriteDescriptorSet::default().dst_binding(GLOBALS).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info));
+    }
+
+    /// Writes a binding that isn't `UPDATE_AFTER_BIND`: once the device is done with all submitted, the set bound anew
+    /// in every recording from here on. (Until 2026-12-22 recordings begun ahead kept the set as it was bound: on
+    /// NVIDIA's driver their draws read the uniform buffer it had then, none.)
+    fn set_fixed(&self, w: vk::WriteDescriptorSet) {
+        self.wait(self.next_submission() - 1);
+        let _w = self.table.writes.lock();
+        // SAFETY: the device has finished what uses the table.
+        unsafe { self.dev.update_descriptor_sets(&[w.dst_set(self.table.set)], &[]) };
+        self.table.version.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the device can make images of format `f` for every use in `use_` (`usage` bits), with optimal tiling.

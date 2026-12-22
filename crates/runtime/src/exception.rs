@@ -1397,6 +1397,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::wait_split(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
+        // Memory that is only there once something touches it (`sections::map_loose`).
+        if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::loose_touch(rec.ExceptionInformation[1] as u64) {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
         // A CPU write to a page the residency mirror armed, or any access to
         // a GPU-owned page of mirror mode (`gpu::resident`).
         if code == 0xC0000005 && rec.NumberParameters >= 2 && {

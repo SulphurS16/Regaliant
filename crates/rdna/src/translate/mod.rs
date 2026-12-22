@@ -1345,6 +1345,8 @@ pub(crate) struct T<'a> {
     pub pc_var: Word,
     /// Probe value (see `Spec::probe`).
     pub probe_var: Option<Word>,
+    /// The same for the wave's high half, where an invocation runs a lane of each.
+    pub probe_high: Option<Word>,
     /// `DEBUG_LINES`' file name.
     pub line_file: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
@@ -2400,7 +2402,7 @@ impl<'a> T<'a> {
 
     /// Data VGPR of a store; a compute probe replaces it (see `Spec::probe`).
     pub fn store_vreg(&mut self, idx: u32) -> R<Word> {
-        match (self.spec.stage, self.probe_var) {
+        match (self.spec.stage, if self.half == 1 { self.probe_high } else { self.probe_var }) {
             (Stage::Compute, Some(pv)) => e(self.b.load(self.t.u32, None, pv, None, [])),
             _ => self.vreg(idx),
         }
@@ -3362,6 +3364,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         mrt_mask: 0,
         pc_var: 0,
         probe_var: None,
+        probe_high: None,
         line_file: None,
         watchdog: None,
         loop_ctr: None,
@@ -3639,6 +3642,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        tr.probe_high = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().copied().collect();
     table_pcs.sort();
@@ -5098,7 +5102,7 @@ fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
         tr.b.line(f, ins.pc, tr.half);
     }
     translate_one(tr, ins)?;
-    if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
+    if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, if tr.half == 1 { tr.probe_high } else { tr.probe_var }) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
             let v = if reg & PROBE_SGPR != 0 { tr.sreg(n)? } else { tr.vreg(n)? };

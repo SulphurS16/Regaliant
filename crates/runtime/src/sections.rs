@@ -461,6 +461,85 @@ pub fn map_alias_in(va: u64, n: u64, sec: Sec, off: u64, slot: u8) -> Result<(),
     Ok(())
 }
 
+/// In `mem`'s alias slots of a mapping: it has no views, it is private memory (`map_loose`).
+pub const LOOSE: u8 = 0x80;
+/// The private ranges, start -> end; whether there are any (asked at every fault).
+static LOOSE_RANGES: parking_lot::RwLock<BTreeMap<u64, u64>> = parking_lot::RwLock::new(BTreeMap::new());
+static ANY_LOOSE: AtomicBool = AtomicBool::new(false);
+/// Pages promised after all because something touched them (64 KiB each), the last address; bytes given back.
+pub static LOOSE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Guest memory [va, va+n) as private memory of the process in place of a view of direct memory: for what stands behind the
+/// card's images only (`render::memory::images_only`), which nobody maps a second time. With `commit` it is there at once;
+/// without, and where it was given back (`loose_done`), only once something touches it (`loose_touch`), as zeros. (Pages of a
+/// section can't be given back while it lives.)
+pub fn map_loose(va: u64, n: u64, commit: bool) -> Result<(), String> {
+    isolate(va, n)?;
+    let how = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | if commit { MEM_COMMIT } else { 0 };
+    // SAFETY: a placeholder of the reserved guest range, exactly as large.
+    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, how, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
+        return err(&format!("private memory at {va:#x}+{n:#x}"));
+    }
+    LOOSE_RANGES.write().insert(va, va + n);
+    ANY_LOOSE.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// The private memory at `va` becomes a placeholder again.
+pub fn unmap_loose(va: u64, n: u64) -> Result<(), String> {
+    LOOSE_RANGES.write().remove(&va);
+    // SAFETY: `map_loose`'s allocation.
+    if unsafe { VirtualFree(va as _, n as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+        return err(&format!("giving back the private memory at {va:#x}"));
+    }
+    Ok(())
+}
+
+/// What lies in [a, a+n) is needed no more: the whole pages of it in private ranges are given back.
+pub fn loose_done(a: u64, n: u64) {
+    let (lo, hi) = (a.next_multiple_of(0x1000), (a + n) & !0xFFF);
+    let g = LOOSE_RANGES.read();
+    let first = g.range(..=lo).next_back().map_or(lo, |r| *r.0);
+    for (&s, &e) in g.range(first..hi.max(first)) {
+        let (x, y) = (s.max(lo), e.min(hi));
+        // SAFETY: pages of `map_loose`'s, whose contents the caller has no more use for.
+        if x < y && unsafe { VirtualFree(x as _, (y - x) as usize, windows_sys::Win32::System::Memory::MEM_DECOMMIT) } != 0 {
+            LOOSE_COUNTS[2].fetch_add(y - x, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [a, a+n) is about to be read or written by the system itself (a file read into it), whose accesses come to no handler
+/// of ours: what private memory lies there is put there first.
+pub fn loose_here(a: u64, n: u64) {
+    if !ANY_LOOSE.load(Ordering::Acquire) {
+        return;
+    }
+    let g = LOOSE_RANGES.read();
+    let first = g.range(..=a).next_back().map_or(a, |r| *r.0);
+    for (&s, &e) in g.range(first..(a + n).max(first)) {
+        let (x, y) = (s.max(a) & !0xFFF, e.min(a + n));
+        if x < y {
+            // SAFETY: inside `map_loose`'s range; pages that are there stay as they are.
+            unsafe { VirtualAlloc(x as _, (y - x) as usize, MEM_COMMIT, PAGE_READWRITE) };
+        }
+    }
+}
+
+/// A fault at `addr`: in private memory that isn't there, 64 KiB of it are put there (zeros) and the access is tried again.
+/// Asked by the exception handler.
+pub fn loose_touch(addr: u64) -> bool {
+    if !ANY_LOOSE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some((s, e)) = LOOSE_RANGES.read().range(..=addr).next_back().map(|(&s, &e)| (s, e)).filter(|r| addr < r.1) else { return false };
+    let (lo, hi) = ((addr & !0xFFFF).max(s), ((addr & !0xFFFF) + 0x10000).min(e));
+    LOOSE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    LOOSE_COUNTS[1].store(addr, Ordering::Relaxed);
+    // SAFETY: inside `map_loose`'s range; pages that are there stay as they are.
+    !unsafe { VirtualAlloc(lo as _, (hi - lo) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+}
+
 /// Whether no alias view in `slot` overlaps guest [a, a+n).
 pub fn alias_free(a: u64, n: u64, slot: u8) -> bool {
     STATE.lock().as_ref().is_none_or(|s| !s.aliases.range(..(slot, a + n)).next_back().is_some_and(|(&(sl, st), al)| sl == slot && st + al.size > a))

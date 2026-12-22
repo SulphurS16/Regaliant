@@ -158,9 +158,9 @@ extern "sysv64" fn set_chunk(tex: u64, k: i32) {
             COUNTS[3].fetch_add(size, Relaxed);
         }
     } else if after < before {
-        crate::render::textures::lowered(tex);
         // Lowered: the memory above the new part's end (to the old part's end, in 64 KiB pages) gone.
         if let (Some((o1, s1)), Some((o0, s0))) = (part(tex, after), part(tex, before)) {
+            crate::render::textures::lowered(tex, base, o1 + s1);
             let lo = (base + o1 + s1 + 0xFFFF) & !0xFFFF;
             let hi = base + o0 + s0;
             if hi > lo {

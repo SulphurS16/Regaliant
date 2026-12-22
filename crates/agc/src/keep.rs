@@ -93,6 +93,8 @@ pub struct KeptImage {
     pub first: u32,
     /// {the descriptor asked for, 1 for the stencil plane, its number}.
     pub looks: Vec<([u32; 8], bool, u32)>,
+    /// So many of its largest levels weren't loaded: they aren't in `images.bin`.
+    pub drop: u32,
 }
 
 /// A queue as kept.
@@ -151,7 +153,7 @@ impl Kept {
         o.u32(self.images.len() as u32);
         for i in &self.images {
             o.words(&i.t);
-            o.u32(i.kind | (i.written as u32) << 8);
+            o.u32(i.kind | (i.written as u32) << 8 | i.drop.min(0xFF) << 16);
             o.u64(i.stencil);
             o.u32(i.first);
             o.u32(i.looks.len() as u32);
@@ -233,7 +235,7 @@ impl Kept {
         for _ in 0..i.u32()? {
             let t = eight(i.words()?)?;
             let kind = i.u32()?;
-            let mut x = KeptImage { t, kind: kind & 0xFF, written: kind >> 8 & 1 != 0, stencil: i.u64()?, first: i.u32()?, looks: Vec::new() };
+            let mut x = KeptImage { t, kind: kind & 0xFF, written: kind >> 8 & 1 != 0, stencil: i.u64()?, first: i.u32()?, looks: Vec::new(), drop: kind >> 16 & 0xFF };
             for _ in 0..i.u32()? {
                 x.looks.push((eight(i.words()?)?, i.u32()? != 0, i.u32()?));
             }
@@ -492,15 +494,15 @@ fn level_bytes(x: &Tex, mip: u32) -> (u64, u64) {
     (main * d, if x.stencil.is_some() { w as u64 * h as u64 * d } else { 0 })
 }
 
-/// The bytes all of `x`'s levels take beside each other.
+/// The bytes all levels `x` has take beside each other.
 fn whole(x: &Tex) -> u64 {
-    (0..x.levels).map(|m| level_bytes(x, m)).map(|s| s.0.next_multiple_of(16) + s.1.next_multiple_of(16)).sum()
+    (x.drop..x.levels).map(|m| level_bytes(x, m)).map(|s| s.0.next_multiple_of(16) + s.1.next_multiple_of(16)).sum()
 }
 
 /// An image's levels read back through `back` (as large as they are) and written, each level's parts as
 /// {length, compressed length, bytes}.
 fn write_image(gpu: &'static Gpu, x: &Tex, back: &gpu::Buffer, f: &mut impl Write) -> Result<u64, String> {
-    let sizes: Vec<(u64, u64)> = (0..x.levels).map(|m| level_bytes(x, m)).collect();
+    let sizes: Vec<(u64, u64)> = (x.drop..x.levels).map(|m| level_bytes(x, m)).collect();
     let total = whole(x);
     let mut c = gpu.commands()?;
     c.image(&x.image, Access::All, Access::CopyFrom);
@@ -508,8 +510,9 @@ fn write_image(gpu: &'static Gpu, x: &Tex, back: &gpu::Buffer, f: &mut impl Writ
     let mut at = 0u64;
     let mut parts = Vec::new();
     for (m, s) in sizes.iter().enumerate() {
-        let (w, h) = x.size(m as u32);
-        let r = Region { mip: m as u32, layer: 0, layers: x.layers.max(1), offset: [0; 3], size: [w, h, if x.t.three_d() { (x.t.depth >> m).max(1) } else { 1 }] };
+        let level = m as u32 + x.drop;
+        let (w, h) = x.size(level);
+        let r = Region { mip: m as u32, layer: 0, layers: x.layers.max(1), offset: [0; 3], size: [w, h, if x.t.three_d() { (x.t.depth >> level).max(1) } else { 1 }] };
         for (n, stencil) in [(s.0, false), (s.1, true)] {
             if n > 0 {
                 c.copy_from_image(&x.image, &r, back, at, stencil);
@@ -621,7 +624,10 @@ impl Reader {
 
     /// The images' pixels, in `kept.images`' order: into those made again (`made`; None: passed over), by
     /// several threads. A level an image was made without (`Tex::drop`) is passed over.
-    pub fn pixels(&self, gpu: &'static Gpu, made: &[Option<Arc<Tex>>]) -> Result<(), String> {
+    ///
+    /// Says which of them hold one value throughout, by how well their bytes were packed (images nothing was ever
+    /// put into, mostly).
+    pub fn pixels(&self, gpu: &'static Gpu, made: &[Option<Arc<Tex>>]) -> Result<Vec<Arc<Tex>>, String> {
         use std::io::{Seek, SeekFrom};
         let path = self.dir.join("images.bin");
         let open = || std::fs::File::open(&path).map_err(|e| format!("images.bin: {e}"));
@@ -631,10 +637,10 @@ impl Reader {
         let e = |e: std::io::Error| e.to_string();
         let mut at = 0u64;
         let mut work: Vec<(Arc<Tex>, Parts)> = Vec::new();
-        for x in made {
+        for (x, k) in made.iter().zip(&self.kept.images) {
             let Some(x) = x else { return Err("an image could not be made again".into()) };
             let mut parts = Parts::new();
-            for m in 0..x.levels {
+            for m in k.drop.min(x.levels)..x.levels {
                 let s = level_bytes(x, m);
                 for (n, stencil) in [(s.0, false), (s.1, true)] {
                     let (mut left, mut l) = (n, Vec::new());
@@ -654,6 +660,7 @@ impl Reader {
             }
             work.push((x.clone(), parts));
         }
+        let flat = work.iter().filter(|(_, l)| l.iter().flat_map(|p| &p.2).all(|&(_, raw, packed)| packed as u64 <= 64 + raw as u64 / 1024)).map(|w| w.0.clone()).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let bad = Mutex::new(None::<String>);
         let one = |f: &mut std::fs::File, from: &mut Option<gpu::Buffer>, x: &Tex, parts: &Parts| -> Result<(), String> {
@@ -709,7 +716,7 @@ impl Reader {
             }
         });
         gpu.collect();
-        bad.into_inner().map_or(Ok(()), Err)
+        bad.into_inner().map_or(Ok(flat), Err)
     }
 }
 
@@ -768,7 +775,7 @@ mod tests {
         let k = Kept {
             card: "a card".into(),
             places: vec![(0x10_0000_0000, 1 << 20)],
-            images: vec![KeptImage { t: [1, 2, 3, 4, 5, 6, 7, 8], kind: 2, written: true, stencil: 0x99, first: 40, looks: vec![([8, 7, 6, 5, 4, 3, 2, 1], true, 50)] }],
+            images: vec![KeptImage { t: [1, 2, 3, 4, 5, 6, 7, 8], kind: 2, written: true, stencil: 0x99, first: 40, looks: vec![([8, 7, 6, 5, 4, 3, 2, 1], true, 50)], drop: 3 }],
             samplers: vec![([1, 2, 3, 4], 5)],
             cleared: vec![(0x202, 0xcc0010)],
             gds: vec![1, 2, 3],

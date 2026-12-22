@@ -82,7 +82,9 @@ impl Regs {
             address: lo << 8 | (hi & 0xFF) << 40,
             rsrc1: s[sh::COMPUTE_PGM_RSRC1 as usize],
             rsrc2: s[sh::COMPUTE_PGM_RSRC2 as usize],
-            threads: [0, 1, 2].map(|k| s[sh::COMPUTE_NUM_THREAD_X as usize + k] & 0x3FF),
+            // (NUM_THREAD_FULL has 16 bits. Ten were read until 2026-12-22: a group of 1,024 threads came out as one of none, and
+            // the particles' lists were sorted and emptied in part.)
+            threads: [0, 1, 2].map(|k| s[sh::COMPUTE_NUM_THREAD_X as usize + k] & 0xFFFF),
             user,
         }
     }
@@ -134,5 +136,7 @@ mod tests {
         assert_eq!(c.threads, [64, 1, 1]);
         assert_eq!(c.user_sgprs(), 4);
         assert_eq!(&c.user[..4], &[7, 0, 0, 9]);
+        r.set(Space::Sh, sh::COMPUTE_NUM_THREAD_X, &[1024 | 0x0400_0000, 1, 1]);
+        assert_eq!(r.compute().threads, [1024, 1, 1]);
     }
 }

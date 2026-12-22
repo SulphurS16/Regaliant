@@ -227,20 +227,20 @@ fn compare(f: u32) -> gpu::Compare {
     gpu::Compare::from_index(f & 7)
 }
 
-/// The console's stencil operation (DB_STENCIL_CONTROL's) as Direct3D 11 numbers it, less one (the
-/// `gpu` layer's): keep, zero, replace, increment clamped, decrement clamped, invert, increment,
-/// decrement.
+/// The console's stencil operation (DB_STENCIL_CONTROL's: 0 keep, 1 zero, 2 ones, 3 replace with the test
+/// value, 4 replace with the operation's value, 5 and 6 add and subtract up to the limit, 7 invert, 8 and 9
+/// add and subtract round it, 10-15 logic) as Direct3D 11 numbers it, less one (the `gpu` layer's): keep,
+/// zero, replace, increment clamped, decrement clamped, invert, increment, decrement. (The game uses neither
+/// ones nor logic, nor an operation's value other than the test value: the released renderer's census.)
 fn stencil_op(o: u32) -> u8 {
     match o & 0xF {
-        0 => 0,
         1 => 1,
-        2 => 2,
-        3 => 2,
-        4 => 6,
-        5 => 7,
-        6 => 3,
-        7 => 4,
-        8 => 5,
+        3 | 4 => 2,
+        5 => 3,
+        6 => 4,
+        7 => 5,
+        8 => 6,
+        9 => 7,
         _ => 0,
     }
 }
@@ -418,5 +418,21 @@ impl Gfx {
             compression_only: matches!(cb_mode, 2 | 5 | 6) || render & (1 << 4) != 0,
             clamp: c(cx::PA_CL_CLIP_CNTL) & (3 << 26) != 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stencil_op;
+
+    /// Against Vulkan's names through the `gpu` layer's order (keep, zero, replace, increment clamped, decrement
+    /// clamped, invert, increment, decrement): 4 came out as an increment until 2026-12-22, and the lights that ask
+    /// the stencil plane what they may touch were lost.
+    #[test]
+    fn stencil_operations_are_the_consoles() {
+        let names = ["keep", "zero", "replace", "add to the limit", "subtract to the limit", "invert", "add", "subtract"];
+        let l: Vec<&str> = (0..10).map(|o| names[stencil_op(o) as usize]).collect();
+        assert_eq!(l, ["keep", "zero", "keep", "replace", "replace", "add to the limit", "subtract to the limit", "invert", "add", "subtract"]);
+        assert_eq!(stencil_op(0x34), stencil_op(4));
     }
 }

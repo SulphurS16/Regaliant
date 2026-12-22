@@ -256,7 +256,11 @@ pub fn init() {
         crate::info!("render: the loop watchdog's limit is {n} blocks an invocation (DS_LOOP_LIMIT)");
     }
     let t = std::time::Instant::now();
-    // (What the driver compiled in earlier runs: its own file beside the store of programs, `keep_compiled`.)
+    // (What the driver compiled in earlier runs: each pipeline's own binaries in a file of the port's, or where the
+    // device can't hand them out its whole cache, `keep_compiled`. NVIDIA's driver holds about a gigabyte for every
+    // program of the PC together, and lets go of ours.)
+    let _ = std::fs::create_dir_all(crate::native_rt::native_cache());
+    *gpulayer::BINARIES.lock() = Some(crate::native_rt::native_cache().join("pipelines.kept"));
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = gpulayer::Gpu::new(&compiled, validate, None).and_then(|gpu| {
         default_samplers(gpu)?;
@@ -266,6 +270,12 @@ pub fn init() {
     });
     match made {
         Ok(p) => {
+            // (`DS_RENDER_DROP=<n>`: textures from files without their n largest levels, for test runs beside other
+            // programs that need the card's memory.)
+            if let Some(n) = std::env::var("DS_RENDER_DROP").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+                p.images.without.store(n.min(4), std::sync::atomic::Ordering::Relaxed);
+                crate::info!("render: textures from files are made without their {n} largest levels (DS_RENDER_DROP)");
+            }
             let c = &p.gpu.caps;
             crate::info!(
                 "render: the full-native renderer (DS_RENDERER=new): {} ({}), {} MiB of video memory, imports aligned to {:#x}, {} lanes usually; device and address space made in {:.0} ms{}",
@@ -285,7 +295,12 @@ pub fn init() {
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);
-                    let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keep_compiled);
+                    if gpu().is_some_and(|g| g.binaries().is_none()) {
+                        let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keep_compiled);
+                    } else {
+                        // (Not needed beside the store: several hundred MiB, read at every start.)
+                        let _ = std::fs::remove_file(compiled_file());
+                    }
                 }
                 Err(e) => {
                     crate::error!("render: the submissions' builder could not start: {e}");

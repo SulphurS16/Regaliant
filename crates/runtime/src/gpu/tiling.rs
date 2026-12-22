@@ -454,6 +454,16 @@ impl Layout {
     /// cache's staging memory: no intermediate copies). Elements beyond
     /// `src` are written as zeros.
     pub fn detile_into(&self, src: &[u8], mip: usize, slice: u32, dst: &mut [u8]) {
+        self.detile_at(src, slice as u64 * self.slice_size, mip, slice, dst);
+    }
+
+    /// `detile_into` from the slice's own bytes (an array whose other slices have no memory yet).
+    pub fn detile_slice(&self, src: &[u8], mip: usize, slice: u32, dst: &mut [u8]) {
+        self.detile_at(src, 0, mip, slice, dst);
+    }
+
+    /// `at`: where array slice `slice` begins in `src`.
+    fn detile_at(&self, src: &[u8], at: u64, mip: usize, slice: u32, dst: &mut [u8]) {
         let m = &self.mips[mip];
         let e = 1usize << self.elem_log2;
         let (w, h) = (m.width as usize, m.height as usize);
@@ -463,21 +473,21 @@ impl Layout {
         }
         let threads = if dst.len() >= 1 << 20 { super::pool::threads() } else { 1 };
         if threads <= 1 {
-            self.detile_rows(src, m, slice, 0, dst);
+            self.detile_rows(src, at, m, slice, 0, dst);
             return;
         }
         let rows = h.div_ceil(threads);
-        super::pool::for_each_chunk_mut(dst, rows * w * e, &|k, chunk| self.detile_rows(src, m, slice, k * rows, chunk));
+        super::pool::for_each_chunk_mut(dst, rows * w * e, &|k, chunk| self.detile_rows(src, at, m, slice, k * rows, chunk));
     }
 
     /// Detiles whole rows starting at row `y0` into `out`.
-    fn detile_rows(&self, src: &[u8], m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
+    fn detile_rows(&self, src: &[u8], at: u64, m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
         match self.elem_log2 {
-            0 => self.rows_n::<1>(src, m, slice, y0, out),
-            1 => self.rows_n::<2>(src, m, slice, y0, out),
-            2 => self.rows_n::<4>(src, m, slice, y0, out),
-            3 => self.rows_n::<8>(src, m, slice, y0, out),
-            _ => self.rows_n::<16>(src, m, slice, y0, out),
+            0 => self.rows_n::<1>(src, at, m, slice, y0, out),
+            1 => self.rows_n::<2>(src, at, m, slice, y0, out),
+            2 => self.rows_n::<4>(src, at, m, slice, y0, out),
+            3 => self.rows_n::<8>(src, at, m, slice, y0, out),
+            _ => self.rows_n::<16>(src, at, m, slice, y0, out),
         }
     }
 
@@ -488,13 +498,13 @@ impl Layout {
     /// their 64 rows: `detile_speed` 2.2-2.6x faster from the caches, 1.9x
     /// from memory; in play 13% less detiling time a MiB, FINDINGS.md
     /// 2026-11-02 night). Tail mips take `rows_any`.
-    fn rows_n<const N: usize>(&self, src: &[u8], m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
+    fn rows_n<const N: usize>(&self, src: &[u8], at: u64, m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
         if m.tail.is_some() {
-            return self.rows_any::<N>(src, m, slice, y0, out);
+            return self.rows_any::<N>(src, at, m, slice, y0, out);
         }
         let w = m.width as usize;
         let rows = out.len() / (w * N).max(1);
-        let base = slice as u64 * self.slice_size + m.offset;
+        let base = at + m.offset;
         let lh = self.block_h.trailing_zeros();
         let (bw, mh) = (self.block_w as usize, self.block_h as usize - 1);
         let bsize = 1usize << self.block_log2;
@@ -538,9 +548,9 @@ impl Layout {
 
     /// `offset` per element without divisions (block sizes are powers of
     /// two) and fixed-size element copies, row by row (any mip).
-    fn rows_any<const N: usize>(&self, src: &[u8], m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
+    fn rows_any<const N: usize>(&self, src: &[u8], at: u64, m: &MipLayout, slice: u32, y0: usize, out: &mut [u8]) {
         let w = m.width as usize;
-        let base = slice as u64 * self.slice_size + m.offset;
+        let base = at + m.offset;
         let (tx, ty) = m.tail.map(|(a, b)| (a as usize, b as usize)).unwrap_or((0, 0));
         let (lw, lh) = (self.block_w.trailing_zeros(), self.block_h.trailing_zeros());
         let (mw, mh) = (self.block_w as usize - 1, self.block_h as usize - 1);
@@ -600,6 +610,12 @@ mod tests {
                         let mut got = Vec::new();
                         l.detile(src, mip, slice, &mut got);
                         assert!(got == want, "sw {sw} elem {el} {tw}x{th} mip {mip} slice {slice} source {cut} of {size}");
+                        if cut == size {
+                            // (The slice alone.)
+                            let from = slice as usize * l.slice_size as usize;
+                            l.detile_slice(&src[from..from + l.slice_size as usize], mip, slice, &mut got);
+                            assert!(got == want, "sw {sw} elem {el} {tw}x{th} mip {mip} slice {slice} by itself");
+                        }
                     }
                 }
             }
@@ -653,9 +669,9 @@ mod tests {
                 let m = &l.mips[i];
                 let n = m.width as usize * m.height as usize * 16;
                 if blocks {
-                    l.rows_n::<16>(src, m, 0, 0, &mut out[off..off + n]);
+                    l.rows_n::<16>(src, 0, m, 0, 0, &mut out[off..off + n]);
                 } else {
-                    l.rows_any::<16>(src, m, 0, 0, &mut out[off..off + n]);
+                    l.rows_any::<16>(src, 0, m, 0, 0, &mut out[off..off + n]);
                 }
                 off += n;
             }

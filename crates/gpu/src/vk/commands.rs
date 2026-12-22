@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering::*;
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
+    /// `Table::version` when the set was bound in it (0: not begun).
+    pub set: u64,
 }
 
 pub struct Commands {
@@ -88,7 +90,9 @@ impl Gpu {
     pub fn commands(&'static self) -> Result<Commands, String> {
         let ready = self.ready_commands.lock().pop();
         let r = match ready {
-            Some(r) => r,
+            Some(r) if r.set == self.table.version() => r,
+            // (What the shared set holds was changed since: a recording it is bound in is void.)
+            Some(r) => self.begin(Some(r))?,
             None => {
                 let done = self.finished();
                 let free = {
@@ -108,7 +112,7 @@ impl Gpu {
         self.free_commands.lock().retain_mut(|x| {
             let over = x.0 <= done;
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw });
+                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0 });
             }
             !over
         });
@@ -120,7 +124,7 @@ impl Gpu {
     fn begin(&self, free: Option<Recorder>) -> Result<Recorder, String> {
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
-            let r = match free {
+            let mut r = match free {
                 Some(r) => {
                     err("reset commands", self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
                     r
@@ -128,9 +132,10 @@ impl Gpu {
                 None => {
                     let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw }
+                    Recorder { pool, raw, set: 0 }
                 }
             };
+            r.set = self.table.version();
             err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
             let cmd = r.raw;
             for p in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
