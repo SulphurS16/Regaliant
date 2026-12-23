@@ -168,6 +168,9 @@ pub struct Space {
     twins: RwLock<Vec<Twin>>,
     left: std::sync::OnceLock<(Arc<Import>, Arc<Import>)>,
     watch: std::sync::OnceLock<Watch>,
+    /// (A test, `frame --needs`: the 64 KiB windows of the game's addresses the recorder itself hands to the card; None: nobody asks.)
+    pub used: Mutex<Option<std::collections::HashSet<u64>>>,
+    asks: std::sync::atomic::AtomicBool,
     /// Stretches and bytes sent over for the twins, how often there were any, the microseconds to find and record them.
     pub sent: [std::sync::atomic::AtomicU64; 4],
     zero: Buffer,
@@ -228,6 +231,8 @@ impl Space {
             twins: RwLock::new(Vec::new()),
             left: std::sync::OnceLock::new(),
             watch: std::sync::OnceLock::new(),
+            used: Mutex::new(None),
+            asks: Default::default(),
             sent: Default::default(),
             zero,
             sink: gpu.buffer(64 << 10)?,
@@ -243,6 +248,21 @@ impl Space {
 
     pub fn gpu(&self) -> &'static Gpu {
         self.gpu
+    }
+
+    /// From now on `used` is filled in.
+    pub fn ask(&self) {
+        *self.used.lock() = Some(Default::default());
+        self.asks.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The recorder hands the card `bytes` at `guest` (`used`).
+    pub fn uses(&self, guest: u64, bytes: u64) {
+        if self.asks.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(l) = self.used.lock().as_mut()
+        {
+            l.extend(guest >> WINDOW_SHIFT..=(guest + bytes.max(1) - 1) >> WINDOW_SHIFT);
+        }
     }
 
     /// The address block's header programs read (`rdna::translate::ADDR_HEADER_DWORDS`): the zero
@@ -598,15 +618,28 @@ impl Space {
             return Ok(());
         }
         let mut c = self.gpu.commands_on(Queue::Copies)?;
-        if c.queue() == Queue::Main {
-            c.buffers(Access::Work, Access::CopyTo);
-            c.barriers();
-        }
+        // (Copies have an order only across a barrier: those of the last time come before these, zeros before what goes in their
+        // place, and what goes to one place twice in the order it was asked for.)
+        c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyTo);
+        c.barriers();
+        let zeros = !p.zeros.is_empty();
         for (own, at, n) in p.zeros.drain(..) {
             c.fill_buffer(&own.buffer, at, n, 0);
         }
         if let Some(from) = p.from.take() {
+            if zeros {
+                c.buffers(Access::CopyTo, Access::CopyTo);
+                c.barriers();
+            }
+            let mut taken: BTreeMap<(usize, u64), u64> = BTreeMap::new();
             for (own, at, o, n) in p.bytes.drain(..) {
+                let who = Arc::as_ptr(&own) as usize;
+                if taken.range(..(who, at + n)).next_back().is_some_and(|(k, m)| k.0 == who && k.1 + m > at) {
+                    c.buffers(Access::CopyTo, Access::CopyTo);
+                    c.barriers();
+                    taken.clear();
+                }
+                taken.insert((who, at), n);
                 c.copy_buffer(&from, o, &own.buffer, at, n);
             }
         }

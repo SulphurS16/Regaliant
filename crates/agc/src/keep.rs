@@ -659,16 +659,16 @@ impl Reader {
         Ok(l)
     }
 
-    /// The memory as it was, each piece handed to `put` (address, bytes) by several threads.
-    pub fn memory(&self, put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
+    /// The memory as it was, each piece `want` asks for (address, bytes) handed to `put` by several threads.
+    pub fn memory(&self, want: &(dyn Fn(u64, u64) -> bool + Sync), put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
         let f = std::fs::File::open(self.dir.join("memory.bin")).map_err(|e| format!("memory.bin: {e}"))?;
-        pieces(&mut std::io::BufReader::with_capacity(4 << 20, f), usize::MAX, put)
+        pieces(&mut std::io::BufReader::with_capacity(4 << 20, f), usize::MAX, want, put)
     }
 
     /// The memory step `k` changed (the steps in order, each once).
     pub fn step(&mut self, k: usize, put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
         let n = self.kept.steps.get(k).map_or(0, |s| s.pieces) as usize;
-        pieces(&mut self.steps, n, put)
+        pieces(&mut self.steps, n, &|_, _| true, put)
     }
 
     /// Back to the first step's memory.
@@ -775,7 +775,7 @@ impl Reader {
     }
 }
 
-fn pieces(f: &mut (impl Read + Send), most: usize, put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
+fn pieces(f: &mut (impl Read + Send), most: usize, want: &(dyn Fn(u64, u64) -> bool + Sync), put: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<(), String> {
     let bad = Mutex::new(None::<String>);
     let left = std::sync::atomic::AtomicUsize::new(most);
     let f = Mutex::new(f);
@@ -793,6 +793,7 @@ fn pieces(f: &mut (impl Read + Send), most: usize, put: &(dyn Fn(u64, &[u8]) + S
                         next_piece(&mut **g)
                     };
                     match p {
+                        Ok(Some((a, raw, _))) if !want(a, raw as u64) => {}
                         Ok(Some((a, raw, z))) => match zstd::bulk::decompress(&z, raw as usize) {
                             Ok(b) => put(a, &b),
                             Err(e) => *bad.lock() = Some(e.to_string()),

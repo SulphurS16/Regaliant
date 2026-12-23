@@ -2770,6 +2770,7 @@ pub fn shutdown(code: i32) -> ! {
     gpu::pcache::clear_crash_suspects();
     ::native::store::clear_crash_suspects();
     gpu::upscale::streamline_trial_end();
+    render::upscale::leaving();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
     info!("shutdown with status {code}\n{}", thread_summary());

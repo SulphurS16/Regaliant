@@ -5,7 +5,8 @@ use super::resources::{Buffer, Image, View, compare};
 use super::{Gpu, Pipeline, err};
 use crate::{Access, Load, Queue, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
-use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
@@ -14,6 +15,8 @@ pub(crate) struct Recorder {
     pub set: u64,
     /// The queue its pool is for.
     pub queue: Queue,
+    /// It may be submitted more than once.
+    pub again: bool,
 }
 
 pub struct Commands {
@@ -53,17 +56,30 @@ fn new<T: PartialEq>(set: &mut Option<T>, now: T) -> bool {
 // SAFETY: a recording moves between threads only as a whole.
 unsafe impl Send for Commands {}
 
-/// A finished recording, to submit once.
-pub struct Submission {
+/// A finished recording, to submit: once, or as often as wanted where it was begun for that (`Gpu::commands_again`). Whoever keeps a
+/// copy of it keeps its memory.
+#[derive(Clone)]
+pub struct Submission(Arc<Held>);
+
+struct Held {
     r: Option<Recorder>,
     gpu: &'static Gpu,
+    /// The last submission it was part of.
+    last: AtomicU64,
 }
-unsafe impl Send for Submission {}
+unsafe impl Send for Held {}
+unsafe impl Sync for Held {}
 
-impl Drop for Submission {
+impl Submission {
+    pub fn again(&self) -> bool {
+        self.0.r.as_ref().is_some_and(|r| r.again)
+    }
+}
+
+impl Drop for Held {
     fn drop(&mut self) {
         if let Some(r) = self.r.take() {
-            self.gpu.free_commands.lock().push((0, r));
+            self.gpu.free_commands.lock().push((self.last.load(Acquire), r));
         }
     }
 }
@@ -159,22 +175,31 @@ impl Gpu {
 
     /// A new recording for `queue` (`Queue::Main` where the device has no such one).
     pub fn commands_on(&'static self, queue: Queue) -> Result<Commands, String> {
+        self.recording(queue, false)
+    }
+
+    /// The same, to be submitted more than once.
+    pub fn commands_again(&'static self, queue: Queue) -> Result<Commands, String> {
+        self.recording(queue, true)
+    }
+
+    fn recording(&'static self, queue: Queue, again: bool) -> Result<Commands, String> {
         let queue = self.there(queue);
         let ready = {
             let mut g = self.ready_commands.lock();
-            g.iter().rposition(|r| r.queue == queue).map(|i| g.swap_remove(i))
+            g.iter().rposition(|r| r.queue == queue && !again).map(|i| g.swap_remove(i))
         };
         let r = match ready {
             Some(r) if r.set == self.table.version() => r,
             // (What the shared set holds was changed since: a recording it is bound in is void.)
-            Some(r) => self.begin(Some(r), queue)?,
+            Some(r) => self.begin(Some(r), queue, again)?,
             None => {
                 let done = self.finished();
                 let free = {
                     let mut g = self.free_commands.lock();
                     g.iter().position(|x| x.0 <= done && x.1.queue == queue).map(|i| g.swap_remove(i).1)
                 };
-                self.begin(free, queue)?
+                self.begin(free, queue, again)?
             }
         };
         Ok(Commands { gpu: self, queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), set: Set::default() })
@@ -187,16 +212,16 @@ impl Gpu {
         self.free_commands.lock().retain_mut(|x| {
             let over = x.0 <= done;
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0, queue: x.1.queue });
+                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0, queue: x.1.queue, again: false });
             }
             !over
         });
-        let l: Vec<_> = free.into_iter().filter_map(|r| { let q = r.queue; self.begin(Some(r), q) }.map_err(|e| crate::say(2, &e)).ok()).collect();
+        let l: Vec<_> = free.into_iter().filter_map(|r| { let q = r.queue; self.begin(Some(r), q, false) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);
     }
 
     /// A recording begun: one the device is done with, or a new one.
-    fn begin(&self, free: Option<Recorder>, queue: Queue) -> Result<Recorder, String> {
+    fn begin(&self, free: Option<Recorder>, queue: Queue, again: bool) -> Result<Recorder, String> {
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
             let mut r = match free {
@@ -208,11 +233,13 @@ impl Gpu {
                     let family = self.families[queue as usize];
                     let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw, set: 0, queue }
+                    Recorder { pool, raw, set: 0, queue, again }
                 }
             };
-            r.set = self.table.version();
-            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
+            (r.set, r.again) = (self.table.version(), again);
+            // (Its next submission may come before the last is done.)
+            let flags = if again { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
+            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(flags)))?;
             let cmd = r.raw;
             for &p in points(queue) {
                 self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[self.table.set], &[]);
@@ -247,7 +274,7 @@ impl Gpu {
     }
 
     fn submitted_to(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
-        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
+        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.0.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         let n = self.submitted.load(Acquire) + 1;
@@ -264,7 +291,7 @@ impl Gpu {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)];
-        // SAFETY: the queue is held; the recordings are finished and submitted once.
+        // SAFETY: the queue is held; the recordings are finished, and submitted once but for those begun for more.
         let r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
         if r == Err(vk::Result::ERROR_DEVICE_LOST) {
             self.lost();
@@ -273,9 +300,8 @@ impl Gpu {
         self.open.lock()[queue as usize].push_back(n);
         self.submitted.store(n, Release);
         drop(q);
-        let mut g = self.free_commands.lock();
-        for mut s in l {
-            g.push((n, s.r.take().unwrap()));
+        for s in &l {
+            s.0.last.store(n, Release);
         }
         Ok(n)
     }
@@ -299,7 +325,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), gpu: self.gpu }
+        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0) }))
     }
 
     pub fn gpu(&self) -> &'static Gpu {

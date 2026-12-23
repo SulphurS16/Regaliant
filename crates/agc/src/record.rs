@@ -369,6 +369,7 @@ impl Effect {
 
 /// Whether the card can write `n` dwords at `addr` as a label, and where they lie.
 pub(crate) fn label_place(space: &Space, addr: u64, n: usize) -> Result<crate::space::Place, &'static str> {
+    space.uses(addr, 4 * n as u64);
     let Some(p) = space.find(addr) else { return Err("which no imported mapping shows") };
     if addr + 4 * n as u64 > p.guest + p.size || addr & 3 != 0 || n == 0 || n > 16384 {
         return Err("of an odd size or place");
@@ -1404,6 +1405,7 @@ impl Recorder {
 
     /// Where game address `a` lies, held by the recording from here on.
     fn near(&mut self, a: u64) -> Option<Spot> {
+        self.space.uses(a, 12);
         let k = (a >> 22) as usize % NEAR;
         let version = self.space.version();
         let old = self.near[k].as_ref().is_some_and(|x| x.version == version && a.wrapping_sub(x.place.guest) < x.place.size);
@@ -1609,6 +1611,10 @@ impl Recorder {
         });
         self.want();
         self.before_work(false);
+        self.space.uses(dst, bytes);
+        if fill.is_none() {
+            self.space.uses(src, bytes);
+        }
         let mut done = 0u64;
         while done < bytes {
             let Some(d) = self.space.find(dst + done) else { break };
@@ -1646,6 +1652,7 @@ impl Recorder {
         let Some(place) = place else {
             return self.left_out(0x100A, "LOD statistics into memory the card doesn't see");
         };
+        self.space.uses(to, BYTES);
         let shared = self.shared.clone();
         let made = shared.lod_report.get_or_init(|| {
             let made = self.gpu.module(&rdna::kernels::lod_report()).and_then(|m| self.gpu.compute(&m, 0));
@@ -1877,6 +1884,8 @@ impl Recorder {
         let Some(d) = self.near(to).filter(|d| d.left >= bytes && to % 4 == 0) else { return false };
         let Some(s) = self.near(from).filter(|s| s.left >= reads && from % 4 == 0) else { return false };
         const LARGE: u64 = 256 << 10;
+        self.space.uses(to, bytes);
+        self.space.uses(from, reads);
         self.before_copy(to, from, bytes);
         if bytes >= LARGE && !same {
             self.end_pass();
@@ -2015,6 +2024,7 @@ impl Recorder {
         }
         let args = self.q.bases[1].wrapping_add(p(0) as u64);
         let bytes = (most as u64 - 1) * stride as u64 + record as u64;
+        self.space.uses(args, bytes);
         let Some(at) = self.near(args).filter(|x| bytes <= x.left && args % 4 == 0) else {
             self.once("indirect-args", 1, &format!("render: an indirect draw's arguments at {args:#x} ({most} of {stride} bytes), which no imported mapping shows whole"));
             self.leave("indirect draw whose arguments no imported mapping shows");
@@ -2396,6 +2406,9 @@ impl Recorder {
             _ => (q.index_base, q.index_size),
         };
         let index_at = if indexed { self.near(index_base) } else { None };
+        if indexed {
+            self.space.uses(index_base, if index_size > 0 { index_size as u64 * if r.g.wide_indices { 4 } else { 2 } } else { 1 << 20 });
+        }
         if indexed && index_at.is_none() {
             self.once("indices", 1, &format!("render: an indexed draw (opcode {kind:#x}) of {:#x} and {:#x} left out: no mapping the card has shows its indices at {index_base:#x} ({index_size} of them)", vs.address, ps.address));
             return self.leave("indexed draw whose indices no imported mapping shows");

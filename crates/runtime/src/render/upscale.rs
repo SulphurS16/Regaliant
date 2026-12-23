@@ -3,7 +3,8 @@
 //!
 //! **A library that ends the game.** The makers' libraries are the player's own files, loaded into the game: one that isn't signed by its
 //! maker is left alone, and a step into one that a start did not come out of is noted (`upscaler-trial-*.txt`, there only while the step
-//! runs): the next start says so and goes on without that upscaler until its files or the driver change.
+//! runs). One such start may have been ended by something else (the player, the power): the next tries again. After two in a row
+//! (`upscaler-ended-*.txt` counts them) the port goes on without that upscaler until its files or the driver change.
 
 use crate::gpu::upscale::Kind;
 use parking_lot::Mutex;
@@ -41,9 +42,33 @@ impl Drop for Trial {
     }
 }
 fn trial(m: Method, step: &str) -> Trial {
-    let p = notes().join(format!("upscaler-trial-{m:?}.txt").to_lowercase());
+    let p = note(m, "trial");
     let _ = std::fs::write(&p, format!("{} {step}\n", std::process::id()));
     Trial(p)
+}
+fn note(m: Method, what: &str) -> PathBuf {
+    notes().join(format!("upscaler-{what}-{m:?}.txt").to_lowercase())
+}
+
+/// An orderly end: a step under way was not what ended the game.
+pub fn leaving() {
+    for (_, m, ..) in ALL {
+        let _ = std::fs::remove_file(note(m, "trial"));
+    }
+}
+
+/// How often in a row a start ended inside `m`, as it is `now`, and in which step last; one more where a start left its note.
+fn ended(m: Method, now: &str) -> (u32, String) {
+    let (mark, p) = (note(m, "trial"), note(m, "ended"));
+    let before = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut l = before.lines();
+    let mut r = if l.next() == Some(now) { (l.next().and_then(|n| n.trim().parse().ok()).unwrap_or(0), l.next().unwrap_or("").trim().to_string()) } else { (0, String::new()) };
+    if let Ok(step) = std::fs::read_to_string(&mark) {
+        r = (r.0 + 1, step.trim().to_string());
+        let _ = std::fs::write(&p, format!("{now}\n{}\n{}\n", r.0, r.1));
+        let _ = std::fs::remove_file(&mark);
+    }
+    r
 }
 
 /// What decides whether a library behaves: its files and the driver.
@@ -69,15 +94,14 @@ pub fn wishes() -> Option<&'static upscale::Wishes> {
             upscale::refuse(m, "turned off for this run");
             continue;
         }
-        let (mark, refused, now) = (notes().join(format!("upscaler-trial-{m:?}.txt").to_lowercase()), notes().join(format!("upscaler-refused-{m:?}.txt").to_lowercase()), identity(files));
-        if let Ok(step) = std::fs::read_to_string(&mark) {
-            let _ = std::fs::remove_file(&mark);
-            let _ = std::fs::write(&refused, format!("{now}\n{step}"));
-        }
-        let why = match std::fs::read_to_string(&refused) {
-            Ok(t) if t.lines().next() == Some(&now) => Some(format!("an earlier start ended inside it ({})", t.lines().nth(1).unwrap_or("").trim())),
-            _ => files.iter().find_map(|f| crate::gpu::upscale::check_signature(&dir.join(f), maker).err()),
+        let (times, step) = ended(m, &identity(files));
+        let why = match times {
+            0 | 1 => files.iter().find_map(|f| crate::gpu::upscale::check_signature(&dir.join(f), maker).err()),
+            _ => Some(format!("{times} starts in a row ended inside it ({step})")),
         };
+        if times == 1 {
+            crate::warn!("render: the last start ended inside {} ({step}): it is tried once more", m.vendor_name());
+        }
         match why {
             Some(w) => {
                 crate::warn!("render: {} is left out: {w}", m.vendor_name());
@@ -447,6 +471,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     s.pictures = s.pictures.saturating_add(1);
     if s.pictures == 8 {
         s.trial = None;
+        let _ = std::fs::remove_file(note(m, "ended"));
     }
     s.last = Some(now);
     s.made += 1;

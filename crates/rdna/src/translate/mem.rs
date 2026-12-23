@@ -383,7 +383,10 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let (dev, inr) = match v.place {
-        Some(p) => (e(tr.b.i_add(u64t, None, p.dev, o))?, inr),
+        Some(p) => {
+            mark(tr, p.dev, off, inr, bytes)?;
+            (e(tr.b.i_add(u64t, None, p.dev, o))?, inr)
+        }
         None => {
             let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
             let (dev, mapped) = pt_translate(tr, ga, Some(v.r))?;
@@ -558,6 +561,42 @@ fn place_load_format(tr: &mut T, p: super::Place, sr: u32, addr: Word, n: usize)
     Ok(out)
 }
 
+/// A test (`frame --needs`): the address of a buffer of [`MARK_SLOTS`] dwords in which programs note how far from each place they
+/// looked up they really come, in steps of 64 KiB of the card's addresses (dword (place >> 16) % `MARK_SLOTS`; 0: nowhere).
+pub static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const MARK_SLOTS: u32 = 1 << 24;
+
+/// `bytes` at `off` from a place at `dev` are read or written where `inside` holds (`MARKS`).
+fn mark(tr: &mut T, dev: Word, off: Word, inside: Word, bytes: u32) -> R<()> {
+    let m = MARKS.load(std::sync::atomic::Ordering::Relaxed);
+    if m == 0 {
+        return Ok(());
+    }
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let o = e(tr.b.u_convert(u64t, None, off))?;
+    let k = tr.u64c(bytes as u64 - 1);
+    let end = e(tr.b.i_add(u64t, None, dev, o))?;
+    let end = e(tr.b.i_add(u64t, None, end, k))?;
+    let k16 = tr.u(16);
+    let from = e(tr.b.shift_right_logical(u64t, None, dev, k16))?;
+    let to = e(tr.b.shift_right_logical(u64t, None, end, k16))?;
+    let n = e(tr.b.i_sub(u64t, None, to, from))?;
+    let n = e(tr.b.u_convert(u, None, n))?;
+    let (one, z) = (tr.u(1), tr.u(0));
+    let n = e(tr.b.i_add(u, None, n, one))?;
+    let n = e(tr.b.select(u, None, inside, n, z))?;
+    let mask = tr.u64c(MARK_SLOTS as u64 - 1);
+    let slot = e(tr.b.bitwise_and(u64t, None, from, mask))?;
+    let two = tr.u(2);
+    let slot = e(tr.b.shift_left_logical(u64t, None, slot, two))?;
+    let at = tr.u64c(m);
+    let at = e(tr.b.i_add(u64t, None, at, slot))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let p = e(tr.b.convert_u_to_ptr(pt, None, at))?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    e(tr.b.atomic_u_max(u, None, p, scope, z, n)).map(drop)
+}
+
 /// An experiment (`agc::space::Space::flat`): where the table's span begins for the card.
 pub static FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -654,6 +693,7 @@ fn place_load(tr: &mut T, p: super::Place, off: Word, n: u32) -> R<Vec<Word>> {
     };
     let c = if super::x(8) { tr.bool_c(true) } else { e(tr.b.u_less_than(b, None, off, end))? };
     let zero = zero_page(tr)?;
+    mark(tr, p.dev, off, c, 4 * n)?;
     let a = place_at(tr, p, off, c, zero)?;
     let ty = dwords_type(tr, n);
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
@@ -697,6 +737,7 @@ fn place_store(tr: &mut T, p: super::Place, off: Word, vals: &[Word], act: Word)
         c = e(tr.b.logical_and(b, None, c, act))?;
     }
     let sink = tr.pt_addr.ok_or("the sink's address is not loaded")?;
+    mark(tr, p.dev, off, c, 4 * n)?;
     let a = place_at(tr, p, off, c, sink)?;
     let ty = dwords_type(tr, n);
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
@@ -758,6 +799,7 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let last = e(tr.b.i_sub(u, None, v.range, bytes))?;
         let le = e(tr.b.u_less_than_equal(b, None, off, last))?;
         let inr = e(tr.b.logical_and(b, None, fits, le))?;
+        mark(tr, dev, off, inr, 4 * n)?;
         let z = zero_page(tr)?;
         e(tr.b.select(u64t, None, inr, at, z))?
     };

@@ -1,0 +1,9 @@
+[package]
+name = "between"
+description = "This game's frames seen from another place: what its programs know of the camera, and how that is made anew"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

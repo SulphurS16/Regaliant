@@ -256,6 +256,12 @@ pub fn status() -> String {
     if let Some(g) = CHAINS.lock().as_ref() {
         let mut l: Vec<_> = g.iter().collect();
         l.sort_by_key(|x| std::cmp::Reverse(x.1[3]));
+        // (Every mapping with its chain's place in the list below: beside what a kept frame's work needs, `frame --needs`.)
+        if let Some(d) = crate::run_dir() {
+            let at: std::collections::HashMap<&Chain, usize> = l.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
+            let t: String = WHOSE.lock().iter().map(|(a, (n, c))| format!("{a:x} {n:x} {}\n", at.get(c).map_or(-1, |&k| k as i64))).collect();
+            let _ = std::fs::write(d.join("maps.txt"), t);
+        }
         for (who, e) in l.iter().take(60) {
             s += &format!("    render: memory: mapped for {}: {} now ({:.1} MiB), {} in all ({:.1} MiB), one at {:#x}\n", named(who), e[2], e[3] as f64 / 1048576.0, e[0], e[1] as f64 / 1048576.0, e[4]);
         }

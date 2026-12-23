@@ -18,6 +18,7 @@ zstd = { version = "0.13", default-features = false }
 # (The checks' reference: the game's library of programs, memory made up for them, `native::check`.)
 native = { path = "../native", default-features = false }
 # (The game's anti-aliasing step done by an upscaler, `frame --upscale`.)
+between = { path = "../between" }
 resolve = { path = "../resolve" }
 upscale = { path = "../upscale" }
 
