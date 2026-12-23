@@ -48,13 +48,9 @@ pub struct Program {
     /// Its resources as the analysis found them (diagnosis: the descriptors a dispatch reads, said
     /// for a program or an image `dump` names, and in a frame's inventory).
     pub res: Vec<rdna::analysis::Resource>,
-    /// It is the engine's copy (`COPY`).
+    /// It is the engine's copy (`known::COPY`).
     pub copies: bool,
 }
-
-/// The engine's copy, by the digest of its words: dword i of its second buffer becomes dword i % n of its first, for i below the
-/// first dword of its third, n the second one there (0x912e60 and 0x914e10 bind it). The recorder has the card copy by itself.
-const COPY: u128 = 0x5d522caa68d3a65a84693680d2bfe6f9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -300,6 +296,78 @@ fn read_pipeline(i: &mut In) -> Option<GfxKey> {
     Some(k)
 }
 
+/// The compute programs a store (`Programs::warm`'s file) holds: words, threads, COMPUTE_PGM_RSRC2 (for tools: `oneprog`).
+pub fn stored(path: &std::path::Path) -> Vec<(Vec<u32>, [u32; 3], u32)> {
+    let whole = std::fs::read(path).unwrap_or_default();
+    let mut l = Vec::new();
+    if whole.starts_with(STORE) {
+        let mut i = In(&whole[STORE.len()..]);
+        while let Some(b) = i.bytes() {
+            let mut r = In(b);
+            if r.u32() == Some(COMPUTE) {
+                if let (Some(rsrc2), Some(x), Some(y), Some(z), Some(code)) = (r.u32(), r.u32(), r.u32(), r.u32(), r.words()) {
+                    l.push((code, [x, y, z], rsrc2));
+                }
+            }
+        }
+    }
+    l
+}
+
+/// A compute program in the renderer's form: its module, its decoded words, what they reach. (`windows`: `Spec::pt_linear`; `wave`: a
+/// wave as one subgroup; `forms`: in `known`'s forms.)
+pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool, wave: bool, forms: bool, probe: Option<(u32, u32)>) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+    let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    let user = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
+    let plan = rdna::analysis::analyze(&insts, user, 0);
+    let mut spec = plain_spec(Stage::Compute);
+    spec.probe = probe;
+    spec.pt_linear = windows;
+    spec.user_sgprs = user;
+    spec.wave64 = wave64(&insts);
+    spec.cs_local_size = threads;
+    spec.cs_rsrc2 = rsrc2;
+    spec.resources = resources_for(&insts, &plan);
+    // (The wave as one subgroup where the device runs 32 lanes, as the checks translated them.)
+    spec.wave_sg = wave;
+    if forms {
+        crate::known::apply(code, &insts, &mut spec);
+    }
+    // (Experiments, `rdna::translate::X`.)
+    use rdna::translate::x;
+    if x(16) {
+        spec.dom_nest = !spec.dom_nest;
+    }
+    if x(32) {
+        (spec.per_lane, spec.lane_votes) = (true, true);
+    }
+    if x(64) {
+        spec.lockstep_off = true;
+    }
+    if x(128) {
+        spec.lane_guards = false;
+    }
+    if x(256) {
+        spec.wave_sg = false;
+    }
+    if x(512) {
+        spec.sg_waves = true;
+    }
+    if x(1024) {
+        spec.per_lane = true;
+    }
+    if x(2048) {
+        spec.sg_appends = true;
+    }
+    let (out, _) = rdna::translate::native::translate_native(&insts, &plan, &spec).map_err(|e| format!("translating: {e}"))?;
+    Ok((out, insts, plan))
+}
+
+/// The digest a program is known by (`known::COPY`).
+pub fn digest_of(code: &[u32]) -> u128 {
+    digest_words(code)
+}
+
 pub struct Programs {
     gpu: &'static Gpu,
     /// `probe`.
@@ -482,7 +550,15 @@ impl Programs {
 
     /// `f` translates the program at `address`: with the game's instructions named in the module where it is one written out and
     /// `LINES` asks for it (the others stay as they are, and the driver finds them compiled).
-    fn translated<R>(&self, address: u64, f: impl FnOnce() -> R) -> R {
+    fn translated<R>(&self, address: u64, code: &[u32], f: impl FnOnce() -> R) -> R {
+        // (Experiments: `AGC_X=<flags>:<digest's first 16 digits>+...`, `rdna::translate::X`; no list: every program.)
+        static X: std::sync::OnceLock<Option<(u32, Vec<u64>)>> = std::sync::OnceLock::new();
+        let x = X.get_or_init(|| {
+            let v = std::env::var("AGC_X").ok()?;
+            let (f, l) = v.split_once(':').unwrap_or((&v, ""));
+            Some((f.parse().ok()?, l.split('+').filter_map(|a| u64::from_str_radix(a, 16).ok()).collect()))
+        });
+        rdna::translate::X.with(|c| c.set(x.as_ref().filter(|x| x.1.is_empty() || x.1.contains(&((digest_words(code) >> 64) as u64))).map_or(0, |x| x.0)));
         let named = LINES.load(Relaxed) && self.dump.0.contains(&address);
         if named {
             rdna::translate::DEBUG_LINES.store(true, Relaxed);
@@ -550,6 +626,16 @@ impl Programs {
         p
     }
 
+    /// A translated module as this device takes it (`gpu::declare`).
+    fn declared(&self, spirv: Vec<u32>) -> Vec<u32> {
+        let c = &self.gpu.caps;
+        if c.lanes_seen {
+            return spirv;
+        }
+        let m = if c.reconverge { gpu::declare::meets(&spirv) } else { None }.unwrap_or(spirv);
+        gpu::declare::nan_rules(&m, c.nan_widths).unwrap_or(m)
+    }
+
     /// What the translator could not do in a program, said once for each kind of it (the addresses and
     /// numbers aside), its first words naming the program.
     fn warned(&self, address: u64, stage: &str, code: &[u32], warnings: &[String]) {
@@ -587,36 +673,22 @@ impl Programs {
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
         }
-        let insts = match rdna::decode_program(code) {
-            Ok(i) => i,
-            Err(e) => return failed(format!("decoding: {}", e.0)),
-        };
-        let user = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
-        let plan = rdna::analysis::analyze(&insts, user, 0);
-        let mut spec = plain_spec(Stage::Compute);
-        spec.probe = self.probed.lock().filter(|p| p.0 == address).map(|p| (p.1, p.2));
-        spec.pt_linear = self.windows;
-        spec.user_sgprs = user;
-        spec.wave64 = wave64(&insts);
-        spec.cs_local_size = threads;
-        spec.cs_rsrc2 = rsrc2;
-        spec.resources = resources_for(&insts, &plan);
-        // (The wave as one subgroup where the device runs 32 lanes, as the checks translated them.)
+        let probe = self.probed.lock().filter(|p| p.0 == address).map(|p| (p.1, p.2));
         let lanes = self.gpu.caps.lanes;
-        spec.wave_sg = (lanes.0..=lanes.1).contains(&32);
-        let (out, _layout) = match self.translated(address, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
+        let wave = (lanes.0..=lanes.1).contains(&32);
+        let (out, insts, plan) = match self.translated(address, code, || compute_module(code, threads, rsrc2, self.windows, wave, self.gpu.caps.lanes_seen, probe)) {
             Ok(x) => x,
-            Err(e) => return failed(format!("translating: {e}")),
+            Err(e) => return failed(e),
         };
         self.dump(address, "cs", code, &insts, &out.spirv, None);
         self.warned(address, "compute", code, &out.warnings);
         let t1 = std::time::Instant::now();
-        let made = self.gpu.module(&out.spirv).and_then(|m| self.gpu.compute(&m, if spec.wave_sg { 32 } else { 0 }));
+        let made = self.gpu.module(&self.declared(out.spirv)).and_then(|m| self.gpu.compute(&m, if wave { 32 } else { 0 }));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies: digest_words(code) == COPY },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies: digest_words(code) == crate::known::COPY },
             Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false },
         }
     }
@@ -682,14 +754,14 @@ impl Programs {
             spec.early_tests = f.early_tests;
             spec.early_ok = f.early_ok;
         }
-        let (out, _layout) = match self.translated(address, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
+        let (out, _layout) = match self.translated(address, code, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
             Ok(x) => x,
             Err(e) => return failed(format!("translating: {e}")),
         };
         self.warned(address, if pixel.is_some() { "pixel" } else { "vertex" }, code, &out.warnings);
         self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, code, &insts, &out.spirv, pixel);
         let t1 = std::time::Instant::now();
-        let module = self.gpu.module(&out.spirv);
+        let module = self.gpu.module(&self.declared(out.spirv));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         match module {
@@ -851,7 +923,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         dump: None,
         force_dispatcher: false,
         dispatcher_for_loops: false,
-        dom_nest: false,
+        dom_nest: true,
         reg_vars: true,
         lane_guards: true,
         mip_views: true,

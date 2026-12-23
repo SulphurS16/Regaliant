@@ -66,7 +66,7 @@
 mod active;
 mod alu;
 pub mod gs;
-mod mem;
+pub mod mem;
 pub mod native;
 
 use crate::analysis::{Plan, ResKind};
@@ -202,6 +202,14 @@ pub fn rt_format_entry(id: u16) -> u32 {
         return 0;
     }
     e | class << 24 | 1 << 31
+}
+
+thread_local! {
+    /// Experiments (`agc`'s `AGC_X`): 1 no measuring of levels, 2 the flat span, 4 multiplies and adds fused, 8 buffers unchecked.
+    pub static X: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+pub fn x(k: u32) -> bool {
+    X.with(|x| x.get() & k != 0)
 }
 
 /// An entry of [`format_table`]: bits 0-6 where the component's bits begin in the element, 8-13 how many
@@ -3998,6 +4006,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         .filter_map(|i| i.result_id)
         .collect();
     for id in ids {
+        if x(4) {
+            break;
+        }
         tr.b.decorate(id, Decoration::NoContraction, []);
     }
     match spec.stage {

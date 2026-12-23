@@ -558,9 +558,24 @@ fn place_load_format(tr: &mut T, p: super::Place, sr: u32, addr: Word, n: usize)
     Ok(out)
 }
 
+/// An experiment (`agc::space::Space::flat`): where the table's span begins for the card.
+pub static FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Where game address {`lo`, `hi` (16 bits)} lies for the card, and how many bytes from it on lie there in one
 /// piece (0: nothing is mapped).
 fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
+    let flat = if super::x(2) { FLAT.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+    if flat != 0 {
+        // (An experiment: every address of the span at one distance.)
+        let u = tr.t.u32;
+        let (k10, k7) = (tr.u((super::PT_BASE >> 32) as u32), tr.u(7));
+        let h = e(tr.b.i_sub(u, None, hi, k10))?;
+        let h = e(tr.b.bitwise_and(u, None, h, k7))?;
+        let a = u64_of(tr, lo, h)?;
+        let k = tr.u64c(flat);
+        let dev = e(tr.b.i_add(tr.t.u64, None, a, k))?;
+        return Ok((dev, tr.u(!3)));
+    }
     let table = tr.windows.ok_or("the table of windows is not declared")?;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let sh = tr.u(super::WINDOW_SHIFT);
@@ -637,7 +652,7 @@ fn place_load(tr: &mut T, p: super::Place, off: Word, n: u32) -> R<Vec<Word>> {
         let l = e(tr.b.i_sub(u, None, p.left, k))?;
         tr.glsl2(u, GLOp::UMin, p.end, l)?
     };
-    let c = e(tr.b.u_less_than(b, None, off, end))?;
+    let c = if super::x(8) { tr.bool_c(true) } else { e(tr.b.u_less_than(b, None, off, end))? };
     let zero = zero_page(tr)?;
     let a = place_at(tr, p, off, c, zero)?;
     let ty = dwords_type(tr, n);
@@ -733,15 +748,19 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let so = e(tr.b.bitwise_and(u, None, so, m30))?;
         off = e(tr.b.i_add(u, None, off, so))?;
     }
-    let bytes = tr.u(4 * n);
-    let fits = e(tr.b.u_greater_than_equal(b, None, v.range, bytes))?;
-    let last = e(tr.b.i_sub(u, None, v.range, bytes))?;
-    let le = e(tr.b.u_less_than_equal(b, None, off, last))?;
-    let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let at = e(tr.b.i_add(u64t, None, dev, o))?;
-    let z = zero_page(tr)?;
-    let at = e(tr.b.select(u64t, None, inr, at, z))?;
+    let at = if super::x(2) && FLAT.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        at
+    } else {
+        let bytes = tr.u(4 * n);
+        let fits = e(tr.b.u_greater_than_equal(b, None, v.range, bytes))?;
+        let last = e(tr.b.i_sub(u, None, v.range, bytes))?;
+        let le = e(tr.b.u_less_than_equal(b, None, off, last))?;
+        let inr = e(tr.b.logical_and(b, None, fits, le))?;
+        let z = zero_page(tr)?;
+        e(tr.b.select(u64t, None, inr, at, z))?
+    };
     // (Read whole before any is written: the load may write its own base.)
     let mut words = Vec::new();
     for j in (0..n).step_by(4) {
@@ -3856,7 +3875,7 @@ pub fn lod_turn(tr: &mut T) -> R<()> {
 #[allow(clippy::too_many_arguments)]
 fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler): (Word, Word), coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
     let stats = tr.lod_stats_var;
-    if stats.is_none() && !tr.lod_stats_native {
+    if stats.is_none() && !tr.lod_stats_native || super::x(1) {
         return Ok(());
     }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };

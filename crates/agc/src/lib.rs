@@ -20,6 +20,7 @@ pub mod build;
 pub mod draws;
 pub mod images;
 pub mod keep;
+pub mod known;
 pub mod programs;
 pub mod quick;
 mod record;

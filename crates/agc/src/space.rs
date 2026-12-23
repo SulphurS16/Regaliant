@@ -752,6 +752,41 @@ impl Space {
         Ok(())
     }
 
+    /// An experiment (`frame --flat`): all of the game's memory in one buffer of the card's as large as the table's span, each
+    /// address where it lies in that; the windows `not` stay where they were for whoever asks `find`.
+    pub fn flat(&self, not: &std::collections::HashSet<u64>) -> Result<u64, Said> {
+        let g = self.places();
+        let all = Arc::new(Import { host: 0, size: PT_END - PT_BASE, buffer: std::mem::ManuallyDrop::new(self.gpu.span(PT_END - PT_BASE)?), gpu: self.gpu, graves: self.graves.clone() });
+        let parts: Vec<(u64, u64)> = g.iter().map(|p| (p.guest - PT_BASE, p.size.next_multiple_of(64 << 10))).collect();
+        self.gpu.fill(&all.buffer, &parts)?;
+        let mut c = self.gpu.commands()?;
+        for p in &g {
+            c.copy_buffer(p.import.buffer(), p.offset, &all.buffer, p.guest - PT_BASE, p.size);
+        }
+        c.buffers(Access::CopyTo, Access::Work);
+        c.barriers();
+        let n = self.gpu.submit(vec![c.finish()], &[], None)?;
+        self.gpu.wait(n);
+        let mut w = self.change();
+        for p in g {
+            let (mut at, end) = (p.guest, p.guest + p.size);
+            w.remove(&p.guest);
+            while at < end {
+                // (Runs of windows that stay, and of those that don't.)
+                let stays = not.contains(&(at >> 16));
+                let mut to = at;
+                while to < end && not.contains(&(to >> 16)) == stays {
+                    to = ((to >> 16) + 1) << 16;
+                }
+                let to = to.min(end);
+                let (import, offset) = if stays { (p.import.clone(), p.offset + (at - p.guest)) } else { (all.clone(), at - PT_BASE) };
+                w.insert(at, Place { guest: at, size: to - at, import, offset });
+                at = to;
+            }
+        }
+        Ok(all.buffer.address)
+    }
+
     /// Game addresses [guest, guest + size) show nothing any more: reads there give zeros, writes are
     /// dropped. Mappings partly inside keep the rest.
     pub fn unmap(&self, guest: u64, size: u64) {

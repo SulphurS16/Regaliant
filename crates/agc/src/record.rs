@@ -1780,6 +1780,7 @@ impl Recorder {
         if bytes >= LARGE && !same {
             self.end_pass();
             self.cmd().copy_buffer(s.buffer(), s.at, d.buffer(), d.at, bytes);
+            self.timed(|| "copies|1".into());
         } else {
             let (a, b) = (s.buffer().address + s.at, d.buffer().address + d.at);
             let most = rdna::kernels::COPY_DWORDS;
@@ -1792,7 +1793,6 @@ impl Recorder {
             self.inventory_lines.push(format!("copy of {bytes} bytes from {from:#x} to {to:#x}"));
         }
         self.did.push(Did::Copy { to, bytes });
-        self.timed(|| "copies|1".into());
         if let Some(l) = &mut self.order {
             l.push(format!("{:x} copy {bytes:#x} to {to:#x}", self.q.id));
         }
@@ -2530,7 +2530,9 @@ impl Recorder {
             } else {
                 format!("number {n}, the image there {}", all[0].first)
             };
-            out.push(format!("r{k}{wr} {:#x} f{} {}x{} t{} {status}", d.base, d.format, d.width, d.height, d.ty));
+            // (`counted`: the levels sampled of it are measured, `rdna::translate::native::lod_info`.)
+            let counted = if t[5] >> 25 & 1 != 0 { " counted" } else { "" };
+            out.push(format!("r{k}{wr} {:#x} f{} {}x{} t{} {status}{counted}", d.base, d.format, d.width, d.height, d.ty));
         }
         format!("{} through [{}]", out.join(", "), through.borrow().iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "))
     }

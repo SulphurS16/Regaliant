@@ -349,6 +349,7 @@ impl Gpu {
             // (Which driver and card compiled what: the mark of the store of compiled pipelines.)
             let p = &p2.properties;
             let identity = [&p.vendor_id.to_le_bytes()[..], &p.device_id.to_le_bytes(), &p.driver_version.to_le_bytes(), &p.pipeline_cache_uuid].concat();
+            let (vendor, device) = (p.vendor_id, p.device_id);
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
@@ -383,6 +384,8 @@ impl Gpu {
             let caps = Caps {
                 driver: format!("{} {}", p_driver.driver_name_as_c_str().unwrap_or(c"?").to_string_lossy(), p_driver.driver_info_as_c_str().unwrap_or(c"?").to_string_lossy()),
                 name,
+                vendor,
+                device,
                 dual_source: f.dual_src_blend != 0 && !without("dual_source"),
                 wide_fill: f.fill_mode_non_solid != 0,
                 anisotropy: if f.sampler_anisotropy != 0 { limits.max_sampler_anisotropy } else { 1.0 },
@@ -404,6 +407,8 @@ impl Gpu {
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,
                 reconverge: f_meet.on != 0,
+                nan_widths: p_float.shader_signed_zero_inf_nan_preserve_float16 | p_float.shader_signed_zero_inf_nan_preserve_float32 << 1 | p_float.shader_signed_zero_inf_nan_preserve_float64 << 2,
+                lanes_seen: vendor == 0x10DE && (0x1E00..0x2B80).contains(&device) && !without("lanes"),
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,

@@ -287,6 +287,53 @@ impl Gpu {
         Some(self.made(raw, Memory::NONE, size, "nothing"))
     }
 
+    /// Addresses with nothing behind them, into which memory of the card's own can be put (`fill`).
+    pub fn span(&'static self, size: u64) -> Result<Buffer, String> {
+        use vk::BufferUsageFlags as U;
+        if !self.sparse {
+            return Err("the device can't leave parts of a buffer empty".into());
+        }
+        let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        // SAFETY: plain object creation; the device reads memory that isn't there as zeros (checked when it was opened).
+        let raw = unsafe { err("a buffer of empty addresses", self.dev.create_buffer(&info, None)) }?;
+        Ok(self.made(raw, Memory::NONE, size, "a span"))
+    }
+
+    /// Memory of the card's own behind the parts (from, bytes) of a `span`, whole pages of it, for good.
+    pub fn fill(&'static self, b: &Buffer, parts: &[(u64, u64)]) -> Result<(), String> {
+        // SAFETY: plain object creation, the binding waited for.
+        unsafe {
+            let req = self.dev.get_buffer_memory_requirements(b.raw);
+            if parts.iter().any(|p| p.0 % req.alignment != 0 || p.1 % req.alignment != 0) {
+                return Err(format!("parts of such a buffer are {} bytes", req.alignment));
+            }
+            let ty = req.memory_type_bits.trailing_zeros();
+            let mut l = parts.iter();
+            loop {
+                let (mut some, mut n) = (Vec::new(), 0);
+                for &p in l.by_ref() {
+                    some.push((p, n));
+                    n += p.1;
+                    if n >= 512 << 20 {
+                        break;
+                    }
+                }
+                if some.is_empty() {
+                    return Ok(());
+                }
+                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let m = err("memory for a span", self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(n).memory_type_index(ty).push_next(&mut flags), None))?;
+                let binds: Vec<_> = some.iter().map(|&((at, n), o)| vk::SparseMemoryBind::default().resource_offset(at).size(n).memory(m).memory_offset(o)).collect();
+                let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(&binds)];
+                let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
+                let r = self.with_queue(|q| self.dev.queue_bind_sparse(q, &[vk::BindSparseInfo::default().buffer_binds(&buffers)], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+                self.dev.destroy_fence(fence, None);
+                err("memory put into a span", r)?;
+            }
+        }
+    }
+
     /// How many entries the table of images has.
     pub fn table_size(&self) -> u32 {
         self.table.size

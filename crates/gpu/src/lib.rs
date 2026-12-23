@@ -5,6 +5,7 @@
 //! The base path uses only what AMD, Intel, NVIDIA and Mesa drivers all offer. Anything beyond is in `Caps`, asked for by
 //! feature and never by maker, and can be switched off (`GPU_WITHOUT`) to try its fallback.
 
+pub mod declare;
 mod format;
 mod vk;
 
@@ -18,6 +19,9 @@ pub use vk::{
 pub struct Caps {
     pub name: String,
     pub driver: String,
+    /// The maker's PCI number, and the card's.
+    pub vendor: u32,
+    pub device: u32,
     pub dual_source: bool,
     pub wide_fill: bool,
     pub anisotropy: f32,
@@ -47,8 +51,14 @@ pub struct Caps {
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
     pub lanes: (u32, u32),
     pub usual_lanes: u32,
-    /// Lanes that went apart meet again where the program's structure says so.
+    /// Lanes that went apart meet again where the program's structure says so, for modules that ask for it (`declare::meets`).
     pub reconverge: bool,
+    /// The widths of floats a module may declare that its values can be NaNs and infinities for (`declare::nan_rules`; bit 0: 16, 1: 32,
+    /// 2: 64).
+    pub nan_widths: u32,
+    /// The driver brings lanes together and treats those that are off, and NaNs, as the translated programs expect without being asked:
+    /// seen on NVIDIA's from Turing to the RTX 40 series.
+    pub lanes_seen: bool,
     /// Bytes of group memory of a compute program.
     pub group_memory: u32,
     /// What the address and size of the process's own memory must be multiples of for `Gpu::import`; 0: it can't.
