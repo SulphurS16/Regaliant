@@ -104,8 +104,9 @@ pub trait Host: Send + Sync {
         false
     }
     /// Whether this work comes again with a picture in between: what depends on where the camera stands, and nothing that goes on with the
-    /// game's time. A draw or dispatch with its registers (asked once for draws into the same targets), a clear, a copy, a report.
-    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32]) -> bool {
+    /// game's time. A draw or dispatch with its registers (asked once for draws into the same targets), a clear, a copy, a report. `next`: the
+    /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it).
+    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> bool {
         false
     }
     /// The work before a reserved flip is done: it may be shown.
@@ -555,6 +556,29 @@ struct Walker {
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
 /// dwords may be read there.
 type Wanted = (u64, u32, [u32; 3], usize);
+
+/// The program of the first dispatch from entry `at` of a list on, if it isn't far.
+fn next_program(l: &crate::tape::List, at: usize) -> Option<u64> {
+    use crate::regs::sh::COMPUTE_PGM_LO;
+    use crate::tape::Space::Sh;
+    let (mut lo, mut hi) = (None, None);
+    for (e, w) in l.iter().skip(at).take(96) {
+        match e.op {
+            Op::Set { space: Sh, reg, .. } => {
+                let of = |r: u32| r.checked_sub(reg).and_then(|k| w.get(k as usize)).copied();
+                (lo, hi) = (of(COMPUTE_PGM_LO).or(lo), of(COMPUTE_PGM_LO + 1).or(hi));
+            }
+            Op::Pairs { space: Sh, .. } => {
+                let of = |r: u32| w.chunks_exact(2).rev().find(|p| p[0] == r).map(|p| p[1]);
+                (lo, hi) = (of(COMPUTE_PGM_LO).or(lo), of(COMPUTE_PGM_LO + 1).or(hi));
+            }
+            Op::Dispatch { .. } | Op::DispatchIndirect { .. } => return lo.map(|lo| (lo as u64) << 8 | (hi.unwrap_or(0) as u64 & 0xFF) << 40),
+            Op::Call { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
 
 fn compare(func: u32, v: u64, r: u64) -> bool {
     match func & 7 {
@@ -1138,7 +1162,7 @@ impl Walker {
                     Err(why) => self.once(why, 1, &format!("render: {why}")),
                 }
                 if self.between
-                    && let Some(again) = self.repeats(i, e.op, words)
+                    && let Some(again) = self.repeats(i, e.op, words, &|| next_program(l, at + 1))
                 {
                     let came = self.queues[i].came;
                     let u = &self.under[k];
@@ -1286,19 +1310,19 @@ impl Walker {
 
     /// Whether a command of queue `i` comes again with a picture in between (`Host::repeats`); None: it does no work, and stays with what is
     /// before it.
-    fn repeats(&mut self, i: usize, op: Op, w: &[u32]) -> Option<bool> {
+    fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Option<bool> {
         let q = &mut self.queues[i];
         match op {
             Op::Draw { .. } | Op::DrawIndirect { .. } => {
                 use crate::draws::cx;
                 let now = [cx::DB_Z_WRITE_BASE, cx::CB_COLOR0_BASE, cx::DB_DEPTH_VIEW].map(|r| q.state.regs.ctx[r as usize]);
                 if std::mem::replace(&mut q.into, now) != now {
-                    q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w);
+                    q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None);
                 }
                 Some(q.repeats)
             }
-            Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w)),
-            Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w)),
+            Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, if q.state.id == crate::tape::GRAPHICS { &|| None } else { next })),
+            Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None)),
             _ => None,
         }
     }
