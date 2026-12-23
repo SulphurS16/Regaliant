@@ -18,7 +18,8 @@
 //!
 //! **The card's heap is the card's memory.** The engine has a heap shared with the processor and one for the card. What it
 //! takes from the second directly comes here too (`HEAP`): the skinned vertices of characters, culling's lists and
-//! counters, and the data of the static world's instances, which the processor writes once.
+//! counters, the data of the static world's instances, which the processor writes once, and the tables every draw reads
+//! through (materials', meshes': docs/native/AGC.md section 19).
 //!
 //! **What the processor uses is lent to it.** Its addresses have nothing behind them otherwise. A touch faults, what the
 //! card holds comes back into memory both can use (`Space::share`, a section by itself: `sections::Loan`), and the access
@@ -58,8 +59,8 @@ const COMES_ALONG: u32 = 0x800;
 /// The meshes' maker (0xaa06a0): where its call returns to.
 const MESHES: u64 = 0xaa118f;
 
-/// The heap's allocate (size, tag, alignment, flags), its short way (0x80a520: flags 2) and its free, and the calls that
-/// take memory from the card's heap (tag 0x2ea0d18) by themselves:
+/// The heap's allocate (size, tag, alignment, flags), its short ways (0x80a520: flags 2; 0x80a4e0: size and tag alone, 8 and
+/// 2) and its free, and the calls that take memory from the card's heap (tag 0x2ea0d18) by themselves:
 /// - the backend's constructor (0x902630), the lists its culling writes and draws read: arguments (+0x908, +0xde0),
 ///   counters (+0x910), 112 MiB of indices (+0xde8). (Two more beside them, +0xdf0 and +0xdf8, the processor writes
 ///   every frame: left where they were.)
@@ -68,12 +69,18 @@ const MESHES: u64 = 0xaa118f;
 ///   levels, arguments; and one block for all of a set's decals (0xadcf4d in 0xadc560: descriptors, 160 and 80 bytes each).
 ///   Filled by the processor right after. The card's programs write the fades every frame, in the PC's memory each word
 ///   by itself over the bus: 6 of 17 ms of a frame of the courtyard (2026-12-22).
+/// - The materials' tables as the card has them (0xaa2270: 4 MiB, their constants and T#s), which only the engine's copy
+///   programs write.
+/// - A mesh's streams, 11 V# (0xb0 bytes): made with the mesh (0xaa0521, 0xaa05ed, 0xaa122e, 0xaa1696, 0xaa1c56) or with a
+///   skinned one's vertices (0x9f70a0, four of them), filled right after and read by every draw.
 ///
 /// (Not 0xb8ed1f, the programs' code, which our builder reads, nor 0xac6418, the textures' statistics.)
 const ALLOCATE: u32 = 0x7f9cf0;
 const ALLOCATE_SHORT: u32 = 0x80a520;
-const HEAP: [(u32, u32); 5] = [(0x902bb4, ALLOCATE_SHORT), (0x902bef, ALLOCATE_SHORT), (0x902e3b, ALLOCATE), (0x902e6d, ALLOCATE), (0x9d8977, ALLOCATE)];
+const ALLOCATE_SHORTEST: u32 = 0x80a4e0;
+const HEAP: [(u32, u32); 6] = [(0x902bb4, ALLOCATE_SHORT), (0x902bef, ALLOCATE_SHORT), (0x902e3b, ALLOCATE), (0x902e6d, ALLOCATE), (0x9d8977, ALLOCATE), (0xaa2270, ALLOCATE)];
 const FILLED: [u32; 11] = [0xa2304d, 0xa2312b, 0xa2352c, 0xa2354a, 0xa235e0, 0xa236a6, 0xa2373c, 0xa239b8, 0xa23ed4, 0xa23fc1, 0xadcf4d];
+const STREAMS: [u32; 9] = [0xaa0521, 0xaa05ed, 0xaa122e, 0xaa1696, 0xaa1c56, 0x9f7aeb, 0x9f7ba1, 0x9f7c78, 0x9f7d4f];
 
 /// What is lent goes back after this long without another one of its kind being taken; every time it comes again, after
 /// four times as long; after so many times it stays.
@@ -428,9 +435,9 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
     }
 }
 
-/// In place of the heap's allocate at `HEAP` and `FILLED`.
+/// In place of the heap's allocate at `HEAP`, `FILLED` and `STREAMS`.
 extern "sysv64" fn allocate(size: u64, tag: u64, align: u32, flags: u32) -> u64 {
-    let filled = |m: u64| FILLED.iter().any(|&at| at as u64 + 5 == m);
+    let filled = |m: u64| FILLED.iter().chain(&STREAMS).any(|&at| at as u64 + 5 == m);
     if let Some(at) = caller().filter(|_| size > 0).and_then(|m| take(m, size, filled(m))) {
         return at;
     }
@@ -441,14 +448,24 @@ extern "sysv64" fn allocate(size: u64, tag: u64, align: u32, flags: u32) -> u64 
 extern "sysv64" fn allocate_short(size: u64, tag: u64, align: u32, _: u32) -> u64 {
     allocate(size, tag, align, 2)
 }
+extern "sysv64" fn allocate_shortest(size: u64, tag: u64, _: u32, _: u32) -> u64 {
+    allocate(size, tag, 8, 2)
+}
 
 /// The calls answered here (`own::calls`).
 pub fn calls() -> Vec<crate::own::Call> {
     if !on() {
         return Vec::new();
     }
-    let ours = |of: u32| (if of == ALLOCATE { allocate as extern "sysv64" fn(u64, u64, u32, u32) -> u64 } else { allocate_short }) as usize;
-    HEAP.into_iter().chain(FILLED.map(|at| (at, ALLOCATE))).map(|(at, of)| crate::own::Call { at, of, name: "memory of the card's heap", ours: ours(of) }).collect()
+    let ours = |of: u32| {
+        (match of {
+            ALLOCATE => allocate as extern "sysv64" fn(u64, u64, u32, u32) -> u64,
+            ALLOCATE_SHORT => allocate_short,
+            _ => allocate_shortest,
+        }) as usize
+    };
+    let all = HEAP.into_iter().chain(FILLED.map(|at| (at, ALLOCATE))).chain(STREAMS.map(|at| (at, ALLOCATE_SHORTEST)));
+    all.map(|(at, of)| crate::own::Call { at, of, name: "memory of the card's heap", ours: ours(of) }).collect()
 }
 
 /// Whether `memory`, which the engine frees, is ours: then it is given up here.
