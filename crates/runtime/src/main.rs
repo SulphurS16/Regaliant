@@ -850,6 +850,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            // wholeblocks <0|1>: what the processor wrote is asked for in the whole of the frames' memory (`render::memory::in_use`).
+            "wholeblocks" => {
+                render::memory::WHOLE.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // rendernull <0|1>: the new renderer records no draw and no dispatch while it is on (labels and flips go on): how
             // fast the engine itself would go.
             "rendernull" => {

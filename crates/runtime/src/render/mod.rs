@@ -410,10 +410,7 @@ pub fn init() {
                 crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
             }
             p.space.watch(Box::new(crate::sections::written));
-            // (`DS_RENDER_WHOLE_BLOCKS=1`: asked about whole, to compare.)
-            if std::env::var("DS_RENDER_WHOLE_BLOCKS").ok().as_deref() != Some("1") {
-                p.space.in_use(Box::new(memory::in_use));
-            }
+            p.space.in_use(Box::new(memory::in_use));
             let _ = PARTS.set(p);
             let parts = PARTS.get().unwrap();
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {

@@ -136,6 +136,9 @@ extern "sysv64" fn back(allocator: u64, record: u64) {
     f(allocator, record);
 }
 
+/// The control command `wholeblocks 1`: every block is asked about whole again, to compare within one run.
+pub static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The frame allocators that asked for blocks.
 static ALLOCATORS: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 
@@ -145,6 +148,9 @@ static ALLOCATORS: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::n
 /// a clear one there, 0x7fe540 clears a frame's).
 pub fn in_use(out: &mut Vec<(u64, u64, u128)>) {
     use crate::own::rd;
+    if WHOLE.load(Relaxed) {
+        return;
+    }
     // SAFETY: records of the engine's, given out as it knows; its allocators, which live as long as it does, read while nobody changes them.
     unsafe {
         out.extend(SPARE.lock().0.iter().map(|s| (rd::<u64>(s.1 + 0x60), 1, 0)));
