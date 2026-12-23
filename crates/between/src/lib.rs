@@ -193,18 +193,19 @@ pub fn between(a: &Rows, b: &Rows, f: f32) -> Rows {
     std::array::from_fn(|r| [side[r] as f32, up[r] as f32, ahead[r] as f32, mix(r, 3) as f32])
 }
 
-/// A thing that moved from `before` to `now`, a part `f` of that further: turned about the same axis, moved the same way. None: it stood
-/// still, or was put somewhere else.
-pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
-    if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
+/// How a thing went from `a` to `b`: its way, and the turn about an axis (none: it grew, so there is none). None: it stood still, or it went further than `far` metres and was put
+/// somewhere else.
+#[allow(clippy::type_complexity)]
+fn went(a: &Rows, b: &Rows, far: f64) -> Option<([f64; 3], Option<([f64; 3], f64)>)> {
+    if a == b || !a.iter().chain(b).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
         return None;
     }
-    let way: [f64; 3] = std::array::from_fn(|r| now[r][3] as f64 - before[r][3] as f64);
-    if way.iter().map(|x| x * x).sum::<f64>() > 1.5 * 1.5 {
+    let way: [f64; 3] = std::array::from_fn(|r| b[r][3] as f64 - a[r][3] as f64);
+    if way.iter().map(|x| x * x).sum::<f64>() > far * far {
         return None;
     }
     let m = |a: &Rows| -> [[f64; 3]; 3] { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
-    let (n, b) = (m(now), m(before));
+    let (n, b) = (m(b), m(a));
     // The turn from one to the other: `n` times back from `b` (by its cofactors).
     let co: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
     let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
@@ -212,26 +213,45 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
         return None;
     }
     let turn: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * co[c][k]).sum::<f64>() / size));
-    let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
-    let angle = cos.acos();
-    if !even || angle > 0.8 {
-        // (It grew, or turns too fast to say about what: its way alone.)
-        return Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { now[r][3] + f * way[r] as f32 } else { now[r][c] })));
+    if !even {
+        return Some((way, None));
     }
-    // (About its axis by that part of the angle.)
+    let angle = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
     let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
     let l = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let part = if l < 1e-9 {
-        std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64))
-    } else {
-        let a = axis.map(|x| x / l);
-        let (s, c) = (angle * f as f64).sin_cos();
-        let cross = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
-        std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k])) as [[f64; 3]; 3]
-    };
-    Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
+    Some((way, Some(if l < 1e-9 { ([1.0, 0.0, 0.0], 0.0) } else { (axis.map(|x| x / l), angle) })))
 }
+
+/// `at` moved by a part `f` of a way, and turned by that part of a turn about its axis.
+fn gone_on(at: &Rows, way: &[f64; 3], axis: &[f64; 3], angle: f64, f: f32) -> Rows {
+    let (a, (s, c)) = (axis, (angle * f as f64).sin_cos());
+    let cross = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
+    let part: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k]));
+    std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (at[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * at[k][c] as f64).sum::<f64>() as f32 }))
+}
+
+/// A thing that moved from `before` to `now`, a part `f` of that further: turned about the same axis, moved the same way. None: it stood
+/// still, or was put somewhere else.
+pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
+    Some(match went(before, now, 1.5)? {
+        (way, Some((axis, angle))) if angle <= 0.8 => gone_on(now, &way, &axis, angle, f),
+        // (It grew, or turns too fast to say about what: its way alone.)
+        (way, _) => gone_on(now, &way, &[1.0, 0.0, 0.0], 0.0, f),
+    })
+}
+
+/// A thing a part `f` of its way from where it is (`now`) to where the next frame has it (`next`). None: it stands still, or is put somewhere else.
+pub fn midway(now: &Rows, next: &Rows, f: f32) -> Option<Rows> {
+    Some(match went(now, next, FAR as f64)? {
+        (way, Some((axis, angle))) => gone_on(now, &way, &axis, angle, f),
+        // (It grows: so far grown.)
+        _ => std::array::from_fn(|r| std::array::from_fn(|c| now[r][c] + f * (next[r][c] - now[r][c]))),
+    })
+}
+
+/// Further than this from one frame to the next (metres), a thing or a figure was put somewhere else.
+pub const FAR: f32 = 2.5;
 
 /// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (A thing that
 /// only starts to move is where the frame has it for one picture more.)
@@ -247,9 +267,12 @@ pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
     way(now, before) > 0.1 + 3.0 * way(before, earlier) || turn(now, before) > 0.15 + 3.0 * turn(before, earlier)
 }
 
-/// The program that moves a skinned mesh's corners on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
-/// addresses (now, before, aside), how many numbers, how far, what to do.
+/// The program that puts a figure's corners between two frames, or moves them on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
+/// addresses (now, the next frame's or those before, aside: twice as many), how many numbers, how far on the way to the others, what to do, from how far on they were put there.
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
+
+/// (Diagnosis.) A vertex program that writes down what it sees of the game's memory (`shaders/look.vert`, made as `ONWARD`).
+pub const LOOK: &[u8] = include_bytes!("../shaders/look.vert.spv");
 
 /// The program that takes along the particles which belong to the camera (`shaders/cards.comp`, made as `ONWARD`): its constants are two addresses (the
 /// records, what it found), a camera (`Rows`), two numbers, how many records, what to do.
@@ -258,6 +281,13 @@ pub const CARDS: &[u8] = include_bytes!("../shaders/cards.comp.spv");
 pub const CARDS_FOUND: u64 = 4 + 63 * 76;
 /// Where the table of a particles' pass names their records (a buffer's descriptor), and the bytes of one.
 pub const PARTICLE_RECORDS: (u64, u32) = (0xf8, 120);
+
+/// Whether a copy of so many dwords in front of a step that comes again comes again too: the step's own counters are, as they were. The view's block and the things' records never, a picture
+/// has its own there. (Until 2026-12-23 the view's block in front of the frame's first depth levels was too. The camera that stands still in some pictures of the Tower Knight's intro
+/// doesn't come from that: as many stand still without it.)
+pub fn copied_again(dwords: usize) -> bool {
+    dwords <= 32
+}
 
 /// The record of a moving thing, as each frame brings it to the card: 40 dwords, where it is and where it was a frame before (three rows each).
 pub const THING: usize = 40;
@@ -295,6 +325,38 @@ pub fn skinned(table: &[u32], groups: u32) -> Option<(u64, u64, u32)> {
         }
         (a != at && a > corners).then(|| (at, a - corners, n))
     })
+}
+
+/// The engine's step that works out the directions of a cloth's corners, by its name's beginning. The processor works out where the corners are and has them brought to the card right
+/// before that step.
+pub const CLOTH: &str = "meshutil_generatebasis/";
+
+/// Of that step's table: where it writes the directions (4 bytes each), and how many corners the cloth has.
+pub fn cloth(table: &[u32]) -> Option<(u64, u32)> {
+    let (at, each, n) = buffer(table.get(0x50 / 4..)?)?;
+    (each == 4 && n > 2 && n < 1 << 20 && table[0] == n).then_some((at, n))
+}
+
+/// Where a cloth's corners are and were in the frame before, as `skinned` says it of a mesh: they lie in front of its directions and behind them, and the frames take turns.
+/// `brought(a)`: how many numbers this frame brought to `a`. (Kept frame `cart`: five of them, capes and skirts.)
+pub fn cloth_corners(directions: u64, n: u32, brought: impl Fn(u64) -> Option<u32>) -> Option<(u64, u64, u32)> {
+    let up = |n: u64| n.next_multiple_of(16);
+    let (front, behind) = (directions.checked_sub(up(12 * n as u64))?, directions + up(4 * n as u64));
+    let here = |a: u64| brought(a) == Some(3 * n);
+    match (here(front), here(behind)) {
+        (true, false) => Some((front, behind, n)),
+        (false, true) => Some((behind, front, n)),
+        _ => None,
+    }
+}
+
+/// The engine's step that places a figure's fur on its skin, by its name's beginning. It comes again (`REPEATS`): it reads the skin's corners as they are then.
+pub const FUR: &str = "furplacement/";
+
+/// Of that step's table: where the hairs' tips are and were in the frame before (12 bytes each), how many. They have a movement of their own, worked out once a frame.
+pub fn fur(table: &[u32]) -> Option<(u64, u64, u32)> {
+    let (now, before) = (buffer(table.get(0x120 / 4..)?)?, buffer(table.get(0x150 / 4..)?)?);
+    (now.1 == 12 && before.1 == 12 && now.2 == before.2 && now.0 != before.0 && now.2 < 1 << 20).then_some((now.0, before.0, now.2))
 }
 
 /// Of a frame's skinned meshes (`skinned`) those that go on by themselves, each once. A mesh that comes into sight, after a cut above all, is skinned twice in one
@@ -492,6 +554,7 @@ pub const REPEATS: &[&str] = &[
     "fograymarch",
     "fogscatter",
     "fogscatterclear",
+    "furplacement",
     "giindirectprep/gicleartexture",
     "girender_ambient",
     "hbao",
@@ -513,10 +576,10 @@ pub const REPEATS: &[&str] = &[
     "utility/cs_generatemips",
 ];
 
-/// Whether the work of the program with this name (`<folder>/<function>...`) comes again.
-pub fn repeats(name: &str) -> bool {
+/// Whether the work of the program with this name (`<folder>/<function>...`) comes again: which of them it is.
+pub fn repeats(name: &str) -> Option<usize> {
     let (folder, function) = name.split_once('/').unwrap_or((name, ""));
-    REPEATS.iter().any(|r| match r.split_once('/') {
+    REPEATS.iter().position(|r| match r.split_once('/') {
         Some((f, begins)) => f == folder && function.starts_with(begins),
         None => *r == folder,
     })
@@ -542,10 +605,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counters_come_again_and_no_views() {
+        assert!(copied_again(1) && copied_again(4) && !copied_again(THING) && !copied_again(DWORDS));
+    }
+
+    #[test]
+    fn a_cloths_corners_lie_on_both_sides_of_its_directions() {
+        // (As in a kept frame: 43 corners, their directions behind the first of the two.)
+        let (front, directions, behind) = (0x17_3658_f700, 0x17_3658_f910, 0x17_3658_f9c0);
+        let mut t = vec![0u32; 32];
+        t[0] = 43;
+        t[0x50 / 4..0x60 / 4].copy_from_slice(&[directions as u32, 0x4_0017, 43, 0x32fac]);
+        assert_eq!(cloth(&t), Some((directions, 43)));
+        assert_eq!(cloth_corners(directions, 43, |a| (a == behind).then_some(129)), Some((behind, front, 43)));
+        assert_eq!(cloth_corners(directions, 43, |a| (a == front).then_some(129)), Some((front, behind, 43)));
+        assert_eq!(cloth_corners(directions, 43, |_| None), None);
+        t[0] = 44;
+        assert_eq!(cloth(&t), None);
+    }
+
+    #[test]
     fn meshes_skinned_twice_stay() {
         // One that goes on, one skinned where it is and where it was, one done twice the same way.
         let l = [(0x1000, 0x9000, 64), (0x2000, 0x3000, 300), (0x3000, 0x2000, 300), (0x4000, 0x8000, 9), (0x4000, 0x8000, 9)];
         assert_eq!(once(&l), [(0x1000, 0x9000, 64), (0x4000, 0x8000, 9)]);
+    }
+
+    /// A thing between two frames: both ends as they are, half way half the turn about its own middle, whatever it did before; what grows is so far grown.
+    #[test]
+    fn a_thing_between_two_frames() {
+        let at = |x: f32, turn: f32, size: f32| -> Rows { let (s, c) = turn.sin_cos(); [[size * c, -size * s, 0.0, x], [size * s, size * c, 0.0, 1.0], [0.0, 0.0, size, 5.0]] };
+        let near = |a: &Rows, b: &Rows| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-5);
+        let (a, b) = (at(0.0, 0.2, 2.0), at(2.0, 1.8, 2.0));
+        assert!(near(&midway(&a, &b, 0.0).unwrap(), &a) && near(&midway(&a, &b, 1.0).unwrap(), &b));
+        assert!(near(&midway(&a, &b, 0.5).unwrap(), &at(1.0, 1.0, 2.0)));
+        assert!(near(&midway(&at(0.0, 0.0, 1.0), &at(0.0, 0.0, 3.0), 0.5).unwrap(), &at(0.0, 0.0, 2.0)));
+        assert!(midway(&a, &a, 0.5).is_none() && midway(&a, &at(2.6, 0.2, 2.0), 0.5).is_none());
+        // (On as it went: the same step once more.)
+        assert!(near(&onward(&at(0.5, 0.4, 2.0), &at(0.0, 0.2, 2.0), 1.0).unwrap(), &at(1.0, 0.6, 2.0)));
     }
 
     /// What goes on evenly, or a little faster, goes on; what is put somewhere else doesn't, however near.
@@ -693,10 +790,10 @@ mod tests {
     #[test]
     fn what_comes_again_by_name_and_size() {
         for n in ["fogscatter/cs_scatter_1a2b", "utility/cs_generatemips_00", "ssrraymarch/ssrraymarch", "sunshadowresolve/cs_resolvesunshadows_7"] {
-            assert!(repeats(n), "{n}");
+            assert!(repeats(n).is_some(), "{n}");
         }
         for n in ["fogscatterother/cs", "utility/cs_other", "sunshadowresolve/cs_sunshadowquery", "particle-sort/bitonicsort", "exposure/cs_exposurecontrol", "bloom2"] {
-            assert!(!repeats(n), "{n}");
+            assert!(repeats(n).is_none(), "{n}");
         }
         for t in [(2560, 1440), (3840, 2160), (1280, 720), (640, 360), (320, 180), (214, 120), (160, 90), (80, 45)] {
             assert!(of_the_picture(t, (2560, 1440)), "{t:?}");

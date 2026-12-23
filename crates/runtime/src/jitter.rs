@@ -43,6 +43,8 @@ pub struct Jitter {
     pub frame: u64,
     /// The view's camera (its constants, `cam_of`), None where they did not look like one.
     pub cam: Option<Cam>,
+    /// The game's time in it and how long its step is, in seconds (what 0xa00eb0 puts into the view's block at +0x300 and +0x308); zeros: not known.
+    pub time: (f32, f32),
 }
 
 /// A view's camera from its per-frame constants (`[view+0x40]`, two 8 KiB blocks taking turns;
@@ -226,7 +228,9 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     // (The view's camera: its constants are there by now (0xa11940 has them worked out by 0xa0ccb0 before it asks for the jitter); read
     // again at the next frame's call, and said should they have changed since.)
     let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
-    let j = Jitter { cam: cam_of(vc), ..j };
+    // SAFETY: the view's own object, read above.
+    let time = unsafe { (((rdi + 0x130) as *const f32).read_volatile(), ((rdi + 0x134) as *const f32).read_volatile()) };
+    let j = Jitter { cam: cam_of(vc), time: if time.0.is_finite() && time.1.is_finite() && time.1 >= 0.0 { time } else { (0.0, 0.0) }, ..j };
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {
@@ -292,7 +296,7 @@ unsafe fn long_point(base: u64, rdi: u64, rsi: u64, regs: *const u64, n: u32, sc
         let sp = rsi as *mut u32;
         sp.write_volatile(((2.0 * px - 1.0) * scale.0 / fx).to_bits());
         sp.add(1).write_volatile(((2.0 * py - 1.0) * scale.1 / fy).to_bits());
-        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: n, scale, frame: j.frame, cam: None })
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: n, scale, frame: j.frame, cam: None, time: (0.0, 0.0) })
     }
 }
 
@@ -323,7 +327,7 @@ unsafe fn compute(base: u64, rdi: u64, rsi: u64, edx: u32) -> Option<Jitter> {
         let (sx, sy) = (f32::from_bits((rsi as *const u32).read_volatile()), f32::from_bits(((rsi + 4) as *const u32).read_volatile()));
         // Clip space spans 2 units over the image: with the scale a pixel's width in clip
         // space halved (1 / size), the offset in pixels is (2p - 1) / 2 (the logged scale tells).
-        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame, cam: None })
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame, cam: None, time: (0.0, 0.0) })
     }
 }
 
@@ -374,9 +378,15 @@ pub fn marked(m: u64) -> Option<Jitter> {
     QUEUE.lock().iter().rev().find(|j| j.frame == f).copied()
 }
 
-/// The camera of view `f`, as soon as the engine has worked it out: first thing of its frame.
-pub fn view(f: u64) -> Option<Cam> {
-    QUEUE.lock().iter().rev().find(|j| j.frame == f).and_then(|j| j.cam)
+/// View `f`'s camera and time, as soon as the engine has worked them out: first thing of its frame.
+pub fn view(f: u64) -> Option<(Cam, (f32, f32))> {
+    QUEUE.lock().iter().rev().find(|j| j.frame == f).and_then(|j| Some((j.cam?, j.time)))
+}
+
+/// Whether one of the last views looked from there: right, up, ahead and place in columns.
+pub fn looked_from(back: &[[f32; 4]; 3]) -> bool {
+    let near = |v: &[f32; 3], c: usize, off: f32| (0..3).all(|r| (back[r][c] - v[r]).abs() < off);
+    QUEUE.lock().iter().rev().take(4).filter_map(|j| j.cam.as_ref()).any(|c| near(&c.pos, 3, 0.01) && near(&c.fwd, 2, 1e-3) && near(&c.up, 1, 1e-3))
 }
 
 /// `jitterpairs <n>` (control): the title's next n submits logged (`note_submit`).

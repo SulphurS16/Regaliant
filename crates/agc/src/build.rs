@@ -137,6 +137,12 @@ pub trait Host: Send + Sync {
     fn around(&self, _regs: &Regs, _op: Op, _words: &[u32]) -> Option<Around> {
         None
     }
+    /// The picture in between with this ticket was put together: from so many pieces, the view's block put before them so many times, so many that read another one.
+    fn put_together(&self, _ticket: u64, _pieces: usize, _views: usize, _strange: usize) {}
+    /// (Diagnosis.) Work that looks at something after each of the `at`th recordings the picture with this ticket is put together from, `what` that one is; None: nothing is looked at.
+    fn look(&self, _ticket: u64, _at: usize, _what: &dyn Fn() -> String) -> Option<gpu::Submission> {
+        None
+    }
     /// Whether what comes from here on may be done again, for pictures between this frame and the next (asked at every flip): then each
     /// piece holds only work that comes again (`repeats`) or only work that doesn't.
     fn between(&self) -> bool {
@@ -166,9 +172,19 @@ pub trait Host: Send + Sync {
         0
     }
     /// Those pictures, as soon as it is known where the camera goes on to (None: not yet, `waited` since they were asked for; at
-    /// `Duration::MAX` it is now or never). Nothing of the next frame goes to the card before. Fewer than asked for, or none, will do.
-    fn made(&self, _waited: std::time::Duration) -> Option<Vec<Picture>> {
+    /// `Duration::MAX` it is now or never). `next`: what the next frame begins with went to the card (`early`); nothing else of it does before
+    /// them. Fewer than asked for, or none, will do.
+    fn made(&self, _waited: std::time::Duration, _next: bool) -> Option<Vec<Picture>> {
         Some(Vec::new())
+    }
+    /// So long pictures wait for what the next frame begins with (`early`).
+    fn patience(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(4)
+    }
+    /// With pictures asked for: whether the submission that comes next in `queue`, the first there of the frame after them, goes to the card before them, because it says where
+    /// that frame's things and figures are. `runs`: its first dispatches (`EARLY` at most), the program and the first of its user data.
+    fn early(&self, _queue: u32, _runs: &[(u64, [u32; 16])]) -> bool {
+        false
     }
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
@@ -598,6 +614,9 @@ struct Queue {
     parked: Option<Wait>,
     /// What it has next was held (`Walker::held`).
     waited: bool,
+    /// Whether a submission goes before the pictures after the frame before it (`Host::early`), by when it came; the one under way does, and in the card's first queue whichever it is.
+    early: std::cell::Cell<(u64, bool)>,
+    first: bool,
     /// The targets its last draw went into, and whether such draws come again (`Host::repeats`).
     into: [u32; 3],
     repeats: bool,
@@ -624,10 +643,8 @@ struct Under {
     round: u32,
     /// Its flips.
     tickets: Vec<u64>,
-    /// `Piece::again`, `Piece::came`.
-    again: bool,
-    came: u64,
-    mark: u64,
+    /// `Piece::again`, `Piece::came`, `Piece::mark`; None: nothing in it was asked for yet (`Host::repeats`).
+    kind: Option<(bool, u64, u64)>,
 }
 
 struct Walker {
@@ -690,9 +707,14 @@ struct Walker {
 
 /// Pictures in between that were asked for and aren't made yet.
 struct Due {
-    /// Their pieces' numbers, and the one before them in the first queue.
+    /// How many; their pieces' numbers once they have their places (none yet: what the next frame begins with may go before them), and the one before them in the first queue.
+    n: usize,
     numbers: Vec<u64>,
     before: u64,
+    /// Which of the next frame's submissions went before them, by when they came (0: none): the graphics queue's, a compute queue's.
+    next: [u64; 2],
+    /// The end of their frame, not said yet.
+    ended: Option<(u64, Words)>,
     /// The last piece of the other queue that was given out without waiting for anything after them: they come after it. False: one has
     /// waited since.
     after: u64,
@@ -701,6 +723,32 @@ struct Due {
     since: std::time::Instant,
     /// The end of their frame, said behind them: its piece's number, the label's address and value.
     end: Option<(u64, u64, Words)>,
+}
+
+/// So many dispatches of a submission tell whether it goes first.
+pub const EARLY: usize = 8;
+
+/// The first dispatches of a submission's lists: their programs and the first of their user data. (Each list binds its programs itself.)
+fn first_runs(s: &Snapshot) -> Vec<(u64, [u32; 16])> {
+    let mut out = Vec::new();
+    let mut regs = Box::new(Regs::default());
+    for l in &s.lists {
+        for (e, w) in l.iter() {
+            match e.op {
+                Op::Set { space: crate::tape::Space::Sh, reg, .. } => regs.set(crate::tape::Space::Sh, reg, w),
+                Op::Pairs { space: crate::tape::Space::Sh, n, .. } => regs.pairs(crate::tape::Space::Sh, &w[..(2 * n as usize).min(w.len())]),
+                Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
+                    let r = regs.compute();
+                    out.push((r.address, r.user));
+                    if out.len() >= EARLY {
+                        return out;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
@@ -850,7 +898,7 @@ impl Walker {
 
     /// The card's queue the game's queue `i` goes to.
     fn side(&self, i: usize) -> usize {
-        (self.gpu.caps.beside && self.queues[i].state.id != crate::tape::GRAPHICS) as usize
+        (self.gpu.caps.beside && self.queues[i].state.id != crate::tape::GRAPHICS && !self.queues[i].first) as usize
     }
 
     /// The piece under way for the card's queue `k`, begun if none is.
@@ -871,8 +919,12 @@ impl Walker {
         let u = std::mem::take(&mut self.under[k]);
         self.under[k] = Under { before: u.number, clean: closes, targets: u.targets, ..Default::default() };
         let queue = if k == 0 { Side::Main } else { Side::Beside };
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: u.again, came: u.came, mark: u.mark };
-        if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open) {
+        if self.between && u.work > 0 && u.kind.is_none() {
+            self.once("kind", 1, "render: work that nobody asked about: if it belongs to the picture, pictures in between go without it");
+        }
+        let (again, came, mark) = u.kind.unwrap_or_default();
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again, came, mark };
+        if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open && !d.numbers.is_empty()) {
             // (What came after something behind the pictures can't be waited for by them.)
             d.open = p.after < d.numbers[0];
             if d.open {
@@ -886,6 +938,14 @@ impl Walker {
             }
             None => self.shared.ask(p),
         }
+    }
+
+    /// The same in front of a draw that was asked for already (`Host::repeats`): it is the next piece's first, and of the kind it is. (Until 2026-12-23 that piece was of none: the
+    /// draw didn't come again with a picture in between, and what the frame had shown of it stayed. Not why the camera stands still in some pictures: as many do since.)
+    fn cut_before(&mut self, k: usize) {
+        let kind = self.under[k].kind;
+        self.cut(k, false);
+        self.under(k).kind = kind;
     }
 
     /// The work that brings the frame just cut to the window: a piece of its own, recorded already, in the card's queue `k`.
@@ -1195,8 +1255,37 @@ impl Walker {
     /// keep their order anyway. Until 2026-12-23 a builder that was late, on a crowded PC, took the next frame's compute work first: single pictures with black, coloured or
     /// half-dark fog.)
     fn held(&self, i: usize) -> bool {
-        let Some(&(_, came)) = self.queues[i].pending.front() else { return false };
-        self.queues[i].state.id != crate::tape::GRAPHICS && (self.flipping.front().is_some_and(|&f| came > f) || self.due.is_some() && came > self.frame.1)
+        let Some((s, came)) = self.queues[i].pending.front() else { return false };
+        let graphics = self.queues[i].state.id == crate::tape::GRAPHICS;
+        if let Some(d) = self.due.as_ref().filter(|d| d.numbers.is_empty() && *came > d.frame.1) {
+            return d.next[!graphics as usize] != 0 || !self.goes_first(i, s, *came);
+        }
+        !graphics && (self.flipping.front().is_some_and(|&f| *came > f) || self.due.is_some() && *came > self.frame.1)
+    }
+
+    /// Whether this submission of queue `i`, that came as the `came`th, goes before the pictures (`Host::early`; asked once).
+    fn goes_first(&self, i: usize, s: &Snapshot, came: u64) -> bool {
+        let q = &self.queues[i];
+        if q.early.get().0 != came {
+            q.early.set((came, self.host.early(q.state.id, &first_runs(s))));
+        }
+        q.early.get().1
+    }
+
+    /// Whether all that goes before the pictures went: the graphics queue's submission, and a compute queue's behind it. (There is none of that kind if something else came since.)
+    fn next_went(&self, d: &Due) -> bool {
+        if d.next.contains(&0) && self.queues.iter().any(|q| q.walk.is_some() && q.first) {
+            return false;
+        }
+        let mut later = false;
+        for (i, q) in self.queues.iter().enumerate().filter(|_| d.next[1] == 0) {
+            let Some((s, came)) = q.pending.front().filter(|p| p.1 > d.frame.1) else { continue };
+            if q.state.id != crate::tape::GRAPHICS && self.goes_first(i, s, *came) {
+                return false;
+            }
+            later |= *came > d.next[0];
+        }
+        d.next[0] != 0 && (d.next[1] != 0 || later)
     }
 
     /// A frame whose flip waits for work that came after it would stand still for ever: none was seen, but if nothing goes on for a tenth of a second what is held goes.
@@ -1317,12 +1406,20 @@ impl Walker {
                 self.turn += 1;
                 (self.queues[i].turn, self.queues[i].came) = (self.turn, came);
                 self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
+                self.queues[i].first = self.due.as_ref().is_some_and(|d| d.numbers.is_empty() && came > d.frame.1);
                 moved = true;
             }
             match self.step(i) {
                 Step::Parked => return moved,
                 Step::Ended => {
                     self.queues[i].walk = None;
+                    if std::mem::take(&mut self.queues[i].first)
+                        && let Some(d) = self.due.as_mut().filter(|d| d.numbers.is_empty())
+                    {
+                        d.next[(self.queues[i].state.id != crate::tape::GRAPHICS) as usize] = self.queues[i].came;
+                        // (What the pictures wait for may be all there.)
+                        self.pictures(false);
+                    }
                     moved = true;
                 }
             }
@@ -1382,15 +1479,14 @@ impl Walker {
                 {
                     let came = self.queues[i].came;
                     let u = &self.under[k];
-                    if (u.again != again || again && u.came != came) && (u.work > 0 || u.writes || !u.tickets.is_empty()) {
+                    if u.kind.is_none_or(|x| x.0 != again || again && x.1 != came) && (u.work > 0 || u.writes || !u.tickets.is_empty()) {
                         self.run_of(k, list, from, at);
                         self.cut(k, false);
                         self.part(i, &snap);
                         from = at;
                     }
                     let mark = if again { self.host.mark(self.queues[i].state.id) } else { 0 };
-                    let u = self.under(k);
-                    (u.again, u.came, u.mark) = (again, came, mark);
+                    self.under(k).kind = Some((again, came, mark));
                 }
                 match self.command(i, &snap, e.op, words) {
                     Do::Next => at += 1,
@@ -1414,7 +1510,7 @@ impl Walker {
                             }
                             if changed && self.under[k].work >= self.most / 2 {
                                 self.run_of(k, list, from, at);
-                                self.cut(k, false);
+                                self.cut_before(k);
                                 self.part(i, &snap);
                                 from = at;
                             }
@@ -1446,8 +1542,10 @@ impl Walker {
                     Do::Around(a) => {
                         self.run_of(k, list, from, at);
                         if let Some(b) = a.first {
+                            let kind = self.under[k].kind;
                             self.cut(k, true);
                             self.own(i, k, b);
+                            self.under(k).kind = kind;
                         }
                         self.put(i, a.before);
                         self.part(i, &snap);
@@ -1601,22 +1699,41 @@ impl Walker {
             }
             return;
         }
-        let numbers: Vec<u64> = (1..=n as u64).map(|k| self.given + k).collect();
-        self.given += n as u64;
-        let end = self.ended.take().map(|(_, a, v)| {
+        let ended = self.ended.take().map(|(_, a, v)| (a, v));
+        self.due = Some(Due { n, numbers: Vec::new(), before: 0, next: [0; 2], ended, after: 0, open: true, frame: self.frame, since: std::time::Instant::now(), end: None });
+        self.pictures(false);
+    }
+
+    /// The pictures that are due get their places: behind all that was gone through so far.
+    fn place(&mut self) {
+        self.cut(0, true);
+        self.cut(1, true);
+        let Some(mut d) = self.due.take() else { return };
+        d.numbers = (1..=d.n as u64).map(|k| self.given + k).collect();
+        self.given += d.n as u64;
+        d.end = d.ended.take().map(|(a, v)| {
             self.given += 1;
             self.is_late(a, v.len(), self.given);
             (self.given, a, v)
         });
-        let before = std::mem::replace(&mut self.under[0].before, self.given);
-        self.due = Some(Due { numbers, before, after: self.under[1].before, open: true, frame: self.frame, since: std::time::Instant::now(), end });
-        self.pictures(false);
+        d.before = std::mem::replace(&mut self.under[0].before, self.given);
+        d.after = self.under[1].before;
+        self.due = Some(d);
     }
 
     /// The pictures that are due go to the card, if the host has made them by now (`last`: it is now or never).
     fn pictures(&mut self, last: bool) {
-        let Some(since) = self.due.as_ref().map(|d| d.since) else { return };
-        let Some(l) = self.host.made(if last { std::time::Duration::MAX } else { since.elapsed() }) else {
+        let Some(d) = &self.due else { return };
+        let since = d.since;
+        if d.numbers.is_empty() {
+            if !last && since.elapsed() < self.host.patience() && !self.next_went(d) {
+                return;
+            }
+            // (Not in the middle of what goes first.)
+            self.place();
+        }
+        let next = self.due.as_ref().is_some_and(|d| d.next[0] != 0);
+        let Some(l) = self.host.made(if last { std::time::Duration::MAX } else { since.elapsed() }, next) else {
             if last {
                 self.give_pictures(Vec::new());
             }
@@ -1889,7 +2006,7 @@ impl Stepper {
     /// before and after: how many recordings, and the milliseconds the card worked on them. `last`: not wanted any more.
     pub fn again(&mut self, last: bool) -> Result<(usize, f64), String> {
         let gpu = self.w.gpu;
-        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last, None, &[], None)?;
+        let (mut l, _held) = self.w.shared.repeat(0, self.w.frame, last, None, &[], None)?;
         let n = l.len();
         let clock = [gpu.query(gpu::Query::Time), gpu.query(gpu::Query::Time)];
         for (at, q) in [0, n + 1].into_iter().zip(clock) {

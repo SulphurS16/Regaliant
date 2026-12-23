@@ -828,6 +828,8 @@ pub(crate) struct Shared {
     /// drawn (`attachless`).
     rect_on: bool,
     attachless_on: bool,
+    /// What is kept to be done again says what it does (`Host::switch("between_look")`).
+    names_on: bool,
 }
 
 impl Shared {
@@ -867,6 +869,7 @@ impl Shared {
             skip: AtomicU64::new(0),
             rect_on: host.switch("rect"),
             attachless_on: host.switch("attachless"),
+            names_on: host.switch("between_look"),
             host,
         }))
     }
@@ -1014,7 +1017,7 @@ impl Shared {
         for f in &mut l {
             if let Some(b) = f.between.take() {
                 let from = work.len();
-                match self.repeat(b.frame, b.last, Some(b.first), &b.views, b.own) {
+                match self.repeat(f.tickets.first().copied().unwrap_or(0), b.frame, b.last, Some(b.first), &b.views, b.own) {
                     Ok((w, k)) => {
                         // (As many recordings as the last had, some more, some fewer: a picture made of much less lacks something.)
                         let (n, was) = (w.len() as u64, self.recordings.swap(w.len() as u64, Relaxed));
@@ -1099,7 +1102,7 @@ impl Shared {
     /// needs is in the second list: held until these are submitted, and its blocks until they are done. `first` goes before all of it, and
     /// of `views` the one whose number a piece has (`Piece::mark`) before that piece, wherever another was in force: each behind a barrier
     /// and with one of its own at its end.
-    pub fn repeat(&self, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)], mut own: Option<gpu::Submission>) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
+    pub fn repeat(&self, ticket: u64, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)], mut own: Option<gpu::Submission>) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
         let l: Vec<Kept> = {
             let mut g = self.kept.lock();
             let l = g.iter().filter(|k| k.came > frame.0 && k.came <= frame.1).cloned().collect();
@@ -1120,12 +1123,25 @@ impl Shared {
             g.clone().unwrap()
         };
         let mut out: Vec<gpu::Submission> = Vec::with_capacity(2 * l.len() + 2);
+        let mut looks = 0;
+        let mut look = |out: &mut Vec<gpu::Submission>, what: &dyn Fn() -> String| {
+            if let Some(s) = self.host.look(ticket, looks, what) {
+                out.push(s);
+                looks += 1;
+            }
+        };
         out.extend(first);
+        look(&mut out, &|| "what comes first".into());
         let (mut before, mut view): (Option<&Kept>, u64) = (None, 0);
+        // (For who looks for a fault: how often a view's block was put, how many pieces read one that isn't among them.)
+        let (mut put, mut strange) = (0, 0);
         for k in &l {
             let other = k.mark != 0 && std::mem::replace(&mut view, k.mark) != k.mark;
+            strange += (k.mark != 0 && !views.iter().any(|v| v.0 == k.mark)) as usize;
             if let Some(v) = views.iter().find(|v| other && v.0 == k.mark) {
+                put += 1;
                 out.push(v.1.clone());
+                look(&mut out, &|| format!("the view {:#x}", k.mark));
             } else if !before.is_some_and(|b| k.before == b.number && (b.closes || !k.clean)) {
                 // (Where one follows right on the other they are as they were: a pass goes on, or it begins with a barrier of its own.)
                 out.push(barrier.clone());
@@ -1136,9 +1152,11 @@ impl Shared {
             } else if let Some(o) = own.take() {
                 out.push(o);
             }
+            look(&mut out, &|| k.said());
             before = Some(k);
         }
         out.push(barrier);
+        self.host.put_together(ticket, l.len(), put, strange);
         Ok((out, l))
     }
 
@@ -1438,7 +1456,7 @@ impl Recorder {
             work.extend(self.head.take());
             if let Some(c) = self.cmd.take().map(|c| c.finish()) {
                 work.push(c.clone());
-                kept = Some(Kept { number, closes, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() { self.did.clone() } else { Vec::new() }, ..Kept::of(c) });
+                kept = Some(Kept { number, closes, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() || self.shared.names_on { self.did.clone() } else { Vec::new() }, ..Kept::of(c) });
             }
             if self.copy {
                 (self.sync.late, self.sync.early, self.sync.left, self.sync.work) = Default::default();

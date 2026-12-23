@@ -137,11 +137,23 @@ impl agc::build::Host for GameHost {
     fn pictures(&self, tag: u64) -> usize {
         between::pictures(tag)
     }
-    fn made(&self, waited: std::time::Duration) -> Option<Vec<agc::build::Picture>> {
-        between::made(waited)
+    fn made(&self, waited: std::time::Duration, next: bool) -> Option<Vec<agc::build::Picture>> {
+        between::made(waited, next)
+    }
+    fn patience(&self) -> std::time::Duration {
+        between::patience()
+    }
+    fn early(&self, queue: u32, runs: &[(u64, [u32; 16])]) -> bool {
+        between::early(queue, runs)
     }
     fn follows(&self, program: u64) -> bool {
         upscale::follows(program)
+    }
+    fn put_together(&self, ticket: u64, pieces: usize, views: usize, strange: usize) {
+        between::put_together(ticket, pieces, views, strange)
+    }
+    fn look(&self, ticket: u64, at: usize, what: &dyn Fn() -> String) -> Option<gpulayer::Submission> {
+        between::look(ticket, at, what)
     }
     fn ends_frame(&self, addr: u64) -> bool {
         between::ends_frame(addr)
@@ -455,6 +467,7 @@ pub fn init() {
             p.space.in_use(Box::new(memory::in_use));
             let _ = PARTS.set(p);
             let parts = PARTS.get().unwrap();
+            between::witnesses();
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);

@@ -1,31 +1,32 @@
 #version 460
-// A skinned mesh's corners for a picture between two frames: `now` where they are, `before` where they were a frame before. The picture follows this
-// frame, so what was `now` becomes `before`, and `now` goes on from there as far as it is on the way to the next frame. `aside` keeps `before`.
+// A figure's corners (a skinned mesh's, a cloth's, the tips of fur) for a picture between two frames. `now`: where this frame has them; `other`: where the next one will have
+// them, or where the one before had them. The picture follows this frame, so what was `now` becomes `other`, the ones before, and `now` goes a part of the way to where `other`
+// was: `part` above 0 to the next frame's, below 0 on, away from the one before's. `aside` keeps both, one after the other.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
 layout(push_constant, scalar) uniform Constants {
-    Floats now, before, aside;
-    // How many numbers, how far (0: it stays where it is); 1: the first picture, 0: another, 2: back to how it was.
+    Floats now, other, aside;
+    // How many numbers, how far; 1: the first picture, 0: another, 2: back to how it was. Further than `far` along an axis from one to the other, it was put somewhere else.
     uint count;
     float part;
     uint what;
+    float far;
 };
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= count) return;
     if (what == 2u) {
-        now.v[i] = before.v[i];
-        before.v[i] = aside.v[i];
+        now.v[i] = aside.v[2u * i];
+        other.v[i] = aside.v[2u * i + 1u];
         return;
     }
     if (what == 1u) {
-        aside.v[i] = before.v[i];
-        before.v[i] = now.v[i];
+        aside.v[2u * i] = now.v[i];
+        aside.v[2u * i + 1u] = other.v[i];
+        other.v[i] = now.v[i];
     }
-    float at = before.v[i];
-    // (Further than a stride in one frame, it was put somewhere else.)
-    float step = at - aside.v[i];
-    now.v[i] = abs(step) > 0.75 ? at : at + part * step;
+    float at = aside.v[2u * i], step = aside.v[2u * i + 1u] - at;
+    now.v[i] = abs(step) > far ? at : at + part * step;
 }

@@ -14,7 +14,7 @@ use gpu::{Access, Buffer, Commands, Format, Gpu, IDENTITY, Image, ImageDesc, Ima
 /// A cell of the grid, in points of the picture (`look.glsl`).
 pub const CELL: u32 = 32;
 /// Numbers the card says of each cell (`judge.comp`).
-pub const EACH: usize = 24;
+pub const EACH: usize = 26;
 /// How many pictures lie between a picture and the two it is compared with.
 pub const SPANS: [u64; 2] = [1, 4];
 /// Pictures that stay on the card: the widest span's three, and as many as may pass until a fault in them is known.

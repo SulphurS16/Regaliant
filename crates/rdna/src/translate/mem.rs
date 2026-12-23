@@ -597,6 +597,50 @@ fn mark(tr: &mut T, dev: Word, off: Word, inside: Word, bytes: u32) -> R<()> {
     e(tr.b.atomic_u_max(u, None, p, scope, z, n)).map(drop)
 }
 
+/// A test (`DS_RENDER_BETWEEN_LOOK`): the address of a buffer in which vertex programs count what they read of the view's way from the world to the picture (`WITNESSED`). It begins with the
+/// card's address of the dword that is meant; then `WITNESS_SLOTS` times {what was read, how often}, by a hash of it, and one more for all that was read elsewhere.
+pub static WITNESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const WITNESS_SLOTS: u32 = 1024;
+/// Where in its block that dword lies.
+pub const WITNESSED: i32 = 0xCC;
+
+/// `seen` was read at `at` (`WITNESS`).
+fn witness(tr: &mut T, at: Word, seen: Word) -> R<()> {
+    let m = WITNESS.load(std::sync::atomic::Ordering::Relaxed);
+    if m == 0 || tr.spec.stage != super::Stage::Vertex {
+        return Ok(());
+    }
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let dword = |tr: &mut T, o: u64| -> R<Word> {
+        let a = tr.u64c(m + o);
+        let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+        let (ma, ops) = aligned(4);
+        e(tr.b.load(u, None, p, ma, ops))
+    };
+    let (lo, hi) = (dword(tr, 0)?, dword(tr, 4)?);
+    let place = u64_of(tr, lo, hi)?;
+    let here = e(tr.b.i_equal(b, None, at, place))?;
+    let (k, s) = (tr.u(0x9E37_79B1), tr.u(22));
+    let h = e(tr.b.i_mul(u, None, seen, k))?;
+    let h = e(tr.b.shift_right_logical(u, None, h, s))?;
+    let last = tr.u(WITNESS_SLOTS);
+    let slot = e(tr.b.select(u, None, here, h, last))?;
+    let slot = e(tr.b.u_convert(u64t, None, slot))?;
+    let three = tr.u(3);
+    let o = e(tr.b.shift_left_logical(u64t, None, slot, three))?;
+    let first = tr.u64c(m + 8);
+    let a = e(tr.b.i_add(u64t, None, first, o))?;
+    let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+    let (ma, ops) = aligned(4);
+    ok(tr.b.store(p, seen, ma, ops))?;
+    let four = tr.u64c(4);
+    let a = e(tr.b.i_add(u64t, None, a, four))?;
+    let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+    let (scope, z, one) = (tr.u(spirv::Scope::Device as u32), tr.u(0), tr.u(1));
+    e(tr.b.atomic_i_add(u, None, p, scope, z, one)).map(drop)
+}
+
 /// An experiment (`agc::space::Space::flat`): where the table's span begins for the card.
 pub static FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -820,10 +864,17 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let x = e(tr.b.load(ty, None, p, ma, ops))?;
         if m == 1 {
             words.push(x);
-            continue;
+        } else {
+            for k in 0..m {
+                words.push(e(tr.b.composite_extract(u, None, x, [k]))?);
+            }
         }
-        for k in 0..m {
-            words.push(e(tr.b.composite_extract(u, None, x, [k]))?);
+        let k = (WITNESSED - imm.max(0)) / 4 - j as i32;
+        if ins.smem_soffset() == crate::OP_NULL && imm >= 0 && (0..m as i32).contains(&k) {
+            let o = tr.u64c(4 * k as u64);
+            let a = e(tr.b.i_add(u64t, None, a, o))?;
+            let w = words[j as usize + k as usize];
+            witness(tr, a, w)?;
         }
     }
     for (j, w) in words.into_iter().enumerate() {

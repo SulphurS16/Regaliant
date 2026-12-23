@@ -242,6 +242,8 @@ fn worth(f: &Found) -> f32 {
         Kind::Uneven => 20.0,
         Kind::Back | Kind::Twice => 2.0,
         Kind::Pop => 45.0,
+        // (Ghosting is a fault however little of the picture it takes: the owner, 2026-12-23.)
+        Kind::Double => 10.0,
     }
 }
 
@@ -263,7 +265,10 @@ fn made(number: u64) -> String {
 fn stretch(s: &Seen, set: &str) -> String {
     let (still, moving) = (s.still.max(1) as f64, s.moving.max(1) as f64);
     let between = if s.between > 0 { format!("; {} between while moving, on average {:.3} of the way", s.between, s.on_the_way / s.between as f64) } else { String::new() };
-    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
+    // (How many of the parts that move show the picture before as well: of the pictures between, of the engine's.)
+    let part = |k: usize| 100.0 * s.double[k] as f64 / s.parts[k].max(1) as f64;
+    let double = if s.parts[0] + s.parts[1] > 0 { format!("; double {:.2} % of the {} parts that move in the engine's pictures, {:.2} % of {} in those between", part(1), s.parts[1], part(0), s.parts[0]) } else { String::new() };
+    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}{double}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
 }
 
 /// The thread that reads the card's words.
@@ -285,6 +290,7 @@ fn judging(from: mpsc::Receiver<Job>) {
         }
     };
     let mut judge: Option<Judge> = None;
+    let mut each: Option<std::io::BufWriter<std::fs::File>> = None;
     let mut told: HashMap<u32, String> = HashMap::new();
     // The files kept, by their events: how much each is worth.
     let mut kept: Vec<(u32, f32, PathBuf)> = Vec::new();
@@ -314,7 +320,20 @@ fn judging(from: mpsc::Receiver<Job>) {
             Job::Look(l, between) => {
                 let Some(j) = &mut judge else { continue };
                 let (number, span) = (l.number, l.span);
+                let was = j.seen;
                 let found = j.look(number, span, &l.cells(), between);
+                // (Of every picture in between while things move, a line: how far on its way it was, how many of its parts showed the picture before as well.)
+                let (parts, double) = (j.seen.parts[0] - was.parts[0], j.seen.double[0] - was.double[0]);
+                if span == 1 && between && (parts >= 20 || j.seen.between > was.between) && let Some(d) = &dir {
+                    if each.is_none() {
+                        let _ = std::fs::create_dir_all(d);
+                        each = std::fs::File::create(d.join("between.txt")).ok().map(std::io::BufWriter::new);
+                    }
+                    if let Some(f) = &mut each {
+                        let way = if j.seen.between > was.between { format!("{:.2}", j.seen.on_the_way - was.on_the_way) } else { "-".into() };
+                        let _ = writeln!(f, "{number} way {way} parts {parts} double {double} | {}", super::between::told(number).unwrap_or_default());
+                    }
+                }
                 if let Some(e) = EYE.lock().as_mut() {
                     e.watch.read(l);
                 }
@@ -375,6 +394,9 @@ fn judging(from: mpsc::Receiver<Job>) {
                         say(&stretch(&j.seen, &set));
                     }
                     j.seen = Seen::default();
+                }
+                if let Some(f) = &mut each {
+                    let _ = f.flush();
                 }
                 // (Weaker than what came later, and written after it was let go.)
                 if let Some(d) = &dir {

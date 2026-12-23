@@ -6,7 +6,7 @@
 #include "look.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Ways { ivec2 v[]; };
-const uint EACH = 24u, SUMS = 22u;
+const uint EACH = 26u, SUMS = 22u, WAY = 22u, OLD = 23u;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Cells { uint n[]; };
 layout(push_constant, scalar) uniform Constants {
     Ways late;      // from the one after to `mid`
@@ -21,6 +21,8 @@ layout(push_constant, scalar) uniform Constants {
 const int REACH = 2;
 
 shared uint sums[SUMS];
+// How much of the one before still stands at its old place: the sums for a fit (signed, of 255ths), and over how many points.
+shared uint old[3];
 
 vec3 look(uint picture, ivec2 p) {
     return seen(texelFetch(images[picture], clamp(p, ivec2(0), ivec2(size) - 1), 0).rgb, linear != 0u);
@@ -61,7 +63,10 @@ ivec2 way(Ways w, ivec2 cell) {
 }
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) for (uint k = 0u; k < SUMS; k++) sums[k] = 0u;
+    if (gl_LocalInvocationIndex == 0u) {
+        for (uint k = 0u; k < SUMS; k++) sums[k] = 0u;
+        old[0] = old[1] = old[2] = 0u;
+    }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), cell = p / CELL;
     if (all(lessThan(p, ivec2(size)))) {
@@ -127,6 +132,22 @@ void main() {
             uvec3 x[3] = uvec3[3](uvec3(1023.0 * look(before, o) + 0.5), uvec3(1023.0 * m + 0.5), uvec3(1023.0 * look(after, n) + 0.5));
             for (int k = 0; k < 9; k++) atomicAdd(sums[13 + k], x[k / 3][k % 3]);
         }
+        // Where things move: what should stand here comes from half way back and half way on, whatever way the picture itself went. What of the one before at this very
+        // place is in it all the same? (Only where both ends of the way show the same, and something else than the old one here. What stands here in the one after too is a sign on the
+        // picture, not in the scene.)
+        ivec2 whole = w + way(early, (p + w) / CELL);
+        if (dot(vec2(whole), vec2(whole)) >= 36.0) {
+            ivec2 from = p + whole / 2, to = p - (whole - whole / 2);
+            if (there(from) && there(to)) {
+                float x = bright(look(before, from)), y = bright(look(after, to)), was = bright(look(before, p)), r = 0.5 * (x + y);
+                if (abs(x - y) <= 2.0 * near && abs(was - r) >= 3.0 * near && abs(bright(b) - was) >= 3.0 * near) {
+                    float d = 255.0 * (was - r);
+                    atomicAdd(old[0], uint(int(255.0 * (bright(m) - r) * d / 16.0)));
+                    atomicAdd(old[1], uint(d * d / 16.0 + 0.5));
+                    atomicAdd(old[2], 1u);
+                }
+            }
+        }
         // Of the one after: how much detail it has, how far each point is from the one before it at the same place.
         float l = bright(b);
         atomicAdd(sums[9], uint(255.0 * (abs(l - bright(look(after, p + ivec2(1, 0)))) + abs(l - bright(look(after, p + ivec2(0, 1))))) + 0.5));
@@ -136,9 +157,10 @@ void main() {
     if (gl_LocalInvocationIndex == 0u && all(lessThan(cell, ivec2(grid)))) {
         uint o = (uint(cell.y) * grid.x + uint(cell.x)) * EACH;
         for (uint k = 0u; k < SUMS; k++) if (sums[k] != 0u) atomicAdd(cells.n[o + k], sums[k]);
+        for (uint k = 0u; k < 3u; k++) if (old[k] != 0u) atomicAdd(cells.n[o + OLD + k], old[k]);
         if (all(equal(p & (CELL - 1), ivec2(0)))) {
             ivec2 w = way(late, cell);
-            cells.n[o + SUMS] = (uint(w.x) & 0xFFFFu) | uint(w.y) << 16;
+            cells.n[o + WAY] = (uint(w.x) & 0xFFFFu) | uint(w.y) << 16;
         }
     }
 }
