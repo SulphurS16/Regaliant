@@ -1,0 +1,62 @@
+#version 460
+// Particles that belong to the camera: a card straight ahead of it, facing it, as large as the view (the mist of a door the camera stands in). The game's
+// program places it for the frame's own camera, so for a picture between two frames it comes along; in the world it would end inside the picture.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+// 30 numbers a record: its middle at 0, its width at 8, its height at 12 (three each, whole ones).
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Records { float v[]; };
+struct Card {
+    uint record;
+    // Middle, width, height: in the world, and as the frame's camera sees them.
+    vec3 was[3], seen[3];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Found { uint n; Card l[]; };
+layout(push_constant, scalar) uniform Constants {
+    Records records;
+    Found found;
+    // A camera in rows: to its right, up, ahead, where it stands. The frame's (0), the picture's (1).
+    vec4 eye[3];
+    // 0: half the view's width and height a metre ahead. 1: how much more the picture sees than the frame.
+    vec2 view;
+    // 0: they are looked for among `count` records. 1: put before the picture's camera. 2: back to where they were.
+    uint count, what;
+};
+const uint EACH = 30u, MOST = 63u;
+
+vec3 three(uint o) {
+    return vec3(records.v[o], records.v[o + 1u], records.v[o + 2u]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 right = vec3(eye[0].x, eye[1].x, eye[2].x), up = vec3(eye[0].y, eye[1].y, eye[2].y), ahead = vec3(eye[0].z, eye[1].z, eye[2].z), place = vec3(eye[0].w, eye[1].w, eye[2].w);
+    if (what == 0u) {
+        if (i >= count) return;
+        vec3 was[3] = vec3[3](three(i * EACH), three(i * EACH + 8u), three(i * EACH + 12u)), seen[3];
+        for (uint k = 0u; k < 3u; k++) {
+            vec3 d = k == 0u ? was[0] - place : was[k];
+            seen[k] = vec3(dot(d, right), dot(d, up), dot(d, ahead));
+        }
+        vec2 there = view * seen[0].z;
+        bool card = seen[0].z > 0.0 && seen[0].z < 100.0 && all(lessThan(abs(seen[0].xy), 0.01 * there))
+            && abs(seen[1].x) > 1.94 * there.x && abs(seen[2].y) > 1.94 * there.y
+            && all(lessThan(abs(seen[1].yz), vec2(0.01 * abs(seen[1].x)))) && all(lessThan(abs(seen[2].xz), vec2(0.01 * abs(seen[2].y))));
+        if (card) {
+            uint k = atomicAdd(found.n, 1u);
+            if (k < MOST) found.l[k] = Card(i, was, seen);
+        }
+        return;
+    }
+    if (i >= min(found.n, MOST)) return;
+    Card c = found.l[i];
+    for (uint k = 0u; k < 3u; k++) {
+        vec3 v = c.was[k];
+        if (what == 1u) {
+            vec3 s = c.seen[k] * vec3(view, 1.0);
+            v = s.x * right + s.y * up + s.z * ahead + (k == 0u ? place : vec3(0.0));
+        }
+        uint o = c.record * EACH + (k == 0u ? 0u : 4u + 4u * k);
+        for (uint j = 0u; j < 3u; j++) records.v[o + j] = v[j];
+    }
+}
