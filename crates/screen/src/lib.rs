@@ -98,11 +98,20 @@ impl Screen {
         Ok(())
     }
 
+    /// Begins a pass over the window's image `to` (it can be drawn to now) with nothing in it: black. `over` may follow, then `Commands::end`.
+    pub fn blank(&mut self, c: &mut Commands, to: &View, window: (u32, u32)) {
+        let mut pass = Pass { colors: [None; 8], depth: None, width: window.0, height: window.1, layers: 1 };
+        pass.colors[0] = Some((to, Load::Clear([0.0, 0.0, 0.0, 1.0])));
+        c.begin(&pass);
+    }
+
     /// A small picture over it, one of its pixels to one of the window's, its corner at `at`.
     pub fn over(&mut self, c: &mut Commands, s: &Small, to: &View, at: (i32, i32), hdr: Option<Hdr>) -> Result<(), String> {
         let p = self.pipelines(to.desc.format)?;
         let r = Rect { x: at.0, y: at.1, width: s.size.0, height: s.size.1 };
         c.pipeline(&self.made[p].2);
+        c.topology(Topology::Triangles);
+        c.plain_state();
         c.viewports(&[Viewport { x: r.x as f32, y: r.y as f32, width: r.width as f32, height: r.height as f32, min: 0.0, max: 1.0 }], &[r]);
         let f = match hdr {
             None => 0,

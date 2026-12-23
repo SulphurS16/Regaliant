@@ -128,6 +128,52 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if stopping { 4 } else { 0 }
 }
 
+/// The list is being read: what it asks for isn't counted yet.
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Before the game's own code starts, once the window is there: waits while much is still to be made (a first start without the
+/// launcher's preparation, another driver, a newer port), and says so in the window. A start that finds everything made isn't held up:
+/// what little there is to do is done beside it. (`DS_RENDER_WAIT=0`: not.)
+pub fn before_the_game() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(b) = super::BUILDER.get() else { return };
+    if std::env::var("DS_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let p = &b.programs;
+    let mut said = None;
+    loop {
+        let (made, of) = p.warmed();
+        let reading = READING.load(Relaxed);
+        // (The store's own are made in some seconds from what is kept compiled: those need no wait.)
+        if !reading && (made >= of || said.is_none() && t.elapsed().as_secs_f32() > 3.0 && p.progress() > 0.9) {
+            break;
+        }
+        let k = (p.progress() * 100.0) as u32;
+        if t.elapsed().as_secs_f32() > 3.0 && said != Some(k) {
+            if said.is_none() {
+                crate::info!("render: the game waits for its programs: {made} of {of} made");
+            }
+            said = Some(k);
+            super::present::notice(&crate::textbox::Content {
+                title: "Preparing the game for this PC".into(),
+                text: if reading { "0%".into() } else { format!("{k}%") },
+                placeholder: String::new(),
+                max_len: 0,
+                caret: false,
+                hint: "This takes a few minutes the first time, and again after a driver update.".into(),
+                keys: None,
+                list: None,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if said.is_some() {
+        crate::info!("render: the game goes on after {:.1} s of preparation", t.elapsed().as_secs_f64());
+    }
+}
+
 /// Starts it on a thread of its own, once the game's files are known (`crate::game`). (`DS_RENDER_AHEAD=0` or `DS_RENDER_LIST=0`: not.)
 pub fn start(code_dir: String) {
     let Some(b) = super::BUILDER.get() else { return };
@@ -139,12 +185,18 @@ pub fn start(code_dir: String) {
         return;
     }
     let programs = b.programs.clone();
-    let _ = std::thread::Builder::new().name("render-list".into()).spawn(move || {
-        let Some(l) = records(&code_dir) else { return };
-        let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2));
+    READING.store(true, std::sync::atomic::Ordering::Relaxed);
+    let run = move || {
+        let l = records(&code_dir);
+        // (The game waits for them, `before_the_game`: all of the processor but what the window needs.)
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
         // (Noted only once all are made: a start that ends before goes on from where it was the next time.)
-        if programs.more(l, threads, note_done) == 0 {
+        if l.is_some_and(|l| programs.more(l, threads, note_done) == 0) {
             crate::info!("render: all of them are in the store already");
         }
-    });
+        READING.store(false, std::sync::atomic::Ordering::Relaxed);
+    };
+    if std::thread::Builder::new().name("render-list".into()).spawn(run).is_err() {
+        READING.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }

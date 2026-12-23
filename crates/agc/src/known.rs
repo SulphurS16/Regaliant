@@ -20,16 +20,30 @@ pub enum Form {
     Halves,
 }
 
+/// The deferred lighting's tiled passes (`runtimelightingcompute`): masks of lights per cluster, joined across the wave and gone through
+/// bit by bit, each lane's own tests inside. The first two of its variants were read and checked, 0xb65e and 0xbf04; all 33 do exactly
+/// the same between lanes (counted operation by operation, 2026-12-23) with more kinds of light and surface around it, and some keep
+/// scalars in lanes of a register, which every form keeps apart (`rdna::translate`'s lane slots). The big ones compile in 2.7 s so,
+/// in 9.1 otherwise, to half the code.
+const LIGHTING: [u64; 33] = [
+    0x085a_dcff_114a_b306, 0x1467_20a7_c3b3_e2f0, 0x2a1b_301a_b87a_403d, 0x2dd1_191c_5385_6895,
+    0x442b_d1c8_d773_1080, 0x46a9_f4f3_49ea_0ba6, 0x4f73_c915_2c4c_9461, 0x51eb_7a01_a7c5_a459,
+    0x55fc_8ffc_ac11_a370, 0x5a09_d0bc_d1f9_c2ca, 0x5a25_fd86_36d8_bcb7, 0x5abb_e265_8e60_ecbc,
+    0x63b6_f1d1_3787_7290, 0x63d7_f222_4b42_a0e5, 0x663e_e480_1253_6f10, 0x721e_8588_7105_d82a,
+    0x74ff_b081_6517_495b, 0x8352_ab36_e6b8_0c00, 0x8844_fc6f_2c27_29ad, 0x8925_dcd0_d51f_cd2d,
+    0x8a29_5ad9_17ac_d06d, 0x8ef3_c2ca_a214_20a3, 0x8fa7_843e_fbb8_8e5d, 0xa314_fb12_a1d6_3dbd,
+    0xa8d4_58ca_fdf0_f1d6, 0xb65e_e39a_31c6_fa92, 0xbbc2_fdeb_211c_4156, 0xbf04_60d4_7979_f8d3,
+    0xc079_054f_73db_58b5, 0xc7ce_dd70_69d0_a80a, 0xc9bd_d47e_60e3_1e8f, 0xf22f_a56d_c59a_3bfe,
+    0xf820_955b_ea13_3c34,
+];
+
 /// By [`id`].
-const FORMS: [(u64, Form); 8] = [
-    // The deferred lighting's tiled passes: masks of lights per cluster, joined across the wave and gone through bit by bit, each
-    // lane's own tests inside.
-    (0xb65e_e39a_31c6_fa92, Form::Lanes),
-    (0xbf04_60d4_7979_f8d3, Form::Lanes),
+const FORMS: [(u64, Form); 7] = [
     (0x61c6_38df_4c69_edb5, Form::Lanes),
     (0xa91a_ab21_188b_3a2a, Form::Lanes),
-    // The fog's volume: the same walks, two loops over differing values, group memory by lane.
+    // The fog's volume, its two large variants alike: the same walks, two loops over differing values, group memory by lane.
     (0xcb83_739f_ea04_1817, Form::Lanes),
+    (0xa559_cf6a_e5da_9695, Form::Lanes),
     // The light probes' update: differences between neighbours, a loop over differing values, the same walk.
     (0x7761_ec89_6045_ec47, Form::Loose),
     // The probes' tree swept and filled again: appends and sums by wave.
@@ -51,7 +65,7 @@ pub fn id(code: &[u32]) -> u64 {
 /// The form of the compute program `code` into `spec`, where it has one here.
 pub fn apply(code: &[u32], insts: &[rdna::Inst], spec: &mut Spec) {
     let n = id(code);
-    match FORMS.iter().find(|x| x.0 == n).map(|x| x.1) {
+    match FORMS.iter().find(|x| x.0 == n).map(|x| x.1).or(LIGHTING.contains(&n).then_some(Form::Lanes)) {
         Some(Form::Lanes) => (spec.per_lane, spec.lane_votes) = (true, true),
         Some(Form::Loose) => spec.lockstep_off = true,
         Some(Form::Halves) => spec.sg_waves = true,

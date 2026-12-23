@@ -3289,6 +3289,8 @@ This happens when other software takes that range. Restart the PC and try again.
             warn!("no presentation window: {e}");
         }
     }
+    // (The new renderer's programs, where many are still to be made: before the game, not during it.)
+    render::ahead::before_the_game();
 
     // Guest file system. The supplied game tree is mounted read-only; all
     // writable state lives in the port's own folders (`dsconfig::paths`).

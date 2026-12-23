@@ -410,6 +410,49 @@ pub fn show(number: u64) {
     super::look();
 }
 
+/// A box of the port's own in the middle of a black window, outside the game's frames (`ahead::before_the_game`). False: not shown now.
+pub fn notice(c: &crate::textbox::Content) -> bool {
+    let mut g = WINDOW.lock();
+    if g.is_none() {
+        match Window::new() {
+            Ok(Some(w)) => *g = Some(w),
+            _ => return false,
+        }
+    }
+    let w = g.as_mut().unwrap();
+    if !w.room(false) {
+        return false;
+    }
+    let Some(i) = w.hand.take() else { return false };
+    let mut drawn = || -> Result<(), String> {
+        let gpu = super::gpu().ok_or("no device")?;
+        let window = (w.swap.width, w.swap.height);
+        let (px, bw, bh) = crate::textbox::render(c, window.1);
+        let mut cmd = gpu.commands()?;
+        let small = w.screen.small(&mut cmd, &px, (bw, bh), 0)?;
+        let (image, view, signal) = w.swap.image(i);
+        cmd.image(image, Access::Nothing, Access::Color);
+        cmd.barriers();
+        w.screen.blank(&mut cmd, view, window);
+        w.screen.over(&mut cmd, &small, view, ((window.0.saturating_sub(bw) / 2) as i32, (window.1.saturating_sub(bh) / 2) as i32), None)?;
+        cmd.end();
+        cmd.image(image, Access::Color, Access::Present);
+        cmd.barriers();
+        let n = gpu.submit(vec![cmd.finish()], &[], Some(signal))?;
+        gpu.wait(n);
+        gpu.collect();
+        Ok(())
+    };
+    match drawn() {
+        Ok(()) => match w.swap.present(i) {
+            Ok(()) => return true,
+            Err(e) => w.refused("a notice", e),
+        },
+        Err(e) => crate::warn!("render: the window: a notice can't be drawn: {e}"),
+    }
+    false
+}
+
 // --- What reached the window, into files -------------------------------------------------------------------------------------
 
 /// A picture of the window wanted as a file.
