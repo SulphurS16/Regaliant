@@ -254,6 +254,8 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("Shows generated frames between the game's. 3x and 4x need an RTX 50 and give 2x on other cards."),
             kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
         },
+        // (Real pictures from the frame's own recordings, not generated ones: `render::between`.)
+        toggle("InBetweenFrames", "In-Between Frames", "Draws more pictures between the game's frames, for smoother motion.", true),
         Item {
             id: s("MouseMotionBlur"),
             label: s("Motion Blur Fix"),
@@ -304,6 +306,7 @@ pub fn graphics_items() -> Vec<Item> {
     items
         .into_iter()
         .filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled())
+        .filter(|i| i.id != "InBetweenFrames" || crate::render::on())
         .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)) || (crate::render::on() && crate::render::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
         .collect()
 }
@@ -490,6 +493,7 @@ pub fn apply() {
     // Frame Generation: Off or the multiplier (the card's largest at most), the native
     // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
+    crate::render::between::choose(get("InBetweenFrames") != Some(0));
     if crate::native_rt::own() {
         crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
         crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));

@@ -58,6 +58,14 @@ pub fn set(n: u32) {
     }
 }
 
+/// The player's setting. (`DS_RENDER_BETWEEN` holds over it for the whole run.)
+pub fn choose(on: bool) {
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    if super::on() && std::env::var_os("DS_RENDER_BETWEEN").is_none() && LAST.swap(on as u32, Relaxed) != on as u32 {
+        set(if on { AUTO } else { 0 });
+    }
+}
+
 /// Images the window needs beyond the usual.
 pub fn images() -> u32 {
     match MODE.load(Relaxed) {
@@ -68,7 +76,7 @@ pub fn images() -> u32 {
 
 /// Whether the next frame's work is to be recorded for it.
 pub fn on() -> bool {
-    MODE.load(Relaxed) > 0 && !super::upscale::active() && programs().is_some()
+    MODE.load(Relaxed) > 0 && programs().is_some()
 }
 
 // --- How many ----------------------------------------------------------------------------------------------------------------
@@ -170,6 +178,60 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
         busy(n) <= (own * longer).max(quick) && with(n) <= (own * longer).max(16.9) && shown(n) >= shown(n - 1) * more
     };
     (1..=MOST as usize).take_while(|n| right(*n)).last().unwrap_or(0)
+}
+
+// --- The view's edges ---------------------------------------------------------------------------------------------------------
+
+/// The main view's constants of the frame the engine is making (`jitter`), and how much wider its view is to be for what comes between that
+/// frame and the next: radians to every side.
+static VIEW: AtomicU64 = AtomicU64::new(0);
+static WIDER: AtomicU32 = AtomicU32::new(0);
+
+/// A frame's camera is known, and the one before it. The engine leaves out what this frame doesn't see before the next camera is known, so it is
+/// taken to go on as it went, somewhat faster; with that much more to every side nothing is missing along the edge it turns to.
+pub fn turned(constants: u64, now: &crate::jitter::Cam, last: Option<&crate::jitter::Cam>) {
+    let (far, turned) = last.map_or((0.0, 0.0), |l| between::apart(&rows(l), &rows(now)));
+    VIEW.store(constants, Relaxed);
+    WIDER.store(wider(far, turned).to_bits(), Relaxed);
+}
+
+/// (Something two metres away goes by at the side as fast as the way says.)
+fn wider(far: f32, turned: f32) -> f32 {
+    if far > FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far / 2.0).atan() }
+}
+
+/// eboot+0x99b170 entry (`titlefix`): rsi a view's matrix (three rows), rdx its projection (four columns). Of the main view's the planes are
+/// made from a wider projection.
+pub extern "sysv64" fn widen(regs: *const u64, _arg: u32) {
+    let vc = VIEW.load(Relaxed);
+    if vc == 0 || MODE.load(Relaxed) == 0 || !super::on() {
+        return;
+    }
+    // SAFETY: the engine's own objects at the entry of its function; `regs` is the trampoline's save area, which it restores rdx from.
+    unsafe {
+        let (rsi, rdx) = (*regs.add(6), *regs.add(2));
+        let same = |a: u64, b: u64, n: usize| a == b || (0..n).all(|k| *((a + 4 * k as u64) as *const u32) == *((b + 4 * k as u64) as *const u32));
+        // (Its matrix at +0xc4 and its projection at +0xc of its constants, or a copy of them.)
+        if !same(rsi, vc + 0xc4, 12) || !same(rdx, vc + 0xc, 16) {
+            return;
+        }
+        thread_local!(static P: std::cell::UnsafeCell<[f32; 16]> = const { std::cell::UnsafeCell::new([0.0; 16]) });
+        P.with(|p| {
+            let p = &mut *p.get();
+            *p = *(rdx as *const [f32; 16]);
+            opened(p, f32::from_bits(WIDER.load(Relaxed)));
+            *(regs as *mut u64).add(2) = p.as_ptr() as u64;
+        });
+    }
+}
+
+/// A projection (its columns one after another) that sees `more` radians further to every side.
+fn opened(p: &mut [f32; 16], more: f32) {
+    for r in 0..2 {
+        let half = (1.0 / p[5 * r].max(1e-3)).atan();
+        let k = 1.0 / ((half + more).min(1.5).tan() * p[5 * r]);
+        (0..4).for_each(|c| p[4 * c + r] *= k);
+    }
 }
 
 // --- Which work comes again ---------------------------------------------------------------------------------------------------
@@ -517,13 +579,13 @@ pub fn pictures(tag: u64) -> usize {
         AUTO => room,
         n => n as usize,
     };
-    SHARE.store(if MODE.load(Relaxed) == AUTO && !super::upscale::active() { 1 + n as u32 } else { 1 }, Relaxed);
+    SHARE.store(if MODE.load(Relaxed) == AUTO { 1 + n as u32 } else { 1 }, Relaxed);
     COUNTS[10].fetch_add(1, Relaxed);
     let give_up = |k: usize| {
         COUNTS[k].fetch_add(1, Relaxed);
         0
     };
-    if n == 0 || super::upscale::active() || s.number == 0 {
+    if n == 0 || s.number == 0 {
         return 0;
     }
     let (Some(view), Some(cam)) = (tag.checked_sub(1), crate::jitter::marked(tag).and_then(|j| j.cam)) else { return give_up(3) };
@@ -788,7 +850,7 @@ impl State {
                 .map(|(m, old)| Ok((*m, block(gpu, &new, put(&renewed(Kind::View, old, &from, &now, f)), &to)?)))
                 .collect::<Result<Vec<(u64, Submission)>, String>>()?;
             schedule(number, p.of, f);
-            out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number });
+            out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number, own: super::upscale::between(k, p.n, p.view + 1) });
         }
         // After the last one everything is as the frame left it.
         if let Some(l) = out.last_mut() {
@@ -1038,7 +1100,19 @@ pub fn status() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::room;
+    use super::{opened, room, wider};
+
+    #[test]
+    fn a_view_with_wider_edges() {
+        // 70 degrees across, 43 up and down; two more to every side.
+        let (x, y) = (35f32.to_radians(), 21.5f32.to_radians());
+        let mut p = [1.0 / x.tan(), 0.0, 0.0, 0.0, 0.0, 1.0 / y.tan(), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.1, 0.0];
+        opened(&mut p, 2f32.to_radians());
+        assert!(((1.0 / p[0]).atan().to_degrees() - 37.0).abs() < 1e-3 && ((1.0 / p[5]).atan().to_degrees() - 23.5).abs() < 1e-3);
+        assert_eq!((p[11], p[14]), (1.0, 0.1));
+        // A camera that stands: a third of a degree; one put somewhere else: nothing lies between.
+        assert!((wider(0.0, 0.0).to_degrees() - 0.3).abs() < 1e-4 && wider(5.0, 0.0) == 0.0 && wider(0.05, 3.0).to_degrees() > 4.0);
+    }
 
     #[test]
     fn only_what_there_is_room_for() {

@@ -294,6 +294,17 @@ const FIXES: &[Fix] = &[
         why: "the upscalers need each frame's jitter, which the title keeps in its projection",
         only_with: None,
     },
+    // The planes everything outside a view is left out by (0x99b170: the view's matrix in rsi, its projection in rdx), its entry: `push rbp;
+    // mov rbp,rsp; push r15`.
+    Fix {
+        name: "view's edges widened for pictures between frames",
+        offset: 0x99b170,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::render::between::widen },
+        kind: "the new renderer's pictures between frames",
+        why: "a picture between two frames looks past the edge of the first, where the title has left everything out",
+        only_with: None,
+    },
     // The render resolution (`dispmode`, `DS_DISPLAY_MODE`): the per-frame
     // display mode choice (eboot+0x9fe6a3..), `test ecx,ecx; cmovne esi,ecx`
     // before `test eax,eax; cmovne esi,eax` (eax the options' mode).

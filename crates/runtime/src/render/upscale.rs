@@ -254,11 +254,14 @@ struct State {
     /// Held from the making of an upscaler to its third picture.
     trial: Option<Trial>,
     pictures: u32,
+    /// What it was told of the last frame, by the frame's mark; the pictures it made since, between that frame and the next.
+    now: Option<(u64, resolve::Named, resolve::Ask)>,
+    between: usize,
 }
 
 impl State {
     fn new(gpu: &'static gpulayer::Gpu) -> Result<State, String> {
-        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, trial: None, pictures: 0 })
+        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, trial: None, pictures: 0, now: None, between: 0 })
     }
 }
 
@@ -379,6 +382,31 @@ pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<
     }
 }
 
+/// The upscaler's work for picture `k` of `n` between the frame with this mark and the next one (`between`): the same step once more, over what is
+/// drawn anew for it. None: it had no part in that frame.
+pub fn between(k: usize, n: usize, tag: u64) -> Option<agc::build::Behind> {
+    let (images, space) = (super::images()?, super::space()?);
+    let mut g = STATE.lock();
+    let s = g.as_mut().filter(|_| active())?;
+    let (_, named, mut ask) = s.now.clone().filter(|x| x.0 == tag)?;
+    // (All that moves is said to have gone from the frame's place to this picture's: the last picture between was on that way.)
+    (ask.went, ask.reset) = (1.0 / k as f32, false);
+    ask.dt_ms /= (n + 1) as f32;
+    match s.with.behind(images, space, named, &ask) {
+        Ok(b) => {
+            s.between = k;
+            b
+        }
+        Err(e) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed).is_power_of_two() {
+                crate::warn!("render: {}: nothing for a picture between two frames: {e}", ask.method.vendor_name());
+            }
+            None
+        }
+    }
+}
+
 fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Result<Option<agc::build::Behind>, String> {
     let (Some(gpu), Some(images), Some(space)) = (super::gpu(), super::images(), super::space()) else { return Ok(None) };
     let user = regs.compute().user;
@@ -441,6 +469,8 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         output: if n.size == crate::dispmode::render_size() { output } else { n.size },
         preset: if m == Method::Dlss { MODEL.load(Relaxed) } else { 0 },
         jitter,
+        // (It made pictures since the frame before: the last of them was nearer.)
+        went: 1.0 / (std::mem::take(&mut s.between) + 1) as f32,
         reset: !why.is_empty(),
         raw: RAW.load(Relaxed),
         dt_ms: s.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0),
@@ -457,6 +487,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     }
     let size = n.size;
     HELD.store(true, Relaxed);
+    s.now = Some((tag, n.clone(), ask));
     let made = s.with.behind(images, space, n, &ask);
     LARGER.store(matches!(made, Ok(Some(_))) && ask.output != size, Relaxed);
     if made.is_err() {

@@ -62,12 +62,26 @@ pub struct Picture {
     pub last: Option<gpu::Submission>,
     /// Told to `Host::flip_done` once it is done.
     pub ticket: u64,
+    /// The port's own work among the frame's, made for this picture (`Comes::Anew`), and what it holds.
+    pub own: Option<Behind>,
 }
 
 /// Work of the port's own between the game's (`Host::behind`), with the textures of the game's it uses.
 pub struct Behind {
     pub work: gpu::Submission,
     pub held: Vec<Arc<crate::images::Tex>>,
+    pub comes: Comes,
+}
+
+/// What becomes of such work in a picture in between.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Comes {
+    /// It isn't done again.
+    Never,
+    /// The same recording once more (`gpu::Gpu::commands_again`).
+    Again,
+    /// Another in its place, made for the picture (`Picture::own`).
+    Anew,
 }
 
 /// Commands of the port's own around a draw of the game's, in the game's terms (`Host::around`): those behind it leave the registers as
@@ -832,11 +846,12 @@ impl Walker {
     }
 
     /// Work of the port's own behind the piece just cut: a piece of its own, recorded already, in the card's queue `k`.
-    fn own(&mut self, k: usize, b: Behind) {
+    fn own(&mut self, i: usize, k: usize, b: Behind) {
         self.given += 1;
         let number = self.given;
         let before = std::mem::replace(&mut self.under[k].before, number);
-        self.shared.deliver(Finished::own(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, b));
+        let came = self.between.then_some(self.queues[i].came);
+        self.shared.deliver(Finished::own(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, b, came));
     }
 
     /// The commands [from, to) of a list, gone through, into the piece under way for the card's queue `k` (`part` came before them).
@@ -1316,7 +1331,7 @@ impl Walker {
                         self.run_of(k, list, from, at);
                         if let Some(b) = a.first {
                             self.cut(k, true);
-                            self.own(k, b);
+                            self.own(i, k, b);
                         }
                         self.put(i, a.before);
                         self.part(i, &snap);
@@ -1333,7 +1348,7 @@ impl Walker {
                         self.run_of(k, list, from, at);
                         self.cut(k, true);
                         if let Some(b) = self.host.behind(&self.queues[i].state.regs, snap.tag, &self.drawn) {
-                            self.own(k, b);
+                            self.own(i, k, b);
                         }
                         self.part(i, &snap);
                         from = at;
@@ -1668,7 +1683,7 @@ impl Stepper {
     /// before and after: how many recordings, and the milliseconds the card worked on them. `last`: not wanted any more.
     pub fn again(&mut self, last: bool) -> Result<(usize, f64), String> {
         let gpu = self.w.gpu;
-        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last, None, &[])?;
+        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last, None, &[], None)?;
         let n = l.len();
         let clock = [gpu.query(gpu::Query::Time), gpu.query(gpu::Query::Time)];
         for (at, q) in [0, n + 1].into_iter().zip(clock) {

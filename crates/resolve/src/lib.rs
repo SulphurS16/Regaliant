@@ -27,7 +27,7 @@
 //!
 //! The programs' SPIR-V lies beside their source (glslang, `--target-env vulkan1.3 -Os -g0`; docs/native/BUILD.md).
 
-use agc::build::{Around, Behind};
+use agc::build::{Around, Behind, Comes};
 use agc::draws::{Gfx, cx, sh};
 use agc::images::{How, Images, Kind, TDesc, Tex, number, renumbered};
 use agc::regs::Regs;
@@ -73,6 +73,7 @@ const VALUES: u64 = 0xF0;
 const OUTPUT: u64 = 0x100;
 
 /// What a run of the step names.
+#[derive(Clone)]
 pub struct Named {
     pub color: Arc<Tex>,
     pub depth: Arc<Tex>,
@@ -162,6 +163,9 @@ pub struct Ask {
     /// DLSS's model (its preset's number; 0: NVIDIA's choice).
     pub preset: u32,
     pub jitter: (f32, f32),
+    /// How far things went since the picture the upscaler made last, for how far the frame says they went since the one before it (1: all the
+    /// way; less with pictures between frames, which it makes too).
+    pub went: f32,
     /// What came before says nothing about this frame.
     pub reset: bool,
     /// The scene's picture as it was drawn in place of the upscaler's (a test: how far each frame was moved).
@@ -408,7 +412,7 @@ impl Resolve {
             size: n.size,
             out_size: key.output,
             jitter: a.jitter,
-            mv_scale: (1.0, 1.0),
+            mv_scale: (a.went, a.went),
             reset: a.reset || m.fresh,
             dt_ms: a.dt_ms,
             near: a.near,
@@ -432,7 +436,7 @@ impl Resolve {
         c.label_end();
         let mut held = vec![n.color, n.depth, n.motion, n.mask, n.output];
         held.extend(self.larger.as_ref().map(|l| l.up.clone()));
-        Ok(Some(Behind { work: c.finish(), held }))
+        Ok(Some(Behind { work: c.finish(), held, comes: Comes::Anew }))
     }
 
     /// Around the scene's composite, with a larger picture behind the anti-aliasing of this frame: the same draw once more, at its size.
@@ -461,7 +465,7 @@ impl Resolve {
             l.tiles = Some((x, w));
         }
         let (tiles, tiles_words) = l.tiles.clone()?;
-        let mut c = self.gpu.commands().ok()?;
+        let mut c = self.gpu.commands_again(gpu::Queue::Main).ok()?;
         c.label("the depth of field's tiles, enlarged");
         c.image(&from.image, Access::Work, Access::CopyFrom);
         c.image(&tiles.image, Access::Work, Access::CopyTo);
@@ -504,7 +508,7 @@ impl Resolve {
         list.extend(sets.iter().map(|(i, w)| (set(Regions::Context, *i), (0..w.len() as u32).map(|k| c0(i + k)).collect())));
         list.push((set(Regions::Sh, sh::PS_USER_DATA_0), g.ps.user[..2].to_vec()));
         l.into = into.base;
-        Some(Around { first: Some(Behind { work: c.finish(), held: vec![from, tiles, l.up.clone(), l.composite.clone()] }), before: None, after: Some(Snapshot::own(&list)) })
+        Some(Around { first: Some(Behind { work: c.finish(), held: vec![from, tiles, l.up.clone(), l.composite.clone()], comes: Comes::Again }), before: None, after: Some(Snapshot::own(&list)) })
     }
 
     /// The interface's layer `w` drawn at `interface` of its size: the work, and the descriptor of what it goes into.
@@ -526,7 +530,8 @@ impl Resolve {
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
-        Some((Behind { work: c.finish(), held: vec![from, to] }, words))
+        // (A picture between frames has the interface as the frame left it.)
+        Some((Behind { work: c.finish(), held: vec![from, to], comes: Comes::Never }, words))
     }
 
     /// Around the pass that brings the composite and the interface to the display: pointed at the larger composite, where this frame has

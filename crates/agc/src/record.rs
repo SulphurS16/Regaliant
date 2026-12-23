@@ -585,12 +585,17 @@ struct Between {
     last: bool,
     first: gpu::Submission,
     views: Vec<(u64, gpu::Submission)>,
+    own: Option<gpu::Submission>,
 }
 
 impl Finished {
-    /// Work of the port's own between the game's (`build::Host::behind`).
-    pub fn own(number: u64, queue: Queue, before: u64, news: u64, b: crate::build::Behind) -> Finished {
-        Finished { number, queue, before, work: vec![b.work], news, held_tex: b.held, ..Default::default() }
+    /// Work of the port's own between the game's (`build::Host::behind`); `came`: of the game's submission it is among, while pictures come
+    /// between frames.
+    pub fn own(number: u64, queue: Queue, before: u64, news: u64, b: crate::build::Behind, came: Option<u64>) -> Finished {
+        use crate::build::Comes;
+        // (It ends behind a barrier of its own, and what was before it does too.)
+        let kept = came.filter(|_| b.comes != Comes::Never).map(|came| Kept { number, before, came, closes: true, anew: b.comes == Comes::Anew, held_tex: b.held.clone(), ..Kept::of(b.work.clone()) });
+        Finished { number, queue, before, work: vec![b.work], news, held_tex: b.held, kept, ..Default::default() }
     }
 
     /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
@@ -602,7 +607,8 @@ impl Finished {
     pub fn picture(number: u64, before: u64, after: u64, news: u64, frame: (u64, u64), last: bool, p: Option<crate::build::Picture>) -> Finished {
         let Some(p) = p else { return Finished { number, before, news, ..Default::default() } };
         let (shown, signal) = p.shown.map(|s| (s.work, s.signal)).unzip();
-        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, between: Some(Between { frame, last, first: p.first, views: p.views }), ..Default::default() }
+        let (own, held_tex) = p.own.map(|b| (b.work, b.held)).unzip();
+        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own }), ..Default::default() }
     }
 }
 
@@ -616,6 +622,8 @@ pub(crate) struct Kept {
     mark: u64,
     clean: bool,
     closes: bool,
+    /// Something of the port's own that can't be done twice: another comes in its place (`build::Comes::Anew`).
+    anew: bool,
     work: gpu::Submission,
     held: Vec<Arc<crate::space::Import>>,
     held_tex: Vec<Arc<Tex>>,
@@ -625,6 +633,10 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    fn of(work: gpu::Submission) -> Kept {
+        Kept { number: 0, before: 0, came: 0, mark: 0, clean: false, closes: false, anew: false, work, held: Vec::new(), held_tex: Vec::new(), blocks: Vec::new(), did: Vec::new() }
+    }
+
     /// In words: its number, the one before it, the game's submission, its first commands and how many.
     fn said(&self) -> String {
         let mut names: Vec<String> = Vec::new();
@@ -970,7 +982,7 @@ impl Shared {
         for f in &mut l {
             if let Some(b) = f.between.take() {
                 let from = work.len();
-                match self.repeat(b.frame, b.last, Some(b.first), &b.views) {
+                match self.repeat(b.frame, b.last, Some(b.first), &b.views, b.own) {
                     Ok((w, k)) => {
                         work.extend(w);
                         f.blocks.extend(k.iter().flat_map(|k| k.blocks.iter().cloned()));
@@ -1049,7 +1061,7 @@ impl Shared {
     /// needs is in the second list: held until these are submitted, and its blocks until they are done. `first` goes before all of it, and
     /// of `views` the one whose number a piece has (`Piece::mark`) before that piece, wherever another was in force: each behind a barrier
     /// and with one of its own at its end.
-    pub fn repeat(&self, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)]) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
+    pub fn repeat(&self, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)], mut own: Option<gpu::Submission>) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
         let l: Vec<Kept> = {
             let mut g = self.kept.lock();
             let l = g.iter().filter(|k| k.came > frame.0 && k.came <= frame.1).cloned().collect();
@@ -1080,7 +1092,12 @@ impl Shared {
                 // (Where one follows right on the other they are as they were: a pass goes on, or it begins with a barrier of its own.)
                 out.push(barrier.clone());
             }
-            out.push(k.work.clone());
+            // (Work of the port's own that can't be done twice: the one made for this picture, if there is one.)
+            if !k.anew {
+                out.push(k.work.clone());
+            } else if let Some(o) = own.take() {
+                out.push(o);
+            }
             before = Some(k);
         }
         out.push(barrier);
@@ -1383,7 +1400,7 @@ impl Recorder {
             work.extend(self.head.take());
             if let Some(c) = self.cmd.take().map(|c| c.finish()) {
                 work.push(c.clone());
-                kept = Some(Kept { number, before: 0, came: 0, mark: 0, clean: false, closes, work: c, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() { self.did.clone() } else { Vec::new() } });
+                kept = Some(Kept { number, closes, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() { self.did.clone() } else { Vec::new() }, ..Kept::of(c) });
             }
             if self.copy {
                 (self.sync.late, self.sync.early, self.sync.left, self.sync.work) = Default::default();
