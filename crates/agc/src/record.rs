@@ -582,7 +582,7 @@ pub(crate) struct Done {
     pub tickets: Vec<u64>,
     pub did: Vec<(Vec<Did>, Vec<DrawState>)>,
     pub spans: Vec<(u32, u32)>,
-    pub blocks: Vec<u64>,
+    pub blocks: Vec<(u64, u64)>,
 }
 
 impl Done {
@@ -653,6 +653,10 @@ pub(crate) struct Shared {
     copier: std::sync::OnceLock<Option<gpu::Pipeline>>,
     data: gpu::Buffer,
     blocks: Mutex<Vec<u64>>,
+    /// Blocks that were filled, by the piece that did: free once all pieces up to that one are done. (A piece before it may be in the
+    /// card's other queue and still read them: given back with the piece that filled them, as with one queue, they were written
+    /// over under it. A program read address 0 and the device was lost: run 20261223-014525.)
+    filled: Mutex<Vec<(u64, u64)>>,
     back: Condvar,
     /// Pieces to be recorded, and whether there will be no more.
     work: Mutex<(VecDeque<Piece>, bool)>,
@@ -696,6 +700,7 @@ impl Shared {
             copier: Default::default(),
             data: gpu.upload_buffer(BLOCK * BLOCKS)?,
             blocks: Mutex::new((0..BLOCKS).map(|k| k * BLOCK).collect()),
+            filled: Mutex::default(),
             back: Condvar::new(),
             work: Mutex::default(),
             go: Condvar::new(),
@@ -864,7 +869,7 @@ impl Shared {
             d.tickets.extend(f.tickets);
             d.did.push((f.did, f.states));
             d.spans.extend(f.span);
-            d.blocks.extend(f.blocks);
+            d.blocks.extend(f.blocks.into_iter().map(|b| (f.number, b)));
             // (The imports and textures it named go back now: the device frees them after this submission.)
             drop((f.held, f.held_tex));
         }
@@ -880,10 +885,21 @@ impl Shared {
         (if follow { came } else { news }, n)
     }
 
-    /// Blocks the card is done with.
-    pub fn give(&self, l: &[u64]) {
-        if !l.is_empty() {
-            self.blocks.lock().extend(l);
+    /// Pieces are done (`ended`), these blocks were filled in them: whatever nothing reads any more is free again.
+    pub fn give(&self, l: &[(u64, u64)]) {
+        let mut g = self.filled.lock();
+        g.extend(l);
+        let through = self.finished();
+        // (Those a piece of the other queue may still read.)
+        self.counts.kept.fetch_add(l.iter().filter(|x| x.0 > through).count() as u64, Relaxed);
+        let n = g.len();
+        g.retain(|&(p, b)| {
+            if p <= through {
+                self.blocks.lock().push(b);
+            }
+            p > through
+        });
+        if g.len() < n {
             self.back.notify_all();
         }
     }

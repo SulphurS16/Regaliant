@@ -392,6 +392,7 @@ pub fn apply() {
         _ => 0,
     };
     crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    crate::render::settings();
     // Texture Detail: 0 Automatic, 1 Full, 2 Reduced (`::native::exec::tex_less`). A change of
     // what it gives makes every texture again under it at the executor's next round
     // (`native_rt::exec::request_tex_remake`): the setting takes effect at once.

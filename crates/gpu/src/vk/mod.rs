@@ -88,6 +88,8 @@ pub struct Gpu {
 /// start, and from one run to the next starts compiled 6,000 to 16,000 parts again (runs 20261221-051943 to -052819). Thirty-two hold
 /// up to about 2 GiB.
 pub const CACHES: usize = 32;
+/// What is let go stays for so many submissions more: some two frames' of two queues.
+pub const REST: u64 = 48;
 /// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
 pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
 const CACHES_MAGIC: &[u8; 8] = b"SOTCPC32";
@@ -783,7 +785,7 @@ impl Gpu {
 
     pub(crate) fn retire(&self, g: Garbage) {
         // (Recordings not submitted yet may name it: kept for a few submissions more.)
-        let at = self.submitted.load(Acquire) + 8;
+        let at = self.submitted.load(Acquire) + REST;
         self.garbage.lock().push_back((at, g));
     }
 
@@ -808,9 +810,9 @@ impl Gpu {
         }
     }
 
-    /// Everything retired before submission `n` - 8 was given back to the device (`free_garbage` ran with `n` finished): memory
+    /// Everything retired before submission `n` - `REST` was given back to the device (`free_garbage` ran with `n` finished): memory
     /// of the process that a buffer imported (`import`) is no longer held by the device once this reaches the submission that
-    /// was next when the buffer went (`next_submission` then, plus 8).
+    /// was next when the buffer went (`next_submission` then, plus `REST`).
     pub fn freed_through(&self) -> u64 {
         self.freed.load(Acquire)
     }

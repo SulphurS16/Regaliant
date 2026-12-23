@@ -205,6 +205,17 @@ impl agc::build::Host for GameHost {
     }
 }
 
+/// The player's choices the renderer answers (`pcsettings::apply`, and once the device is there).
+pub fn settings() {
+    let Some(s) = samplers() else { return };
+    let taste = agc::samplers::Taste { anisotropy: crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, bias16: 0 };
+    match s.set(taste) {
+        Ok(true) => crate::info!("render: the surfaces' textures filtered {}", if taste.anisotropy > 1 { format!("{}x anisotropic at least", taste.anisotropy) } else { "as the engine does".into() }),
+        Ok(false) => {}
+        Err(e) => crate::warn!("render: the textures' filtering not changed: {e}"),
+    }
+}
+
 /// The display took a frame or gave an image back: the builder looks at what waits for that.
 pub fn look() {
     if let Some(b) = BUILDER.get() {

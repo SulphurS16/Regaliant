@@ -77,8 +77,8 @@ impl Drop for Import {
             return;
         }
         // (The buffer went with the submissions counted before this read: the device has let its memory go once it
-        // has freed what went 8 submissions past it, `Gpu::retire`.)
-        let at = self.gpu.next_submission() - 1 + 8;
+        // has freed what went `REST` submissions past it, `Gpu::retire`.)
+        let at = self.gpu.next_submission() - 1 + gpu::REST;
         self.graves.lock().push((self.host, self.size, at));
     }
 }

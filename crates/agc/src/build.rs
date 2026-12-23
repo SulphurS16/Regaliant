@@ -166,8 +166,10 @@ pub struct Counts {
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
-    /// Waits of one of the card's queues for work of the other.
+    /// Waits of one of the card's queues for work of the other; blocks of commands' data kept because work before theirs was still
+    /// going on in the other.
     pub across: AtomicU64,
+    pub kept: AtomicU64,
     pub barriers: AtomicU64,
     /// Barriers that show what was written to those who read arguments; passes begun again for one.
     pub shown: AtomicU64,
@@ -290,7 +292,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} blocks of data kept for one), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -302,6 +304,7 @@ impl Builder {
             l(&c.waits),
             l(&c.waits_parked),
             l(&c.across),
+            l(&c.kept),
             l(&c.barriers),
             l(&c.shown),
             l(&c.again),
@@ -1307,8 +1310,8 @@ impl Stepper {
                 Some(l) => l.extend(&d.spans),
                 None => d.spans.iter().for_each(|&(a, b)| [a, b].into_iter().for_each(|q| self.w.gpu.forget(gpu::Query::Time, q))),
             }
-            self.w.shared.give(&d.blocks);
             self.w.shared.ended(&d.pieces);
+            self.w.shared.give(&d.blocks);
             last = Some(d);
         }
         self.w.check_watchdog();

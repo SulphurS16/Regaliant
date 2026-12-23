@@ -61,15 +61,56 @@ pub fn number(s: &[u32; 4]) -> u32 {
     s[3] & SAMPLER_NUMBER_MASK
 }
 
+/// What the player asks for beyond the engine's samplers, for those of its surfaces' textures (linear, between levels too).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taste {
+    /// At least so anisotropic; 0: as the engine has it.
+    pub anisotropy: u32,
+    /// Finer levels where an upscaler draws at a lower resolution, in sixteenths of a level (the variants with a bias only).
+    pub bias16: i32,
+}
+
 pub struct Samplers {
     gpu: &'static Gpu,
     /// By their words without the number; number 0 stays the default's.
     made: Mutex<(u32, HashMap<[u32; 4], u32>)>,
+    taste: Mutex<Taste>,
+}
+
+/// Variant `v` of an S#'s sampler: bit 0 compares depth, bit 1 is without an upscaler's bias.
+fn variant(s: &[u32; 4], v: u32, t: Taste) -> SamplerDesc {
+    let mut d = describe(s, v & 1 != 0);
+    let field = |at: u32| (s[2] >> at) & 3;
+    if v & 1 == 0 && field(26) == 2 && field(20) >= 1 && field(22) >= 1 {
+        d.anisotropy = d.anisotropy.max(t.anisotropy.min(16) as u8);
+        if v & 2 == 0 {
+            d.bias = (f32::from_bits(d.bias) + t.bias16 as f32 / 16.0).to_bits();
+        }
+    }
+    d
 }
 
 impl Samplers {
     pub fn new(gpu: &'static Gpu) -> Samplers {
-        Samplers { gpu, made: Mutex::new((1, HashMap::new())) }
+        Samplers { gpu, made: Mutex::new((1, HashMap::new())), taste: Mutex::default() }
+    }
+
+    /// All samplers made so far, and those to come, as the player wants them. Whether anything changed.
+    pub fn set(&self, t: Taste) -> Result<bool, String> {
+        let g = self.made.lock();
+        if std::mem::replace(&mut *self.taste.lock(), t) == t {
+            return Ok(false);
+        }
+        // (Nothing under way finds an entry changed below it.)
+        self.gpu.wait(self.gpu.next_submission() - 1);
+        for (key, &n) in &g.1 {
+            self.put(key, n, t)?;
+        }
+        Ok(true)
+    }
+
+    fn put(&self, key: &[u32; 4], n: u32, t: Taste) -> Result<(), String> {
+        (0..SAMPLER_VARIANTS).try_for_each(|v| self.gpu.sampler_at(n * SAMPLER_VARIANTS + v, &variant(key, v, t)))
     }
 
     /// The number of the sampler `s` says, made the first time its words are met.
@@ -80,13 +121,11 @@ impl Samplers {
             return Ok(n);
         }
         let n = g.0;
-        if (n + 1) * SAMPLER_VARIANTS > NUMBERS_SAMPLER_ENTRIES.min(self.gpu.samplers_size()) {
+        // (The table's last entry is the window's, `screen`.)
+        if (n + 1) * SAMPLER_VARIANTS > NUMBERS_SAMPLER_ENTRIES.min(self.gpu.samplers_size() - 1) {
             return Err(format!("the table of samplers is full ({} made)", n - 1));
         }
-        for v in 0..SAMPLER_VARIANTS {
-            // (Variant 2's bias is the upscalers', which there are none of yet.)
-            self.gpu.sampler_at(n * SAMPLER_VARIANTS + v, &describe(&key, v & 1 != 0))?;
-        }
+        self.put(&key, n, *self.taste.lock())?;
         g.0 += 1;
         g.1.insert(key, n);
         Ok(n)
@@ -96,9 +135,7 @@ impl Samplers {
     pub fn restore(&self, s: &[u32; 4], n: u32) -> Result<(), String> {
         let key = numbered(s, 0);
         let mut g = self.made.lock();
-        for v in 0..SAMPLER_VARIANTS {
-            self.gpu.sampler_at(n * SAMPLER_VARIANTS + v, &describe(&key, v & 1 != 0))?;
-        }
+        self.put(&key, n, *self.taste.lock())?;
         g.0 = g.0.max(n + 1);
         g.1.insert(key, n);
         Ok(())
@@ -120,6 +157,18 @@ impl Samplers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The player's filtering touches the surfaces' samplers only, and never one that compares.
+    #[test]
+    fn a_players_taste() {
+        let t = Taste { anisotropy: 16, bias16: -16 };
+        let surface = [2 | 2 << 3 | 1 << 27, 0x00FF_F000, 1 << 20 | 1 << 22 | 2 << 26, 0];
+        let (a, b) = (variant(&surface, 0, t), variant(&surface, 2, t));
+        assert_eq!((a.anisotropy, f32::from_bits(a.bias), b.anisotropy, f32::from_bits(b.bias)), (16, -1.0, 16, 0.0));
+        assert_eq!(variant(&surface, 1, t), describe(&surface, true));
+        let one_level = [2, 0, 1 << 20 | 1 << 22, 0];
+        assert_eq!(variant(&one_level, 0, t), describe(&one_level, false));
+    }
 
     /// The words the engine's maker builds (eboot+0x902550's arithmetic): clamped, linear, four times
     /// anisotropic; and one that compares, with its number.
