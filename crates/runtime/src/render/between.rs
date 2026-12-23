@@ -46,8 +46,8 @@ const PATIENCE: Duration = Duration::from_millis(4);
 const FAR: (f32, f32) = (1.5, 20.0);
 
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
-/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
-static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for; things that went with the camera.)
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -646,7 +646,7 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
     }
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
     let t = Instant::now();
-    let l = s.make(&p, &a, &b, wider).unwrap_or_else(|e| {
+    let l = s.make(&p, &a, &b, before, wider).unwrap_or_else(|e| {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
             crate::warn!("render: between: no pictures: {e}");
@@ -671,20 +671,29 @@ struct Skin {
     goes_on: bool,
 }
 
-/// A thing that moved: its record on the card, where it is and was (three rows each); whether it goes on.
+/// A thing that moved: its record on the card, where it is and was (three rows each); whether it goes on, or goes with the camera.
 struct Thing {
     at: agc::space::Place,
     offset: u64,
     old: Vec<f32>,
     goes_on: bool,
+    tied: bool,
+}
+
+/// Three rows as they lie in a record.
+fn place(v: &[f32]) -> Rows {
+    std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c]))
 }
 
 impl Thing {
     /// The record's two places for a picture a part `f` of the way to the next frame: there, and where this frame has it.
-    fn on(&self, f: f32) -> Vec<f32> {
-        let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
+    fn on(&self, t: &There) -> Vec<f32> {
         let now = &self.old[..12];
-        let there = self.goes_on.then(|| between::onward(&place(now), &place(&self.old[12..]), f)).flatten();
+        let there = match self {
+            Thing { tied: true, .. } => Some(between::with_the_camera(&place(now), &t.from, &t.to)),
+            Thing { goes_on: true, .. } => between::onward(&place(now), &place(&self.old[12..]), t.f),
+            _ => None,
+        };
         let mut v = there.map_or_else(|| now.to_vec(), |m| m.as_flattened().to_vec());
         v.extend_from_slice(now);
         v
@@ -789,7 +798,8 @@ struct Carried {
 }
 
 impl State {
-    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows, wider: f32) -> Result<Vec<Picture>, String> {
+    /// From the frame's camera `a` to the next one's `b`, which sees `wider` as far to every side; the frame before's was at `eye_before`.
+    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows, eye_before: Option<Rows>, wider: f32) -> Result<Vec<Picture>, String> {
         let gpu = super::gpu().ok_or("no device")?;
         let to = card(p.seen.to, 4 * between::DWORDS as u64).ok_or("the view's block isn't on the card")?;
         // The view's blocks, by the pieces they are for; what is renewed where it lies.
@@ -835,12 +845,14 @@ impl State {
             moved.things.insert(to, old[..12].to_vec());
             if old[..12] != old[12..] {
                 let goes_on = self.moved.things.get(&to).is_some_and(|l| l[..] == old[12..]);
-                things.push(Thing { at, offset, old, goes_on });
+                let tied = goes_on && eye_before.is_some_and(|e| between::tied(&place(&old), &place(&old[12..]), a, &e));
+                things.push(Thing { at, offset, old, goes_on, tied });
             }
         }
         let skins = self.skins(gpu, &p.seen.skins)?;
         self.moved = moved;
         COUNTS[12].fetch_add(things.iter().filter(|t| t.goes_on).count() as u64, Relaxed);
+        COUNTS[17].fetch_add(things.iter().filter(|t| t.tied).count() as u64, Relaxed);
         COUNTS[13].fetch_add(skins.iter().filter(|s| s.goes_on).map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
         COUNTS[14].fetch_add(skins.iter().filter(|s| !s.goes_on).count() as u64, Relaxed);
         let carried = self.carried(p)?;
@@ -874,7 +886,7 @@ impl State {
                 c.copy_buffer(&new, o, s.at.import.buffer(), s.offset, 4 * s.old.len() as u64);
             }
             for t in &things {
-                let o = put(&t.on(f));
+                let o = put(&t.on(&now));
                 c.copy_buffer(&new, o, t.at.import.buffer(), t.offset, 96);
             }
             self.onward(&mut c, &skins, f, if k == 1 { 1 } else { 0 });
@@ -1157,8 +1169,8 @@ pub fn status() -> String {
     let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
-        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things ({:.1} of them with the camera) and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
+        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(17) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }
 

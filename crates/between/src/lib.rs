@@ -233,6 +233,27 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
     Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
 }
 
+/// Whether a thing goes with the camera: it stood before it (`before`, the camera at `eye_before`) as it stands now, though the camera went
+/// somewhere. (An effect laid over the picture; the character the camera follows on a straight run.)
+pub fn tied(now: &Rows, before: &Rows, eye: &Rows, eye_before: &Rows) -> bool {
+    let (way, turned) = apart(eye_before, eye);
+    if way < 0.002 && turned < 0.02 {
+        return false;
+    }
+    let seen = |thing: &Rows, eye: &Rows| times(&turned_back(&whole(eye)), &whole(thing));
+    let (a, b) = (seen(now, eye), seen(before, eye_before));
+    let off = (0..3).map(|r| (a[r][3] - b[r][3]).powi(2)).sum::<f64>().sqrt();
+    let round = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| (a[r][c] - b[r][c]).abs()).fold(0f64, f64::max);
+    // (A tenth of what the camera did, and what the numbers' ends make of a place hundreds of metres out.)
+    off < 0.1 * way as f64 + 0.0005 && round < 0.1 * (turned as f64).to_radians() + 0.0005
+}
+
+/// Such a thing for a camera that looks from `to` and not from `from` any more.
+pub fn with_the_camera(now: &Rows, from: &Rows, to: &Rows) -> Rows {
+    let m = times(&whole(to), &times(&turned_back(&whole(from)), &whole(now)));
+    std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] as f32))
+}
+
 /// The program that moves a skinned mesh's corners on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
 /// addresses (now, before, aside), how many numbers, how far, what to do.
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
@@ -563,6 +584,19 @@ mod tests {
         let wide = |m: &Rows| -> Rows { std::array::from_fn(|r| [2.0 * m[r][0], m[r][1], m[r][2], m[r][3]]) };
         assert!(near(&onward(&wide(&n), &wide(&b), 0.5).unwrap(), &wide(&half)));
         assert!(onward(&n, &n, 0.5).is_none() && onward(&n, &camera_at([30.0, 1.0, 2.0], 16.0, 0.0), 0.5).is_none());
+    }
+
+    #[test]
+    fn a_thing_that_goes_with_the_camera() {
+        let (a, b, c) = (camera_at([-206.4, 0.7, -98.6], 30.0, 5.0), camera_at([-206.3, 0.7, -98.5], 30.4, 5.0), camera_at([-206.22, 0.7, -98.42], 30.7, 5.0));
+        // Half a metre before the first camera, wherever that goes; and one that stands in the world.
+        let before = moved(&a, [0.1, -0.1, 0.5], 0.0, 0.0);
+        let now = with_the_camera(&before, &a, &b);
+        assert!(tied(&now, &before, &b, &a) && !tied(&before, &before, &b, &a));
+        let then = with_the_camera(&now, &b, &c);
+        assert!(tied(&then, &now, &c, &b));
+        // A camera that stands says nothing.
+        assert!(!tied(&now, &now, &b, &b));
     }
 
     #[test]
