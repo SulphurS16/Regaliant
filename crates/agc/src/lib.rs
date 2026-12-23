@@ -18,7 +18,7 @@
 //! - [`outline`]: which programs a game uses and how, without the programs: what a new player's first start makes ahead.
 
 pub mod build;
-mod depths;
+pub mod depths;
 pub mod draws;
 pub mod images;
 pub mod keep;

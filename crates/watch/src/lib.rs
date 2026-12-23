@@ -170,12 +170,17 @@ impl Watch {
         for (at, span) in SPANS.into_iter().enumerate() {
             let Some(m) = number.checked_sub(span).and_then(|n| self.of(n)) else { continue };
             let (now, then) = (&self.kept[i], &self.kept[m]);
-            // (Sixteen times smaller, four times, as it is: each step looks around what the one before found.)
-            let steps = [(&self.steps[1], &self.steps[0], coarse, coarse, 0), (&self.steps[0], &self.steps[1], grid, coarse, 1), (&self.steps[1], &now.ways[at], grid, grid, 2)];
+            // (Sixteen times smaller, four times, as it is: each step looks around what the one before found. Then by the pattern alone.)
+            let steps = [
+                (&self.steps[1], &self.steps[0], coarse, coarse, 0),
+                (&self.steps[0], &self.steps[1], grid, coarse, 1),
+                (&self.steps[1], &self.steps[0], grid, grid, 2),
+                (&self.steps[0], &now.ways[at], grid, grid, 3),
+            ];
             for (before, to, n, old, what) in steps {
                 c.buffers(Access::Compute, Access::Compute);
                 c.barriers();
-                let place = |k: &Kept| if what == 2 { k.whole.slot.first } else { k.small[1 - what as usize].slot.first };
+                let place = |k: &Kept| if what >= 2 { k.whole.slot.first } else { k.small[1 - what as usize].slot.first };
                 let [a, b] = [two(before), two(to)];
                 c.compute(&self.programs[1], &[a[0], a[1], b[0], b[1], n.0, n.1, old.0, old.1, place(now), place(then), what, self.linear as u32], n.0, n.1, 1);
             }

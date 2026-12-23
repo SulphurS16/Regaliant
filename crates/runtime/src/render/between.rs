@@ -255,6 +255,8 @@ enum What {
     Once,
     /// (One of `KNOWN`, or any other.)
     Again(Option<Step>),
+    /// Makes an image smaller: the picture's again, others' not.
+    Smaller,
     /// The engine's copy, the step that skins a mesh.
     Copies,
     Skins,
@@ -342,6 +344,8 @@ impl Programs {
                 What::Skins
             } else if name.starts_with(between::PARTICLES) {
                 What::Particles
+            } else if between::repeats(name) && between::makes_smaller(name) {
+                What::Smaller
             } else if between::repeats(name) {
                 What::Again(KNOWN.iter().position(|k| name.starts_with(k.name)).map(|k| k as Step))
             } else {
@@ -425,6 +429,7 @@ struct Seen {
 #[derive(Default)]
 struct Moved {
     skins: std::collections::HashSet<u64>,
+    /// (Both places of each record.)
     things: HashMap<u64, Vec<f32>>,
 }
 
@@ -442,6 +447,7 @@ struct Plan {
 #[derive(Default)]
 struct State {
     seen: Seen,
+    written: agc::depths::Written,
     plan: Option<Plan>,
     index: i32,
     number: u64,
@@ -466,7 +472,8 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
     use agc::draws::cx;
     let Some(p) = programs() else { return false };
     let mut g = STATE.lock();
-    let s = &mut g.get_or_insert_default().seen;
+    let state = g.get_or_insert_default();
+    let (s, written) = (&mut state.seen, &mut state.written);
     let target = |s: &Seen, base: u64, size: (u32, u32)| s.size.0 != 0 && between::of_the_picture(size, s.size) && (base == 0 || base != LAYER.load(Relaxed));
     match op {
         Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
@@ -489,7 +496,7 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                         }
                     }
                     // (A small one for a step that comes again: its counters as they were. Never into what the processor reads.)
-                    to >= super::buffers::FROM && next().is_some_and(|a| matches!(p.what(a), What::Again(_)))
+                    to >= super::buffers::FROM && next().is_some_and(|a| matches!(p.what(a), What::Again(_) | What::Smaller))
                 }
                 What::Skins => {
                     // (Its user data points to its tables; one of them names what it writes.)
@@ -504,8 +511,12 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     }
                     false
                 }
-                // (The first compute queue's levels are the water's.)
-                What::Again(_) if queue == WATER => false,
+                // (Until 2026-12-23 told by the queue: the water's were in the first compute queue in every frame read till then. The engine gives its work to
+                // whichever is free: in 1-2 the characters' soft shadows are in that one, and were missing in every picture between.)
+                What::Smaller => {
+                    let l = written.images(&super::GameHost, &r);
+                    s.size.0 != 0 && !l.is_empty() && l.iter().all(|t| between::of_the_picture((t.width, t.height), s.size))
+                }
                 What::Again(step) => {
                     let mut u = [0u32; 4];
                     if read(pointer(&r.user, 0), &mut u) {
@@ -564,9 +575,6 @@ pub fn watched(regs: &Regs) {
         s.passes.push(t);
     }
 }
-
-/// The compute queue the water's simulation is in.
-const WATER: u32 = 0x20;
 
 /// `agc::build::Host::mark`.
 pub fn mark(queue: u32) -> u64 {
@@ -664,6 +672,10 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
         _ => a,
     };
     let (far, turned) = between::apart(&a, &b);
+    let cut = before.is_none_or(|l| {
+        let d = between::apart(&l, &a);
+        d.0 > FAR.0 || d.1 > FAR.1
+    });
     // (How much more the next one sees to every side.)
     let wider = next.as_ref().map_or(1.0, |c| (c.fov_y / 2.0).tan() / (p.cam.fov_y / 2.0).tan());
     if far > FAR.0 || turned > FAR.1 || !(0.8..1.25).contains(&wider) {
@@ -673,7 +685,7 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
     let t = Instant::now();
     let (known, view) = (next.is_some(), p.view);
-    let l = s.make(&p, &a, &b, wider).unwrap_or_else(|e| {
+    let l = s.make(&p, &a, &b, wider, cut).unwrap_or_else(|e| {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
             crate::warn!("render: between: no pictures: {e}");
@@ -836,8 +848,9 @@ struct Carried {
 }
 
 impl State {
-    /// From the frame's camera `a` to the next one's `b`, which sees `wider` as far to every side.
-    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows, wider: f32) -> Result<Vec<Picture>, String> {
+    /// From the frame's camera `a` to the next one's `b`, which sees `wider` as far to every side. `cut`: the frame before looked from somewhere else, and what
+    /// moved since then didn't get there on its way.
+    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows, wider: f32, cut: bool) -> Result<Vec<Picture>, String> {
         let gpu = super::gpu().ok_or("no device")?;
         let to = card(p.seen.to, 4 * between::DWORDS as u64).ok_or("the view's block isn't on the card")?;
         // The view's blocks, by the pieces they are for; what is renewed where it lies.
@@ -880,13 +893,14 @@ impl State {
         let mut moved = Moved { skins: p.seen.skins.iter().map(|s| s.0).collect(), ..Moved::default() };
         for (&to, &from) in &p.seen.things {
             let (Some((at, offset)), Some(old)) = (card(to, 96), floats(from, 24)) else { continue };
-            moved.things.insert(to, old[..12].to_vec());
+            moved.things.insert(to, old.clone());
             if old[..12] != old[12..] {
-                let goes_on = self.moved.things.get(&to).is_some_and(|l| l[..] == old[12..]);
+                let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
+                let goes_on = !cut && self.moved.things.get(&to).is_some_and(|l| l[..12] == old[12..] && !between::jumped(&place(&old), &place(l), &place(&l[12..])));
                 things.push(Thing { at, offset, old, goes_on });
             }
         }
-        let skins = self.skins(gpu, &p.seen.skins)?;
+        let skins = self.skins(gpu, &p.seen.skins, cut)?;
         let records = self.records(gpu, &p.seen.passes)?;
         // (Half the view's width and height a metre ahead.)
         let view = between::camera(&main.1).map_or([0.0; 2], |c| [0, 1].map(|k| 1.0 / c.projection[k][k].abs().max(1e-3)));
@@ -978,7 +992,7 @@ impl State {
     }
 
     /// The skinned meshes as the program takes them, with room for their corners aside.
-    fn skins(&mut self, gpu: &'static gpulayer::Gpu, l: &[(u64, u64, u32)]) -> Result<Vec<Skin>, String> {
+    fn skins(&mut self, gpu: &'static gpulayer::Gpu, l: &[(u64, u64, u32)], cut: bool) -> Result<Vec<Skin>, String> {
         let mut out: Vec<Skin> = Vec::new();
         let mut at = 0u64;
         for &(now, before, n) in l {
@@ -988,7 +1002,7 @@ impl State {
             if out.iter().any(|s| s.guest == now) {
                 continue;
             }
-            let goes_on = self.moved.skins.contains(&before);
+            let goes_on = !cut && self.moved.skins.contains(&before);
             out.push(Skin { guest: now, now: a.0.device(now), before: b.0.device(before), aside: at, count: 3 * n, goes_on });
             at += bytes.next_multiple_of(16);
         }
@@ -1007,8 +1021,6 @@ impl State {
         Ok(out)
     }
 
-    /// Their corners a part `f` of their last step further; `what`: 1 for the first picture, 0 for another, 2 back to how they were. (Behind a
-    /// barrier; the caller asks for the one after.)
     /// Where the particles' records lie on the card, and how many: named by the tables of their passes, all the same.
     fn records(&mut self, gpu: &'static gpulayer::Gpu, passes: &[u64]) -> Result<Option<(u64, u32)>, String> {
         let (at, each) = between::PARTICLE_RECORDS;
@@ -1039,6 +1051,8 @@ impl State {
         c.compute(p, &k, if what == 0 { n.div_ceil(64) } else { 1 }, 1, 1);
     }
 
+    /// Their corners a part `f` of their last step further; `what`: 1 for the first picture, 0 for another, 2 back to how they were. (Behind a
+    /// barrier; the caller asks for the one after.)
     fn onward(&self, c: &mut Commands, l: &[Skin], f: f32, what: u32) {
         let Some(p) = &self.onward else { return };
         for s in l {

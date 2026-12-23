@@ -233,6 +233,21 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
     Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
 }
 
+/// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (Where a
+/// scene changes, the engine moves whole walls that keep the light out from their place in the one shot to that in the next, some less than a metre: moved on
+/// once more they stood before the camera. A thing that starts to move is where the frame has it for one picture more.)
+pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
+    let way = |a: &Rows, b: &Rows| (0..3).map(|r| (a[r][3] as f64 - b[r][3] as f64).powi(2)).sum::<f64>().sqrt();
+    // (How far the ends of its axes went, as a part of their length.)
+    let turn = |a: &Rows, b: &Rows| {
+        (0..3).map(|c| {
+            let long = (0..3).map(|r| (b[r][c] as f64).powi(2)).sum::<f64>().sqrt().max(1e-6);
+            (0..3).map(|r| (a[r][c] as f64 - b[r][c] as f64).powi(2)).sum::<f64>().sqrt() / long
+        }).fold(0.0, f64::max)
+    };
+    way(now, before) > 0.1 + 3.0 * way(before, earlier) || turn(now, before) > 0.15 + 3.0 * turn(before, earlier)
+}
+
 /// The program that moves a skinned mesh's corners on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
 /// addresses (now, before, aside), how many numbers, how far, what to do.
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
@@ -499,6 +514,12 @@ pub fn repeats(name: &str) -> bool {
     })
 }
 
+/// Those of them that make an image smaller, whatever image: only the picture's come again. The water's levels don't, nor those of the depth that things out
+/// of sight are told by: what they are made from isn't drawn again.
+pub fn makes_smaller(name: &str) -> bool {
+    ["depthmips/", "utility/cs_downsampletexture", "utility/cs_generatemips"].iter().any(|n| name.starts_with(n))
+}
+
 /// Whether a target of this size is one of the picture's: the picture's own, its half, its quarter and so on, down to the few points of a
 /// tile's (the shadow maps are squares, the culling's depth is twice as wide as high).
 pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
@@ -511,6 +532,18 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What goes on evenly, or a little faster, goes on; what is put somewhere else doesn't, however near.
+    #[test]
+    fn things_put_somewhere_else() {
+        let at = |x: f32, turn: f32| -> Rows { let (s, c) = turn.sin_cos(); [[2.0 * c, -2.0 * s, 0.0, x], [2.0 * s, 2.0 * c, 0.0, 1.0], [0.0, 0.0, 2.0, 5.0]] };
+        assert!(!jumped(&at(0.6, 0.0), &at(0.3, 0.0), &at(0.0, 0.0)));
+        assert!(!jumped(&at(0.05, 0.05), &at(0.0, 0.0), &at(0.0, 0.0)));
+        assert!(!jumped(&at(0.0, 0.5), &at(0.0, 0.3), &at(0.0, 0.1)));
+        assert!(jumped(&at(0.6, 0.0), &at(0.0, 0.0), &at(0.0, 0.0)));
+        assert!(jumped(&at(0.0, 0.5), &at(0.0, 0.0), &at(0.0, 0.0)));
+        assert!(jumped(&at(0.9, 0.1), &at(0.1, 0.1), &at(0.0, 0.1)));
+    }
 
     fn camera_at(place: [f32; 3], right: f32, up: f32) -> Rows {
         let m = moved(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], [0.0; 3], right, up);

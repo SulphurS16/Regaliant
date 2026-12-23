@@ -540,6 +540,12 @@ fn files(number: u64) {
             if g.front().is_some_and(|b| b.number <= number) { g.pop_front() } else { None }
         };
         let Some(b) = b else { return };
+        // (Which of them are the engine's and which were drawn between two of those: a line each.)
+        if let (Some(dir), Some(name)) = (b.to.path.parent(), b.to.path.file_name()) {
+            use std::io::Write;
+            let made = super::between::told(b.number).unwrap_or_else(|| "the engine's".into());
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("bursts.txt")).and_then(|mut f| writeln!(f, "{}: picture {}, {made}", name.to_string_lossy(), b.number));
+        }
         let bytes = b.buffer.size;
         WRITING[0].fetch_add(1, Relaxed);
         WRITING[1].fetch_add(bytes, Relaxed);

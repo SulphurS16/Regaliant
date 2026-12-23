@@ -36,9 +36,42 @@ struct Twin {
     kept: Vec<gpu::Buffer>,
 }
 
+/// What programs write, by where they lie.
+#[derive(Default)]
+pub struct Written {
+    programs: HashMap<u64, Writes>,
+}
+
+impl Written {
+    fn of(&mut self, host: &dyn Host, r: &ComputeRegs) -> &[Vec<Prov>] {
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let mut first = [0u32; KEY_WORDS];
+        let n = host.readable_dwords(r.address).min(KEY_WORDS);
+        if !read(r.address, &mut first[..n]) {
+            return &[];
+        }
+        let known = self.programs.get(&r.address).is_some_and(|w| w.first == first);
+        if !known {
+            let words = crate::programs::Programs::code(r.address, host.readable_dwords(r.address), &read);
+            self.programs.insert(r.address, Writes { first, images: written_by(&words, r.rsrc2) });
+        }
+        &self.programs[&r.address].images
+    }
+
+    /// The images a step with these registers writes, as its descriptors say now.
+    pub fn images(&mut self, host: &dyn Host, r: &ComputeRegs) -> Vec<TDesc> {
+        let read = |a: u64, out: &mut [u32]| host.read(a, out);
+        let l = self.of(host, r).iter().filter_map(|p| {
+            let t: Vec<u32> = (0..8).filter_map(|k| eval_prov(&p[k], &r.user, r.address, &read)).collect();
+            Some(TDesc::decode(&<[u32; 8]>::try_from(t).ok()?))
+        });
+        l.filter(|t| t.base != 0).collect()
+    }
+}
+
 pub(crate) struct Twins {
     gpu: &'static Gpu,
-    programs: HashMap<u64, Writes>,
+    programs: Written,
     /// Where depth targets lie, as of the images' version.
     depths: (u64, HashSet<u64>),
     list: Vec<Twin>,
@@ -51,7 +84,7 @@ const MOST: usize = 16;
 
 impl Twins {
     pub fn new(gpu: &'static Gpu, off: bool) -> Twins {
-        Twins { gpu, programs: HashMap::new(), depths: (u64::MAX, HashSet::new()), list: Vec::new(), off }
+        Twins { gpu, programs: Written::default(), depths: (u64::MAX, HashSet::new()), list: Vec::new(), off }
     }
 
     /// The depth targets the program of these registers writes, each with the descriptor it writes it by.
@@ -60,18 +93,8 @@ impl Twins {
             return Vec::new();
         }
         let read = |a: u64, out: &mut [u32]| host.read(a, out);
-        let mut first = [0u32; KEY_WORDS];
-        let n = host.readable_dwords(r.address).min(KEY_WORDS);
-        if !read(r.address, &mut first[..n]) {
-            return Vec::new();
-        }
-        let known = self.programs.get(&r.address).is_some_and(|w| w.first == first);
-        if !known {
-            let words = crate::programs::Programs::code(r.address, host.readable_dwords(r.address), &read);
-            self.programs.insert(r.address, Writes { first, images: written_by(&words, r.rsrc2) });
-        }
-        let w = &self.programs[&r.address];
-        if w.images.is_empty() {
+        let written = self.programs.of(host, r);
+        if written.is_empty() {
             return Vec::new();
         }
         let v = images.version();
@@ -79,7 +102,7 @@ impl Twins {
             self.depths = (v, images.all().iter().filter(|x| x.kind == Kind::Depth).map(|x| x.t.base).collect());
         }
         let mut out = Vec::new();
-        for p in &w.images {
+        for p in written {
             // (The first two words say where it lies: for most that is all.)
             let word = |k: usize| eval_prov(&p[k], &r.user, r.address, &read);
             let (Some(a), Some(b)) = (word(0), word(1)) else { continue };
