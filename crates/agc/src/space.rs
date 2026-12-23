@@ -692,9 +692,30 @@ impl Space {
         let x = self.cut(&mut g, guest, size)?;
         self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((home.0.clone(), home.1)), from: Some((x.import.clone(), x.offset)), _was: None });
         g.insert(guest, Place { guest, size, import: home.0.clone(), offset: home.1 });
+        self.join(&mut g, guest);
         drop(g);
         self.release(x.import.host);
         Ok(())
+    }
+
+    /// The mapping at `guest` is one again with those before and after it that go on in the same memory (`cut` for what was lent
+    /// from among them), and the table's entries say so: a buffer made later may reach over all of them.
+    fn join(&self, g: &mut BTreeMap<u64, Place>, guest: u64) {
+        let Some(x) = g.get(&guest).cloned() else { return };
+        let goes_on = |a: &Place, b: &Place| Arc::ptr_eq(&a.import, &b.import) && a.guest + a.size == b.guest && a.offset + a.size == b.offset;
+        let mut all = x.clone();
+        if let Some(p) = g.range(..guest).next_back().map(|p| p.1.clone()).filter(|p| goes_on(p, &all)) {
+            g.remove(&guest);
+            all = Place { size: p.size + all.size, ..p };
+        }
+        if let Some(n) = g.range(guest + x.size..).next().map(|p| p.1.clone()).filter(|n| goes_on(&all, n)) {
+            g.remove(&n.guest);
+            all.size += n.size;
+        }
+        if all.size != x.size {
+            self.show(all.guest - PT_BASE, all.size, &all.import, all.offset);
+            g.insert(all.guest, all);
+        }
     }
 
     /// Takes [guest, guest + size) out of the mapping that holds all of it; the parts before and after stay.

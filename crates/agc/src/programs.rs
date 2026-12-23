@@ -54,7 +54,7 @@ pub struct Program {
 
 /// The engine's copy, by the digest of its words: dword i of its second buffer becomes dword i % n of its first, for i below the
 /// first dword of its third, n the second one there (0x912e60 and 0x914e10 bind it). The recorder has the card copy by itself.
-const COPY: u128 = 0;
+const COPY: u128 = 0x5d522caa68d3a65a84693680d2bfe6f9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {

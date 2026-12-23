@@ -2106,6 +2106,97 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// Dwords one item of `copies` stands for at most.
+pub const COPY_DWORDS: u32 = 1024;
+
+/// Many small copies in one dispatch: group k carries out item k of a list of 6 dwords each: {from (low, high), to (low, high),
+/// how many dwords (`COPY_DWORDS` at most), 1: the first one over and over}. No item may read or write what another writes.
+/// Push constants `{the list (low, high)}`, 8-byte aligned; all device addresses, no bindings.
+pub fn copies() -> Vec<u32> {
+    build_copies().expect("copies kernel")
+}
+
+fn build_copies() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{LoopControl, MemoryAccess};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let (v2, v3) = (b.type_vector(u32t, 2), b.type_vector(u32t, 3));
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let p_two = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v2);
+    let pc = b.type_struct(vec![v2]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcv = b.type_pointer(None, StorageClass::PushConstant, v2);
+    let (p_in3, p_in1) = (b.type_pointer(None, StorageClass::Input, v3), b.type_pointer(None, StorageClass::Input, u32t));
+    let wid = global(&mut b, p_in3, StorageClass::Input);
+    b.decorate(wid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let lane = global(&mut b, p_in1, StorageClass::Input);
+    b.decorate(lane, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationIndex)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (c0, c2, c64) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 2), b.constant_bit32(u32t, 64));
+    let [z64, w8, w16, w24] = [0u64, 8, 16, 24].map(|v| b.constant_bit64(u64t, v));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    let l_entry = b.begin_block(None)?;
+    let at = b.access_chain(p_pcv, None, pcv, [c0])?;
+    let list = b.load(v2, None, at, None, [])?;
+    let list = b.bitcast(u64t, None, list)?;
+    let g = b.load(v3, None, wid, None, [])?;
+    let g = b.composite_extract(u32t, None, g, [0])?;
+    let g = b.u_convert(u64t, None, g)?;
+    let o = b.i_mul(u64t, None, g, w24)?;
+    let item = b.i_add(u64t, None, list, o)?;
+    let two = |b: &mut Builder, off: Word| -> Result<Word, rspirv::dr::Error> {
+        let a = b.i_add(u64t, None, item, off)?;
+        let p = b.convert_u_to_ptr(p_two, None, a)?;
+        b.load(v2, None, p, Some(MemoryAccess::ALIGNED), [lit(8)])
+    };
+    let (from, to, how) = (two(&mut b, z64)?, two(&mut b, w8)?, two(&mut b, w16)?);
+    let (from, to) = (b.bitcast(u64t, None, from)?, b.bitcast(u64t, None, to)?);
+    let n = b.composite_extract(u32t, None, how, [0])?;
+    let same = b.composite_extract(u32t, None, how, [1])?;
+    let same = b.i_not_equal(bool_, None, same, c0)?;
+    let first = b.load(u32t, None, lane, None, [])?;
+    let (l_head, l_body, l_next, l_end, next) = (b.id(), b.id(), b.id(), b.id(), b.id());
+    b.branch(l_head)?;
+    b.begin_block(Some(l_head))?;
+    let i = b.phi(u32t, None, [(first, l_entry), (next, l_next)])?;
+    let more = b.u_less_than(bool_, None, i, n)?;
+    b.loop_merge(l_end, l_next, LoopControl::NONE, [])?;
+    b.branch_conditional(more, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let o = b.shift_left_logical(u32t, None, i, c2)?;
+    let o = b.u_convert(u64t, None, o)?;
+    let a = b.select(u64t, None, same, z64, o)?;
+    let a = b.i_add(u64t, None, from, a)?;
+    let p = b.convert_u_to_ptr(p_dev, None, a)?;
+    let v = b.load(u32t, None, p, Some(MemoryAccess::ALIGNED), [lit(4)])?;
+    let a = b.i_add(u64t, None, to, o)?;
+    let p = b.convert_u_to_ptr(p_dev, None, a)?;
+    b.store(p, v, Some(MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(l_next)?;
+    b.begin_block(Some(l_next))?;
+    b.i_add(u32t, Some(next), i, c64)?;
+    b.branch(l_head)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [wid, lane]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [64, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 /// Groups `lod_report` runs in for all 256 counter banks.
 pub const LOD_REPORT_GROUPS: u32 = 4;
 

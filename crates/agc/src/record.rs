@@ -611,8 +611,10 @@ pub(crate) struct Shared {
     pub waited: RwLock<Set<u64>>,
     /// The vertex programs asked about, and their start instance's user SGPR and one (0: none).
     pub starts: Mutex<HashMap<u64, u32>>,
-    /// The program that writes the LOD statistics' report (made at the first; None: refused).
+    /// The program that writes the LOD statistics' report, and the one that carries out gathered copies (made at the first; None:
+    /// refused).
     lod_report: std::sync::OnceLock<Option<gpu::Pipeline>>,
+    copier: std::sync::OnceLock<Option<gpu::Pipeline>>,
     data: gpu::Buffer,
     blocks: Mutex<Vec<u64>>,
     back: Condvar,
@@ -653,6 +655,7 @@ impl Shared {
             waited: RwLock::default(),
             starts: Mutex::default(),
             lod_report: Default::default(),
+            copier: Default::default(),
             data: gpu.upload_buffer(BLOCK * BLOCKS)?,
             blocks: Mutex::new((0..BLOCKS).map(|k| k * BLOCK).collect()),
             back: Condvar::new(),
@@ -898,6 +901,8 @@ pub(crate) struct Recorder {
     did: Vec<Did>,
     span: Option<u32>,
     sync: Order,
+    /// The engine's small copies since the last barrier, not in the recording yet (`Recorder::moved`): `rdna::kernels::copies`' items.
+    gathered: Vec<[u32; 6]>,
     // --- What looks at commands one by one (no crew then) ---
     /// The first commands that do work still to say (`Host::trace`).
     pub trace: u64,
@@ -970,6 +975,7 @@ impl Recorder {
             did: Vec::new(),
             span: None,
             sync: Order::default(),
+            gathered: Vec::new(),
             trace: 0,
             watch: Vec::new(),
             watch_said: 0,
@@ -1064,6 +1070,7 @@ impl Recorder {
     /// Ends the recording: its labels, once everything is done; `closes`: behind a barrier whatever it holds.
     fn finish(&mut self, number: u64, closes: bool, news: u64, tickets: Vec<u64>) -> Finished {
         self.end_pass();
+        self.gathered();
         if !self.sync.late.is_empty() || !self.sync.early.is_empty() || !self.sync.left.is_empty() {
             self.barrier();
             self.bring();
@@ -1402,6 +1409,7 @@ impl Recorder {
 
     /// Everything before is done before everything after.
     fn barrier(&mut self) {
+        self.gathered();
         self.tally.barriers += 1;
         let all = if self.whole { Access::All } else { Access::Work };
         let c = self.cmd();
@@ -1703,8 +1711,37 @@ impl Recorder {
         }
     }
 
-    /// The engine's copy (`Program::copies`: small data the processor made for buffers of the card's, some 500 a frame) as one of
-    /// the card's own. False: not one that can be made so.
+    /// The gathered copies go into the recording, all in one dispatch: nothing between them and here waited for them, and they
+    /// don't wait for each other.
+    fn gathered(&mut self) {
+        /// As many as one block of `data` holds.
+        const MOST: usize = (BLOCK / 24) as usize - 1;
+        if self.gathered.is_empty() {
+            return;
+        }
+        self.end_pass();
+        let l = std::mem::take(&mut self.gathered);
+        let shared = self.shared.clone();
+        let Some(Some(pipe)) = shared.copier.get() else { return };
+        for l in l.chunks(MOST) {
+            let at = self.data(24 * l.len() as u64);
+            // SAFETY: the blocks' buffer, mapped; this stretch of it is this recorder's (`data`), and as long.
+            unsafe { std::ptr::copy_nonoverlapping(l.as_ptr() as *const u8, shared.data.ptr().add(at as usize), 24 * l.len()) };
+            let a = shared.data.address + at;
+            let c = self.cmd();
+            c.barriers();
+            c.pipeline(pipe);
+            c.words(0, &[a as u32, (a >> 32) as u32]);
+            c.dispatch(l.len() as u32, 1, 1);
+        }
+        let mut l = l;
+        self.timed(|| format!("copies|{}", l.len()));
+        l.clear();
+        self.gathered = l;
+    }
+
+    /// The engine's copy (`Program::copies`: small data the processor made for buffers of the card's, some 600 a frame): gathered
+    /// with others up to the next barrier, or one of the card's own where it is large. False: not one that can be made so.
     fn moved(&mut self, r: &crate::regs::ComputeRegs, groups: [u32; 3]) -> bool {
         let u = &r.user;
         let at = |k: usize| u[k] as u64 | ((u[k + 1] & 0xFFFF) as u64) << 32;
@@ -1720,21 +1757,36 @@ impl Recorder {
         if n == 0 {
             return true;
         }
+        // (One value over and over, or all of them as they are.)
+        let same = of == 1 && u[2] >= 1;
+        let reads = if same { 4 } else { bytes };
+        if !same && (of < n || u[2] < n) || from < to + bytes && to < from + reads {
+            return false;
+        }
+        let made = self.shared.copier.get_or_init(|| {
+            let made = self.gpu.module(&rdna::kernels::copies()).and_then(|m| self.gpu.compute(&m, 0));
+            if let Err(e) = &made {
+                self.once("copier", 2, &format!("render: the copies' program refused: {e}"));
+            }
+            made.ok()
+        });
+        if made.is_none() {
+            return false;
+        }
         let Some(d) = self.near(to).filter(|d| d.left >= bytes && to % 4 == 0) else { return false };
-        if of >= n && u[2] >= n && (from + bytes <= to || to + bytes <= from) {
-            let Some(s) = self.near(from).filter(|s| s.left >= bytes && from % 4 == 0) else { return false };
+        let Some(s) = self.near(from).filter(|s| s.left >= reads && from % 4 == 0) else { return false };
+        const LARGE: u64 = 256 << 10;
+        self.before_copy(to, from, bytes);
+        if bytes >= LARGE && !same {
             self.end_pass();
-            self.before_copy(to, from, bytes);
             self.cmd().copy_buffer(s.buffer(), s.at, d.buffer(), d.at, bytes);
         } else {
-            // (One value over and over, where the processor made it.)
-            let mut v = [0u32; 1];
-            if of != 1 || self.space.behind(from).is_none() || !self.host.read(from, &mut v) {
-                return false;
+            let (a, b) = (s.buffer().address + s.at, d.buffer().address + d.at);
+            let most = rdna::kernels::COPY_DWORDS;
+            for k in (0..n).step_by(most as usize) {
+                let (a, b) = (a + if same { 0 } else { 4 * k as u64 }, b + 4 * k as u64);
+                self.gathered.push([a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32, (n - k).min(most), same as u32]);
             }
-            self.end_pass();
-            self.before_copy(to, 0, bytes);
-            self.cmd().fill_buffer(d.buffer(), d.at, bytes, v[0]);
         }
         if self.inventory {
             self.inventory_lines.push(format!("copy of {bytes} bytes from {from:#x} to {to:#x}"));
