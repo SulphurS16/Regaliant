@@ -479,6 +479,12 @@ sysv! {
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if crate::render::on() {
+                        let k = agc::programs::KEY_WORDS.min(size as usize / 4);
+                        let mut first = [0u32; agc::programs::KEY_WORDS];
+                        core::ptr::copy_nonoverlapping(addr as *const u32, first.as_mut_ptr(), k);
+                        agc::programs::loaded(first);
+                    }
                     // (The native walk's programs at this address decoded again: another shader
                     // may have been there before, `native_rt::shadow::registered`.)
                     crate::native_rt::shadow::registered(addr);

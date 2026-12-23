@@ -9,7 +9,7 @@
 //! (`imported`, asked by `sections::alias_unref` and `retry_deferred`).
 
 use crate::sections::alias_of;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 
 /// Mappings imported, refused (not direct memory, no GPU access, outside the table's span) and
 /// failed; alias views released.
@@ -82,8 +82,9 @@ const REGION: u32 = 0x801d00;
 const GIVES: u32 = 0x7fe6c4;
 const TAKES: u32 = 0x801a10;
 
-/// Blocks given out by the engine, those that came out of memory mapped before; given back and kept, given out again, given back for good.
-static BLOCKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Blocks given out by the engine, those that came out of memory mapped before; given back and kept, given out again, given back for good; times
+/// an allocator didn't say which pieces are in use.
+static BLOCKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Blocks no frame uses, for the next that is asked for: whose they are (each allocator asks for its own size), their records, their bytes.
 /// To the engine they are still given out.
@@ -135,7 +136,53 @@ extern "sysv64" fn back(allocator: u64, record: u64) {
     f(allocator, record);
 }
 
+/// The frame allocators that asked for blocks.
+static ALLOCATORS: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+
+/// Which pieces of the blocks are in use now (`agc::space::InUse`), read off the allocators under their own lock. An allocator: its lock's
+/// address at +0x80 (0 free, -1 taken), a piece's bytes at +0x88, its groups of blocks from +0x518 on (a list's head: the next at +0, itself at the end); a
+/// group: its blocks from +0x10 on; a block: the next one at +0, its address at +0x10, a bit for each of its 120 pieces in use at +0x18 (0x7fea60 looks for
+/// a clear one there, 0x7fe540 clears a frame's).
+pub fn in_use(out: &mut Vec<(u64, u64, u128)>) {
+    use crate::own::rd;
+    // SAFETY: records of the engine's, given out as it knows; its allocators, which live as long as it does, read while nobody changes them.
+    unsafe {
+        out.extend(SPARE.lock().0.iter().map(|s| (rd::<u64>(s.1 + 0x60), 1, 0)));
+        // (Its own lock isn't held meanwhile: the engine asks for a block, `block`, with the allocator's taken.)
+        let l = ALLOCATORS.lock().clone();
+        for a in l {
+            let lock = rd::<u64>(a + 0x80) as *const std::sync::atomic::AtomicI64;
+            // (Taken by the engine all the while, for a new block: its blocks are asked about whole this once.)
+            if lock.is_null() || !(0..4000).any(|_| {
+                std::hint::spin_loop();
+                (*lock).load(Relaxed) == 0 && (*lock).compare_exchange(0, -1, Ordering::Acquire, Relaxed).is_ok()
+            }) {
+                BLOCKS[5].fetch_add(1, Relaxed);
+                continue;
+            }
+            let (piece, head) = (rd::<u64>(a + 0x88), a + 0x518);
+            let mut group = rd::<u64>(head);
+            while group != head {
+                let list = group + 0x10;
+                let mut b = rd::<u64>(list);
+                while b != list {
+                    out.push((rd(b + 0x10), piece, rd::<u64>(b + 0x18) as u128 | (rd::<u64>(b + 0x20) as u128) << 64));
+                    b = rd(b);
+                }
+                group = rd(group);
+            }
+            (*lock).store(0, Ordering::Release);
+        }
+    }
+}
+
 extern "sysv64" fn block(allocator: u64, size: u64, align: u32, kind: u32) -> u64 {
+    {
+        let mut l = ALLOCATORS.lock();
+        if !l.contains(&allocator) {
+            l.push(allocator);
+        }
+    }
     if let Some(r) = SPARE.lock().take(allocator, size) {
         BLOCKS[3].fetch_add(1, Relaxed);
         return r;
@@ -447,13 +494,14 @@ pub fn status() -> String {
     );
     let b = |i: usize| BLOCKS[i].load(Relaxed);
     s += &format!(
-        "    render: memory: {} blocks of the frame allocators, {} of them out of memory mapped before; {} given back and kept ({} there now), {} given out again, {} given back for good\n",
+        "    render: memory: {} blocks of the frame allocators, {} of them out of memory mapped before; {} given back and kept ({} there now), {} given out again, {} given back for good; {} times not told which pieces are in use\n",
         b(0),
         b(1),
         b(2),
         SPARE.lock().0.len(),
         b(3),
-        b(4)
+        b(4),
+        b(5)
     );
     if let Some((by, idle)) = pages() {
         let l: Vec<String> = by.iter().take(12).map(|(who, n, k)| format!("{who} {} MiB in {k}", n >> 20)).collect();

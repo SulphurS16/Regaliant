@@ -433,6 +433,30 @@ pub fn digest_of(code: &[u32]) -> u128 {
     digest_words(code)
 }
 
+/// The programs the engine has made shader objects of so far, by their first words (`loaded`): what it can draw and dispatch with.
+static LOADED: Mutex<Option<std::collections::HashSet<[u32; KEY_WORDS]>>> = Mutex::new(None);
+
+/// The engine has a program in its memory that begins with these words.
+pub fn loaded(first: [u32; KEY_WORDS]) {
+    LOADED.lock().get_or_insert_default().insert(first);
+}
+
+/// The first words of a store's record's program (none: a pipeline).
+fn first_words(r: &[u8]) -> Option<[u32; KEY_WORDS]> {
+    let mut i = In(r);
+    let code = match i.u32()? {
+        COMPUTE => {
+            i.0 = i.0.get(16..)?;
+            i.words()?
+        }
+        SHADER => read_shader(&mut i)?.0,
+        _ => return None,
+    };
+    let mut f = [0; KEY_WORDS];
+    f.iter_mut().zip(&code).for_each(|(a, b)| *a = *b);
+    Some(f)
+}
+
 pub struct Programs {
     gpu: &'static Gpu,
     /// `probe`.
@@ -463,6 +487,8 @@ pub struct Programs {
     stored: Mutex<std::collections::HashSet<u128>>,
     /// What is known of each besides (`made`), by the same digests.
     made: crate::made::Made,
+    /// The first words of each of the store's programs.
+    firsts: Mutex<Vec<[u32; KEY_WORDS]>>,
     /// What the translator could not do, by kind, and in how many programs.
     said: Mutex<HashMap<String, u32>>,
     /// Programs whose words (disassembled) and translation are written into a folder as they are made
@@ -492,6 +518,7 @@ impl Programs {
             store: Mutex::new(None),
             stored: Mutex::default(),
             made: Default::default(),
+            firsts: Mutex::default(),
             said: Mutex::new(HashMap::new()),
             dump,
         }
@@ -534,6 +561,7 @@ impl Programs {
             }
         }
         *self.stored.lock() = seen;
+        *self.firsts.lock() = records.iter().filter_map(|r| first_words(r)).collect();
         let opened = std::fs::OpenOptions::new().create(true).truncate(!known).write(true).open(path).and_then(|mut f| {
             if !known {
                 f.write_all(STORE)?;
@@ -1058,6 +1086,7 @@ impl Programs {
 
     pub fn line(&self) -> String {
         let c = |i: usize| self.counts[i].load(Relaxed);
+        let (has, all) = LOADED.lock().as_ref().map_or((0, 0), |l| (self.firsts.lock().iter().filter(|f| l.contains(*f)).count(), l.len()));
         let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
         format!(
             "{} programs made, {} failed ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
@@ -1067,7 +1096,7 @@ impl Programs {
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
             c(4) as f64 / 1e6,
-            if of > 0 { format!("; {done} of the store's {of} made ahead") } else { String::new() }
+            if of > 0 { format!("; {done} of the store's {of} made ahead; the engine has loaded {all} programs, {has} of the store's {} among them", self.firsts.lock().len()) } else { String::new() }
         )
     }
 }

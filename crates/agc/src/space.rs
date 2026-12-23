@@ -158,6 +158,28 @@ pub const RESULTS: u64 = 16 << 20;
 /// (address, bytes) in order: the system's own knowledge (Windows' write watch).
 pub type Watch = Box<dyn Fn(u64, u64, &mut Vec<(u64, u64)>) + Send + Sync>;
 
+/// Which pieces of the twins are in use now, by who hands them out: a twin's game address, a piece's bytes, a bit for each piece. No work reads
+/// the others, and what is written there before it is in use is told once it is. A twin that isn't named is asked about whole: asking takes as long as
+/// the stretch is large, 0.2 ms for 120 MiB, before every submission.
+pub type InUse = Box<dyn Fn(&mut Vec<(u64, u64, u128)>) + Send + Sync>;
+
+/// The stretches of set bits, each its first and how many.
+fn stretches(mut bits: u128) -> impl Iterator<Item = (u64, u64)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let skip = bits.trailing_zeros();
+        bits >>= skip;
+        let n = bits.trailing_ones();
+        bits = bits.checked_shr(n).unwrap_or(0);
+        let first = at + skip as u64;
+        at = first + n as u64;
+        Some((first, n as u64))
+    })
+}
+
 pub struct Space {
     gpu: &'static Gpu,
     way: Way,
@@ -171,6 +193,7 @@ pub struct Space {
     hold: std::sync::atomic::AtomicU64,
     left: std::sync::OnceLock<(Arc<Import>, Arc<Import>)>,
     watch: std::sync::OnceLock<Watch>,
+    in_use: std::sync::OnceLock<InUse>,
     /// (A test, `frame --needs`: the 64 KiB windows of the game's addresses the recorder itself hands to the card; None: nobody asks.)
     pub used: Mutex<Option<std::collections::HashSet<u64>>>,
     asks: std::sync::atomic::AtomicBool,
@@ -234,6 +257,7 @@ impl Space {
             twins: RwLock::new(Vec::new()),
             left: std::sync::OnceLock::new(),
             watch: std::sync::OnceLock::new(),
+            in_use: std::sync::OnceLock::new(),
             used: Mutex::new(None),
             asks: Default::default(),
             sent: Default::default(),
@@ -371,6 +395,11 @@ impl Space {
         let _ = self.watch.set(w);
     }
 
+    /// Who knows which pieces of the twins are in use.
+    pub fn in_use(&self, f: InUse) {
+        let _ = self.in_use.set(f);
+    }
+
     /// Game addresses [guest, guest + size), whole windows where nothing is mapped, show memory of the card's own that follows
     /// the process's memory at `host`: for what the processor fills anew all the time and programs only read, over and
     /// over. (What a program writes there stays with the card; labels go to both, `behind`.)
@@ -444,13 +473,28 @@ impl Space {
     /// What the processor wrote into the twins' memory since the last time, for the card's copies.
     fn follow(&self) -> Result<Option<Submission>, Said> {
         use std::sync::atomic::Ordering::Relaxed;
+        let from = std::time::Instant::now();
+        // (Before the twins' lock: who answers may wait for the engine, which may be making a twin.)
+        let mut named = Vec::new();
+        if let Some(f) = self.in_use.get() {
+            f(&mut named);
+        }
         let g = self.twins.read();
         let (Some(watch), false) = (self.watch.get(), g.is_empty()) else { return Ok(None) };
-        let from = std::time::Instant::now();
         let (mut c, mut runs, mut parts) = (None::<gpu::Commands>, Vec::new(), Vec::new());
         for t in g.iter() {
             runs.clear();
-            watch(t.here.host, t.size, &mut runs);
+            match named.iter().find(|x| x.0 == t.guest) {
+                Some(&(_, piece, bits)) => {
+                    for (first, n) in stretches(bits) {
+                        let (a, b) = (first * piece, ((first + n) * piece).min(t.size));
+                        if a < b {
+                            watch(t.here.host + a, b - a, &mut runs);
+                        }
+                    }
+                }
+                None => watch(t.here.host, t.size, &mut runs),
+            }
             if runs.is_empty() {
                 continue;
             }
@@ -1042,5 +1086,19 @@ impl Space {
             c(4),
             self.released.lock().len() + self.graves.lock().len()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_in_use_as_stretches() {
+        let l = |b: u128| stretches(b).collect::<Vec<_>>();
+        assert_eq!(l(0), vec![]);
+        assert_eq!(l(0b1101_1100), vec![(2, 3), (6, 2)]);
+        assert_eq!(l(1 | 1 << 63 | 1 << 64 | 1 << 127), vec![(0, 1), (63, 2), (127, 1)]);
+        assert_eq!(l(u128::MAX), vec![(0, 128)]);
     }
 }
