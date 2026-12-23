@@ -95,9 +95,15 @@ impl Spare {
     /// So many are kept. (120 MiB each. Of the four or five in use in a fight one or two come and go.)
     const MOST: usize = 2;
 
+    /// `DS_RENDER_SPARE_BLOCKS=<n>`: so many instead (0: each goes back to the engine, to see that way at work).
+    fn most() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("DS_RENDER_SPARE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(Self::MOST))
+    }
+
     /// One comes back: whether it is kept.
     fn keep(&mut self, allocator: u64, record: u64, size: u64) -> bool {
-        let room = self.0.len() < Self::MOST;
+        let room = self.0.len() < Self::most();
         if room {
             self.0.push((allocator, record, size));
         }
@@ -252,8 +258,8 @@ pub fn calls() -> Vec<crate::own::Call> {
 /// there.
 pub fn twin(guest: u64, size: u64) -> bool {
     let Some(sp) = super::space() else { return false };
-    // SAFETY: mapped just now, nothing has its address yet; it stays while `imported` says so (never unmapped by the engine,
-    // `unmapped` else).
+    // SAFETY: mapped just now, nothing has its address yet; it stays the frame allocators' (`back`) until it is mapped anew, which
+    // `unmapped` tells the card's side first.
     match unsafe { sp.twin(guest, guest, size) } {
         Ok(()) => {
             crate::info!("render: memory: {guest:#x}+{size:#x}: the frame allocators', with a copy on the card");

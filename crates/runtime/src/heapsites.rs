@@ -46,6 +46,13 @@ static LOCK: AtomicBool = AtomicBool::new(false);
 /// [allocations not tracked (tables full), frees of blocks not found].
 static MISSED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Where this program's own code lies: from, to.
+static PROGRAM: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(usize::MAX)];
+
+fn in_this_program(a: usize) -> bool {
+    a >= PROGRAM[0].load(Ordering::Relaxed) && a < PROGRAM[1].load(Ordering::Relaxed)
+}
+
 fn lock() {
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         std::hint::spin_loop();
@@ -98,6 +105,9 @@ pub fn note_alloc(p: *mut u8, size: usize) {
     }
     let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); FRAMES];
     let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    // (As far as they lie in this program. Beyond it, on the game's threads, comes what the stack happened to hold, new every time: until
+    // 2026-12-23 that made each allocation a site of its own, and the table was full within seconds.)
+    let n = frames[..n].iter().take_while(|f| in_this_program(**f as usize)).count();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for f in &frames[..n] {
         h = (h ^ *f as u64).wrapping_mul(0x100_0000_01b3);
@@ -291,6 +301,13 @@ pub fn held_sites(pick: fn(usize) -> bool) -> String {
 /// Reads `DS_HEAP_SITES` and starts the reporting thread.
 pub fn start() {
     let Some(min) = std::env::var("DS_HEAP_SITES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) else { return };
+    // SAFETY: this program's own image, whose header says at +0x3c where its second part lies and there at +0x50 how large it is.
+    unsafe {
+        let from = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
+        let size = ((from + *((from + 0x3c) as *const u32) as usize + 0x50) as *const u32).read_unaligned() as usize;
+        PROGRAM[0].store(from, Ordering::Relaxed);
+        PROGRAM[1].store(from + size, Ordering::Relaxed);
+    }
     MIN.store(min, Ordering::Relaxed);
     crate::info!("heap sites: tracking live host allocations of at least {min} bytes (DS_HEAP_SITES)");
     let _ = std::thread::Builder::new().name("heap-sites".into()).spawn(|| {
