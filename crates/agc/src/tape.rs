@@ -160,6 +160,8 @@ pub fn set_on(v: bool) {
 /// patches, patches that found no entry, patches that went the slow way, patches of commands a
 /// submission had taken already (the run copied first where one still holds it), segments let go (`frame_over`).
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Segments a submission asked for again, by how many frames after the time before: up to 2, 8, 30, 120, 600, more.
+static AGAIN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn count(i: usize) {
     COUNTS[i].fetch_add(1, Ordering::Relaxed);
@@ -555,18 +557,27 @@ pub fn status() -> String {
     let of = |r: &Run| r.entries.capacity() * size_of::<Entry>() + 4 * r.pool.capacity();
     let segs: Vec<SegRef> = INDEX.lock().values().cloned().collect();
     let passing = LOOK.lock().1.clone();
+    let now = FRAMES.load(Ordering::Relaxed);
     let (mut bytes, mut stays) = (0, 0);
+    // (Where the others lie, by 64 MiB: segments, bytes, those no submission asked for in the last 120 frames, the oldest's age.)
+    let mut by: BTreeMap<u64, (u32, usize, usize, u64)> = BTreeMap::new();
     for s in &segs {
         let s = s.lock();
         let n = of(&s.open) + s.taken.iter().map(|r| of(&r.0)).sum::<usize>();
         bytes += n;
         if !passing.iter().any(|p| s.start >= p.0 && s.start < p.1) {
             stays += n;
+            let (e, age) = (by.entry(s.start >> 26).or_default(), now.saturating_sub(s.used));
+            *e = (e.0 + 1, e.1 + n, e.2 + if age > 120 { n } else { 0 }, e.3.max(age));
         }
     }
     let mb = |n: usize| n as f64 / (1 << 20) as f64;
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    let whose: Vec<String> = by.iter().take(8).map(|(a, (k, n, old, age))| format!("{:#x} {k} with {:.0} MiB, {:.0} of it not asked for in 120 frames, the oldest {age}", a << 26, mb(*n), mb(*old))).collect();
+    let again: Vec<String> = AGAIN.iter().map(|a| a.load(Ordering::Relaxed).to_string()).collect();
     format!(
-        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments let go after their frame, {} now with {:.1} MiB, {:.1} of them outside the memory that passes",
+        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments let go after their frame, {} now with {:.1} MiB, {:.1} of them outside the memory that passes ({}); asked for again up to 2, 8, 30, 120, 600 and more frames later: {}",
         c(0),
         c(1),
         c(2),
@@ -577,7 +588,9 @@ pub fn status() -> String {
         c(7),
         segs.len(),
         mb(bytes),
-        mb(stays)
+        mb(stays),
+        whose.join("; "),
+        again.join(", ")
     )
 }
 
@@ -869,7 +882,12 @@ fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32) -> usize {
     let mut covered = 0u64;
     for seg in segs {
         let mut g = seg.lock();
-        g.used = FRAMES.load(Ordering::Relaxed);
+        let now = FRAMES.load(Ordering::Relaxed);
+        if g.open.entries.is_empty() {
+            let age = now.saturating_sub(g.used);
+            AGAIN[[2, 8, 30, 120, 600].iter().position(|&n| age <= n).unwrap_or(5)].fetch_add(1, Ordering::Relaxed);
+        }
+        g.used = now;
         // (What it holds so far is shared from here on, the next command begins a new run.)
         if !g.open.entries.is_empty() {
             let r = std::mem::take(&mut g.open);
