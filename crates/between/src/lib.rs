@@ -297,6 +297,15 @@ pub fn skinned(table: &[u32], groups: u32) -> Option<(u64, u64, u32)> {
     })
 }
 
+/// Of a frame's skinned meshes (`skinned`) those that go on by themselves, each once. A mesh that comes into sight, after a cut above all, is skinned twice in one
+/// frame: where it is, and where it was, each naming the other as the one before. Both are right for the picture after that frame as they are. (Until 2026-12-23 each was put over the
+/// other, both at once on the card: after a cut in the Tower Knight's intro he stood where he had been, before the camera.)
+pub fn once(l: &[(u64, u64, u32)]) -> Vec<(u64, u64, u32)> {
+    let now: std::collections::HashSet<u64> = l.iter().map(|s| s.0).collect();
+    let mut seen = std::collections::HashSet::new();
+    l.iter().filter(|s| !now.contains(&s.1) && seen.insert(s.0)).copied().collect()
+}
+
 /// How far one camera stands from another, and how many degrees apart they look.
 pub fn apart(a: &Rows, b: &Rows) -> (f32, f32) {
     let far = (0..3).map(|k| (a[k][3] - b[k][3]).powi(2)).sum::<f32>().sqrt();
@@ -531,6 +540,13 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meshes_skinned_twice_stay() {
+        // One that goes on, one skinned where it is and where it was, one done twice the same way.
+        let l = [(0x1000, 0x9000, 64), (0x2000, 0x3000, 300), (0x3000, 0x2000, 300), (0x4000, 0x8000, 9), (0x4000, 0x8000, 9)];
+        assert_eq!(once(&l), [(0x1000, 0x9000, 64), (0x4000, 0x8000, 9)]);
+    }
 
     /// What goes on evenly, or a little faster, goes on; what is put somewhere else doesn't, however near.
     #[test]

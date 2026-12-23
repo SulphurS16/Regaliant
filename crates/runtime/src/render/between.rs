@@ -824,7 +824,6 @@ pub fn leave_out(l: &str) {
 /// A skinned mesh: where its corners are and were, where those are kept meanwhile (the card's addresses), how many numbers; whether it goes on (it was
 /// skinned in the frame before too).
 struct Skin {
-    guest: u64,
     now: u64,
     before: u64,
     aside: u64,
@@ -1127,15 +1126,11 @@ impl State {
     fn skins(&mut self, gpu: &'static gpulayer::Gpu, l: &[(u64, u64, u32)], cut: bool) -> Result<Vec<Skin>, String> {
         let mut out: Vec<Skin> = Vec::new();
         let mut at = 0u64;
-        for &(now, before, n) in l {
+        for (now, before, n) in between::once(l) {
             let bytes = 12 * n as u64;
             let (Some(a), Some(b)) = (card(now, bytes), card(before, bytes)) else { continue };
-            // (One skinned twice in a frame is there once.)
-            if out.iter().any(|s| s.guest == now) {
-                continue;
-            }
             let goes_on = !cut && self.moved.skins.contains(&before);
-            out.push(Skin { guest: now, now: a.0.device(now), before: b.0.device(before), aside: at, count: 3 * n, goes_on });
+            out.push(Skin { now: a.0.device(now), before: b.0.device(before), aside: at, count: 3 * n, goes_on });
             at += bytes.next_multiple_of(16);
         }
         if out.is_empty() {

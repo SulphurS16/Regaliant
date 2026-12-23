@@ -123,6 +123,11 @@ impl Window {
         self.changed = true;
         self.changed = !self.swap.resize((window::CLIENT_W.load(Relaxed), window::CLIENT_H.load(Relaxed)), how)?;
         OFFERS_HDR.store(self.swap.offers_hdr, Relaxed);
+        // (Said once each: a test's pictures are missing from then on.)
+        static AWAY: AtomicBool = AtomicBool::new(false);
+        if AWAY.swap(self.changed, Relaxed) != self.changed {
+            crate::info!("render: the window {}", if self.changed { "is minimized: its frames go nowhere until it is back" } else { "takes frames" });
+        }
         Ok(())
     }
 
