@@ -195,6 +195,14 @@ fn sizes() -> ((u32, u32), (u32, u32)) {
 /// At each flip: the camera's jitter for the upscaler that runs (the points of a pixel it asks for, over the whole of it; the game's own
 /// otherwise), and its textures' levels.
 pub fn follow() {
+    // (Turned off: what the last one held goes.)
+    if !active()
+        && LARGER.swap(false, Relaxed) | HELD.swap(false, Relaxed)
+        && let (Some(s), Some(images)) = (STATE.lock().as_mut(), super::images())
+    {
+        s.with.rest(images);
+        (s.method, s.size) = (Method::Off, (0, 0));
+    }
     static BIAS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     let b = bias16();
     if BIAS.swap(b, Relaxed) != b {
@@ -254,8 +262,9 @@ pub fn wraps(pixel: u64) -> bool {
     (LARGER.load(Relaxed) || crate::pcsettings::ui_size() < 1.0) && step(pixel).is_some()
 }
 
-/// The last picture was made larger than its scene was drawn.
+/// The last picture was made larger than its scene was drawn; an upscaler holds something.
 static LARGER: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Those commands (`agc::build::Host::around`).
 pub fn around(regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32]) -> Option<agc::build::Around> {
@@ -285,7 +294,15 @@ fn pixels(j: &crate::jitter::Jitter, size: (u32, u32)) -> (f32, f32) {
 /// Test (`upjit <x> <y> <frames>`): what every upscaler is told of the jitter, times these, and the one of so many frames before (or
 /// after, below 0): the right one gives the most detail on a camera that stands.
 static JITTER: Mutex<(f32, f32, i64)> = Mutex::new((1.0, 1.0, 0));
+/// (`upjit 0 0 9`: no upscaler, each frame as it was drawn, with what would be told said in the log: whether the one follows the other.)
+static RAW: AtomicBool = AtomicBool::new(false);
 pub fn test_jitter(x: f32, y: f32, frames: i64) {
+    RAW.store(frames == 9, Relaxed);
+    if frames == 9 {
+        *JITTER.lock() = (1.0, 1.0, 0);
+        crate::info!("render: each frame as it was drawn, its jitter in the log");
+        return;
+    }
     *JITTER.lock() = (x, y, frames);
     crate::info!("render: the upscalers are told the jitter times {x}, {y}, of {frames} frames before");
 }
@@ -330,8 +347,8 @@ pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<
                 };
                 crate::pcsettings::popup::note(small, "PC_NOTE_TAA");
             }
-            if let Some(s) = g.as_mut() {
-                s.with.rest();
+            if let (Some(s), Some(images)) = (g.as_mut(), super::images()) {
+                s.with.rest(images);
             }
             None
         }
@@ -401,6 +418,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         preset: if m == Method::Dlss { MODEL.load(Relaxed) } else { 0 },
         jitter,
         reset: !why.is_empty(),
+        raw: RAW.load(Relaxed),
         dt_ms: s.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0),
         near: c.map_or(0.05, |c| c.near),
         far: c.map_or(3000.0, |c| c.far),
@@ -410,7 +428,11 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         (s.method, s.size, s.pictures) = (m, n.size, 0);
         s.trial = Some(trial(m, "its start"));
     }
+    if ask.raw {
+        crate::info!("render: frame {} is moved by {:.4} {:.4} points (mark {tag})", flip + 1, jitter.0, jitter.1);
+    }
     let size = n.size;
+    HELD.store(true, Relaxed);
     let made = s.with.behind(images, space, n, &ask);
     LARGER.store(matches!(made, Ok(Some(_))) && ask.output != size, Relaxed);
     if made.is_err() {

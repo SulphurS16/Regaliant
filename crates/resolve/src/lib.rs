@@ -164,6 +164,8 @@ pub struct Ask {
     pub jitter: (f32, f32),
     /// What came before says nothing about this frame.
     pub reset: bool,
+    /// The scene's picture as it was drawn in place of the upscaler's (a test: how far each frame was moved).
+    pub raw: bool,
     pub dt_ms: f32,
     /// The camera's planes and its vertical field of view (radians).
     pub near: f32,
@@ -278,9 +280,18 @@ impl Resolve {
         Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), seen: Vec::new() })
     }
 
+    /// The images of a larger picture go, once no work under way holds them.
+    fn let_go(&mut self, images: &Images) {
+        if self.larger.take().is_some()
+            && let Some(t) = &self.tables
+        {
+            images.forget(t.guest + IMAGES, 3 * 0x1000);
+        }
+    }
+
     /// The upscaler lets go of all it holds (another choice, a change of size).
-    pub fn rest(&mut self) {
-        self.larger = None;
+    pub fn rest(&mut self, images: &Images) {
+        self.let_go(images);
         if let Some(m) = self.made.take() {
             self.old.push((self.gpu.next_submission() + 8, m.backend));
         }
@@ -299,6 +310,7 @@ impl Resolve {
         if self.larger.as_ref().is_some_and(|l| (l.render, l.output) == (n.size, output)) {
             return Ok(());
         }
+        self.let_go(images);
         let base = self.tables(space)?.guest + IMAGES;
         let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None }, 0);
         let (up, composite) = (own(0, Kind::Color)?, own(1, Kind::Color)?);
@@ -330,7 +342,7 @@ impl Resolve {
         // (XeSS keeps to an exposure of its own.)
         let key = Key { render: n.size, output, ldr: false, exposed: exposure != 0 && a.method != Method::Xess, masked: true, preset: a.preset };
         if self.made.as_ref().is_none_or(|m| (m.method, m.key) != (a.method, key)) {
-            self.rest();
+            self.rest(images);
             let making = match self.making.take() {
                 Some(x) if (x.method, x.key) == (a.method, key) => x,
                 other => {
@@ -362,7 +374,7 @@ impl Resolve {
         }
         // Where it goes: into the step's result, or into an image of its own size the last passes are pointed to.
         let to = if output == n.size {
-            self.larger = None;
+            self.let_go(images);
             n.numbers[4]
         } else {
             self.larger(images, space, &n, output)?;
@@ -404,14 +416,17 @@ impl Resolve {
             fov_y: a.fov_y,
         };
         let mut r = Ok(());
-        c.lend(|cb| r = m.backend.evaluate(cb, &f));
+        if !a.raw {
+            c.lend(|cb| r = m.backend.evaluate(cb, &f));
+        }
         r?;
+        let from = if a.raw { n.numbers[0] } else { m.output.slots.first };
         m.fresh = false;
         c.buffers(Access::All, Access::Compute);
         c.barriers();
         let g = groups(key.output);
         let scale = (n.size.0 as f32 / key.output.0 as f32, n.size.1 as f32 / key.output.1 as f32);
-        c.compute(&self.merge, &[key.output.0, key.output.1, e[0], e[1], scale.0.to_bits(), scale.1.to_bits(), m.output.slots.first, n.numbers[4], to], g.0, g.1, 1);
+        c.compute(&self.merge, &[key.output.0, key.output.1, e[0], e[1], scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to], g.0, g.1, 1);
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
@@ -498,6 +513,7 @@ impl Resolve {
         let size = (from.t.width, from.t.height);
         if self.layer.as_ref().is_none_or(|l| (l.0.t.width, l.0.t.height) != size) {
             let base = self.tables.as_ref()?.guest + IMAGES + 3 * 0x1000;
+            images.forget(base, 0x1000);
             let x = images.make(&turned(w, base, size, 0), How { kind: Kind::Color, written: true, stencil: None }, 0).ok()?;
             let words = turned(w, base, size, x.first);
             self.layer = Some((x, words));
@@ -571,5 +587,25 @@ impl Finder {
                 (read(address, &mut w) && (agc::programs::digest_of(&w) >> 64) as u64 == digest).then_some(step)
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A descriptor of the game's (the anti-aliasing step's result in 8-1), pointed at other memory in another size.
+    #[test]
+    fn a_descriptor_turned_to_another_image() {
+        let w = [0x18a1_1d00, 0xc47b_8f00, 0x0167_c27f, 0x91b0_0fac, 0, 0x0070_0000, 0x407b_0000, 0x0010_e463];
+        let t = TDesc::decode(&w);
+        assert_eq!((t.base, t.width, t.height), (0x18_a11d_0000, 2560, 1440));
+        for size in [(3840, 2160), (853, 480), (7680, 4320), (1, 1), (240, 135)] {
+            let v = turned(&w, 0x7F_FFF8_1000, size, 1234);
+            let u = TDesc::decode(&v);
+            assert_eq!((u.base, u.width, u.height, number(&v)), (0x7F_FFF8_1000, size.0, size.1, 1234));
+            // (All else as the game has it.)
+            assert_eq!((u.format, u.ty, u.levels(), u.layers(), v[3], v[4], v[6], v[7]), (t.format, t.ty, t.levels(), t.layers(), w[3], w[4], w[6], w[7]));
+        }
     }
 }

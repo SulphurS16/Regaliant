@@ -258,6 +258,7 @@ impl Window {
                 c.barriers();
                 c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
                 c.image(image, Access::CopyFrom, Access::Present);
+                crate::info!("render: the window's frame {number} goes into {}", w.path.file_name().unwrap_or_default().to_string_lossy());
                 BACK.lock().push_back(Back { number, buffer: back, format: image.raw().1, size: window, to: w });
             }
             Some(w) => crate::warn!("render: the window's images can't be read: no {}", w.path.display()),
