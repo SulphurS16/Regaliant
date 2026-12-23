@@ -314,6 +314,51 @@ pub fn stored(path: &std::path::Path) -> Vec<(Vec<u32>, [u32; 3], u32)> {
     l
 }
 
+/// The drawing programs a store holds, by the numbers its pipelines name them by, and those pipelines (for tools: `oneprog`).
+pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, (Vec<u32>, u32, Option<crate::draws::PixelFacts>, Option<u32>)>, Vec<GfxKey>) {
+    let whole = std::fs::read(path).unwrap_or_default();
+    let (mut l, mut p) = (HashMap::new(), Vec::new());
+    if whole.starts_with(STORE) {
+        let mut i = In(&whole[STORE.len()..]);
+        while let Some(b) = i.bytes() {
+            let mut r = In(b);
+            match r.u32() {
+                Some(SHADER) => l.extend(read_shader(&mut r).map(|s| (digest(b) as u64 | 1, s))),
+                Some(PIPELINE) => p.extend(read_pipeline(&mut r)),
+                _ => {}
+            }
+        }
+    }
+    (l, p)
+}
+
+/// A drawing program in the renderer's form (a pixel program with its facts, a vertex program with its start instance's SGPR): its
+/// module, its decoded words, what they reach.
+pub fn drawing_module(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, windows: bool, barycentric: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+    let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    let user = crate::draws::Stage { address: 0, rsrc2, user: [0; 32] }.user_sgprs();
+    let user_base = if pixel.is_some() { 0 } else { 8 };
+    let plan = rdna::analysis::analyze(&insts, user, user_base);
+    let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
+    spec.pt_linear = windows;
+    spec.user_sgprs = user;
+    spec.user_base = user_base;
+    spec.wave64 = wave64(&insts);
+    spec.resources = resources_for(&insts, &plan);
+    spec.barycentric = barycentric;
+    spec.base_instance_sgpr = start.filter(|_| pixel.is_none()).map(|s| user_base + s as u16);
+    if let Some(f) = pixel {
+        spec.wave64 = f.wave64;
+        spec.ps_input_addr = f.input_addr;
+        spec.ps_inputs = f.inputs.to_vec();
+        spec.mrt = f.mrt;
+        spec.early_tests = f.early_tests;
+        spec.early_ok = f.early_ok;
+    }
+    let (out, _) = rdna::translate::native::translate_native(&insts, &plan, &spec).map_err(|e| format!("translating: {e}"))?;
+    Ok((out, insts, plan))
+}
+
 /// A compute program in the renderer's form: its module, its decoded words, what they reach. (`windows`: `Spec::pt_linear`; `wave`: a
 /// wave as one subgroup; `forms`: in `known`'s forms.)
 pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool, wave: bool, forms: bool, probe: Option<(u32, u32)>) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
@@ -387,8 +432,9 @@ pub struct Programs {
     pub counts: [AtomicU64; 5],
     /// The store's records made ahead so far, and all of them.
     warmed: [AtomicUsize; 2],
-    /// The store, open for what is met first now.
+    /// The store, open for what is met first now, and what it holds (`digest`s of its records).
     store: Mutex<Option<std::fs::File>>,
+    stored: Mutex<std::collections::HashSet<u128>>,
     /// What the translator could not do, by kind, and in how many programs.
     said: Mutex<HashMap<String, u32>>,
     /// Programs whose words (disassembled) and translation are written into a folder as they are made
@@ -413,6 +459,7 @@ impl Programs {
             counts: Default::default(),
             warmed: Default::default(),
             store: Mutex::new(None),
+            stored: Mutex::default(),
             said: Mutex::new(HashMap::new()),
             dump,
         }
@@ -428,17 +475,32 @@ impl Programs {
         let whole = std::fs::read(path).unwrap_or_default();
         let known = whole.starts_with(STORE);
         let (mut records, mut good) = (Vec::new(), STORE.len());
+        let mut seen = std::collections::HashSet::new();
         if known {
             // (A record cut short by a crash ends what is known: the file goes on from there.)
             let mut i = In(&whole[STORE.len()..]);
-            let mut seen = std::collections::HashSet::new();
+            let mut twice = 0;
             while let Some(b) = i.bytes() {
                 if seen.insert(digest(b)) {
                     records.push(b.to_vec());
+                } else {
+                    twice += 8 + b.len();
                 }
                 good += 8 + b.len();
             }
+            // (Until 2026-12-23 every start wrote all pipelines again: a store of that time is written anew, each once.)
+            if twice > 64 << 10 {
+                let mut o = Out::default();
+                o.0.extend_from_slice(STORE);
+                records.iter().for_each(|b| o.bytes(b));
+                let new = path.with_extension("new");
+                match std::fs::write(&new, &o.0).and_then(|_| std::fs::rename(&new, path)) {
+                    Ok(()) => good = o.0.len(),
+                    Err(e) => gpu::say(1, &format!("programs: the store could not be written anew: {e}")),
+                }
+            }
         }
+        *self.stored.lock() = seen;
         let opened = std::fs::OpenOptions::new().create(true).truncate(!known).write(true).open(path).and_then(|mut f| {
             if !known {
                 f.write_all(STORE)?;
@@ -514,6 +576,9 @@ impl Programs {
 
     /// A record met for the first time, into the store.
     fn met(&self, r: &[u8]) {
+        if !self.stored.lock().insert(digest(r)) {
+            return;
+        }
         if let Some(f) = self.store.lock().as_mut() {
             let mut o = Out::default();
             o.bytes(r);
@@ -731,32 +796,9 @@ impl Programs {
     fn make_shader(&self, id: u64, address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
         let t0 = std::time::Instant::now();
         let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() };
-        let insts = match rdna::decode_program(code) {
-            Ok(i) => i,
-            Err(e) => return failed(format!("decoding: {}", e.0)),
-        };
-        let user = crate::draws::Stage { address, rsrc2, user: [0; 32] }.user_sgprs();
-        let user_base = if pixel.is_some() { 0 } else { 8 };
-        let plan = rdna::analysis::analyze(&insts, user, user_base);
-        let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
-        spec.pt_linear = self.windows;
-        spec.user_sgprs = user;
-        spec.user_base = user_base;
-        spec.wave64 = wave64(&insts);
-        spec.resources = resources_for(&insts, &plan);
-        spec.barycentric = self.gpu.caps.barycentric;
-        spec.base_instance_sgpr = start.filter(|_| pixel.is_none()).map(|s| user_base + s as u16);
-        if let Some(f) = pixel {
-            spec.wave64 = f.wave64;
-            spec.ps_input_addr = f.input_addr;
-            spec.ps_inputs = f.inputs.to_vec();
-            spec.mrt = f.mrt;
-            spec.early_tests = f.early_tests;
-            spec.early_ok = f.early_ok;
-        }
-        let (out, _layout) = match self.translated(address, code, || rdna::translate::native::translate_native(&insts, &plan, &spec)) {
+        let (out, insts, plan) = match self.translated(address, code, || drawing_module(code, rsrc2, pixel, start, self.windows, self.gpu.caps.barycentric)) {
             Ok(x) => x,
-            Err(e) => return failed(format!("translating: {e}")),
+            Err(e) => return failed(e),
         };
         self.warned(address, if pixel.is_some() { "pixel" } else { "vertex" }, code, &out.warnings);
         self.dump(address, if pixel.is_some() { "ps" } else { "vs" }, code, &insts, &out.spirv, pixel);

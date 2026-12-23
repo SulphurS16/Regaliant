@@ -11,7 +11,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, MappedRange, SHARED_BUFFERS, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, MappedRange, SHARED_BUFFERS, Memory, Module, Part, Pass, Pipeline, Present, Query, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, View,
 };
 
 /// What a device can do beyond the base path.
@@ -19,9 +19,10 @@ pub use vk::{
 pub struct Caps {
     pub name: String,
     pub driver: String,
-    /// The maker's PCI number, and the card's.
+    /// The maker's PCI number, and the card's; the device as other interfaces of the system know it.
     pub vendor: u32,
     pub device: u32,
+    pub uuid: [u8; 16],
     pub dual_source: bool,
     pub wide_fill: bool,
     pub anisotropy: f32,
@@ -67,6 +68,20 @@ pub struct Caps {
     pub one_layout: bool,
     /// A pass may have targets a pipeline of its draws knows nothing of (`Format::NONE` in its place): they stay as they are.
     pub loose_targets: bool,
+    /// There is a queue for compute work beside the one for everything (`Queue::Beside`).
+    pub beside: bool,
+}
+
+/// Where work goes. The device goes on with both at once: work in one has an order with work in the other only where a submission
+/// says what it comes after (`Gpu::submit_on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Queue {
+    #[default]
+    Main,
+    /// Compute work and copies only.
+    Beside,
+    /// Copies and fills of buffers only (`Queue::Main` where the device has no engine for them).
+    Copies,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

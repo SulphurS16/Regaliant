@@ -16,9 +16,9 @@ pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, HIGH_ENTRIES, Image, SHARED_BUFFERS, Slots, View};
-pub use swapchain::{Present, Presented, Surface, Swapchain};
+pub use swapchain::{Present, Refusal, Showing, Surface, Swapchain};
 
-use crate::{Caps, gpu_log};
+use crate::{Caps, Queue, gpu_log};
 use ash::{khr, vk};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -37,10 +37,19 @@ pub struct Gpu {
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
     pub(crate) stats: Option<khr::pipeline_executable_properties::Device>,
     pub(crate) surface: khr::surface::Instance,
+    /// What a window's HDR10 frames were made for; a screen that is the window's own.
+    pub(crate) hdr: Option<ash::ext::hdr_metadata::Device>,
+    pub(crate) alone: Option<ash::ext::full_screen_exclusive::Device>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) debug_dev: Option<ash::ext::debug_utils::Device>,
-    queue: Mutex<vk::Queue>,
+    /// By `Queue`; the first in place of those the device doesn't have.
+    queue: Mutex<[vk::Queue; 3]>,
+    /// One that only hands frames to the window (`showing`). None: the first one does.
+    shows: Option<Mutex<vk::Queue>>,
     pub(crate) family: u32,
+    /// By `Queue`: their families; every different one once, where there are several.
+    pub(crate) families: [u32; 3],
+    pub(crate) sharing: Vec<u32>,
     pub caps: Caps,
     pub(crate) memory: memory::Allocator,
     pub(crate) table: resources::Table,
@@ -48,10 +57,14 @@ pub struct Gpu {
     /// The pipeline caches (`CACHES`; what is made of a program goes to the one its words' hash names).
     pub(crate) caches: Vec<vk::PipelineCache>,
     pub(crate) queries: query::Queries,
-    /// Counts submissions: its value is the last one the device finished.
-    timeline: vk::Semaphore,
+    /// By `Queue`: its value is the last of its submissions the device finished. (All are counted together, whichever queue they go to.)
+    timelines: [vk::Semaphore; 3],
+    /// By `Queue`: its submissions the device wasn't done with when it was asked last, in order.
+    open: Mutex<[VecDeque<u64>; 3]>,
     submitted: AtomicU64,
     finished: AtomicU64,
+    /// By `Queue`: the last submission there that work in every other one may need (`submit`'s: uploads, the tables).
+    common: [AtomicU64; 3],
     /// The last submission whose garbage has been freed (`freed_through`).
     freed: AtomicU64,
     /// What to free once the device has passed a submission.
@@ -137,19 +150,20 @@ pub(crate) enum Garbage {
     /// With its address.
     Buffer(vk::Buffer, Memory, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
-    Swapchain(vk::SwapchainKHR, Vec<vk::Semaphore>),
 }
 
-/// A structure with one switch, for extensions newer than the bindings.
+/// A structure with one switch, for extensions newer than the bindings. Some have a second one (unified layouts': for video), which
+/// stays off: left out here, whatever lay in the padding was asked for.
 #[repr(C)]
 struct Switch {
     ty: i32,
     next: *mut std::ffi::c_void,
     on: u32,
+    other: u32,
 }
 impl Switch {
     fn new(ty: i32) -> Switch {
-        Switch { ty, next: std::ptr::null_mut(), on: 0 }
+        Switch { ty, next: std::ptr::null_mut(), on: 0, other: 0 }
     }
 }
 
@@ -194,7 +208,7 @@ impl Gpu {
             let have: Vec<vk::ExtensionProperties> = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
             let has = |n: &CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut exts: Vec<*const c_char> = Vec::new();
-            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME] {
+            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME, khr::get_surface_capabilities2::NAME] {
                 if has(n) {
                     exts.push(n.as_ptr());
                 }
@@ -331,7 +345,8 @@ impl Gpu {
             let mut p_lanes = vk::PhysicalDeviceSubgroupProperties::default();
             let mut p_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p_index = vk::PhysicalDeviceDescriptorIndexingProperties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index);
+            let mut p_id = vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_id).push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index);
             let host = dhas(ash::ext::external_memory_host::NAME) && !without("import");
             if host {
                 p2 = p2.push_next(&mut p_host);
@@ -381,11 +396,12 @@ impl Gpu {
             let mem_props = instance.get_physical_device_memory_properties(pdev);
             let direct = mem_props.memory_types_as_slice().iter().filter(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)).map(|t| mem_props.memory_heaps[t.heap_index as usize].size).max().unwrap_or(0);
             let robust = f_robust.robust_buffer_access2 != 0 && f_robust.null_descriptor != 0 && !without("robust");
-            let caps = Caps {
+            let mut caps = Caps {
                 driver: format!("{} {}", p_driver.driver_name_as_c_str().unwrap_or(c"?").to_string_lossy(), p_driver.driver_info_as_c_str().unwrap_or(c"?").to_string_lossy()),
                 name,
                 vendor,
                 device,
+                uuid: p_id.device_uuid,
                 dual_source: f.dual_src_blend != 0 && !without("dual_source"),
                 wide_fill: f.fill_mode_non_solid != 0,
                 anisotropy: if f.sampler_anisotropy != 0 { limits.max_sampler_anisotropy } else { 1.0 },
@@ -412,6 +428,7 @@ impl Gpu {
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
+                beside: false,
                 loose_targets: f_loose.on != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
@@ -468,6 +485,14 @@ impl Gpu {
                     names.push(n.as_ptr());
                 }
             }
+            let hdr = dhas(khr::swapchain::NAME) && dhas(ash::ext::hdr_metadata::NAME);
+            if hdr {
+                names.push(ash::ext::hdr_metadata::NAME.as_ptr());
+            }
+            let alone = dhas(khr::swapchain::NAME) && has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("alone");
+            if alone {
+                names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+            }
             let mut w_mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
             // (Structures of yes and no: where asked for and offered, taken. `at` and `n`: the first one's offset and how many.)
             let join = |to: *mut u8, from: *const u8, have: *const u8, at: usize, n: usize| {
@@ -486,8 +511,17 @@ impl Gpu {
                     _ => {}
                 }
             }
-            let prio = [1.0f32];
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+            let prio = [1.0f32; 2];
+            // (Another family that computes: work there goes on beside the drawing. And one that only copies.)
+            let all = instance.get_physical_device_queue_family_properties(pdev);
+            let of = |yes: vk::QueueFlags, no: vk::QueueFlags| all.iter().position(|q| q.queue_flags.contains(yes) && !q.queue_flags.intersects(no) && q.timestamp_valid_bits > 0).map(|f| f as u32);
+            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| !without("beside"));
+            let copies = beside.and_then(|_| of(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).filter(|_| !without("copies"));
+            caps.beside = beside.is_some();
+            let sharing: Vec<u32> = [Some(family), beside, copies].into_iter().flatten().collect();
+            // (Handing a frame to the window may wait for the display: in a queue of its own where the first one's family has another.)
+            let shows = all[family as usize].queue_count > 1 && !without("shows");
+            let queues: Vec<_> = sharing.iter().copied().map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (shows && f == family) as usize])).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -561,15 +595,20 @@ impl Gpu {
             }
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
-            let queue = dev.get_device_queue(family, 0);
+            let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
+            let queue = families.map(|f| dev.get_device_queue(f, 0));
+            let shows = shows.then(|| Mutex::new(dev.get_device_queue(family, 1)));
             let binaries = if keep && !stats { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
             }
             let fault = fault::Fault::new(&instance, &dev, faults);
-            let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
+            let timeline = || {
+                let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+                err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))
+            };
+            let timelines = [timeline()?, timeline()?, timeline()?];
             let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images))?;
             let queries = query::Queries::new(&dev)?;
             let sets = [table.layout];
@@ -598,6 +637,8 @@ impl Gpu {
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 stats: stats.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev)),
                 surface: khr::surface::Instance::new(&entry, &instance),
+                hdr: hdr.then(|| ash::ext::hdr_metadata::Device::new(&instance, &dev)),
+                alone: alone.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &dev)),
                 debug_dev: labels.then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
                 memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
@@ -606,15 +647,20 @@ impl Gpu {
                 pdev,
                 dev,
                 queue: Mutex::new(queue),
+                shows,
                 family,
+                families,
+                sharing,
                 caps,
                 table,
                 layout,
                 caches,
                 queries,
-                timeline,
+                timelines,
+                open: Mutex::default(),
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
+                common: Default::default(),
                 freed: AtomicU64::new(0),
                 garbage: Mutex::new(VecDeque::new()),
                 free_commands: Mutex::new(Vec::new()),
@@ -671,19 +717,56 @@ impl Gpu {
         self.submitted.load(Acquire) + 1
     }
 
+    /// The last submission that is finished with all before it, whichever queue they went to.
     pub fn finished(&self) -> u64 {
-        // SAFETY: the device's own semaphore.
-        let v = unsafe { self.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        // (Every submission up to this one is among the open ones, or finished.)
+        let mut v = self.submitted.load(Acquire);
+        let mut open = self.open.lock();
+        for (l, &s) in open.iter_mut().zip(&self.timelines) {
+            if l.is_empty() {
+                continue;
+            }
+            // SAFETY: the device's own semaphore.
+            let done = unsafe { self.dev.get_semaphore_counter_value(s) }.unwrap_or(0);
+            while l.front().is_some_and(|&n| n <= done) {
+                l.pop_front();
+            }
+            if let Some(&n) = l.front() {
+                v = v.min(n - 1);
+            }
+        }
+        drop(open);
         self.finished.fetch_max(v, AcqRel).max(v)
     }
 
-    /// Waits until the device has finished submission `n`. False: it stopped answering.
+    /// Waits until the device has finished submission `n` and all before it. False: it stopped answering.
     pub fn wait(&self, n: u64) -> bool {
+        self.wait_for(n, None)
+    }
+
+    /// Waits until the device has finished submission `n`, which went to `queue`, and all before it there.
+    pub fn wait_on(&self, queue: Queue, n: u64) -> bool {
+        self.wait_for(n, Some(self.there(queue)))
+    }
+
+    /// The queue asked for, or the first in its place.
+    pub(crate) fn there(&self, queue: Queue) -> Queue {
+        if self.families[queue as usize] == self.family { Queue::Main } else { queue }
+    }
+
+    fn wait_for(&self, n: u64, one: Option<Queue>) -> bool {
         if self.finished.load(Acquire) >= n {
             return true;
         }
-        let (s, v) = ([self.timeline], [n]);
-        // SAFETY: the device's own semaphore.
+        let mut last = self.open.lock().each_ref().map(|l| l.iter().rev().find(|&&x| x <= n).copied());
+        if let Some(q) = one {
+            last.iter_mut().enumerate().filter(|x| x.0 != q as usize).for_each(|x| *x.1 = None);
+        }
+        let (s, v): (Vec<_>, Vec<_>) = self.timelines.iter().zip(last).filter_map(|(&s, v)| Some((s, v?))).unzip();
+        if s.is_empty() {
+            return true;
+        }
+        // SAFETY: the device's own semaphores.
         let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), 10_000_000_000) };
         if let Err(e) = r {
             gpu_log!(2, "waiting for submission {n} (finished {}): {e}", self.finished());
@@ -692,7 +775,9 @@ impl Gpu {
             }
             return false;
         }
-        self.finished.fetch_max(n, AcqRel);
+        if one.is_none() {
+            self.finished.fetch_max(n, AcqRel);
+        }
         true
     }
 
@@ -763,12 +848,6 @@ impl Gpu {
                     Garbage::Pipeline(p, parts) => {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);
-                    }
-                    Garbage::Swapchain(s, sems) => {
-                        self.swap.destroy_swapchain(s, None);
-                        for s in sems {
-                            self.dev.destroy_semaphore(s, None);
-                        }
                     }
                 }
             }

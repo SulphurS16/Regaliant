@@ -1,12 +1,521 @@
-//! The flipped picture of the full-native renderer: the display buffer's image (the texture the
-//! engine made at the buffer's memory, `textures`), read back for the shots the control channel and
-//! the scripts ask for (`hle::libs::videoout::maybe_screenshot`). (Shown in the window comes next.)
+//! The full-native renderer's pictures: into the window, and into files for tests.
+//!
+//! **The window.** When the builder comes to a flip it asks whether there is room (`room`: an image of the window's to draw on)
+//! and has the finished frame drawn into it (`draw`), behind everything of that frame and in the same queue: scaled to the window,
+//! sharpened, the performance figures and the port's text box over it. The display's thread then only hands it over when its time
+//! has come (`show`, `hle::libs::videoout`): nothing of the card's is waited for there, and no queue of the card's ever waits for the
+//! window. The window's images are taken ahead, so a frame finds one ready unless the display is slower than the game: then the
+//! flip waits, and with it the game's next frames.
+//!
+//! What the window needs it gets at the next flip: images of its new size, HDR10's or an ordinary display's terms as the game's
+//! own picture has them, the screen for itself (exclusive fullscreen), and new ones where the driver takes no frames any more
+//! (players' issue 1 with 0.1: it said the device was lost for 24 s while the card worked on, until the window let go of the screen).
+//!
+//! **Files.** `shot` reads the display buffer's image back; `window_shot` what reached the window; `burst` that of so many frames in a
+//! row, for finding what is wrong for one frame only.
 
+use gpulayer::{Access, Refusal, Region, Showing};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
 
 /// Shots written, refused.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+// --- The window -------------------------------------------------------------------------------------------------------------
+
+struct Window {
+    swap: gpulayer::Swapchain,
+    screen: screen::Screen,
+    /// An image of the window's taken for the next frame.
+    hand: Option<usize>,
+    /// It has to be made again: the driver says so.
+    changed: bool,
+    lost: bool,
+    /// The figures and the text box as last drawn.
+    small: [Option<screen::Small>; 2],
+    /// The display buffers' images, a view and a place in the table for each.
+    seen: Vec<(Arc<agc::images::Tex>, gpulayer::View, gpulayer::Slots)>,
+    trouble: Trouble,
+    said: (u32, u32, u32, u32),
+}
+
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+/// The window can't be drawn to: said once, the game goes on without.
+static NONE: AtomicBool = AtomicBool::new(false);
+/// Its surface takes HDR10 pictures.
+static OFFERS_HDR: AtomicBool = AtomicBool::new(false);
+
+/// Frames drawn and not handed over yet, oldest first: their number, the window's version, the image.
+static DRAWN: Mutex<VecDeque<(u64, u64, usize)>> = Mutex::new(VecDeque::new());
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+/// Frames handed over, those the window took none of; flips that waited for room; how long handing one over took in all and at
+/// most, in microseconds.
+static SHOWN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Frames the driver refused, one after another.
+#[derive(Default)]
+struct Trouble {
+    row: u32,
+    since: Option<Instant>,
+    tries: u32,
+    next: Option<Instant>,
+    /// The screen for itself was given up for this session.
+    shared: bool,
+}
+
+/// So many in a row before the window's images are made again, tries with the screen for itself before it goes on without, and how
+/// long the driver may take nothing before the game ends with a message.
+const ROW: u32 = 3;
+const TRIES: u32 = 3;
+const FOR_GOOD: Duration = Duration::from_secs(120);
+
+/// How the frames are to be shown now; `hdr`: the game draws for an HDR10 display.
+fn how(hdr: bool, shared: bool) -> Showing {
+    // (`DS_PRESENT_MODE=mailbox|immediate`: without waiting for the display's refresh, for measurements.)
+    static MODE: std::sync::OnceLock<gpulayer::Present> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("DS_PRESENT_MODE").unwrap_or_default().trim() {
+        "mailbox" => gpulayer::Present::Newest,
+        "immediate" => gpulayer::Present::Immediate,
+        _ => gpulayer::Present::Wait,
+    });
+    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared) }
+}
+
+/// The window's surface takes HDR10 pictures (false before its first images).
+pub fn hdr10_offered() -> bool {
+    OFFERS_HDR.load(Relaxed)
+}
+
+impl Window {
+    fn new() -> Result<Option<Window>, String> {
+        let Some(w) = crate::gpu::vk::window::get() else { return Ok(None) };
+        let gpu = super::gpu().ok_or("no device")?;
+        let swap = gpu.swapchain(gpu.surface(w.hinstance, w.hwnd)?)?;
+        // (The table's last sampler: the engine's few dozen are numbered from its beginning.)
+        let screen = screen::Screen::new(gpu, gpu.samplers_size() - 1)?;
+        crate::perfhud::set_device(gpu.caps.vendor, gpu.caps.uuid);
+        Ok(Some(Window { swap, screen, hand: None, changed: true, lost: false, small: [None, None], seen: Vec::new(), trouble: Trouble::default(), said: (0, 0, 0, 0) }))
+    }
+
+    /// Images for the window as it is now, where it isn't what they were made for.
+    fn fit(&mut self, hdr: bool) -> Result<(), String> {
+        use crate::gpu::vk::window;
+        let how = how(hdr && (OFFERS_HDR.load(Relaxed) || !self.swap.there()), self.trouble.shared);
+        let resized = window::RESIZED.swap(false, SeqCst);
+        if !resized && !self.changed && !self.lost && how == self.swap.how {
+            return Ok(());
+        }
+        self.hand = None;
+        if self.lost {
+            self.swap.again()?;
+            self.lost = false;
+        }
+        self.changed = true;
+        self.changed = !self.swap.resize((window::CLIENT_W.load(Relaxed), window::CLIENT_H.load(Relaxed)), how)?;
+        OFFERS_HDR.store(self.swap.offers_hdr, Relaxed);
+        Ok(())
+    }
+
+    /// Whether the next frame has an image to go to. (None at all, as in a minimized window: it goes nowhere, nothing waits.)
+    fn room(&mut self, hdr: bool) -> bool {
+        for _ in 0..2 {
+            if let Err(e) = self.fit(hdr) {
+                self.refused("new images", Refusal::Other(e));
+                return true;
+            }
+            if self.changed || self.hand.is_some() {
+                return true;
+            }
+            match self.swap.take() {
+                Ok(Some(i)) => {
+                    self.hand = Some(i);
+                    return true;
+                }
+                Ok(None) => return false,
+                Err(e) => self.refused("an image", e),
+            }
+            if !self.changed && !self.lost {
+                return true;
+            }
+        }
+        true
+    }
+
+    fn refused(&mut self, what: &str, e: Refusal) {
+        let e = match e {
+            Refusal::Changed => {
+                self.changed = true;
+                return;
+            }
+            Refusal::Lost => {
+                (self.lost, self.changed) = (true, true);
+                "the window's surface is lost".to_string()
+            }
+            Refusal::Other(e) => e,
+        };
+        SHOWN[1].fetch_add(1, Relaxed);
+        let (t, now) = (&mut self.trouble, Instant::now());
+        t.row += 1;
+        let since = *t.since.get_or_insert(now);
+        if t.row <= 3 || t.row % 300 == 0 {
+            crate::error!("render: the window: {what}: {e} ({} in a row)", t.row);
+        }
+        if now - since >= FOR_GOOD {
+            crate::fatal_exit(crate::EXIT_DEVICE_LOST, &format!("the graphics driver has taken none of the game's frames for {} s ({e})", FOR_GOOD.as_secs()));
+        }
+        if t.row < ROW || t.next.is_some_and(|n| now < n) {
+            return;
+        }
+        if self.swap.alone && t.tries >= TRIES {
+            t.shared = true;
+            crate::warn!("render: the window: no frames after {} tries with the screen for itself: shown without borders for this session", t.tries);
+        } else {
+            crate::warn!("render: the window: no frames ({e}, {} in a row): made again (try {})", t.row, t.tries + 1);
+        }
+        t.tries += 1;
+        t.next = Some(now + Duration::from_secs(1 << t.tries.min(5)).min(Duration::from_secs(30)));
+        self.changed = true;
+    }
+
+    fn well(&mut self) {
+        if self.trouble.row > 0 {
+            crate::info!("render: the window: frames shown again after {} refused ({} tries)", self.trouble.row, self.trouble.tries);
+            self.trouble = Trouble { shared: self.trouble.shared, ..Trouble::default() };
+        }
+    }
+
+    /// The place in the table of a display buffer's image.
+    fn place(&mut self, tex: &Arc<agc::images::Tex>) -> Result<u32, String> {
+        if let Some(s) = self.seen.iter().find(|s| Arc::ptr_eq(&s.0, tex)) {
+            return Ok(s.2.first);
+        }
+        let gpu = super::gpu().ok_or("no device")?;
+        // (As it is stored: the values are the display's own.)
+        let format = match tex.image.desc.format {
+            gpulayer::Format::RGBA8_SRGB => gpulayer::Format::RGBA8,
+            gpulayer::Format(91) => gpulayer::Format::BGRA8,
+            f => f,
+        };
+        let view = gpu.view(&tex.image, &gpulayer::ViewDesc { kind: gpulayer::ViewKind::D2, format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpulayer::IDENTITY, usage: gpulayer::usage::SAMPLED })?;
+        let slots = gpu.slots(1)?;
+        gpu.put(&[(slots.first, &view, false)]);
+        if self.seen.len() >= 4 {
+            self.seen.remove(0);
+        }
+        crate::info!("render: the window: a display buffer at {:#x}, {}x{} in format {}", tex.t.base, tex.t.width, tex.t.height, format.0);
+        self.seen.push((tex.clone(), view, slots));
+        Ok(self.seen.last().unwrap().2.first)
+    }
+
+    /// The commands that draw the display buffer at `addr` into image `i` of the window.
+    fn record(&mut self, i: usize, addr: u64, number: u64) -> Result<agc::build::Shown, String> {
+        let gpu = super::gpu().ok_or("no device")?;
+        let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the display buffer")?;
+        let from = self.place(&tex)?;
+        let (size, window) = ((tex.t.width, tex.t.height), (self.swap.width, self.swap.height));
+        let at = screen::place(size, window);
+        let hdr = self.swap.hdr.map(|linear| if linear { screen::Hdr::Linear } else { screen::Hdr::Curve });
+        if self.said != (size.0, size.1, window.0, window.1) {
+            self.said = (size.0, size.1, window.0, window.1);
+            crate::info!("render: the window: a picture of {}x{} into {}x{} at {}x{}+{}+{}", size.0, size.1, window.0, window.1, at.width, at.height, at.x, at.y);
+        }
+        let mut c = gpu.commands()?;
+        c.label("the window");
+        // (What lies over it: drawn anew and sent only when it changes.)
+        let mut over: [Option<(i32, i32)>; 2] = [None; 2];
+        for (k, b) in [figures(at), text_box(at)].into_iter().enumerate() {
+            let Some(b) = b else { continue };
+            if self.small[k].as_ref().is_none_or(|s| s.key != b.key || s.size != b.size) {
+                self.small[k] = Some(self.screen.small(&mut c, &b.px, b.size, b.key)?);
+            }
+            over[k] = Some(b.at);
+        }
+        let (image, view, signal) = self.swap.image(i);
+        c.image(image, Access::Nothing, Access::Color);
+        c.barriers();
+        self.screen.draw(&mut c, from, size, view, window, at, crate::gpu::vk::sharpen::amount(), hdr)?;
+        for (s, at) in self.small.iter().zip(over) {
+            if let (Some(s), Some(at)) = (s, at) {
+                self.screen.over(&mut c, s, view, at, hdr)?;
+            }
+        }
+        c.end();
+        match wanted() {
+            Some(w) if self.swap.readable => {
+                let bytes = window.0 as u64 * window.1 as u64 * crate::gpu::images::texel_bytes(image.raw().1).max(1) as u64;
+                let back = gpu.readback_buffer(bytes)?;
+                c.image(image, Access::Color, Access::CopyFrom);
+                c.barriers();
+                c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
+                c.image(image, Access::CopyFrom, Access::Present);
+                BACK.lock().push_back(Back { number, buffer: back, format: image.raw().1, size: window, to: w });
+            }
+            Some(w) => crate::warn!("render: the window's images can't be read: no {}", w.path.display()),
+            None => c.image(image, Access::Color, Access::Present),
+        }
+        // (The next frame may draw into the display buffer as soon as this has read it.)
+        c.buffers(Access::Work, Access::Work);
+        c.barriers();
+        c.label_end();
+        Ok(agc::build::Shown { work: c.finish(), signal })
+    }
+}
+
+/// A small picture to lie over the frame.
+struct Box_ {
+    px: Arc<Vec<u8>>,
+    size: (u32, u32),
+    at: (i32, i32),
+    key: u64,
+}
+
+/// The performance figures (`perfhud`), in the lower right corner of the picture at `r`, clear of the game's own.
+fn figures(r: gpulayer::Rect) -> Option<Box_> {
+    static LAST: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
+    let p = crate::perfhud::picture(r.height, false)?;
+    let margin = (r.height / 90).max(6);
+    if p.w == 0 || p.h == 0 || p.w + 2 * margin > r.width || p.h + 2 * margin > r.height {
+        return None;
+    }
+    let mut g = LAST.lock();
+    if g.as_ref().is_none_or(|l| l.0 != p.generation) {
+        *g = Some((p.generation, Arc::new(p.px.clone())));
+    }
+    let px = g.as_ref()?.1.clone();
+    Some(Box_ { px, size: (p.w, p.h), at: (r.x + (r.width - margin - p.w) as i32, r.y + (r.height - margin - p.h) as i32), key: p.generation })
+}
+
+/// The box of the system's text entry or its list of saves, across the middle at 38% of the height as the console's keyboard sits;
+/// drawn anew when what it says changes.
+fn text_box(r: gpulayer::Rect) -> Option<Box_> {
+    use std::hash::{Hash, Hasher};
+    static DRAWN: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
+    let (generation, content) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay)?;
+    let (w, h) = crate::textbox::size_for(r.height, &content);
+    if w == 0 || h == 0 || w > r.width || h > r.height {
+        return None;
+    }
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    (generation, r.height, w, h).hash(&mut s);
+    let key = s.finish();
+    let mut g = DRAWN.lock();
+    if g.as_ref().is_none_or(|d| d.0 != key) {
+        let (px, pw, ph) = crate::textbox::render(&content, r.height);
+        if (pw, ph) != (w, h) {
+            return None;
+        }
+        *g = Some((key, Arc::new(px)));
+    }
+    let px = g.as_ref()?.1.clone();
+    Some(Box_ { px, size: (w, h), at: (r.x + ((r.width - w) / 2) as i32, r.y + (r.height * 38 / 100).saturating_sub(h / 2) as i32), key })
+}
+
+/// Whether the display buffer `index` holds an HDR10 picture.
+fn is_hdr(index: i32) -> bool {
+    crate::hle::libs::videoout::display_buffer(index).is_some_and(|(_, a)| crate::hle::libs::videoout::is_hdr_format(a.pixel_format))
+}
+
+/// Whether the display takes the flip of buffer `index` now (`agc::build::Host::room`).
+pub fn room(index: i32) -> bool {
+    // (Frames the display's thread hasn't shown yet: as on the console no more than its queue holds.)
+    if crate::hle::libs::videoout::queued() >= 3 {
+        return false;
+    }
+    if NONE.load(Relaxed) {
+        return true;
+    }
+    // (The display's thread hands a frame over: it wakes the builder after.)
+    let Some(mut g) = WINDOW.try_lock() else { return false };
+    if g.is_none() {
+        match Window::new() {
+            Ok(Some(w)) => *g = Some(w),
+            Ok(None) => return true,
+            Err(e) => {
+                crate::error!("render: the window can't be drawn to: {e}");
+                NONE.store(true, Relaxed);
+                return true;
+            }
+        }
+    }
+    let room = g.as_mut().unwrap().room(is_hdr(index));
+    if !room {
+        SHOWN[2].fetch_add(1, Relaxed);
+    }
+    room
+}
+
+/// The work that draws display buffer `index` into the window, and the frame's number; None: it is shown nowhere.
+pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
+    let mut g = WINDOW.lock();
+    let w = g.as_mut()?;
+    let i = w.hand.take()?;
+    let (b, _) = crate::hle::libs::videoout::display_buffer(index)?;
+    let number = NUMBER.fetch_add(1, Relaxed) + 1;
+    match w.record(i, b.addr, number) {
+        Ok(s) => {
+            DRAWN.lock().push_back((number, w.swap.version, i));
+            Some((s, number))
+        }
+        Err(e) => {
+            // (The image is as good for the next one.)
+            w.hand = Some(i);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("render: the window: frame {number} can't be drawn: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// The frame `number` goes to the display (its flip's time has come, its work is done); `on` the display's thread.
+pub fn show(number: u64) {
+    if number == 0 {
+        return;
+    }
+    if let Some(mut g) = Some(WINDOW.lock()).filter(|g| g.is_some()) {
+        let w = g.as_mut().unwrap();
+        loop {
+            let next = {
+                let mut d = DRAWN.lock();
+                if d.front().is_some_and(|f| f.0 <= number) { d.pop_front() } else { None }
+            };
+            let Some((_, version, i)) = next else { break };
+            // (Drawn for a window that has changed since: that image is gone.)
+            if w.swap.version != version {
+                continue;
+            }
+            let t = Instant::now();
+            match w.swap.present(i) {
+                Ok(()) => w.well(),
+                Err(e) => w.refused("a frame", e),
+            }
+            let us = t.elapsed().as_micros() as u64;
+            SHOWN[0].fetch_add(1, Relaxed);
+            SHOWN[3].fetch_add(us, Relaxed);
+            SHOWN[4].fetch_max(us, Relaxed);
+        }
+    }
+    files(number);
+    super::look();
+}
+
+// --- What reached the window, into files -------------------------------------------------------------------------------------
+
+/// A picture of the window wanted as a file.
+struct Wanted {
+    path: PathBuf,
+    /// This wide in the file (0: as it is).
+    width: u32,
+}
+
+/// Pictures wanted of the next frames: their names' stem, how many are left, the next one's number, their width.
+static WANTED: Mutex<Option<(String, u32, u32, u32)>> = Mutex::new(None);
+
+/// One on its way back.
+struct Back {
+    number: u64,
+    buffer: gpulayer::Buffer,
+    format: ash::vk::Format,
+    size: (u32, u32),
+    to: Wanted,
+}
+static BACK: Mutex<VecDeque<Back>> = Mutex::new(VecDeque::new());
+/// Pictures being written, and their bytes.
+static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The next `count` frames as they reach the window, as `<name>_<nnn>.png` in the run's folder, `width` pixels wide (0: as they are).
+pub fn burst(name: String, count: u32, width: u32) {
+    *WANTED.lock() = Some((name, count, 0, width));
+}
+
+fn wanted() -> Option<Wanted> {
+    let mut g = WANTED.lock();
+    let (name, left, at, width) = g.as_mut()?;
+    // (More than the PC's memory should hold on their way: this frame isn't taken, its number is missing.)
+    let full = WRITING[1].load(Relaxed) > 1536 << 20;
+    let path = crate::run_dir()?.join(format!("{name}_{at:03}.png"));
+    let w = Wanted { path, width: *width };
+    (*left, *at) = (*left - 1, *at + 1);
+    if *left == 0 {
+        *g = None;
+    }
+    (!full).then_some(w)
+}
+
+/// The pictures of the frames up to `number`, whose work is done, on their way into their files.
+fn files(number: u64) {
+    loop {
+        let b = {
+            let mut g = BACK.lock();
+            if g.front().is_some_and(|b| b.number <= number) { g.pop_front() } else { None }
+        };
+        let Some(b) = b else { return };
+        let bytes = b.buffer.size;
+        WRITING[0].fetch_add(1, Relaxed);
+        WRITING[1].fetch_add(bytes, Relaxed);
+        let write = move || {
+            let (w, h) = b.size;
+            // SAFETY: mapped, the card done with it.
+            let raw = unsafe { std::slice::from_raw_parts(b.buffer.ptr(), bytes as usize) }.to_vec();
+            drop(b.buffer);
+            let r = crate::gpu::images::to_rgba8(b.format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {:?}", b.format)).and_then(|rgba| {
+                let (rgba, w, h) = if b.to.width > 0 && b.to.width < w { narrower(&rgba, w, h, b.to.width) } else { (rgba, w, h) };
+                std::fs::write(&b.to.path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
+            });
+            let n = match r {
+                Ok(()) => 0,
+                Err(e) => {
+                    crate::warn!("render: {} unavailable: {e}", b.to.path.display());
+                    1
+                }
+            };
+            COUNTS[n].fetch_add(1, Relaxed);
+            WRITING[0].fetch_sub(1, Relaxed);
+            WRITING[1].fetch_sub(bytes, Relaxed);
+        };
+        if std::thread::Builder::new().name("shot-write".into()).spawn(write).is_err() {
+            WRITING[0].fetch_sub(1, Relaxed);
+            WRITING[1].fetch_sub(bytes, Relaxed);
+        }
+    }
+}
+
+/// An RGBA8 picture `to` pixels wide: the mean of what each covers.
+fn narrower(px: &[u8], w: u32, h: u32, to: u32) -> (Vec<u8>, u32, u32) {
+    let th = ((h as u64 * to as u64 + w as u64 / 2) / w as u64).max(1) as u32;
+    let mut out = Vec::with_capacity(to as usize * th as usize * 4);
+    for y in 0..th as u64 {
+        let (y0, y1) = ((y * h as u64 / th as u64) as usize, (((y + 1) * h as u64).div_ceil(th as u64) as usize).min(h as usize));
+        for x in 0..to as u64 {
+            let (x0, x1) = ((x * w as u64 / to as u64) as usize, (((x + 1) * w as u64).div_ceil(to as u64) as usize).min(w as usize));
+            let mut s = [0u32; 4];
+            for r in y0..y1 {
+                for p in px[4 * (r * w as usize + x0)..4 * (r * w as usize + x1)].chunks_exact(4) {
+                    (0..4).for_each(|c| s[c] += p[c] as u32);
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            out.extend(s.map(|v| ((v + n / 2) / n) as u8));
+        }
+    }
+    (out, to, th)
+}
+
+/// Waits (at most 20 s) until the pictures under way are written.
+pub fn wait_files() {
+    let t = Instant::now();
+    while WRITING[0].load(Relaxed) > 0 && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// --- The display buffer, into files ------------------------------------------------------------------------------------------
 
 /// Reads level 0 of the image at the display buffer `addr` after the work submitted before, and
 /// writes it as a PNG to `path` (cropped to `crop`, halved) on a thread of its own. With
@@ -57,7 +566,6 @@ fn one(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: bool,
 
 /// Level 0, slice 0 of the image at `addr`, read back: its bytes, format, size.
 fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
-    use gpulayer::{Access, Region};
     let gpu = super::gpu().ok_or("no device")?;
     // (Every image the engine made at the buffer, said at the first shot: targets share memory.)
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -89,5 +597,15 @@ fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
 }
 
 pub fn status() -> String {
-    format!("    render: shots: {} written, {} unavailable\n", COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed))
+    let n = |k: usize| SHOWN[k].load(Relaxed);
+    format!(
+        "    render: the window: {} frames handed over ({:.0} us each, {} at most), {} refused, {} looks for room while there was none; shots: {} written, {} unavailable\n",
+        n(0),
+        n(3) as f64 / n(0).max(1) as f64,
+        n(4),
+        n(1),
+        n(2),
+        COUNTS[0].load(Relaxed),
+        COUNTS[1].load(Relaxed)
+    )
 }

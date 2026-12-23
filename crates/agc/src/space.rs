@@ -27,7 +27,7 @@
 //! an import its buffer goes back to the device, and only when the device has really let it go
 //! (`gpu::Gpu::freed_through`) is its memory no longer `imported`: the system's view of it may go then.
 
-use gpu::{Access, Buffer, Gpu, Submission};
+use gpu::{Access, Buffer, Gpu, Queue, Submission};
 use parking_lot::{Mutex, RwLock};
 use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT, WINDOWS, WINDOWS_MOST, WINDOW_SHIFT};
 use std::collections::BTreeMap;
@@ -293,29 +293,48 @@ impl Space {
         }
     }
 
-    /// Submits `l` with what changed since the last time in front of it, in one go: whoever submits after this finds it done
-    /// (`share` reads back what the changes before it put there). What of that failed goes to `say`.
+    /// Submits `l` with what changed since the last time in front of it: whoever submits after this finds it done (`share` reads
+    /// back what the changes before it put there), and all that was submitted before comes before it. What of that failed goes to
+    /// `say`.
     pub fn submit(&self, l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
-        self.submit_with(l, true, say)
+        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, true, None, say)
     }
 
-    /// The same; `follow`: what the processor wrote into the twins' memory goes over (looked for in all of it: a third of a
-    /// millisecond). Without it the caller knows that nothing `l` reads there is newer than the last time.
-    pub fn submit_with(&self, mut l: Vec<Submission>, follow: bool, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+    /// The same for a queue of the card's, once submission `after` is done as far as the others go. `follow`: what the processor
+    /// wrote into the twins' memory goes over (looked for in all of it: a third of a millisecond). Without it the caller knows that
+    /// nothing `l` reads there is newer than the last time. `signal`: once `l` is done.
+    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: bool, signal: Option<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
         let _order = self.order.lock();
-        let work = l.len();
+        if !self.gpu.caps.beside {
+            // (One queue: all in one go.)
+            let work = l.len();
+            match self.settle() {
+                Ok(Some(s)) => l.insert(0, s),
+                Ok(None) => {}
+                Err(e) => say(e),
+            }
+            match if follow { self.follow() } else { Ok(None) } {
+                // (Behind the changes, in front of the work.)
+                Ok(Some(s)) => l.insert(l.len() - work, s),
+                Ok(None) => {}
+                Err(e) => say(e),
+            }
+            return self.gpu.submit(l, &[], signal);
+        }
+        // (What changes in the table comes after all work so far, in whatever queue, and before all that is submitted from now on.)
         match self.settle() {
-            Ok(Some(s)) => l.insert(0, s),
+            Ok(Some(s)) => drop(self.gpu.submit_for_all(Queue::Main, vec![s], self.gpu.next_submission() - 1)?),
             Ok(None) => {}
             Err(e) => say(e),
         }
+        // (What the processor wrote is in memory no work under way uses: the engine gives it out anew only once that is done. So
+        // it waits for nothing.)
         match if follow { self.follow() } else { Ok(None) } {
-            // (Behind the changes, in front of the work.)
-            Ok(Some(s)) => l.insert(l.len() - work, s),
+            Ok(Some(s)) => drop(self.gpu.submit_for_all(Queue::Copies, vec![s], 0)?),
             Ok(None) => {}
             Err(e) => say(e),
         }
-        self.gpu.submit(l, &[], None)
+        self.gpu.submit_on(queue, l, after, signal)
     }
 
     /// How the process's own writes are found out (`twin` needs it).
@@ -404,9 +423,11 @@ impl Space {
             parts.clear();
             parts.extend(runs.iter().map(|&(a, n)| (a - t.here.host, a - t.here.host, n)));
             if c.is_none() {
-                let mut x = self.gpu.commands()?;
-                x.buffers(Access::Work, Access::CopyTo);
-                x.barriers();
+                let mut x = self.gpu.commands_on(Queue::Copies)?;
+                if x.queue() == Queue::Main {
+                    x.buffers(Access::Work, Access::CopyTo);
+                    x.barriers();
+                }
                 c = Some(x);
             }
             c.as_mut().unwrap().copy_buffer_parts(&t.here.buffer, &t.there.buffer, &parts);
@@ -414,8 +435,10 @@ impl Space {
             self.sent[1].fetch_add(parts.iter().map(|p| p.2).sum::<u64>(), Relaxed);
         }
         let Some(mut c) = c else { return Ok(None) };
-        c.buffers(Access::CopyTo, Access::Work);
-        c.barriers();
+        if c.queue() == Queue::Main {
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+        }
         let s = c.finish();
         self.sent[2].fetch_add(1, Relaxed);
         self.sent[3].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
@@ -574,9 +597,11 @@ impl Space {
         if p.zeros.is_empty() && p.bytes.is_empty() {
             return Ok(());
         }
-        let mut c = self.gpu.commands()?;
-        c.buffers(Access::Work, Access::CopyTo);
-        c.barriers();
+        let mut c = self.gpu.commands_on(Queue::Copies)?;
+        if c.queue() == Queue::Main {
+            c.buffers(Access::Work, Access::CopyTo);
+            c.barriers();
+        }
         for (own, at, n) in p.zeros.drain(..) {
             c.fill_buffer(&own.buffer, at, n, 0);
         }
@@ -586,10 +611,12 @@ impl Space {
             }
         }
         p.at = 0;
-        c.buffers(Access::CopyTo, Access::Work);
-        c.barriers();
-        // (Submitted under the lock: in the order it was asked for.)
-        self.gpu.submit(vec![c.finish()], &[], None).map(|_| ())
+        if c.queue() == Queue::Main {
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+        }
+        // (Submitted under the lock: in the order it was asked for. Nothing under way uses that memory.)
+        self.gpu.submit_for_all(Queue::Copies, vec![c.finish()], 0).map(|_| ())
     }
 
     /// Bytes into the card's own memory at `guest`, there for the next `settle`'s submission and all after it.

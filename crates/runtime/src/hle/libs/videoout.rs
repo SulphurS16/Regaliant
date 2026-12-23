@@ -58,7 +58,7 @@ pub fn dynamic_range() -> u32 {
         // where the window's surface offers it: told HDR without it, the title would draw HDR10
         // values the window shows as SDR ones, a wrong picture on an HDR desktop (players' HDR
         // screens, issues #1, #4 and #6 with main; NATIVE-HARDWARE.md 6). SDR there.)
-        let native_sdr = hdr_screen && crate::native_rt::own() && !crate::native_rt::present::hdr10_offered();
+        let native_sdr = hdr_screen && (crate::native_rt::own() && !crate::native_rt::present::hdr10_offered() || crate::render::on() && !crate::render::present::hdr10_offered());
         if native_sdr {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("videoout: the screen is in HDR, the output reported as SDR (the native renderer's window offers no HDR10 format)"));
@@ -574,6 +574,11 @@ pub fn wait_buffer_free(handle: i32, index: i32, deadline: Instant) -> bool {
     }
 }
 
+/// Flips reserved or ready and not shown yet.
+pub fn queued() -> usize {
+    PORT.lock().as_ref().map_or(0, |p| p.pending.len())
+}
+
 /// Whether display buffer `index` is scanned out or waiting in the flip
 /// queue (GPU `WaitUntilSafeForRendering` waits until it is neither).
 pub fn buffer_busy(handle: i32, index: i32) -> bool {
@@ -784,7 +789,7 @@ pub fn register(r: &mut Registry) {
 
 /// Whether a display buffer format holds HDR values (PQ-encoded BT.2020: color space bits set;
 /// the title's SDR format 0x8100000022000000 has none, its HDR one 0x8100070422000000).
-fn is_hdr_format(f: u64) -> bool {
+pub fn is_hdr_format(f: u64) -> bool {
     (f >> 32) & 0xFFFF != 0
 }
 
@@ -797,8 +802,9 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer, tag: u64) {
-    // (The full-native renderer shows nothing in the window yet: its pictures are read for shots.)
+    // (The full-native renderer drew it into the window's image already: `render::present`.)
     if crate::render::on() {
+        crate::render::present::show(tag);
         return;
     }
     // (Native running on its own: its pictures only, through its own presenter; main's device is
@@ -954,6 +960,9 @@ static SHOTS_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Waits (at most 10 s) for the screenshots still being written, the native renderer's with them.
 pub fn wait_shots() {
     crate::native_rt::present::wait_shots();
+    if crate::render::on() {
+        crate::render::present::wait_files();
+    }
     let t = std::time::Instant::now();
     while SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(20));

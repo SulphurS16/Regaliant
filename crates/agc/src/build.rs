@@ -1,15 +1,19 @@
 //! The engine's submissions carried out on the card (docs/native/PLAN.md section 3, docs/native/
 //! WAITS.md): each submission's commands, as the engine recorded them (`tape::Snapshot`), walked in
 //! order on one thread, which cuts them into pieces; a crew records those side by side (`record`), and
-//! they are submitted in their order on the device's one queue. Nothing is read back from the command
-//! buffers.
+//! they are submitted in their order. Nothing is read back from the command buffers.
 //!
 //! The console runs each of its queues' lists in order and lets a list wait for a label that another
 //! queue's list writes later (WAIT_REG_MEM; WAITS.md: five such waits a frame). Here a queue's walk
 //! stops at a wait its label does not meet by then (by what the card has written, and what the work
 //! recorded before it will write: `labels`), and the other queues go on; it resumes once a recorded
-//! label write or the processor meets it. Everything goes to the card's one queue in the order
-//! recorded, so a label written by an earlier recording is there for every later one.
+//! label write or the processor meets it.
+//!
+//! **Two of the card's queues** (`Under`): the engine's graphics queue goes to the first, its compute queues to one beside it, which
+//! the card works on at the same time, as the console does. What one of them records comes after the other's work only where it
+//! waited for a label that work writes: the piece under way there ends with the label, and the next one here begins behind it. In the
+//! courtyard that happens some 20 times a frame, and a third of the compute work is of those queues. Where the device has one queue
+//! everything goes there in the order recorded, so a label written by an earlier recording is there for every later one.
 //!
 //! What it carries out so far: registers, compute dispatches (direct and indirect), direct draws
 //! into the engine's targets (passes begun when the targets change, ended before other work),
@@ -22,24 +26,41 @@
 use crate::images::Images;
 use crate::programs::Programs;
 use crate::quick::Map;
-use crate::record::{Done, Effect, Part, Piece, Recorder, Shared, State, Words, label_place, next_round};
+use crate::record::{Done, Effect, Finished, Part, Piece, Recorder, Shared, State, Words, label_place, next_round};
 use crate::regs::Regs;
 use crate::space::Space;
 use crate::tape::{Op, Snapshot};
-use gpu::{Access, Gpu};
+use gpu::{Access, Gpu, Queue as Side};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc;
 
+/// A flip the display took: its ticket, and the work that brings its picture to a window, behind everything of the frame.
+pub struct Flip {
+    pub ticket: u64,
+    pub shown: Option<Shown>,
+}
+
+/// Recorded for the first queue; it begins behind a barrier and ends with one of its own.
+pub struct Shown {
+    pub work: gpu::Submission,
+    /// Signalled once it is done.
+    pub signal: gpu::Semaphore,
+}
+
 /// What the game's side gives the builder.
 pub trait Host: Send + Sync {
     /// Reads the game's memory (false where it can't).
     fn read(&self, addr: u64, out: &mut [u32]) -> bool;
+    /// Whether the display takes the picture of the display buffer the words name (handle, index) now: a flip waits until it does.
+    fn room(&self, _words: &[u32]) -> bool {
+        true
+    }
     /// A flip in a submission (the library's words: handle, index, mode, argument): reserved in the
-    /// display's queue now, its ticket.
-    fn flip(&self, words: &[u32]) -> Option<u64>;
+    /// display's queue now. What it shows is all recorded so far.
+    fn flip(&self, words: &[u32]) -> Option<Flip>;
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
     /// Whether the display buffer the words name (handle, index) is shown or queued
@@ -145,6 +166,8 @@ pub struct Counts {
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
+    /// Waits of one of the card's queues for work of the other.
+    pub across: AtomicU64,
     pub barriers: AtomicU64,
     /// Barriers that show what was written to those who read arguments; passes begun again for one.
     pub shown: AtomicU64,
@@ -164,8 +187,11 @@ pub struct Counts {
     pub card: AtomicU64,
 }
 
+/// What comes to the builder: a submission of a queue, or (None) that something it may wait for happened.
+type Come = Option<(u32, Snapshot)>;
+
 pub struct Builder {
-    tx: Mutex<mpsc::Sender<(u32, Snapshot)>>,
+    tx: Mutex<mpsc::Sender<Come>>,
     pub counts: Arc<Counts>,
     pub programs: Arc<Programs>,
     shared: Arc<Shared>,
@@ -186,21 +212,22 @@ impl Builder {
     /// Starts the builder's thread, its crew and its completion thread.
     pub fn start(host: Arc<dyn Host>, space: &'static Space, images: &'static Images) -> Result<Arc<Builder>, String> {
         let gpu = space.gpu();
-        let (tx, rx) = mpsc::channel::<(u32, Snapshot)>();
-        let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let (tx, rx) = mpsc::channel::<Come>();
+        let [(tx_main, rx_main), (tx_beside, rx_beside)] = [mpsc::channel::<Done>(), mpsc::channel::<Done>()];
         let crew = hands(&host);
-        let (mut w, record) = Walker::new(host.clone(), space, images, done_tx, crew)?;
+        let (mut w, record) = Walker::new(host.clone(), space, images, [tx_main, tx_beside], crew)?;
         let (counts, programs, parked, shared) = (w.counts.clone(), w.programs.clone(), w.parked.clone(), w.shared.clone());
         host.say(0, &format!("render: {} threads record beside the builder's", w.crew));
         shared.clock.store(true, Relaxed);
         std::thread::Builder::new().name("render-build".into()).stack_size(16 << 20).spawn(move || w.run(rx)).map_err(|e| e.to_string())?;
-        let (h, count, share) = (host.clone(), counts.clone(), shared.clone());
-        std::thread::Builder::new()
-            .name("render-done".into())
-            .spawn(move || {
+        // (A thread for each queue: what ends in one is told while the other works on.)
+        let covered = Arc::new(Mutex::new(0u64));
+        for done_rx in [Some(rx_main), gpu.caps.beside.then_some(rx_beside)].into_iter().flatten() {
+            let (h, count, share, covered) = (host.clone(), counts.clone(), shared.clone(), covered.clone());
+            let run = move || {
                 let mut told = 0;
                 while let Ok(d) = done_rx.recv() {
-                    if !gpu.wait(d.submission) && told < 3 {
+                    if !gpu.wait_on(d.queue, d.submission) && told < 3 {
                         // (What it held, and the loop watchdog's record: a program stopped there names itself.)
                         told += 1;
                         let (n, l) = d.said(48, false);
@@ -218,21 +245,25 @@ impl Builder {
                         }
                         h.say(2, &s);
                     }
-                    share.finished.store(d.piece, Release);
+                    share.ended(&d.pieces);
                     for &t in &d.tickets {
                         h.flip_done(t);
                     }
                     for &(a, b) in &d.spans {
                         if let (Some(a), Some(b)) = (gpu.answer(gpu::Query::Time, a), gpu.answer(gpu::Query::Time, b)) {
-                            count.card.fetch_add((b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
+                            // (What both queues worked on at once counts once.)
+                            let mut to = covered.lock();
+                            count.card.fetch_add((b.saturating_sub(a.max(*to)) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
+                            *to = b.max(*to);
                         }
                     }
                     share.give(&d.blocks);
                     gpu.collect();
                     space.collect();
                 }
-            })
-            .map_err(|e| e.to_string())?;
+            };
+            std::thread::Builder::new().name("render-done".into()).spawn(run).map_err(|e| e.to_string())?;
+        }
         Ok(Arc::new(Builder { tx: Mutex::new(tx), counts, programs, shared, parked }))
     }
 
@@ -242,7 +273,12 @@ impl Builder {
         // (Counted in the order they are taken; what the game wrote for it is there by now.)
         let tx = self.tx.lock();
         self.shared.came.fetch_add(1, Release);
-        let _ = tx.send((queue, snap));
+        let _ = tx.send(Some((queue, snap)));
+    }
+
+    /// The display took a frame, or gave one back: what waits for that is looked at now.
+    pub fn look(&self) {
+        let _ = self.tx.lock().send(None);
     }
 
     /// Microseconds spent making pipelines so far: more than before means new ones were made.
@@ -254,7 +290,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -265,6 +301,7 @@ impl Builder {
             l(&c.labels),
             l(&c.waits),
             l(&c.waits_parked),
+            l(&c.across),
             l(&c.barriers),
             l(&c.shown),
             l(&c.again),
@@ -287,7 +324,7 @@ impl Builder {
 impl Walker {
     /// A builder at rest with `crew` threads to record (0: its own does), what is submitted told to `done`; and where the loop
     /// watchdog's record lies.
-    fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, done: mpsc::Sender<Done>, crew: usize) -> Result<(Walker, usize), String> {
+    fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, done: [mpsc::Sender<Done>; 2], crew: usize) -> Result<(Walker, usize), String> {
         let gpu = space.gpu();
         let counts = Arc::new(Counts::default());
         let programs = Arc::new(Programs::new(gpu, space.windows().is_some(), host.dump()));
@@ -341,14 +378,9 @@ impl Walker {
             crew,
             here,
             most: if split { 1 } else if crew == 0 { usize::MAX } else { PIECE },
-            piece: Vec::new(),
-            work: 0,
-            targets: [0; 3],
-            number: 1,
-            clean: false,
+            under: Default::default(),
+            given: 0,
             round: 0,
-            piece_round: 0,
-            tickets: Vec::new(),
             taken: 0,
             parked: Arc::default(),
             queues: Vec::new(),
@@ -385,6 +417,8 @@ enum Wait {
     Label { addr: u64, wide: bool, func: u32, reference: u64, mask: u64 },
     /// A display buffer free (handle, index).
     Safe([u32; 2]),
+    /// The display takes a picture (`Host::room`; handle, index).
+    Room([u32; 2]),
 }
 
 #[derive(Default)]
@@ -395,6 +429,27 @@ struct Queue {
     /// The submission of the game's its walk is in, counted.
     turn: u64,
     parked: Option<Wait>,
+}
+
+/// What is gone through and not cut yet, for one of the card's queues.
+#[derive(Default)]
+struct Under {
+    /// Its parts, how many draws and dispatches, the targets of its last draw (as the registers name them); whether it writes
+    /// labels or copies.
+    parts: Vec<Part>,
+    work: usize,
+    targets: [u32; 3],
+    writes: bool,
+    /// Its number (0: nothing begun), the piece before it in this queue, the one of the other it comes after.
+    number: u64,
+    before: u64,
+    after: u64,
+    /// All before it ended behind a barrier.
+    clean: bool,
+    /// Which lanes measure what textures need where it begins (`Piece::round`).
+    round: u32,
+    /// Its flips.
+    tickets: Vec<u64>,
 }
 
 struct Walker {
@@ -410,24 +465,19 @@ struct Walker {
     here: Option<Box<Recorder>>,
     /// Draws and dispatches in a piece at most.
     most: usize,
-    /// The piece under way: its parts, how many draws and dispatches, the targets of its last draw (as the registers name
-    /// them), its number, whether all before it ended behind a barrier, its flips.
-    piece: Vec<Part>,
-    work: usize,
-    targets: [u32; 3],
-    number: u64,
-    clean: bool,
-    /// Which lanes measure what textures need now, and where the piece under way begins (`Piece::round`).
+    /// The pieces under way, by the card's queue.
+    under: [Under; 2],
+    /// The last number given to one.
+    given: u64,
+    /// Which lanes measure what textures need now.
     round: u32,
-    piece_round: u32,
-    tickets: Vec<u64>,
     /// Submissions of the game's taken.
     taken: u64,
     parked: Arc<Mutex<Vec<(u32, Wait)>>>,
     queues: Vec<Queue>,
-    /// Labels the recorded work writes, by dword address: the value, and the piece that writes it (None: its value is not
-    /// known until that piece is done, a copy).
-    labels: Map<u64, (Option<u32>, u64)>,
+    /// Labels the recorded work writes, by dword address: the value (None: not known until it is done, a copy), the piece that
+    /// writes it, its queue.
+    labels: Map<u64, (Option<u32>, u64, usize)>,
     /// The game's submissions begun, counted.
     turn: u64,
     _gds: gpu::Buffer,
@@ -458,7 +508,7 @@ fn compare(func: u32, v: u64, r: u64) -> bool {
 }
 
 impl Walker {
-    fn run(&mut self, rx: mpsc::Receiver<(u32, Snapshot)>) {
+    fn run(&mut self, rx: mpsc::Receiver<Come>) {
         let mut idle_since: Option<std::time::Instant> = None;
         let mut last_line = std::time::Instant::now();
         let mut before = [0u64; 4];
@@ -468,14 +518,14 @@ impl Walker {
             let parked_only = self.queues.iter().all(|q| q.walk.is_none() && q.pending.is_empty() || q.parked.is_some());
             let first = if parked_only {
                 match rx.recv_timeout(std::time::Duration::from_millis(1)) {
-                    Ok(x) => Some(x),
+                    Ok(x) => x,
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             } else {
-                rx.try_recv().ok()
+                rx.try_recv().ok().flatten()
             };
-            for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok()).flatten()) {
                 self.take(q, Arc::new(s));
             }
             let from = std::time::Instant::now();
@@ -549,25 +599,40 @@ impl Walker {
             }
         }
         // (What comes next begins with a wait or a cache's drop: the barrier it asks for is made here.)
-        self.cut(true);
+        self.cut(0, true);
+        self.cut(1, true);
         any
     }
 
     /// Everything cut so far is recorded and submitted.
     fn rest(&self) {
-        self.shared.rest(self.number - 1);
+        self.shared.rest(self.given);
     }
 
-    /// The piece under way goes to be recorded. `closes`: it ends behind a barrier.
-    fn cut(&mut self, closes: bool) {
-        if self.piece.is_empty() && self.tickets.is_empty() {
+    /// The card's queue the game's queue `i` goes to.
+    fn side(&self, i: usize) -> usize {
+        (self.gpu.caps.beside && self.queues[i].state.id != crate::tape::GRAPHICS) as usize
+    }
+
+    /// The piece under way for the card's queue `k`, begun if none is.
+    fn under(&mut self, k: usize) -> &mut Under {
+        let u = &mut self.under[k];
+        if u.number == 0 {
+            self.given += 1;
+            (u.number, u.round) = (self.given, self.round);
+        }
+        u
+    }
+
+    /// The piece under way for the card's queue `k` goes to be recorded. `closes`: it ends behind a barrier.
+    fn cut(&mut self, k: usize, closes: bool) {
+        if self.under[k].number == 0 {
             return;
         }
-        let p = Piece { number: self.number, parts: std::mem::take(&mut self.piece), clean: self.clean, closes, tickets: std::mem::take(&mut self.tickets), news: self.taken, round: self.piece_round };
-        self.piece_round = self.round;
-        self.number += 1;
-        self.clean = closes;
-        self.work = 0;
+        let u = std::mem::take(&mut self.under[k]);
+        self.under[k] = Under { before: u.number, clean: closes, targets: u.targets, ..Default::default() };
+        let queue = if k == 0 { Side::Main } else { Side::Beside };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round };
         match &mut self.here {
             Some(r) => {
                 let f = r.run(p);
@@ -577,22 +642,38 @@ impl Walker {
         }
     }
 
-    /// The commands [from, to) of a list of queue `i`'s walk, gone through, into the piece under way (`part` came before them).
-    fn run_of(&mut self, list: usize, from: usize, to: usize) {
+    /// The work that brings the frame just cut to the window: a piece of its own, recorded already, in the card's queue `k`.
+    fn shown(&mut self, k: usize, ticket: u64, s: Shown) {
+        self.given += 1;
+        let number = self.given;
+        let before = std::mem::replace(&mut self.under[k].before, number);
+        self.shared.deliver(Finished::shown(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, s, ticket));
+    }
+
+    /// The commands [from, to) of a list, gone through, into the piece under way for the card's queue `k` (`part` came before them).
+    fn run_of(&mut self, k: usize, list: usize, from: usize, to: usize) {
         if to > from {
-            self.piece.last_mut().expect("a part").runs.push((list, from, to));
+            self.under[k].parts.last_mut().expect("a part").runs.push((list, from, to));
         }
     }
 
     /// The piece under way has a part of queue `i` that goes on from here, with the queue's state as it is now where the piece
     /// has none of it.
     fn part(&mut self, i: usize, snap: &Arc<Snapshot>) {
-        let q = &self.queues[i];
-        if self.piece.last().is_some_and(|p| p.queue == i && Arc::ptr_eq(&p.snap, snap)) {
+        let k = self.side(i);
+        self.under(k);
+        let (q, u) = (&self.queues[i], &mut self.under[k]);
+        if u.parts.last().is_some_and(|p| p.queue == i && Arc::ptr_eq(&p.snap, snap)) {
             return;
         }
-        let known = self.piece.iter().any(|p| p.queue == i);
-        self.piece.push(Part { queue: i, snap: snap.clone(), runs: Vec::new(), state: (!known).then(|| q.state.clone()), turn: q.turn });
+        let known = u.parts.iter().any(|p| p.queue == i);
+        u.parts.push(Part { queue: i, snap: snap.clone(), runs: Vec::new(), state: (!known).then(|| q.state.clone()), turn: q.turn });
+    }
+
+    /// The last piece of the other queue that writes the label at `addr`, where the card isn't done with it: what comes next in the
+    /// card's queue `k` comes after it.
+    fn comes_after(&self, k: usize, addr: u64, wide: bool) -> Option<u64> {
+        [addr, addr + 4][..1 + wide as usize].iter().filter_map(|a| self.labels.get(a)).filter(|x| x.2 != k && !self.shared.over(x.1)).map(|x| x.1).max()
     }
 
     /// The card done with everything submitted; false: it stopped answering.
@@ -601,11 +682,12 @@ impl Walker {
     }
 
     /// The submissions that come until none came for `quiet` (`most` at most).
-    fn settle(rx: &mpsc::Receiver<(u32, Snapshot)>, quiet: std::time::Duration, most: std::time::Duration) -> Vec<(u32, Arc<Snapshot>)> {
+    fn settle(rx: &mpsc::Receiver<Come>, quiet: std::time::Duration, most: std::time::Duration) -> Vec<(u32, Arc<Snapshot>)> {
         let (t, mut l) = (std::time::Instant::now(), Vec::new());
         while t.elapsed() < most {
             match rx.recv_timeout(quiet) {
-                Ok((q, s)) => l.push((q, Arc::new(s))),
+                Ok(Some((q, s))) => l.push((q, Arc::new(s))),
+                Ok(None) => {}
                 Err(_) => break,
             }
         }
@@ -614,7 +696,7 @@ impl Walker {
 
     /// Keeps the frames of the next `flips` flips in `dir` (`keep`): everything as it is with the card
     /// idle, then step by step. The game waits meanwhile, as it does for a slow card.
-    fn keep_frames(&mut self, rx: &mpsc::Receiver<(u32, Snapshot)>, dir: std::path::PathBuf, flips: u64) {
+    fn keep_frames(&mut self, rx: &mpsc::Receiver<Come>, dir: std::path::PathBuf, flips: u64) {
         use std::time::Duration;
         let t0 = std::time::Instant::now();
         self.host.say(1, &format!("render: keeping {flips} frames in {}", dir.display()));
@@ -831,8 +913,8 @@ impl Walker {
     /// The value of a label as the next recorded work will find it.
     fn label(&self, addr: u64, wide: bool) -> Option<u64> {
         let dword = |a: u64| -> Option<u32> {
-            if let Some(&(v, n)) = self.labels.get(&a) {
-                if n > self.shared.finished.load(Acquire) {
+            if let Some(&(v, n, _)) = self.labels.get(&a) {
+                if !self.shared.over(n) {
                     return v;
                 }
             }
@@ -846,31 +928,37 @@ impl Walker {
         Some(lo | (dword(addr + 4)? as u64) << 32)
     }
 
-    /// Dwords the piece under way writes at `addr` (None: known only once it is done).
-    fn writes(&mut self, addr: u64, vals: &[Option<u32>]) {
+    /// Dwords the piece under way for the card's queue `k` writes at `addr` (None: known only once it is done).
+    fn writes(&mut self, k: usize, addr: u64, vals: &[Option<u32>]) {
         if label_place(self.space, addr, vals.len()).is_err() {
             // (Left out: who records it says so.)
             return;
         }
-        for (k, &v) in vals.iter().enumerate() {
-            self.labels.insert(addr + 4 * k as u64, (v, self.number));
+        let u = self.under(k);
+        u.writes = true;
+        let n = u.number;
+        for (j, &v) in vals.iter().enumerate() {
+            self.labels.insert(addr + 4 * j as u64, (v, n, k));
         }
         up(&self.counts.labels, 1);
         if self.labels.len() > 1 << 17 {
-            let over = self.shared.finished.load(Acquire);
+            let over = self.shared.finished();
             self.labels.retain(|_, x| x.1 > over);
         }
     }
 
-    /// The piece under way copies or fills [dst, dst + bytes): labels there are known only once it is done, but for a fill's.
-    fn copies(&mut self, dst: u64, bytes: u64, fill: Option<u32>) {
-        let n = self.number;
+    /// The piece under way for the card's queue `k` copies or fills [dst, dst + bytes): labels there are known only once it is done,
+    /// but for a fill's.
+    fn copies(&mut self, k: usize, dst: u64, bytes: u64, fill: Option<u32>) {
+        let u = self.under(k);
+        u.writes = true;
+        let n = u.number;
         if bytes / 4 > self.labels.len() as u64 {
-            self.labels.iter_mut().filter(|x| (dst..dst + bytes).contains(x.0)).for_each(|x| *x.1 = (fill, n));
+            self.labels.iter_mut().filter(|x| (dst..dst + bytes).contains(x.0)).for_each(|x| *x.1 = (fill, n, k));
         } else {
             for a in (dst..dst + bytes).step_by(4) {
                 if let Some(x) = self.labels.get_mut(&a) {
-                    *x = (fill, n);
+                    *x = (fill, n, k);
                 }
             }
         }
@@ -880,6 +968,7 @@ impl Walker {
         match w {
             Wait::Label { addr, wide, func, reference, mask } => self.label(addr, wide).is_some_and(|v| compare(func, v & mask, reference & mask)),
             Wait::Safe(h) => !self.host.buffer_busy(&h),
+            Wait::Room(h) => self.host.room(&h),
         }
     }
 
@@ -887,6 +976,7 @@ impl Walker {
         match w {
             Wait::Label { addr, wide, func, reference, mask } => format!("a wait on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}, now {:x?})", self.label(addr, wide)),
             Wait::Safe(h) => format!("display buffer {} of handle {} free", h[1], h[0]),
+            Wait::Room(h) => format!("a flip of display buffer {} the display has no room for yet", h[1]),
         }
     }
 
@@ -935,6 +1025,7 @@ impl Walker {
     fn step(&mut self, i: usize) -> Step {
         let snap = self.queues[i].walk.as_ref().unwrap().snap.clone();
         let cleared = self.shared.cleared.lock().clone();
+        let k = self.side(i);
         loop {
             // The list the walk is in, or the next top list.
             let (list, pos) = {
@@ -971,27 +1062,52 @@ impl Walker {
                         if draw {
                             let c = &self.queues[i].state.regs.ctx;
                             let now = [crate::draws::cx::DB_Z_WRITE_BASE, crate::draws::cx::CB_COLOR0_BASE, crate::draws::cx::DB_DEPTH_VIEW].map(|r| c[r as usize]);
-                            if std::mem::replace(&mut self.targets, now) != now && self.work >= self.most / 2 {
-                                self.run_of(list, from, at);
-                                self.cut(false);
+                            if std::mem::replace(&mut self.under[k].targets, now) != now && self.under[k].work >= self.most / 2 {
+                                self.run_of(k, list, from, at);
+                                self.cut(k, false);
                                 self.part(i, &snap);
                                 from = at;
                             }
                         }
                         at += 1;
-                        self.work += 1;
-                        if self.work >= self.most {
-                            self.run_of(list, from, at);
-                            self.cut(false);
+                        self.under[k].work += 1;
+                        if self.under[k].work >= self.most {
+                            self.run_of(k, list, from, at);
+                            self.cut(k, false);
                             self.part(i, &snap);
                             from = at;
                         }
                     }
-                    Do::Flipped => {
+                    Do::After(n) => {
+                        // (What the piece under way holds so far waits for nothing: it goes by itself.)
+                        let u = &self.under[k];
+                        if u.after < n {
+                            if u.work > 0 || u.writes || !u.tickets.is_empty() {
+                                self.run_of(k, list, from, at);
+                                self.cut(k, false);
+                                self.part(i, &snap);
+                                from = at;
+                            }
+                            self.under[k].after = n;
+                            up(&self.counts.across, 1);
+                        }
+                        at += 1;
+                    }
+                    Do::Flipped(flip) => {
                         // (What it shows is done as soon as it can be: the next frame's commands aren't waited for.)
                         at += 1;
-                        self.run_of(list, from, at);
-                        self.cut(true);
+                        self.run_of(k, list, from, at);
+                        match flip {
+                            Some(Flip { ticket, shown: None }) => {
+                                self.under(k).tickets.push(ticket);
+                                self.cut(k, true);
+                            }
+                            Some(Flip { ticket, shown: Some(s) }) => {
+                                self.cut(k, true);
+                                self.shown(k, ticket, s);
+                            }
+                            None => self.cut(k, true),
+                        }
                         self.part(i, &snap);
                         from = at;
                     }
@@ -1006,7 +1122,7 @@ impl Walker {
                     }
                 }
             }
-            self.run_of(list, from, at);
+            self.run_of(k, list, from, at);
             let w = self.queues[i].walk.as_mut().unwrap();
             if let Some(top) = w.stack.last_mut() {
                 top.1 = at;
@@ -1033,6 +1149,7 @@ impl Walker {
 
     /// One command of queue `i` that does more than change its registers.
     fn command(&mut self, i: usize, snap: &Snapshot, op: Op, w: &[u32]) -> Do {
+        let k = self.side(i);
         match op {
             Op::Draw { .. } | Op::DrawIndirect { .. } => return Do::Work(true),
             Op::Dispatch { .. } | Op::DispatchIndirect { .. } => return Do::Work(false),
@@ -1043,10 +1160,10 @@ impl Walker {
             Op::Effect { op, .. } => match Effect::of(op, w) {
                 Effect::Label(a, v) | Effect::Write(a, v) => {
                     let some = |v: &Words| v.iter().map(|&x| Some(x)).collect::<Vec<_>>();
-                    self.writes(a, &some(&v));
+                    self.writes(k, a, &some(&v));
                 }
-                Effect::Clock(a) => self.writes(a, &[None, None]),
-                Effect::Copy { dst, bytes, fill, .. } => self.copies(dst, bytes, fill),
+                Effect::Clock(a) => self.writes(k, a, &[None, None]),
+                Effect::Copy { dst, bytes, fill, .. } => self.copies(k, dst, bytes, fill),
                 Effect::Wait { addr, wide, func, reference, mask } => {
                     let wait = Wait::Label { addr, wide, func, reference, mask };
                     if !self.shared.waited.read().contains(&addr) {
@@ -1057,19 +1174,28 @@ impl Walker {
                         return self.park(i, wait);
                     }
                     up(&self.counts.waits, 1);
+                    if let Some(n) = self.comes_after(k, addr, wide) {
+                        if self.under[1 - k].number == n {
+                            // (Its label is written where it ends.)
+                            self.cut(1 - k, true);
+                        }
+                        return Do::After(n);
+                    }
                 }
                 _ => {}
             },
             Op::Private { op, .. } => match op {
                 crate::tape::FLIP => {
-                    self.counts.flips.fetch_add(1, Relaxed);
-                    if let Some(t) = self.host.flip(w) {
-                        self.tickets.push(t);
+                    let wait = Wait::Room([w.first().copied().unwrap_or(0), w.get(1).copied().unwrap_or(0)]);
+                    if !self.met(wait) {
+                        return self.park(i, wait);
                     }
+                    self.counts.flips.fetch_add(1, Relaxed);
+                    let flip = self.host.flip(w);
                     if self.keep_due.is_none() {
                         self.keep_due = self.host.keep();
                     }
-                    return Do::Flipped;
+                    return Do::Flipped(flip);
                 }
                 // The textures' statistics, started again (`Recorder::lod_report`).
                 10 if w.len() >= 4 && w[3] & 1 << 19 != 0 => self.round = next_round(self.round),
@@ -1097,7 +1223,7 @@ impl Walker {
                     }
                 }
                 crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH => return Do::Work(false),
-                13 if w.len() >= 5 => self.copies(w[2] as u64 | (w[3] as u64) << 32, w[4] as u64, None),
+                13 if w.len() >= 5 => self.copies(k, w[2] as u64 | (w[3] as u64) << 32, w[4] as u64, None),
                 _ => {}
             },
             _ => {}
@@ -1141,6 +1267,7 @@ impl Stepper {
     /// A builder over memory and images made again as `k` says, its queues where they were.
     pub fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, k: &crate::keep::Kept) -> Result<Stepper, String> {
         let (tx, done) = mpsc::channel();
+        let tx = [tx.clone(), tx];
         let crew = host.crew().filter(|_| !host.switch("split") && host.dump().0.is_empty() && host.frame().is_none()).unwrap_or(0);
         let (mut w, _) = Walker::new(host, space, images, tx, crew)?;
         w.restore(k)?;
@@ -1181,7 +1308,7 @@ impl Stepper {
                 None => d.spans.iter().for_each(|&(a, b)| [a, b].into_iter().for_each(|q| self.w.gpu.forget(gpu::Query::Time, q))),
             }
             self.w.shared.give(&d.blocks);
-            self.w.shared.finished.store(d.piece, Release);
+            self.w.shared.ended(&d.pieces);
             last = Some(d);
         }
         self.w.check_watchdog();
@@ -1254,7 +1381,15 @@ impl Stepper {
     pub fn worked(&mut self) -> f64 {
         let l = self.spans.as_mut().map(std::mem::take).unwrap_or_default();
         let at = |q: u32| self.w.gpu.answer(gpu::Query::Time, q);
-        l.into_iter().filter_map(|(b, e)| Some(at(e)?.saturating_sub(at(b)?))).sum::<u64>() as f64 * self.w.gpu.caps.timestamps_ns / 1e6
+        let mut l: Vec<(u64, u64)> = l.into_iter().filter_map(|(b, e)| Some((at(b)?, at(e)?))).collect();
+        // (What both queues worked on at once counts once.)
+        l.sort_unstable();
+        let (mut all, mut to) = (0, 0);
+        for (b, e) in l {
+            all += e.saturating_sub(b.max(to));
+            to = to.max(e);
+        }
+        all as f64 * self.w.gpu.caps.timestamps_ns / 1e6
     }
 
     /// From now on: everything carried out is noted in order, with every command that makes work wait.
@@ -1317,9 +1452,11 @@ enum Do {
     Next,
     /// A draw (true), a dispatch or a clear.
     Work(bool),
-    Flipped,
+    Flipped(Option<Flip>),
     Call(usize, bool),
     Park,
+    /// A wait met by work of the other queue's that isn't done: what follows comes after that piece.
+    After(u64),
 }
 
 #[cfg(test)]

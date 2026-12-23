@@ -178,7 +178,8 @@ impl Allocator {
             let raw = match dev.allocate_memory(&info, None) {
                 Ok(m) => m,
                 Err(e) => {
-                    gpu_log!(1, "memory type {ty}: {} MiB refused ({e})", bytes >> 20);
+                    // (Memory written directly is a small window every program shares: full is as good as not there, the next type does.)
+                    gpu_log!(!direct as u8, "memory type {ty}: {} MiB refused ({e})", bytes >> 20);
                     return Ok(None);
                 }
             };

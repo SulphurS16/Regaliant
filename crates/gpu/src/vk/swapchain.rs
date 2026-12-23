@@ -1,7 +1,12 @@
-//! Presenting in a window.
+//! Showing frames in a window.
+//!
+//! The window's images are taken ahead, with a fence that is looked at and never waited for (`Swapchain::take`): no queue of the
+//! device ever waits for the window system (the released renderer met a driver that gave an image back only once another frame was
+//! handed over, while the queue that would have made it waited for that image). Handing a frame over (`Swapchain::present`) may
+//! keep its caller until the display has room: where the device has a queue to spare that happens there, and nobody else waits.
 
 use super::resources::{Image, View};
-use super::{Garbage, Gpu, err};
+use super::{Gpu, err};
 use crate::{Format, IDENTITY, ImageDesc, ImageKind, ViewDesc, ViewKind, gpu_log, usage};
 use ash::vk;
 
@@ -15,8 +20,40 @@ pub enum Present {
     Immediate,
 }
 
+/// How a window's frames are to be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Showing {
+    pub mode: Present,
+    /// For HDR10 pictures, where the window takes them.
+    pub hdr: bool,
+    /// The monitor (Windows' handle) whose screen the window is to have for itself.
+    pub alone: Option<isize>,
+}
+
+/// Why the window took nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It changed (its size, its display's mode): `Swapchain::resize` first.
+    Changed,
+    /// It is gone as the driver sees it: `Swapchain::again`.
+    Lost,
+    Other(String),
+}
+
+fn refusal(e: vk::Result) -> Refusal {
+    match e {
+        vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => Refusal::Changed,
+        vk::Result::ERROR_SURFACE_LOST_KHR => Refusal::Lost,
+        e => Refusal::Other(e.to_string()),
+    }
+}
+
+/// The window, by its handles.
+#[derive(Clone, Copy)]
 pub struct Surface {
     raw: vk::SurfaceKHR,
+    #[cfg(windows)]
+    of: (isize, isize),
 }
 unsafe impl Send for Surface {}
 
@@ -24,25 +61,29 @@ pub struct Swapchain {
     gpu: &'static Gpu,
     surface: Surface,
     raw: vk::SwapchainKHR,
-    pub images: Vec<Image>,
+    images: Vec<Image>,
     /// Each to draw to.
-    pub views: Vec<View>,
+    views: Vec<View>,
     /// The window takes HDR pictures: HDR10's curve, or (true) linear light.
     pub hdr: Option<bool>,
+    /// The screen is the window's own.
+    pub alone: bool,
+    /// By image: signalled by the work that draws it, waited for by its present.
     ready: Vec<vk::Semaphore>,
-    acquired: Vec<vk::Semaphore>,
-    turn: usize,
+    /// Signalled once the window gave the image `asked` names back.
+    given: vk::Fence,
+    asked: Option<usize>,
     pub width: u32,
     pub height: u32,
-    pub mode: Present,
+    pub how: Showing,
+    /// Counted at every change: images of an earlier one can't be presented.
+    pub version: u64,
+    /// The window takes HDR10 pictures if asked to.
+    pub offers_hdr: bool,
+    /// Its images can be copied from (`Access::CopyFrom`).
+    pub readable: bool,
 }
-
-/// An image to draw on and present: its number, what to wait for, what to signal.
-pub struct Presented {
-    pub index: usize,
-    pub wait: vk::Semaphore,
-    pub signal: vk::Semaphore,
-}
+unsafe impl Send for Swapchain {}
 
 impl Gpu {
     #[cfg(windows)]
@@ -53,24 +94,115 @@ impl Gpu {
         let raw = err("surface", unsafe { i.create_win32_surface(&vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance).hwnd(hwnd), None) })?;
         // SAFETY: plain query.
         if !unsafe { self.surface.get_physical_device_surface_support(self.pdev, self.family, raw) }.unwrap_or(false) {
+            // SAFETY: just made, unused.
+            unsafe { self.surface.destroy_surface(raw, None) };
             return Err("the device can't present in this window".into());
         }
-        Ok(Surface { raw })
+        Ok(Surface { raw, of: (hinstance, hwnd) })
     }
 
-    pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool) -> Result<Swapchain, String> {
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], acquired: vec![], turn: 0, width: 0, height: 0, mode };
-        s.resize(size, mode, hdr)?;
-        Ok(s)
+    /// Without its images yet: `resize` makes them.
+    pub fn swapchain(&'static self, surface: Surface) -> Result<Swapchain, String> {
+        // SAFETY: a plain fence.
+        let given = err("fence", unsafe { self.dev.create_fence(&Default::default(), None) })?;
+        Ok(Swapchain {
+            gpu: self,
+            surface,
+            raw: vk::SwapchainKHR::null(),
+            images: vec![],
+            views: vec![],
+            hdr: None,
+            alone: false,
+            ready: vec![],
+            given,
+            asked: None,
+            width: 0,
+            height: 0,
+            how: Showing { mode: Present::Wait, hdr: false, alone: None },
+            version: 0,
+            offers_hdr: false,
+            readable: false,
+        })
     }
 }
 
+/// HDR10's mastering metadata: BT.2020's primaries and D65's white, a display of 1,000 nits (what the picture really reaches is
+/// the player's to set).
+fn mastering() -> vk::HdrMetadataEXT<'static> {
+    let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
+    vk::HdrMetadataEXT::default()
+        .display_primary_red(xy(0.708, 0.292))
+        .display_primary_green(xy(0.170, 0.797))
+        .display_primary_blue(xy(0.131, 0.046))
+        .white_point(xy(0.3127, 0.3290))
+        .max_luminance(1000.0)
+        .min_luminance(0.001)
+        .max_content_light_level(1000.0)
+        .max_frame_average_light_level(400.0)
+}
+
 impl Swapchain {
-    /// Made again for a new size or mode; `hdr`: for HDR pictures if the display is set to them. Ok(false): nothing to present on
-    /// now (minimized).
-    pub fn resize(&mut self, size: (u32, u32), mode: Present, hdr: bool) -> Result<bool, String> {
+    /// Everything submitted and handed over so far is through: what the window's images were used for is over.
+    fn quiet(&mut self) {
         let g = self.gpu;
-        // SAFETY: the old swapchain is retired by the new one and freed once unused.
+        if self.asked.take().is_some() {
+            // SAFETY: the swapchain's own fence, asked for with that image. (Never given back: a fence of its own from here on.)
+            unsafe {
+                if g.dev.wait_for_fences(&[self.given], true, 1_000_000_000).is_err() {
+                    if let Ok(f) = g.dev.create_fence(&Default::default(), None) {
+                        self.given = f;
+                    }
+                } else {
+                    let _ = g.dev.reset_fences(&[self.given]);
+                }
+            }
+        }
+        g.wait(g.next_submission() - 1);
+        // (Without a queue of their own the presents are over once an empty submission behind them is: waited for with the queue let go.)
+        // SAFETY: the queue is held where it is used, the fence is this function's own.
+        unsafe {
+            let Ok(f) = g.dev.create_fence(&Default::default(), None) else { return };
+            let behind = g.showing(|q, own| if own { g.dev.queue_wait_idle(q).is_err() } else { g.dev.queue_submit(q, &[], f).is_ok() });
+            if behind {
+                let _ = g.dev.wait_for_fences(&[f], true, 5_000_000_000);
+            }
+            g.dev.destroy_fence(f, None);
+        }
+    }
+
+    /// The images and what goes with them go, `quiet` by now.
+    fn let_go(&mut self) {
+        self.views.clear();
+        for i in self.images.drain(..) {
+            std::mem::forget(i); // (the swapchain's own)
+        }
+        // SAFETY: nothing uses them any more.
+        unsafe { self.ready.drain(..).for_each(|s| self.gpu.dev.destroy_semaphore(s, None)) };
+    }
+
+    /// The window as the driver saw it is gone (`Refusal::Lost`): seen anew. `resize` next.
+    pub fn again(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.quiet();
+            self.let_go();
+            // SAFETY: nothing uses them any more.
+            unsafe {
+                if self.raw != vk::SwapchainKHR::null() {
+                    self.gpu.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
+                }
+                self.gpu.surface.destroy_surface(self.surface.raw, None);
+            }
+            self.surface = self.gpu.surface(self.surface.of.0, self.surface.of.1)?;
+        }
+        Ok(())
+    }
+
+    /// Made again for the window as it is, shown as `how` says as far as the window can. Ok(false): nothing to show it on now
+    /// (minimized), and nothing changed.
+    pub fn resize(&mut self, size: (u32, u32), how: Showing) -> Result<bool, String> {
+        let g = self.gpu;
+        // SAFETY: the old swapchain goes once nothing uses it.
         unsafe {
             let caps = err("surface capabilities", g.surface.get_physical_device_surface_capabilities(g.pdev, self.surface.raw))?;
             let e = if caps.current_extent.width != u32::MAX { caps.current_extent } else { vk::Extent2D { width: size.0, height: size.1 } };
@@ -79,86 +211,157 @@ impl Swapchain {
             }
             let formats = err("surface formats", g.surface.get_physical_device_surface_formats(g.pdev, self.surface.raw))?;
             let wide = [(vk::Format::A2B10G10R10_UNORM_PACK32, vk::ColorSpaceKHR::HDR10_ST2084_EXT, false), (vk::Format::R16G16B16A16_SFLOAT, vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, true)];
-            let wide = if hdr { wide.iter().find_map(|w| formats.iter().find(|f| f.format == w.0 && f.color_space == w.1).map(|f| (f, w.2))) } else { None };
+            let wide = wide.iter().find_map(|w| formats.iter().find(|f| f.format == w.0 && f.color_space == w.1).map(|f| (f, w.2)));
+            self.offers_hdr = wide.is_some();
+            let wide = wide.filter(|_| how.hdr);
             let plain = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
             let f = wide.map(|w| w.0).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::B8G8R8A8_UNORM)).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::R8G8B8A8_UNORM)).or(formats.first()).ok_or("the window has no format")?;
             let modes = g.surface.get_physical_device_surface_present_modes(g.pdev, self.surface.raw).unwrap_or_default();
-            let want = match mode {
-                Present::Wait => vk::PresentModeKHR::FIFO,
-                Present::Newest => vk::PresentModeKHR::MAILBOX,
-                Present::Immediate => vk::PresentModeKHR::IMMEDIATE,
+            // (Asked for the newest at each refresh, a window that has no such thing shows them at once.)
+            let want: &[vk::PresentModeKHR] = match how.mode {
+                Present::Wait => &[],
+                Present::Newest => &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
+                Present::Immediate => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
             };
-            let pm = if modes.contains(&want) { want } else { vk::PresentModeKHR::FIFO };
+            let pm = want.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
             let n = (caps.min_image_count + 1).max(3).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
-            let info = vk::SwapchainCreateInfoKHR::default()
+            self.readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+            let use_ = vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_SRC);
+            // (The screen for itself only where it was asked for: a driver may otherwise change a display's mode for a window that
+            // covers it.)
+            let mut own_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if how.alone.is_some() { vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED } else { vk::FullScreenExclusiveEXT::DISALLOWED });
+            let mut own_screen = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(how.alone.unwrap_or(0) as vk::HMONITOR);
+            let mut info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface.raw)
                 .min_image_count(n)
                 .image_format(f.format)
                 .image_color_space(f.color_space)
                 .image_extent(e)
                 .image_array_layers(1)
-                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+                .image_usage(use_)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(if caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE } else { vk::CompositeAlphaFlagsKHR::INHERIT })
                 .present_mode(pm)
-                .clipped(false)
+                .clipped(true)
                 .old_swapchain(self.raw);
-            let raw = err("swapchain", g.swap.create_swapchain(&info, None))?;
-            self.views.clear();
-            for i in self.images.drain(..) {
-                std::mem::forget(i); // (the swapchain's own)
+            if g.alone.is_some() {
+                info = info.push_next(&mut own_info);
+                if how.alone.is_some() {
+                    info = info.push_next(&mut own_screen);
+                }
             }
+            self.quiet();
+            if let (Some(x), true) = (&g.alone, self.alone) {
+                let _ = x.release_full_screen_exclusive_mode(self.raw);
+                self.alone = false;
+            }
+            let made = err("swapchain", g.swap.create_swapchain(&info, None));
+            // (Retired by the attempt, whether it came to anything or not.)
+            self.let_go();
             if self.raw != vk::SwapchainKHR::null() {
-                let sems = self.ready.drain(..).chain(self.acquired.drain(..)).collect();
-                g.retire(Garbage::Swapchain(self.raw, sems));
+                g.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
             }
-            self.raw = raw;
+            self.version += 1;
+            self.how = how;
+            (self.width, self.height) = (0, 0);
+            self.raw = made?;
             let d = ImageDesc { kind: ImageKind::D2, format: match f.format { vk::Format::R8G8B8A8_UNORM => Format::RGBA8, vk::Format::A2B10G10R10_UNORM_PACK32 => Format(24), vk::Format::R16G16B16A16_SFLOAT => Format::RGBA16F, _ => Format::BGRA8 }, width: e.width, height: e.height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::COLOR, cube: false, recast: false };
-            for i in err("swapchain images", g.swap.get_swapchain_images(raw))? {
+            for i in err("swapchain images", g.swap.get_swapchain_images(self.raw))? {
                 let i = Image::borrowed(g, i, d, f.format);
                 self.views.push(g.view(&i, &ViewDesc { kind: ViewKind::D2, format: d.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: IDENTITY, usage: usage::COLOR })?);
                 self.images.push(i);
                 self.ready.push(err("semaphore", g.dev.create_semaphore(&Default::default(), None))?);
             }
-            for _ in 0..self.images.len() + 1 {
-                self.acquired.push(err("semaphore", g.dev.create_semaphore(&Default::default(), None))?);
+            self.hdr = wide.map(|w| w.1);
+            if let (Some(false), Some(x)) = (self.hdr, &g.hdr) {
+                x.set_hdr_metadata(&[self.raw], &[mastering()]);
             }
-            (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
-            gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
+            if let (Some(x), true) = (&g.alone, how.alone.is_some()) {
+                match x.acquire_full_screen_exclusive_mode(self.raw) {
+                    Ok(()) => self.alone = true,
+                    Err(e) => gpu_log!(1, "the screen is not the window's own ({e}): shown without borders"),
+                }
+            }
+            (self.width, self.height) = (e.width, e.height);
+            gpu_log!(0, "the window's frames: {}x{} {:?} {:?}, {} images, {pm:?}{}", e.width, e.height, f.format, f.color_space, self.images.len(), if self.alone { ", the screen its own" } else { "" });
             Ok(true)
         }
     }
 
-    /// The next image to draw on. None: the window changed, `resize` first.
-    pub fn acquire(&mut self) -> Result<Option<Presented>, String> {
-        self.turn = (self.turn + 1) % self.acquired.len();
-        let wait = self.acquired[self.turn];
-        // SAFETY: one more semaphore than images, used in turn: this one's last wait is over.
-        match unsafe { self.gpu.swap.acquire_next_image(self.raw, 1_000_000_000, wait, vk::Fence::null()) } {
-            Ok((i, _)) => Ok(Some(Presented { index: i as usize, wait, signal: self.ready[i as usize] })),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(None),
-            Err(e) => Err(format!("next image: {e}")),
-        }
+    /// Whether there is anything to draw on (`resize`).
+    pub fn there(&self) -> bool {
+        !self.images.is_empty()
     }
 
-    /// Presents an image. False: the window changed.
-    pub fn present(&mut self, p: Presented) -> Result<bool, String> {
-        let (w, s, i) = ([p.signal], [self.raw], [p.index as u32]);
-        let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&i);
-        // SAFETY: the queue is held.
-        match self.gpu.with_queue(|q| unsafe { self.gpu.swap.queue_present(q, &info) }) {
-            Ok(suboptimal) => Ok(!suboptimal),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(false),
-            Err(e) => Err(format!("present: {e}")),
+    /// An image to draw on that the window is done with; None: not yet. The next one is asked for at once, so that it is there when
+    /// the next frame wants it.
+    pub fn take(&mut self) -> Result<Option<usize>, Refusal> {
+        self.ask()?;
+        let Some(i) = self.asked else { return Ok(None) };
+        let g = self.gpu;
+        // SAFETY: the swapchain's own fence.
+        match unsafe { g.dev.get_fence_status(self.given) } {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) => return Err(refusal(e)),
+        }
+        // SAFETY: signalled, waited for by nobody.
+        unsafe { g.dev.reset_fences(&[self.given]) }.map_err(refusal)?;
+        self.asked = None;
+        Ok(Some(i))
+    }
+
+    /// Asks for the next image, if none is asked for.
+    fn ask(&mut self) -> Result<(), Refusal> {
+        if self.asked.is_some() || !self.there() {
+            return Ok(());
+        }
+        // SAFETY: the fence is not in use: no image is asked for.
+        match unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) } {
+            Ok((i, _)) => self.asked = Some(i as usize),
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {}
+            Err(e) => return Err(refusal(e)),
+        }
+        Ok(())
+    }
+
+    /// An image to draw to (`take` gave it; its contents are nothing), and what the work that draws it has to signal.
+    pub fn image(&self, i: usize) -> (&Image, &View, vk::Semaphore) {
+        (&self.images[i], &self.views[i], self.ready[i])
+    }
+
+    /// Hands an image over, its work submitted. May wait for the display.
+    pub fn present(&mut self, i: usize) -> Result<(), Refusal> {
+        let (w, s, k) = ([self.ready[i]], [self.raw], [i as u32]);
+        let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);
+        // SAFETY: the queue is held; the image was taken and drawn.
+        let r = self.gpu.showing(|q, _| unsafe { self.gpu.swap.queue_present(q, &info) });
+        // (The next one as soon as the window has it: asked for now, it is there when a frame wants it.)
+        let next = if r.is_ok() { self.ask() } else { Ok(()) };
+        match r {
+            Ok(false) => next,
+            Ok(true) => {
+                // (Shown, but not as well as it could be. Some say so for good: made again only for another size.)
+                // SAFETY: plain query.
+                let now = unsafe { self.gpu.surface.get_physical_device_surface_capabilities(self.gpu.pdev, self.surface.raw) };
+                if now.is_ok_and(|c| c.current_extent.width != u32::MAX && (c.current_extent.width, c.current_extent.height) != (self.width, self.height)) { Err(Refusal::Changed) } else { next }
+            }
+            Err(e) => Err(refusal(e)),
         }
     }
 }
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        self.views.clear();
-        for i in self.images.drain(..) {
-            std::mem::forget(i);
+        self.quiet();
+        self.let_go();
+        // SAFETY: nothing uses them any more.
+        unsafe {
+            if self.raw != vk::SwapchainKHR::null() {
+                self.gpu.swap.destroy_swapchain(self.raw, None);
+            }
+            self.gpu.surface.destroy_surface(self.surface.raw, None);
+            self.gpu.dev.destroy_fence(self.given, None);
         }
     }
 }

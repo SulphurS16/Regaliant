@@ -17,7 +17,7 @@ use crate::quick::{Map, Set};
 use crate::regs::Regs;
 use crate::space::Space;
 use crate::tape::{Op, Snapshot};
-use gpu::{Access, Commands, Gpu};
+use gpu::{Access, Commands, Gpu, Queue};
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -526,8 +526,13 @@ pub(crate) struct Part {
 
 /// What one recording is made of.
 pub(crate) struct Piece {
-    /// Counted from 1: they go to the card in this order.
+    /// Counted from 1, all together.
     pub number: u64,
+    /// The card's queue it goes to, and the piece before it there (0: none): those of one queue go in their order.
+    pub queue: Queue,
+    pub before: u64,
+    /// The piece of the other queue it comes after (0: none).
+    pub after: u64,
     pub parts: Vec<Part>,
     /// All that was recorded before it ended behind a barrier.
     pub clean: bool,
@@ -544,6 +549,9 @@ pub(crate) struct Piece {
 /// A piece recorded.
 pub(crate) struct Finished {
     number: u64,
+    queue: Queue,
+    before: u64,
+    after: u64,
     cmd: Option<gpu::Submission>,
     news: u64,
     held: Vec<Arc<crate::space::Import>>,
@@ -553,14 +561,24 @@ pub(crate) struct Finished {
     states: Vec<DrawState>,
     span: Option<(u32, u32)>,
     blocks: Vec<u64>,
+    /// Signalled once it is done (`build::Shown`): the submission ends with it.
+    signal: Option<gpu::Semaphore>,
 }
 
-/// What was submitted at once, for whoever waits for the card: the submission's number, the last piece in it, its flips, what it
-/// holds with the draws' states (a piece each), the card's clock before and after each piece, the blocks whose commands' data it
+impl Finished {
+    /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
+    pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
+        Finished { number, queue, before, after: 0, cmd: Some(s.work), news, held: Vec::new(), held_tex: Vec::new(), tickets: vec![ticket], did: Vec::new(), states: Vec::new(), span: None, blocks: Vec::new(), signal: Some(s.signal) }
+    }
+}
+
+/// What was submitted at once, for whoever waits for the card: the submission's number and queue, the pieces in it, its flips, what
+/// it holds with the draws' states (a piece each), the card's clock before and after each piece, the blocks whose commands' data it
 /// read last.
 pub(crate) struct Done {
     pub submission: u64,
-    pub piece: u64,
+    pub queue: Queue,
+    pub pieces: Vec<u64>,
     pub tickets: Vec<u64>,
     pub did: Vec<(Vec<Did>, Vec<DrawState>)>,
     pub spans: Vec<(u32, u32)>,
@@ -582,15 +600,33 @@ impl Done {
 const BLOCK: u64 = 256 << 10;
 const BLOCKS: u64 = 256;
 
+/// Pieces on their way at once are fewer than this by far.
+const PIECES: u64 = 1 << 14;
+
 /// The submissions' order (`Shared::deliver`).
 struct Outbox {
-    /// The next piece to go.
-    next: u64,
     ready: BTreeMap<u64, Finished>,
+    /// The last piece sent of each queue.
+    last: [u64; 2],
+    /// The last pieces sent and the submissions they went in, by the piece's number (modulo `PIECES`).
+    sent: Vec<(u64, u64)>,
+    /// All pieces up to this one were sent.
+    through: u64,
     /// Somebody is sending.
     busy: bool,
     /// The game's submissions whose memory the card has been brought (`Piece::news`).
     news: u64,
+}
+
+impl Outbox {
+    /// The submission piece `n` went in.
+    fn went(&self, n: u64) -> Option<u64> {
+        self.sent.get((n % PIECES) as usize).filter(|x| x.0 == n).map(|x| x.1)
+    }
+    /// It is its turn in its queue, and what it comes after went to the card.
+    fn may_go(&self, f: &Finished) -> bool {
+        f.before == self.last[f.queue as usize] && (f.after == 0 || self.went(f.after).is_some())
+    }
 }
 
 /// What all who record share.
@@ -623,9 +659,11 @@ pub(crate) struct Shared {
     go: Condvar,
     out: Mutex<Outbox>,
     sent: Condvar,
-    done: Mutex<mpsc::Sender<Done>>,
-    /// The last piece the card is done with, and all before it.
-    pub finished: AtomicU64,
+    /// By queue.
+    done: [Mutex<mpsc::Sender<Done>>; 2],
+    /// All pieces up to this one are done, and which of the others are, by their number (modulo `PIECES`).
+    finished: AtomicU64,
+    over: Vec<AtomicU64>,
     /// Submissions of the game's that have come.
     pub came: AtomicU64,
     /// The card's clock is noted around each piece.
@@ -641,7 +679,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, programs: Arc<Programs>, counts: Arc<Counts>, done: mpsc::Sender<Done>) -> Result<Arc<Shared>, String> {
+    pub fn new(host: Arc<dyn Host>, space: &'static Space, images: &'static Images, programs: Arc<Programs>, counts: Arc<Counts>, done: [mpsc::Sender<Done>; 2]) -> Result<Arc<Shared>, String> {
         let gpu = space.gpu();
         Ok(Arc::new(Shared {
             gpu,
@@ -661,10 +699,11 @@ impl Shared {
             back: Condvar::new(),
             work: Mutex::default(),
             go: Condvar::new(),
-            out: Mutex::new(Outbox { next: 1, ready: BTreeMap::new(), busy: false, news: 0 }),
+            out: Mutex::new(Outbox { ready: BTreeMap::new(), last: [0; 2], sent: vec![(0, 0); PIECES as usize], through: 0, busy: false, news: 0 }),
             sent: Condvar::new(),
-            done: Mutex::new(done),
+            done: done.map(Mutex::new),
             finished: AtomicU64::new(0),
+            over: (0..PIECES).map(|_| AtomicU64::new(0)).collect(),
             came: AtomicU64::new(0),
             clock: AtomicBool::new(false),
             skip: AtomicU64::new(0),
@@ -736,7 +775,8 @@ impl Shared {
             .count()
     }
 
-    /// A piece is recorded: it goes to the card with those after it, once all before it went.
+    /// A piece is recorded: it goes to the card with those behind it in its queue, once all before it there went, and what it comes
+    /// after in the other one.
     pub fn deliver(&self, f: Finished) {
         let mut g = self.out.lock();
         g.ready.insert(f.number, f);
@@ -744,22 +784,27 @@ impl Shared {
             return;
         }
         g.busy = true;
-        loop {
-            let mut l = Vec::new();
-            loop {
-                let n = g.next;
-                let Some(f) = g.ready.remove(&n) else { break };
-                g.next += 1;
-                l.push(f);
+        while let Some(n) = g.ready.values().find(|f| g.may_go(f)).map(|f| f.number) {
+            let mut l: Vec<Finished> = g.ready.remove(&n).into_iter().collect();
+            let (queue, after) = (l[0].queue, l[0].after);
+            g.last[queue as usize] = n;
+            // (Those that come after nothing the first doesn't: one submission has one wait, and one signal at its end.)
+            while let Some(n) = g.ready.values().find(|f| f.queue == queue && l.last().is_some_and(|x| x.signal.is_none())).filter(|f| g.may_go(f) && (f.after == 0 || g.went(f.after) <= g.went(after))).map(|f| f.number) {
+                l.extend(g.ready.remove(&n));
+                g.last[queue as usize] = n;
             }
-            if l.is_empty() {
-                break;
-            }
-            let news = g.news;
+            let (news, after) = (g.news, g.went(after).unwrap_or(0));
+            let pieces: Vec<u64> = l.iter().map(|f| f.number).collect();
             drop(g);
-            let now = self.send(l, news);
+            let (now, s) = self.send(l, queue, after, news);
             g = self.out.lock();
             g.news = now;
+            for n in pieces {
+                g.sent[(n % PIECES) as usize] = (n, s);
+            }
+            while g.went(g.through + 1).is_some() {
+                g.through += 1;
+            }
         }
         g.busy = false;
         self.sent.notify_all();
@@ -768,27 +813,54 @@ impl Shared {
     /// Waits until every piece up to `number` went to the card.
     pub fn rest(&self, number: u64) {
         let mut g = self.out.lock();
-        while g.next <= number || g.busy {
+        while g.through < number || g.busy {
             self.sent.wait(&mut g);
         }
     }
 
-    /// Submits pieces one after another, with what the processor wrote since in front of them where one of them may read it; how
-    /// many of the game's submissions the card has the memory of then (`news`: before).
-    fn send(&self, mut l: Vec<Finished>, news: u64) -> u64 {
+    /// Whether the card is done with piece `n`.
+    pub fn over(&self, n: u64) -> bool {
+        n <= self.finished.load(Acquire) || self.over[(n % PIECES) as usize].load(Acquire) == n
+    }
+
+    /// All pieces up to this one are done.
+    pub fn finished(&self) -> u64 {
+        self.finished.load(Acquire)
+    }
+
+    /// The card is done with these.
+    pub fn ended(&self, pieces: &[u64]) {
+        for &n in pieces {
+            self.over[(n % PIECES) as usize].store(n, Release);
+        }
+        // (Two threads may be here, for the two queues: each goes on where the other got to.)
+        loop {
+            let n = self.finished.load(Acquire);
+            if self.over[((n + 1) % PIECES) as usize].load(Acquire) != n + 1 {
+                break;
+            }
+            let _ = self.finished.compare_exchange(n, n + 1, AcqRel, Acquire);
+        }
+    }
+
+    /// Submits pieces of one queue one after another, after submission `after` of the other, with what the processor wrote since in
+    /// front of them where one of them may read it; how many of the game's submissions the card has the memory of then (`news`:
+    /// before), and the submission's number.
+    fn send(&self, mut l: Vec<Finished>, queue: Queue, after: u64, news: u64) -> (u64, u64) {
         let up = |a: &AtomicU64, n: u64| a.fetch_add(n, Relaxed);
         // (Counted before it is looked at: what these wrote before they were submitted is there.)
         let came = self.came.load(Acquire);
         let follow = l.iter().any(|f| f.news > news);
         let work: Vec<gpu::Submission> = l.iter_mut().filter_map(|f| f.cmd.take()).collect();
         let mut failed = None;
-        let sent = self.space.submit_with(work, follow, &mut |e| failed = Some(e));
+        let signal = l.last().and_then(|f| f.signal);
+        let sent = self.space.submit_to(queue, after, work, follow, signal, &mut |e| failed = Some(e));
         if let Some(e) = failed {
             self.once("settle", 2, &format!("render: {e}"));
         }
-        let mut d = Done { submission: 0, piece: 0, tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), blocks: Vec::new() };
+        let mut d = Done { submission: 0, queue, pieces: Vec::new(), tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), blocks: Vec::new() };
         for f in l {
-            d.piece = f.number;
+            d.pieces.push(f.number);
             d.tickets.extend(f.tickets);
             d.did.push((f.did, f.states));
             d.spans.extend(f.span);
@@ -803,8 +875,9 @@ impl Shared {
             }
             Err(e) => self.host.say(2, &format!("render: submitting: {e}")),
         }
-        let _ = self.done.lock().send(d);
-        if follow { came } else { news }
+        let n = d.submission;
+        let _ = self.done[queue as usize].lock().send(d);
+        (if follow { came } else { news }, n)
     }
 
     /// Blocks the card is done with.
@@ -849,6 +922,8 @@ struct Tally {
 
 pub(crate) struct Recorder {
     shared: Arc<Shared>,
+    /// The card's queue the piece under way goes to.
+    side: Queue,
     gpu: &'static Gpu,
     host: Arc<dyn Host>,
     space: &'static Space,
@@ -938,6 +1013,7 @@ pub(crate) struct Recorder {
 impl Recorder {
     pub fn new(shared: Arc<Shared>) -> Recorder {
         Recorder {
+            side: Queue::Main,
             gpu: shared.gpu,
             host: shared.host.clone(),
             space: shared.space,
@@ -1013,7 +1089,7 @@ impl Recorder {
     /// Records a piece.
     pub fn run(&mut self, p: Piece) -> Finished {
         let from = std::time::Instant::now();
-        self.recording = p.number;
+        (self.recording, self.side) = (p.number, p.queue);
         self.measure(p.round);
         self.sync = Order { work: !p.clean, pass: !p.clean, ..Order::default() };
         self.cleared = self.shared.cleared.lock().clone();
@@ -1033,7 +1109,7 @@ impl Recorder {
             }
             self.queues[part.queue] = Some(std::mem::take(&mut self.q));
         }
-        let f = self.finish(p.number, p.closes, p.news, p.tickets);
+        let f = Finished { queue: p.queue, before: p.before, after: p.after, ..self.finish(p.number, p.closes, p.news, p.tickets) };
         // (Nothing here keeps what others let go: whoever records next may be another.)
         self.last = None;
         self.near.fill_with(|| None);
@@ -1098,6 +1174,9 @@ impl Recorder {
         let room = Vec::with_capacity(self.did.len());
         Finished {
             number,
+            queue: Queue::Main,
+            before: 0,
+            after: 0,
             cmd: self.cmd.take().map(|c| c.finish()),
             news,
             held: std::mem::take(&mut self.held),
@@ -1107,6 +1186,7 @@ impl Recorder {
             states: std::mem::take(&mut self.states),
             span,
             blocks: std::mem::take(&mut self.blocks),
+            signal: None,
         }
     }
 
@@ -1329,7 +1409,7 @@ impl Recorder {
 
     fn cmd(&mut self) -> &mut Commands {
         if self.cmd.is_none() {
-            match self.gpu.commands() {
+            match self.gpu.commands_on(self.side) {
                 Ok(c) => self.cmd = Some(c),
                 Err(e) => panic!("render: no recording: {e}"),
             }
@@ -1943,6 +2023,10 @@ impl Recorder {
     fn draw(&mut self, what: Args) {
         if self.over() {
             return;
+        }
+        if self.side != Queue::Main {
+            self.once("beside", 2, "render: a draw in one of the game's compute queues");
+            return self.leave("draw in a compute queue");
         }
         // What it draws: the arguments in the command, or where the card reads them.
         let indirect = match what {

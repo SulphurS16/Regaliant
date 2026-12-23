@@ -66,17 +66,24 @@ impl agc::build::Host for GameHost {
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, out.as_mut_ptr(), out.len()) };
         true
     }
-    fn flip(&self, w: &[u32]) -> Option<u64> {
+    fn room(&self, w: &[u32]) -> bool {
+        present::room(w[1] as i32)
+    }
+    fn flip(&self, w: &[u32]) -> Option<agc::build::Flip> {
         // (The library's words: handle, index, mode, argument low, high.)
         let (handle, index) = (w.first().copied()? as i32, w.get(1).copied()? as i32);
         let arg = w.get(3).copied().unwrap_or(0) as u64 | (w.get(4).copied().unwrap_or(0) as u64) << 32;
-        match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, 0) {
-            Ok(t) => Some(t),
+        // (The flip carries its picture's number: 0, none in the window.)
+        let (shown, number) = present::draw(index).unzip();
+        let ticket = match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, number.unwrap_or(0)) {
+            Ok(t) => t,
             Err(e) => {
                 crate::warn!("render: a flip of buffer {index} (handle {handle}) refused by the display: {e:#x}");
-                None
+                // (What was drawn goes out with the next frame's: no ticket has this number.)
+                u64::MAX
             }
-        }
+        };
+        Some(agc::build::Flip { ticket, shown })
     }
     fn flip_done(&self, ticket: u64) {
         crate::hle::libs::videoout::commit_flip(ticket);
@@ -195,6 +202,13 @@ impl agc::build::Host for GameHost {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// The display took a frame or gave an image back: the builder looks at what waits for that.
+pub fn look() {
+    if let Some(b) = BUILDER.get() {
+        b.look();
     }
 }
 

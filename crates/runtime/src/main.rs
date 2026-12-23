@@ -690,7 +690,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
         // (`capture on|off` is the mouse's test capture, not main's frame capture: refused with
         // the rest since 0.2.0, the scripted mouse look never turned the camera, 2026-12-17.)
         let input_capture = cmd == "capture" && matches!(parts.clone().next(), Some("on" | "off"));
-        if (native_rt::own() || render::on()) && MAIN_RENDERER_COMMANDS.contains(&cmd) && !input_capture {
+        if (native_rt::own() || render::on() && cmd != "wshot") && MAIN_RENDERER_COMMANDS.contains(&cmd) && !input_capture {
             warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
             continue;
         }
@@ -882,6 +882,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 if native_rt::own() {
                     let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                     native_rt::present::request_burst(name, count.clamp(1, 3600), width);
+                } else if render::on() {
+                    // (The same: every frame that reaches the window.)
+                    render::present::burst(name, count.clamp(1, 3600), rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0));
                 } else {
                     let count = count.clamp(1, 600);
                     let half = rest.contains(&"half");
@@ -982,7 +985,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "wshot" => {
                 // The next presented frame as the window shows it
                 // (`window-<n>.png` in the run directory).
-                gpu::vk::present::shot_next();
+                if render::on() {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    render::present::burst(format!("window-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), 1, 0);
+                } else {
+                    gpu::vk::present::shot_next();
+                }
                 Ok(())
             }
             "window" => {

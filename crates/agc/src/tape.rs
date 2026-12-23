@@ -88,6 +88,9 @@ pub enum Op {
 
 /// The port's own operations a submission is asked about by themselves: the flip and the branch.
 pub const FLIP: u32 = 1;
+
+/// The engine's graphics queue among those submissions name; its other queues only compute.
+pub const GRAPHICS: u32 = u32::MAX;
 pub const BRANCH: u32 = 8;
 /// A compute queue's reset (its SH registers cleared) and the context state operation (0 clear, 1
 /// push, 2 pop, 3 push and clear), as the library's writers number them.
