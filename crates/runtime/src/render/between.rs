@@ -162,20 +162,19 @@ pub fn least_apart() -> Duration {
 /// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between, and
 /// no more than `limit` a second are shown. One more is right
 /// - where nearly a third more pictures are shown with it,
-/// - where the card's work for it hardly holds the engine's own frames up (an eighth longer at most) or they still come more than 240 times a second,
-/// - and where the limit's share for them doesn't either, or they still come sixty times a second, as on the console: 82 of them with one
-///   between fill a 165 Hz display evenly, where 90 alone come after one refresh and after two by turns.
+/// - and where neither the card's work for it nor the limit's share hold the engine's own frames up much (an eighth longer at most), or they
+///   still come sixty times a second, as on the console: 66 of them with 66 between, 132 pictures, are better than 82 alone (the courtyard beside
+///   another port, 2026-12-23), and 82 with one between fill a 165 Hz display evenly, where 90 alone come after one refresh and after two by turns.
 ///
 /// What there is `now` stays where it wouldn't come: the number is not to change all the time.
 fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
     let own = own.max(work.0);
     // The engine's own frame with so many between: by the card's work, and held for the limit; what is shown then.
-    let busy = |n: usize| own.max(work.0 + n as f64 * work.1);
-    let with = |n: usize| busy(n).max((n + 1) as f64 * 1e3 / limit);
+    let with = |n: usize| own.max(work.0 + n as f64 * work.1).max((n + 1) as f64 * 1e3 / limit);
     let shown = |n: usize| (n + 1) as f64 / with(n);
     let right = |n: usize| {
-        let (more, longer, quick) = if n > now { (1.3, 1.12, 3.7) } else { (1.12, 1.3, 4.25) };
-        busy(n) <= (own * longer).max(quick) && with(n) <= (own * longer).max(16.9) && shown(n) >= shown(n - 1) * more
+        let (more, longer, least) = if n > now { (1.3, 1.12, 16.9) } else { (1.12, 1.3, 17.6) };
+        with(n) <= (own * longer).max(least) && shown(n) >= shown(n - 1) * more
     };
     (1..=MOST as usize).take_while(|n| right(*n)).last().unwrap_or(0)
 }
@@ -518,7 +517,12 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
             {
                 LAYER.store(a, Relaxed);
             }
-            if color != 0 { target(s, color, ((a >> 14 & 0x3FFF) + 1, (a & 0x3FFF) + 1)) } else { target(s, 0, ((z & 0x3FFF) + 1, (z >> 16 & 0x3FFF) + 1)) }
+            // (What goes to the display is of the picture, whatever its shape.)
+            if color != 0 && s.size.0 != 0 && crate::hle::libs::videoout::is_display_buffer(color) {
+                true
+            } else if color != 0 {
+                target(s, color, ((a >> 14 & 0x3FFF) + 1, (a & 0x3FFF) + 1))
+            } else { target(s, 0, ((z & 0x3FFF) + 1, (z >> 16 & 0x3FFF) + 1)) }
         }
         Op::Private { op: agc::tape::CLEAR_COLOR | agc::tape::CLEAR_DEPTH, .. } => target(s, w[0] as u64 | (w[1] as u64) << 32, (w[2], w[3])),
         _ => false,
@@ -620,13 +624,15 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
         _ => a,
     };
     let (far, turned) = between::apart(&a, &b);
-    if far > FAR.0 || turned > FAR.1 {
+    // (How much more the next one sees to every side.)
+    let wider = next.as_ref().map_or(1.0, |c| (c.fov_y / 2.0).tan() / (p.cam.fov_y / 2.0).tan());
+    if far > FAR.0 || turned > FAR.1 || !(0.8..1.25).contains(&wider) {
         COUNTS[5].fetch_add(1, Relaxed);
         return Some(Vec::new());
     }
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
     let t = Instant::now();
-    let l = s.make(&p, &a, &b).unwrap_or_else(|e| {
+    let l = s.make(&p, &a, &b, wider).unwrap_or_else(|e| {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
             crate::warn!("render: between: no pictures: {e}");
@@ -720,8 +726,17 @@ impl Kind {
     }
 }
 
-/// `old` for a camera that looks from `to`, a part `f` of the way from this frame's (`from`) to the next one's.
-fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows, f: f32) -> Vec<f32> {
+/// Where a picture between looks from, a part `f` of the way from this frame's camera (`from`) to the next one's, and how much further to every side
+/// than this frame's (the angle of view may be on its way too).
+struct There {
+    from: Rows,
+    to: Rows,
+    f: f32,
+    wider: f32,
+}
+
+/// `old` for a picture between.
+fn renewed(kind: Kind, old: &[f32], &There { ref from, ref to, f, wider }: &There) -> Vec<f32> {
     let mut v = old.to_vec();
     match kind {
         Kind::View => {
@@ -729,7 +744,9 @@ fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows, f: f32) -> Vec<f32> 
             if let Some(c) = between::camera(&v) {
                 let (far, turned) = between::apart(&c.back, from);
                 if far < 0.01 && turned < 0.05 {
+                    between::zoom(&mut v, wider);
                     between::turn(&mut v, to, &c.back);
+                    between::zoom_before(&mut v, wider);
                     v[between::TIME_BEFORE] = v[between::TIME];
                 }
             }
@@ -741,7 +758,10 @@ fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows, f: f32) -> Vec<f32> 
         }),
         Kind::Fog => v.chunks_exact_mut(between::FOG_RECORD).filter(|b| between::fog(b, from)).for_each(|b| between::refog(b, from, to)),
         Kind::Probes => v.chunks_exact_mut(between::PROBE).filter(|b| between::probe(b, from)).for_each(|b| between::reprobe(b, to)),
-        Kind::Rows(_) => between::from_the_world_anew(&mut v, from, to),
+        Kind::Rows(_) => {
+            between::from_the_world_anew(&mut v, from, to);
+            between::zoom_rows(&mut v, wider);
+        }
         Kind::Blur => v.iter_mut().for_each(|x| *x /= f),
     }
     v
@@ -755,7 +775,7 @@ struct Carried {
 }
 
 impl State {
-    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows) -> Result<Vec<Picture>, String> {
+    fn make(&mut self, p: &Plan, a: &Rows, b: &Rows, wider: f32) -> Result<Vec<Picture>, String> {
         let gpu = super::gpu().ok_or("no device")?;
         let to = card(p.seen.to, 4 * between::DWORDS as u64).ok_or("the view's block isn't on the card")?;
         // The view's blocks, by the pieces they are for; what is renewed where it lies.
@@ -814,7 +834,7 @@ impl State {
         let mut out = Vec::new();
         for k in 1..=p.n {
             let f = k as f32 / (p.n + 1) as f32;
-            let now = between::between(&from, b, f);
+            let now = There { from, to: between::between(&from, b, f), f, wider: 1.0 + (wider - 1.0) * f };
             let Some((shown, number)) = super::present::more(p.index) else { break };
             let new = gpu.staging_buffer(bytes)?;
             let mut at = 0u64;
@@ -833,7 +853,7 @@ impl State {
             }
             c.barriers();
             for (kind, s) in &there {
-                let o = put(&renewed(*kind, &s.old, &from, &now, f));
+                let o = put(&renewed(*kind, &s.old, &now));
                 c.copy_buffer(&new, o, s.at.import.buffer(), s.offset, 4 * s.old.len() as u64);
             }
             for t in &things {
@@ -847,7 +867,7 @@ impl State {
             c.label_end();
             let views = marks
                 .iter()
-                .map(|(m, old)| Ok((*m, block(gpu, &new, put(&renewed(Kind::View, old, &from, &now, f)), &to)?)))
+                .map(|(m, old)| Ok((*m, block(gpu, &new, put(&renewed(Kind::View, old, &now)), &to)?)))
                 .collect::<Result<Vec<(u64, Submission)>, String>>()?;
             schedule(number, p.of, f);
             out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number, own: super::upscale::between(k, p.n, p.view + 1) });
@@ -1011,6 +1031,31 @@ struct Times {
     /// The engine's frame shown last, when, and the time from one to the next.
     shown: Option<(u64, Instant)>,
     each: Duration,
+    /// When the last picture was handed over, and the times from each of the last ones to the next.
+    last: Option<Instant>,
+    gaps: VecDeque<Duration>,
+}
+
+impl Times {
+    fn handed_over(&mut self, now: Instant) {
+        if let Some(l) = self.last.replace(now) {
+            self.gaps.push_back(now - l);
+            if self.gaps.len() > 512 {
+                self.gaps.pop_front();
+            }
+        }
+    }
+    /// In words: how far apart the last pictures were handed over: the middle one of the times, how many of them were a quarter off it, the longest.
+    fn said(&self) -> String {
+        let mut l: Vec<f64> = self.gaps.iter().map(|g| g.as_secs_f64() * 1e3).collect();
+        if l.len() < 32 {
+            return String::new();
+        }
+        l.sort_by(f64::total_cmp);
+        let middle = l[l.len() / 2];
+        let off = l.iter().filter(|g| (*g - middle).abs() > 0.25 * middle).count();
+        format!("; the last {} pictures came {middle:.2} ms apart, {:.0} % of them a quarter off that, the longest {:.1}", l.len(), 100.0 * off as f64 / l.len() as f64, l[l.len() - 1])
+    }
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
@@ -1036,12 +1081,13 @@ pub fn done(ticket: u64) {
 
 /// The engine's frame `number` was handed over: its pictures follow at their moments. (What was still to come before it went with it.)
 pub fn shown(number: u64) {
-    if MODE.load(Relaxed) == 0 {
-        return;
-    }
     let now = Instant::now();
     let mut g = TIMES.lock();
     let t = g.get_or_insert_default();
+    t.handed_over(now);
+    if MODE.load(Relaxed) == 0 {
+        return;
+    }
     let late = t.coming.iter().filter(|c| c.number < number).count();
     COUNTS[9].fetch_add(late as u64, Relaxed);
     t.coming.retain(|c| c.number > number);
@@ -1077,6 +1123,7 @@ fn show() {
             continue;
         }
         t.coming.pop_front();
+        t.handed_over(now);
         COUNTS[8].fetch_add(1, Relaxed);
         drop(g);
         super::present::show(number);
@@ -1090,10 +1137,10 @@ pub fn status() -> String {
         return String::new();
     }
     let made = (c(1) + c(2)).max(1) as f64;
-    let each = TIMES.lock().as_ref().map_or(0.0, |t| t.each.as_secs_f64() * 1e3);
+    let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}\n",
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
         c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }
@@ -1119,6 +1166,8 @@ mod tests {
         let none = f64::MAX;
         // The courtyard on a 4090 (2026-12-23): 11 ms of the engine, 6.7 of the card, some 4 more for a picture.
         assert_eq!(room(0, 11.0, (6.7, 4.0), none), 1);
+        // The same beside another port: 66 of the engine's and as many between for 82.
+        assert_eq!(room(0, 12.2, (9.0, 6.1), none), 1);
         // The card is what holds the engine up: none.
         assert_eq!(room(1, 11.0, (13.0, 8.0), none), 0);
         // A quick card: never more than three.
@@ -1129,6 +1178,6 @@ mod tests {
         assert_eq!(room(0, 8.0, (4.0, 3.0), 120.0), 0);
         assert_eq!(room(0, 16.7, (4.0, 3.0), 165.0), 2);
         // What is there stays where it wouldn't come.
-        assert_eq!([0, 1].map(|now| room(now, 11.0, (6.7, 6.0), none)), [0, 1]);
+        assert_eq!([0, 1].map(|now| room(now, 15.0, (9.0, 8.2), none)), [0, 1]);
     }
 }

@@ -587,6 +587,11 @@ pub fn buffer_busy(handle: i32, index: i32) -> bool {
     port(handle, |p| p.current == index || p.pending.iter().any(|f| f.index == index)).unwrap_or(false)
 }
 
+/// Whether one of them lies at `a`.
+pub fn is_display_buffer(a: u64) -> bool {
+    PORT.lock().as_ref().is_some_and(|p| p.buffers.iter().flatten().any(|b| b.addr == a))
+}
+
 pub fn display_buffer(index: i32) -> Option<(DisplayBuffer, BufferAttr)> {
     let g = PORT.lock();
     let p = g.as_ref()?;

@@ -123,6 +123,39 @@ pub fn turn(b: &mut [f32], back: &Rows, before: &Rows) {
     }
 }
 
+/// The block `b` with a projection that sees `wider` as far to the sides and up and down (what an angle of view becomes on its way to another's):
+/// before its camera is turned (`turn`), which works the rest out from it.
+pub fn zoom(b: &mut [f32], wider: f32) {
+    for r in 0..2 {
+        b[5 * r] /= wider;
+        b[0x40 / 4 + 5 * r] *= wider;
+    }
+}
+
+/// The ways to the picture before in a block that was zoomed and turned, for the angle that picture was drawn at (`zoom` undone in them).
+pub fn zoom_before(b: &mut [f32], wider: f32) {
+    for at in [0x140 / 4, 0x180 / 4] {
+        zoom_rows(&mut b[at..at + 16], 1.0 / wider);
+    }
+}
+
+/// Rows from the world through the view (`from_the_world`) for a projection that sees `wider` as far: the picture's own first two, or as a
+/// texture is read (where the middle is a half). The view's own three stay.
+pub fn zoom_rows(rows: &mut [f32], wider: f32) {
+    if rows.len() < 16 {
+        return;
+    }
+    let ahead: [f32; 4] = std::array::from_fn(|c| rows[12 + c]);
+    let long = ahead[..3].iter().map(|x| x * x).sum::<f32>().max(1e-12);
+    for r in 0..2 {
+        // (What of the row goes with the way ahead isn't scaled: the shift for the anti-aliasing, the texture's half.)
+        let k = (0..3).map(|c| rows[4 * r + c] * ahead[c]).sum::<f32>() / long;
+        for c in 0..4 {
+            rows[4 * r + c] = (rows[4 * r + c] - k * ahead[c]) / wider + k * ahead[c];
+        }
+    }
+}
+
 /// `back` moved by `way` (to the right, up, ahead) in its own directions, then turned to the right and up by so many degrees.
 pub fn moved(back: &Rows, way: [f32; 3], right: f32, up: f32) -> Rows {
     let ((sy, cy), (sp, cp)) = (right.to_radians().sin_cos(), up.to_radians().sin_cos());
@@ -492,6 +525,31 @@ mod tests {
             assert!(m.iter().zip(of(&b)).all(|(x, y)| (x - y).abs() < 2e-4 * y.abs().max(1.0)), "{m:?}");
         }
         assert!(!from_the_world(&[0.0; 16], &a) && !from_the_world(&[1.0; 16], &a));
+    }
+
+    #[test]
+    fn a_view_on_its_way_to_another_angle() {
+        // Twice as far to the sides: a point at the picture's edge comes to half way.
+        let mut b = block(&HERE, &HERE);
+        let at = std::array::from_fn(|k| HERE[k][3] + HERE[k][0] * 7.0 + HERE[k][1] * 1.0 + HERE[k][2] * 10.0);
+        let was = picture(&b[0xc0 / 4..], at);
+        let mut rows: Vec<f32> = b[0xc0 / 4..0xc0 / 4 + 16].to_vec();
+        // (As a texture is read: from 0 to 1.)
+        let mut read: Vec<f32> = (0..16).map(|k| if k < 8 { 0.5 * rows[k] * if k < 4 { 1.0 } else { -1.0 } + 0.5 * rows[12 + k % 4] } else { rows[k] }).collect();
+        let c = camera(&b).unwrap();
+        zoom(&mut b, 2.0);
+        turn(&mut b, &c.back, &c.before);
+        zoom_rows(&mut rows, 2.0);
+        zoom_rows(&mut read, 2.0);
+        let (now, own, uv) = (picture(&b[0xc0 / 4..], at), picture(&rows, at), picture(&read, at));
+        for k in 0..2 {
+            assert!((now[k] - 0.5 * was[k]).abs() < 1e-3 && (own[k] - now[k]).abs() < 1e-3, "{was:?} {now:?} {own:?}");
+            let read = if k == 0 { 0.5 + 0.5 * now[k] } else { 0.5 - 0.5 * now[k] };
+            assert!((uv[k] - read).abs() < 1e-3, "{uv:?} {now:?}");
+        }
+        // And back from the picture into the world.
+        let q = picture(&b[0x100 / 4..], now);
+        assert!((0..3).all(|k| (q[k] - at[k]).abs() < 0.03), "{q:?} for {at:?}");
     }
 
     #[test]
