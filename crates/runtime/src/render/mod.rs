@@ -84,6 +84,8 @@ impl agc::build::Host for GameHost {
         let (shown, number) = present::draw(index).unzip();
         between::flipped(index, number.unwrap_or(0));
         upscale::follow();
+        // (The engine's lists of commands lie in the frame allocators' blocks, those that have a copy on the card.)
+        agc::tape::frame_over(&space().map_or(Vec::new(), |s| s.twins()));
         let ticket = match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, number.unwrap_or(0)) {
             Ok(t) => t,
             Err(e) => {

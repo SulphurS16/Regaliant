@@ -158,8 +158,8 @@ pub fn set_on(v: bool) {
 
 /// Counters for the status report: entries put, segments begun, puts that went the slow way,
 /// patches, patches that found no entry, patches that went the slow way, patches of commands a
-/// submission had taken already (the run copied first where one still holds it).
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// submission had taken already (the run copied first where one still holds it), segments let go (`frame_over`).
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn count(i: usize) {
     COUNTS[i].fetch_add(1, Ordering::Relaxed);
@@ -283,6 +283,8 @@ struct Seg {
     taken: Vec<(Arc<Run>, usize)>,
     /// Those since.
     open: Run,
+    /// The frame (`FRAMES`) in which it was begun or a submission asked for it last.
+    used: u64,
 }
 
 impl Seg {
@@ -331,6 +333,54 @@ impl Seg {
 }
 
 type SegRef = Arc<Mutex<Seg>>;
+
+/// Frames of the engine's that are over (`frame_over`).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// So many frames after a submission asked for them last, commands in passing memory go. (The engine is two or three frames ahead of who counts them.)
+const AGE: u64 = 8;
+/// Those no submission ever asked for go after so many.
+const NEVER_ASKED: u64 = 240;
+/// So many segments are looked at a frame: all of them within a few, and nobody who writes waits long for the index.
+const LOOKED_AT: usize = 1024;
+
+/// Where the last look stopped, and the memory that passes.
+static LOOK: Mutex<(u64, Vec<(u64, u64)>)> = Mutex::new((0, Vec::new()));
+
+/// A frame of the engine's is over. Its lists of commands lie in memory that is written anew for later frames (`passing`: from, to), and what is kept
+/// of them went only when the engine wrote over them: that memory goes round once in a hundred frames, and until 2026-12-23 the commands
+/// of as many were kept, 1 GB in a fight (19,692 segments). Now they go some frames after their submission. Lists elsewhere stay: those are
+/// written once and submitted again and again.
+pub fn frame_over(passing: &[(u64, u64)]) {
+    let now = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut look = LOOK.lock();
+    if look.1 != passing {
+        look.1 = passing.to_vec();
+    }
+    // (Let go outside the index's lock.)
+    let mut gone: Vec<(Vec<(Arc<Run>, usize)>, Run)> = Vec::new();
+    let mut index = INDEX.lock();
+    let (mut old, mut last, mut n) = (Vec::new(), 0, 0);
+    for (&at, s) in index.range(look.0..).take(LOOKED_AT) {
+        (last, n) = (at, n + 1);
+        if !passing.iter().any(|p| at >= p.0 && at < p.1) {
+            continue;
+        }
+        let mut g = s.lock();
+        let age = now.saturating_sub(g.used);
+        if age > if g.open.entries.is_empty() { AGE } else { NEVER_ASKED } {
+            // (A thread that wrote here last may still name it: with this end nothing continues it.)
+            g.end = u64::MAX;
+            gone.push((std::mem::take(&mut g.taken), std::mem::take(&mut g.open)));
+            old.push(at);
+        }
+    }
+    for at in &old {
+        index.remove(at);
+    }
+    look.0 = if n < LOOKED_AT { 0 } else { last + 1 };
+    drop(index);
+    COUNTS[7].fetch_add(old.len() as u64, Ordering::Relaxed);
+}
 
 /// The segments by their first address; disjoint.
 static INDEX: Mutex<BTreeMap<u64, SegRef>> = Mutex::new(BTreeMap::new());
@@ -408,6 +458,7 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
         let mut s = seg.lock();
         s.open.push(e, words);
         s.end = end;
+        s.used = FRAMES.load(Ordering::Relaxed);
     }
     drop(index);
     CUR.with(|c| *c.borrow_mut() = Some(Cur { cb, seg, limit }));
@@ -415,7 +466,7 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
 
 fn new_seg(index: &mut BTreeMap<u64, SegRef>, at: u64) -> SegRef {
     count(1);
-    let s = Arc::new(Mutex::new(Seg { start: at, end: at, taken: Vec::new(), open: Run::default() }));
+    let s = Arc::new(Mutex::new(Seg { start: at, end: at, taken: Vec::new(), open: Run::default(), used: FRAMES.load(Ordering::Relaxed) }));
     index.insert(at, s.clone());
     s
 }
@@ -503,15 +554,19 @@ pub fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Ordering::Relaxed);
     let of = |r: &Run| r.entries.capacity() * size_of::<Entry>() + 4 * r.pool.capacity();
     let segs: Vec<SegRef> = INDEX.lock().values().cloned().collect();
-    let bytes: usize = segs
-        .iter()
-        .map(|s| {
-            let s = s.lock();
-            of(&s.open) + s.taken.iter().map(|r| of(&r.0)).sum::<usize>()
-        })
-        .sum();
+    let passing = LOOK.lock().1.clone();
+    let (mut bytes, mut stays) = (0, 0);
+    for s in &segs {
+        let s = s.lock();
+        let n = of(&s.open) + s.taken.iter().map(|r| of(&r.0)).sum::<usize>();
+        bytes += n;
+        if !passing.iter().any(|p| s.start >= p.0 && s.start < p.1) {
+            stays += n;
+        }
+    }
+    let mb = |n: usize| n as f64 / (1 << 20) as f64;
     format!(
-        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments now with {:.1} MiB",
+        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments let go after their frame, {} now with {:.1} MiB, {:.1} of them outside the memory that passes",
         c(0),
         c(1),
         c(2),
@@ -519,8 +574,10 @@ pub fn status() -> String {
         c(5),
         c(4),
         c(6),
+        c(7),
         segs.len(),
-        bytes as f64 / (1 << 20) as f64
+        mb(bytes),
+        mb(stays)
     )
 }
 
@@ -812,6 +869,7 @@ fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32) -> usize {
     let mut covered = 0u64;
     for seg in segs {
         let mut g = seg.lock();
+        g.used = FRAMES.load(Ordering::Relaxed);
         // (What it holds so far is shared from here on, the next command begins a new run.)
         if !g.open.entries.is_empty() {
             let r = std::mem::take(&mut g.open);
@@ -906,6 +964,40 @@ mod tests {
         let l = &s.lists[s.top[0]];
         assert_eq!(words(l), [vec![9]]);
         assert_eq!(l.gaps, 4);
+    }
+
+    #[test]
+    fn commands_go_some_frames_after_their_submission() {
+        let (passes, stays) = (0x7035_0000_0000u64, 0x7036_0000_0000u64);
+        let there = |a: u64| snapshot(&[(a, 3)], &mut none).lists[0].len();
+        let kept = |a: u64| seg_at(a).is_some_and(|s| s.lock().start == a);
+        for a in [passes, passes + 0x1000, stays] {
+            put(9, a, 3, regs(), &[1]);
+        }
+        assert_eq!((there(passes), there(stays)), (1, 1));
+        let over = |n: u64| (0..n).for_each(|_| frame_over(&[(passes, passes + 0x10_0000)]));
+        over(AGE);
+        assert!(kept(passes) && kept(stays));
+        over(1);
+        assert!(!kept(passes) && kept(passes + 0x1000) && kept(stays), "submitted; not yet; elsewhere");
+        // Asked for again and again it stays, wherever it lies.
+        for _ in 0..3 * AGE {
+            assert_eq!(there(passes + 0x1000), 1);
+            over(1);
+        }
+        // The thread that wrote there last goes on right behind it, long after: its commands are found, the old ones are gone.
+        put(9, passes, 3, regs(), &[2]);
+        assert_eq!(there(passes), 1);
+        over(AGE + 1);
+        put(9, passes + 12, 3, regs(), &[3]);
+        let s = snapshot(&[(passes, 6)], &mut none);
+        assert_eq!((words(&s.lists[s.top[0]]), s.lists[s.top[0]].gaps), (vec![vec![3]], 3));
+        // Never submitted: a good while later.
+        put(9, passes + 0x2000, 3, regs(), &[1]);
+        over(NEVER_ASKED);
+        assert!(kept(passes + 0x2000));
+        over(1);
+        assert!(!kept(passes + 0x2000));
     }
 
     #[test]

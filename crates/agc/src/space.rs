@@ -393,6 +393,11 @@ impl Space {
         Ok(())
     }
 
+    /// Where the twins lie: from, to.
+    pub fn twins(&self) -> Vec<(u64, u64)> {
+        self.twins.read().iter().map(|t| (t.guest, t.guest + t.size)).collect()
+    }
+
     /// The process's memory behind a twin at `guest`, and where in it.
     pub fn behind(&self, guest: u64) -> Option<(Arc<Import>, u64)> {
         self.twins.read().iter().find(|t| guest >= t.guest && guest < t.guest + t.size).map(|t| (t.here.clone(), guest - t.guest))
