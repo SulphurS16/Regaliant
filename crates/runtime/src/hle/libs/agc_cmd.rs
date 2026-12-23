@@ -497,8 +497,6 @@ fn draw_trace(what: &str, count: u32) {
     }
 }
 
-/// `DS_INDIRECT_TRACE=1`: each distinct guest call chain of the indirect
-/// draw builders, once (up to 32), with the guest stack above the call;
 /// `DS_WIDE_CHAINS=1` (diagnosis): who asks for dispatches of 8,192 groups and more in one line, the engine's copies of whole tables among
 /// them: said once for each chain of callers.
 fn wide_trace(groups: u32) {
@@ -515,6 +513,8 @@ fn wide_trace(groups: u32) {
     }
 }
 
+/// `DS_INDIRECT_TRACE=1`: each distinct guest call chain of the indirect
+/// draw builders, once (up to 32), with the guest stack above the call;
 /// only the first 20000 calls are unwound (the unwinding is slow).
 fn indirect_trace(what: &str, offset: u32) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

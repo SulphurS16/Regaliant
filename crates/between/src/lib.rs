@@ -213,9 +213,79 @@ pub fn relight(b: &mut [f32], parts: Parts, from: &Rows, to: &Rows) {
     }
 }
 
+/// The compute programs whose work comes again for a picture in between: their folder among the game's shaders and, behind the `/`, how
+/// their function's name begins (none: all of that folder). What depends on where the camera stands, and nothing that goes on with the
+/// game's time: not what is simulated, nor the shadow maps, the probes, the exposure. Read off the kept frames' steps, 2026-12-23.
+pub const REPEATS: &[&str] = &[
+    "ambientshadowocclusioncull",
+    "ambientshadows",
+    "bloom",
+    "cluster",
+    "depthmips",
+    "depthoffield",
+    "depthsharedprep",
+    "fogmedia",
+    "fogmediacull",
+    "fograymarch",
+    "fogscatter",
+    "fogscatterclear",
+    "giindirectprep/gicleartexture",
+    "girender_ambient",
+    "hbao",
+    "iblfullscreen",
+    "motionblur",
+    "motionblursetup",
+    "motionblurtilemax",
+    "pertiledepthrange",
+    "runtimelightingcompute",
+    "runtimelightingcomputeprep",
+    "saoblur",
+    "ssrblur",
+    "ssrraymarch",
+    "ssrresolve",
+    "sunshadowresolve/cs_resolvesunshadows",
+    "temporalaa",
+    "utility/cs_downsampletexture",
+    "utility/cs_generatemips",
+];
+
+/// Whether the work of the program with this name (`<folder>/<function>...`) comes again.
+pub fn repeats(name: &str) -> bool {
+    let (folder, function) = name.split_once('/').unwrap_or((name, ""));
+    REPEATS.iter().any(|r| match r.split_once('/') {
+        Some((f, begins)) => f == folder && function.starts_with(begins),
+        None => *r == folder,
+    })
+}
+
+/// Whether a target of this size is one of the picture's: the picture's own, its half, its quarter and so on, down to the few points of a
+/// tile's (the shadow maps are squares, the culling's depth is twice as wide as high).
+pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
+    let (w, h) = (target.0 as f32, target.1 as f32);
+    // (As many points as the size rounded up or down may be off.)
+    let wide = picture.0 as f32 / picture.1.max(1) as f32;
+    w >= 32.0 && h >= 16.0 && (w - h * wide).abs() <= 2.0 + wide && target.0 <= 4 * picture.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_again_by_name_and_size() {
+        for n in ["fogscatter/cs_scatter_1a2b", "utility/cs_generatemips_00", "ssrraymarch/ssrraymarch", "sunshadowresolve/cs_resolvesunshadows_7"] {
+            assert!(repeats(n), "{n}");
+        }
+        for n in ["fogscatterother/cs", "utility/cs_other", "sunshadowresolve/cs_sunshadowquery", "particle-sort/bitonicsort", "exposure/cs_exposurecontrol", "bloom2"] {
+            assert!(!repeats(n), "{n}");
+        }
+        for t in [(2560, 1440), (3840, 2160), (1280, 720), (640, 360), (320, 180), (214, 120), (160, 90), (80, 45)] {
+            assert!(of_the_picture(t, (2560, 1440)), "{t:?}");
+        }
+        for t in [(1024, 1024), (1024, 512), (512, 512), (1920, 540), (256, 256), (4, 4)] {
+            assert!(!of_the_picture(t, (2560, 1440)), "{t:?}");
+        }
+    }
 
     /// A block of a camera of our own: near 0.1, far 3000, 16:9.
     fn block(back: &Rows, before: &Rows) -> Vec<f32> {

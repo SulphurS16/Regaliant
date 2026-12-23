@@ -98,6 +98,16 @@ pub trait Host: Send + Sync {
     fn around(&self, _regs: &Regs, _op: Op, _words: &[u32]) -> Option<Around> {
         None
     }
+    /// Whether what comes from here on may be done again, for pictures between this frame and the next (asked at every flip): then each
+    /// piece holds only work that comes again (`repeats`) or only work that doesn't.
+    fn between(&self) -> bool {
+        false
+    }
+    /// Whether this work comes again with a picture in between: what depends on where the camera stands, and nothing that goes on with the
+    /// game's time. A draw or dispatch with its registers (asked once for draws into the same targets), a clear, a copy, a report.
+    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32]) -> bool {
+        false
+    }
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
     /// Whether the display buffer the words name (handle, index) is shown or queued
@@ -203,10 +213,8 @@ pub struct Counts {
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
-    /// Waits of one of the card's queues for work of the other; blocks of commands' data kept because work before theirs was still
-    /// going on in the other.
+    /// Waits of one of the card's queues for work of the other.
     pub across: AtomicU64,
-    pub kept: AtomicU64,
     pub barriers: AtomicU64,
     /// Barriers that show what was written to those who read arguments; passes begun again for one.
     pub shown: AtomicU64,
@@ -296,7 +304,7 @@ impl Builder {
                             *to = b.max(*to);
                         }
                     }
-                    share.give(&d.blocks);
+                    drop(d);
                     gpu.collect();
                     space.collect();
                 }
@@ -329,7 +337,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} blocks of data kept for one), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -341,7 +349,6 @@ impl Builder {
             l(&c.waits),
             l(&c.waits_parked),
             l(&c.across),
-            l(&c.kept),
             l(&c.barriers),
             l(&c.shown),
             l(&c.again),
@@ -432,6 +439,8 @@ impl Walker {
             watchdog,
             watchdog_seen: 0,
             keep_due: None,
+            between: false,
+            frame: (0, 0),
         };
         Ok((w, record))
     }
@@ -467,9 +476,13 @@ struct Queue {
     state: Box<State>,
     pending: VecDeque<(Arc<Snapshot>, u64)>,
     walk: Option<Walk>,
-    /// The submission of the game's its walk is in, counted.
+    /// The submission of the game's its walk is in, counted as they are begun, and as they came.
     turn: u64,
+    came: u64,
     parked: Option<Wait>,
+    /// The targets its last draw went into, and whether such draws come again (`Host::repeats`).
+    into: [u32; 3],
+    repeats: bool,
 }
 
 /// What is gone through and not cut yet, for one of the card's queues.
@@ -491,6 +504,9 @@ struct Under {
     round: u32,
     /// Its flips.
     tickets: Vec<u64>,
+    /// `Piece::again`, `Piece::came`.
+    again: bool,
+    came: u64,
 }
 
 struct Walker {
@@ -531,6 +547,9 @@ struct Walker {
     keep_due: Option<(std::path::PathBuf, u64)>,
     /// Compute programs of submissions taken and not reached yet, made by threads of their own (`look_ahead`).
     ahead: Option<mpsc::Sender<Arc<Snapshot>>>,
+    /// `Host::between`, for what is gone through now; the last frame, the game's submissions behind the first up to the second.
+    between: bool,
+    frame: (u64, u64),
 }
 
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
@@ -675,7 +694,7 @@ impl Walker {
         let u = std::mem::take(&mut self.under[k]);
         self.under[k] = Under { before: u.number, clean: closes, targets: u.targets, ..Default::default() };
         let queue = if k == 0 { Side::Main } else { Side::Beside };
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: u.again, came: u.came };
         match &mut self.here {
             Some(r) => {
                 let f = r.run(p);
@@ -865,10 +884,12 @@ impl Walker {
                 pending: q.pending.iter().map(|s| (s.clone(), 0)).collect(),
                 walk: q.walk.as_ref().map(|(s, stack, top)| Walk { snap: s.clone(), stack: stack.clone(), top: *top }),
                 turn: self.turn,
-                parked: None,
+                ..Default::default()
             });
         }
         self.labels.clear();
+        self.frame = (self.taken, self.taken);
+        self.shared.forget_kept();
         if let Some(r) = &mut self.here {
             r.forget();
         }
@@ -1059,9 +1080,9 @@ impl Walker {
                     // (The frame just flipped is the last before those kept.)
                     return moved;
                 }
-                let Some((s, _)) = self.queues[i].pending.pop_front() else { return moved };
+                let Some((s, came)) = self.queues[i].pending.pop_front() else { return moved };
                 self.turn += 1;
-                self.queues[i].turn = self.turn;
+                (self.queues[i].turn, self.queues[i].came) = (self.turn, came);
                 self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
                 moved = true;
             }
@@ -1115,6 +1136,20 @@ impl Walker {
                     }
                     Ok(false) => {}
                     Err(why) => self.once(why, 1, &format!("render: {why}")),
+                }
+                if self.between
+                    && let Some(again) = self.repeats(i, e.op, words)
+                {
+                    let came = self.queues[i].came;
+                    let u = &self.under[k];
+                    if (u.again != again || again && u.came != came) && (u.work > 0 || u.writes || !u.tickets.is_empty()) {
+                        self.run_of(k, list, from, at);
+                        self.cut(k, false);
+                        self.part(i, &snap);
+                        from = at;
+                    }
+                    let u = self.under(k);
+                    (u.again, u.came) = (again, came);
                 }
                 match self.command(i, &snap, e.op, words) {
                     Do::Next => at += 1,
@@ -1208,6 +1243,8 @@ impl Walker {
                             }
                             None => self.cut(k, true),
                         }
+                        self.frame = (self.frame.1, self.queues[i].came);
+                        self.next_frame();
                         self.part(i, &snap);
                         from = at;
                     }
@@ -1245,6 +1282,32 @@ impl Walker {
                 }
             }
         }
+    }
+
+    /// Whether a command of queue `i` comes again with a picture in between (`Host::repeats`); None: it does no work, and stays with what is
+    /// before it.
+    fn repeats(&mut self, i: usize, op: Op, w: &[u32]) -> Option<bool> {
+        let q = &mut self.queues[i];
+        match op {
+            Op::Draw { .. } | Op::DrawIndirect { .. } => {
+                use crate::draws::cx;
+                let now = [cx::DB_Z_WRITE_BASE, cx::CB_COLOR0_BASE, cx::DB_DEPTH_VIEW].map(|r| q.state.regs.ctx[r as usize]);
+                if std::mem::replace(&mut q.into, now) != now {
+                    q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w);
+                }
+                Some(q.repeats)
+            }
+            Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w)),
+            Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w)),
+            _ => None,
+        }
+    }
+
+    /// A frame ended: how the next one is gone through.
+    fn next_frame(&mut self) {
+        self.between = self.host.between();
+        // (The same targets may mean something else now.)
+        self.queues.iter_mut().for_each(|q| q.into = [u32::MAX; 3]);
     }
 
     /// One command of queue `i` that does more than change its registers.
@@ -1415,7 +1478,6 @@ impl Stepper {
                 None => d.spans.iter().for_each(|&(a, b)| [a, b].into_iter().for_each(|q| self.w.gpu.forget(gpu::Query::Time, q))),
             }
             self.w.shared.ended(&d.pieces);
-            self.w.shared.give(&d.blocks);
             last = Some(d);
         }
         self.w.check_watchdog();
@@ -1424,6 +1486,40 @@ impl Stepper {
             return Err(format!("the card stopped answering; the last submission held {n} commands:\n    {}", l.join("\n    ")));
         }
         Ok((built, t.elapsed()))
+    }
+
+    /// What comes again of the frame last flipped (`Host::repeats`), done again over the memory and the images as they are now, the card idle
+    /// before and after: how many recordings, and the milliseconds the card worked on them. `last`: not wanted any more.
+    pub fn again(&mut self, last: bool) -> Result<(usize, f64), String> {
+        let gpu = self.w.gpu;
+        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last)?;
+        let n = l.len();
+        let clock = [gpu.query(gpu::Query::Time), gpu.query(gpu::Query::Time)];
+        for (at, q) in [0, n + 1].into_iter().zip(clock) {
+            let mut c = gpu.commands()?;
+            q.into_iter().for_each(|q| c.note_time(q));
+            l.insert(at, c.finish());
+        }
+        let mut failed = None;
+        let s = self.w.space.submit_to(Side::Main, 0, l, true, None, &mut |e| failed = Some(e))?;
+        if !gpu.wait(s) {
+            return Err("the card stopped answering in work done again".into());
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let at = clock.map(|q| q.and_then(|q| gpu.answer(gpu::Query::Time, q)));
+        Ok((n, if let [Some(a), Some(b)] = at { b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns / 1e6 } else { 0.0 }))
+    }
+
+    /// What `again` would do, in words, in order (with `order`).
+    pub fn kept(&self) -> Vec<String> {
+        self.w.shared.kept_said()
+    }
+
+    /// The work from here on may be done again, or none is (`again`; else asked for at each flip).
+    pub fn between(&mut self) {
+        self.w.next_frame();
     }
 
     /// Who records, for what looks at commands one by one (not with a crew).
