@@ -274,13 +274,15 @@ fn vblank_thread() {
         let grid = crate::gpu::tune::flip_grid() && !vrr;
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
+        // (With pictures between them the engine's frames have their share of it: `render::between::share`.)
+        let share = crate::render::between::share();
         let limit_gap = |flip_rate: u32| -> Duration {
             if uncapped {
-                return Duration::ZERO;
+                return crate::render::between::least_apart();
             }
             let cap = crate::gpu::tune::frame_cap();
             let own = base * (flip_rate + 1);
-            if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
+            if cap > 0 { own.max(Duration::from_secs_f64(share as f64 / cap as f64)) } else { own }
         };
         let now = Instant::now();
         if grid {
@@ -344,7 +346,7 @@ fn vblank_thread() {
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
             let limit_fps: Option<f64> = (!uncapped).then(|| {
                 let own = 1.0 / (base * (p.flip_rate + 1)).as_secs_f64();
-                if cap > 0 { own.min(cap as f64) } else { own }
+                if cap > 0 { own.min(cap as f64 / share as f64) } else { own }
             });
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
             let (interval, pace): (u64, Duration) = match locked {
@@ -362,7 +364,7 @@ fn vblank_thread() {
                         }
                         None => {
                             mix_r = 0.0;
-                            let n = forced.unwrap_or_else(|| limit_fps.map_or(1, |f| crate::displayclock::refreshes_for(hz, f))) as u64;
+                            let n = forced.unwrap_or_else(|| limit_fps.map_or(share, |f| crate::displayclock::refreshes_for(hz, f))) as u64;
                             (n, display * n as u32)
                         }
                     }

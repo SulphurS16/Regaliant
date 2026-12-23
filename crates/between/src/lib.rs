@@ -30,6 +30,9 @@
 
 /// The view's block, in dwords.
 pub const DWORDS: usize = 796;
+/// The times in it: now, and in the frame before (what sways by the time is worked out for both).
+pub const TIME: usize = 0x300 / 4;
+pub const TIME_BEFORE: usize = 0x304 / 4;
 
 /// Three rows of four: a turn and a way.
 pub type Rows = [[f32; 4]; 3];
@@ -207,10 +210,12 @@ pub const THING: usize = 40;
 /// The engine's step that skins a mesh, by its name's beginning.
 pub const SKINS: &str = "deformers/";
 
-/// What that step writes, of the tables of its own it is given: where the corners are now, where they were a frame before, how many. A mesh has one
-/// stretch of memory: corners (12 bytes each), their directions (4 each), corners again, each from a multiple of 16 bytes on; the frames
-/// take turns at the corners.
-pub fn skinned(table: &[u32]) -> Option<(u64, u64, u32)> {
+/// What that step writes with so many `groups` of 64 corners, of the tables of its own it is given: where the corners are now, where they were a
+/// frame before, how many. A mesh has one stretch of memory: corners (12 bytes each), their directions (4 each, one or two streams of
+/// them), corners again, each from a multiple of 16 bytes on; the frames take turns at the corners. (A mesh of several parts names them
+/// all in one of its tables: the step's own is the one as large as its groups. Checked against the 327 steps of three kept frames,
+/// 2026-12-23.)
+pub fn skinned(table: &[u32], groups: u32) -> Option<(u64, u64, u32)> {
     let mut l: Vec<(u64, u32, u32)> = Vec::new();
     for k in 0..table.len().saturating_sub(3) {
         if let Some(b) = buffer(&table[k..]).filter(|b| matches!(b.1, 4 | 12) && b.2 > 0 && b.2 < 1 << 22) {
@@ -218,17 +223,22 @@ pub fn skinned(table: &[u32]) -> Option<(u64, u64, u32)> {
         }
     }
     let up = |n: u64| n.next_multiple_of(16);
-    l.iter().filter(|c| c.1 == 12).find_map(|&(at, _, n)| {
+    l.iter().filter(|c| c.1 == 12 && c.2.div_ceil(64) == groups).find_map(|&(at, _, n)| {
         let (corners, ways) = (up(12 * n as u64), up(4 * n as u64));
         let near = |a: u64| l.iter().any(|d| *d == (a, 4, n));
         // (Behind it its directions and then the other's; or before it.)
-        if near(at + corners) {
-            Some((at, at + corners + ways, n))
-        } else if at > corners + ways && near(at - ways) {
-            Some((at, at - ways - corners, n))
-        } else {
-            None
+        let mut a = at + corners;
+        while near(a) {
+            a += ways;
         }
+        if a != at + corners {
+            return Some((at, a, n));
+        }
+        a = at;
+        while a > ways && near(a - ways) {
+            a -= ways;
+        }
+        (a != at && a > corners).then(|| (at, a - corners, n))
     })
 }
 
@@ -293,6 +303,33 @@ pub fn probe(b: &[f32], back: &Rows) -> bool {
 pub fn reprobe(b: &mut [f32], to: &Rows) {
     let new = times(&whole(&rows(b, 32)), &whole(to));
     (0..12).for_each(|k| b[20 + k] = new[k / 4][k % 4] as f32);
+}
+
+/// The programs that draw particles: a pass of theirs has a table of its own, the first thing their first user data point to; it begins with
+/// the way from the world to the picture, four rows (`from_the_world`).
+pub const PARTICLES: &str = "particle-translucent/";
+/// Whether these rows of four lead from the world to the view, or through it to a picture, for a camera that stands where `back` says: each is a
+/// plane through that place (but for a picture's third, its depth).
+pub fn from_the_world(rows: &[f32], back: &Rows) -> bool {
+    let place: [f64; 3] = std::array::from_fn(|r| back[r][3] as f64);
+    let far = 1.0 + place.iter().map(|x| x * x).sum::<f64>().sqrt();
+    rows.len() >= 12
+        && rows.chunks_exact(4).enumerate().filter(|(k, _)| rows.len() < 16 || k % 4 != 2).all(|(_, p)| {
+            let long = p[..3].iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let off = (0..3).map(|k| p[k] as f64 * place[k]).sum::<f64>() + p[3] as f64;
+            long > 0.05 && long < 1e4 && off.abs() < 1e-5 * long * far
+        })
+}
+
+/// Such rows for a camera that looks from `to` and not from `from` any more.
+pub fn from_the_world_anew(rows: &mut [f32], from: &Rows, to: &Rows) {
+    let way = times(&whole(from), &turned_back(&whole(to)));
+    for p in rows.chunks_exact_mut(4) {
+        let old: [f64; 4] = std::array::from_fn(|c| p[c] as f64);
+        for c in 0..4 {
+            p[c] = (0..4).map(|k| old[k] * way[k][c]).sum::<f64>() as f32;
+        }
+    }
 }
 
 /// A light's record, in dwords (docs/native/AGC.md section 17).
@@ -440,6 +477,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_with_its_own_way_to_the_picture() {
+        let (a, b) = (camera_at([-206.4, 0.7, -98.6], 30.0, 5.0), camera_at([-206.3, 0.7, -98.4], 32.0, 4.0));
+        // A projection with the shift for the anti-aliasing in it, for the first camera; the same as a texture is read; the view alone.
+        let p: Whole = [[1.4, 0.0, 0.0003, 0.0], [0.0, 2.5, -0.0002, 0.0], [0.0, 0.0, 0.0, 0.1], [0.0, 0.0, 1.0, 0.0]];
+        let q: Whole = [[0.7, 0.0, 0.5, 0.0], [0.0, -1.25, 0.5, 0.0], [0.0, 0.0, 0.0, 0.1], [0.0, 0.0, 1.0, 0.0]];
+        let one: Whole = std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64));
+        for (x, n) in [(p, 16), (q, 16), (one, 12)] {
+            let of = |c: &Rows| -> Vec<f32> { times(&x, &turned_back(&whole(c))).iter().flatten().take(n).map(|x| *x as f32).collect() };
+            let mut m = of(&a);
+            assert!(from_the_world(&m, &a) && !from_the_world(&m, &b));
+            from_the_world_anew(&mut m, &a, &b);
+            assert!(from_the_world(&m, &b));
+            assert!(m.iter().zip(of(&b)).all(|(x, y)| (x - y).abs() < 2e-4 * y.abs().max(1.0)), "{m:?}");
+        }
+        assert!(!from_the_world(&[0.0; 16], &a) && !from_the_world(&[1.0; 16], &a));
+    }
+
+    #[test]
     fn a_thing_goes_on_as_it_went() {
         let (b, n) = (camera_at([3.0, 1.0, 2.0], 10.0, 0.0), camera_at([3.1, 1.0, 2.2], 16.0, 0.0));
         let (half, whole) = (onward(&n, &b, 0.5).unwrap(), onward(&n, &b, 1.0).unwrap());
@@ -459,9 +514,17 @@ mod tests {
         let (a, d, b) = (0x17_1e2d_2ea0u64, 0x17_1e2d_5500u64, 0x17_1e2d_61d0u64);
         for (now, before) in [(a, b), (b, a)] {
             let table = [v(0x17_2300_0000, 12, 818), v(0x17_2310_0000, 4, 818), v(now, 12, 818), v(d, 4, 818)].concat();
-            assert_eq!(skinned(&table), Some((now, before, 818)));
+            assert_eq!(skinned(&table, 13), Some((now, before, 818)));
+            assert_eq!(skinned(&table, 12), None);
         }
-        assert_eq!(skinned(&[v(a, 12, 818), v(d + 16, 4, 818)].concat()), None);
+        assert_eq!(skinned(&[v(a, 12, 818), v(d + 16, 4, 818)].concat(), 13), None);
+        // The player's head (the courtyard, 2026-12-23): two streams of directions between the corners, the eyes' part in the same table.
+        let head = |at: u64, eyes: u64| [v(at, 12, 5164), v(0x173dc3f210, 4, 5164), v(0x173dc442c0, 4, 5164), v(eyes, 12, 917), v(0x173dc6e240, 4, 917), v(0x173dc6f0a0, 4, 917)].concat();
+        let (one, two) = (head(0x173dc30000, 0x173dc6ff00), head(0x173dc49370, 0x173dc6b740));
+        assert_eq!(skinned(&one, 81), Some((0x173dc30000, 0x173dc49370, 5164)));
+        assert_eq!(skinned(&two, 81), Some((0x173dc49370, 0x173dc30000, 5164)));
+        assert_eq!(skinned(&one, 15), Some((0x173dc6ff00, 0x173dc6b740, 917)));
+        assert_eq!(skinned(&two, 15), Some((0x173dc6b740, 0x173dc6ff00, 917)));
     }
 
     #[test]

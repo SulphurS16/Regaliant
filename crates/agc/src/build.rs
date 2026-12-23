@@ -123,6 +123,15 @@ pub trait Host: Send + Sync {
     fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> bool {
         false
     }
+    /// Whether the host wants to see every draw that comes again with this vertex program (`watched`).
+    fn watches(&self, _program: u64) -> bool {
+        false
+    }
+    fn watched(&self, _queue: u32, _regs: &Regs) {}
+    /// What comes again stays after the flip, for `Stepper::again` (a tool's).
+    fn stays(&self) -> bool {
+        false
+    }
     /// Which contents of the view's block the work of `queue` that comes again reads now (`Picture::views`; 0: none of its own).
     fn mark(&self, _queue: u32) -> u64 {
         0
@@ -533,6 +542,8 @@ struct Queue {
     /// The targets its last draw went into, and whether such draws come again (`Host::repeats`).
     into: [u32; 3],
     repeats: bool,
+    /// Its last vertex program, and whether the host watches that one's draws.
+    watched: (u64, bool),
 }
 
 /// What is gone through and not cut yet, for one of the card's queues.
@@ -1397,6 +1408,15 @@ impl Walker {
                 if std::mem::replace(&mut q.into, now) != now {
                     q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None);
                 }
+                if q.repeats {
+                    let program = crate::draws::Stage::both(&q.state.regs).0.address;
+                    if q.watched.0 != program {
+                        q.watched = (program, self.host.watches(program));
+                    }
+                    if q.watched.1 {
+                        self.host.watched(q.state.id, &q.state.regs);
+                    }
+                }
                 Some(q.repeats)
             }
             Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, if q.state.id == crate::tape::GRAPHICS { &|| None } else { next })),
@@ -1411,7 +1431,10 @@ impl Walker {
         self.pictures(true);
         let n = self.host.pictures(tag);
         if n == 0 {
-            return self.shared.over_with(self.frame.1);
+            if !self.host.stays() {
+                self.shared.over_with(self.frame.1);
+            }
+            return;
         }
         let numbers: Vec<u64> = (1..=n as u64).map(|k| self.given + k).collect();
         self.given += n as u64;

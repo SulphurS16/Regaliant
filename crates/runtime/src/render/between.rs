@@ -6,12 +6,19 @@
 //! two real ones, nothing is guessed, and no frame of the engine's comes later for it.
 //!
 //! What is renewed: the view's block (one on the card for the graphics queue, brought there anew by every list; one in the frame's own
-//! memory for the compute queues), the lights it names, the volumes of fog and the reflections' places. What the next frame reads of this
-//! one's results (the last picture, its occlusion, its focus and so on) is put aside before the first picture and back after the last.
+//! memory for the compute queues), the lights it names, and what a few steps have of the camera in tables of their own (`KNOWN`; the redraw
+//! tool's `--follows` finds them all).
 //!
 //! What moves by itself goes on as it went from the frame before to this one, that part of the way further: a thing by the record each frame
 //! brings to the card with both of its places (`between::onward`), a skinned mesh's corners by both sets the engine keeps of them (a
-//! program of ours, `between::ONWARD`). Where things were before stays, and so does the picture they are smoothed with.
+//! program of ours, `between::ONWARD`).
+//!
+//! **A picture follows this frame, not the one before it.** What a frame says of where things, corners and the camera were before is where they
+//! are in this one, for a picture in between, and the images that carry the past from frame to frame (the smoothed picture, the occlusion, the
+//! focus, the reflections, the fog) hold this frame's results: of each there are two that take turns, so this one's is copied over the
+//! other, which the next frame writes over anyway, and back after the last picture. (Until 2026-12-23 noon the frame before was the past
+//! of these pictures too: everything had moved one and a half times as far, so they were blurred more and had nothing to go by along the
+//! edge a turning camera uncovers.)
 //!
 //! Each picture is shown at its moment by a thread of its own (`show`), so many parts of a frame's time after the engine's.
 //!
@@ -39,8 +46,8 @@ const PATIENCE: Duration = Duration::from_millis(4);
 const FAR: (f32, f32) = (1.5, 20.0);
 
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
-/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on.)
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's.)
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -77,6 +84,8 @@ struct Room {
     other: Option<Instant>,
     /// Milliseconds the engine takes for a frame where the card doesn't hold it up.
     own: f64,
+    /// What the card takes for a frame, and for a picture between.
+    work: (f64, f64),
 }
 
 /// Frames looked back over.
@@ -104,8 +113,9 @@ impl Room {
         let made = now.3 - old.3;
         let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * 0.66 };
         let busy = card + ms(now.2 - old.2) / PAST as f64;
+        self.work = (card, more);
         self.own = if self.own == 0.0 || busy < 0.85 * each { self.own * 0.9 + each * if self.own == 0.0 { 1.0 } else { 0.1 } } else { self.own.min(each) };
-        let right = room(self.number, self.own, each, (card, more), limit());
+        let right = room(self.number, self.own, (card, more), limit());
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
             self.other = None;
@@ -116,29 +126,48 @@ impl Room {
     }
 }
 
-/// The most pictures a second: the limit that is set, and the display's own rate where frames wait for it.
+/// The most pictures a second: the limit that is set, and the display's own rate (every picture is on it for a refresh at least: `present::how`).
 fn limit() -> f64 {
     use crate::gpu::tune;
     let set = if tune::uncapped() { f64::MAX } else { Some(tune::frame_cap()).filter(|&f| f > 0).map_or(59.94, |f| f as f64) };
-    let display = crate::displayclock::lock().map_or(f64::MAX, |s| 1.0 / s.period.as_secs_f64());
-    set.min(display)
+    set.min(display().unwrap_or(f64::MAX))
 }
 
-/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between; a
-/// frame comes every `each` milliseconds. One more is right
-/// - where the card has so much time left over that nearly a third more pictures are shown with it,
-/// - where the engine's own frames hardly suffer (an eighth longer at most) or still come more than 240 times a second,
-/// - and no more than the limit lets through.
+fn display() -> Option<f64> {
+    crate::displayclock::snapshot().map(|s| if s.mode_hz > 0 { s.mode_hz as f64 } else { 1.0 / s.period.as_secs_f64() })
+}
+
+/// Pictures shown from one of the engine's frames to the next, that one among them, while their number goes by the room there is: the pace of
+/// the engine's frames is theirs, so that the pictures between have moments of their own (`hle::libs::videoout`). 1: none.
+static SHARE: AtomicU32 = AtomicU32::new(1);
+pub fn share() -> u32 {
+    SHARE.load(Relaxed)
+}
+/// The least time from one of the engine's frames to the next where no limit is set: so long that the display can show what comes between.
+pub fn least_apart() -> Duration {
+    match (share(), display()) {
+        (n @ 2.., Some(hz)) => Duration::from_secs_f64(n as f64 / hz),
+        _ => Duration::ZERO,
+    }
+}
+
+/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between, and
+/// no more than `limit` a second are shown. One more is right
+/// - where nearly a third more pictures are shown with it,
+/// - where the card's work for it hardly holds the engine's own frames up (an eighth longer at most) or they still come more than 240 times a second,
+/// - and where the limit's share for them doesn't either, or they still come sixty times a second, as on the console: 82 of them with one
+///   between fill a 165 Hz display evenly, where 90 alone come after one refresh and after two by turns.
 ///
 /// What there is `now` stays where it wouldn't come: the number is not to change all the time.
-fn room(now: usize, own: f64, each: f64, work: (f64, f64), limit: f64) -> usize {
+fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
     let own = own.max(work.0);
-    // The engine's own frame with so many between, and what is shown then.
-    let with = |n: usize| own.max(work.0 + n as f64 * work.1);
+    // The engine's own frame with so many between: by the card's work, and held for the limit; what is shown then.
+    let busy = |n: usize| own.max(work.0 + n as f64 * work.1);
+    let with = |n: usize| busy(n).max((n + 1) as f64 * 1e3 / limit);
     let shown = |n: usize| (n + 1) as f64 / with(n);
     let right = |n: usize| {
-        let (more, longer, quick, over) = if n > now { (1.3, 1.12, 3.7, 1.0) } else { (1.12, 1.3, 4.25, 1.04) };
-        with(n) <= (own * longer).max(quick) && shown(n) >= shown(n - 1) * more && (n + 1) as f64 * 1e3 <= each * limit * over
+        let (more, longer, quick) = if n > now { (1.3, 1.12, 3.7) } else { (1.12, 1.3, 4.25) };
+        busy(n) <= (own * longer).max(quick) && with(n) <= (own * longer).max(16.9) && shown(n) >= shown(n - 1) * more
     };
     (1..=MOST as usize).take_while(|n| right(*n)).last().unwrap_or(0)
 }
@@ -149,37 +178,42 @@ fn room(now: usize, own: f64, each: f64, work: (f64, f64), limit: f64) -> usize 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum What {
     Once,
-    Again(Step),
+    /// (One of `KNOWN`, or any other.)
+    Again(Option<Step>),
     /// The engine's copy, the step that skins a mesh.
     Copies,
     Skins,
+    /// Draws particles.
+    Particles,
 }
 
-/// The steps among those that come again whose tables matter: what the next frame reads of theirs, by where it is named in the step's own
-/// table; what of the frame's memory they name that follows the camera.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-enum Step {
-    Other,
-    Resolve,
-    Occlusion,
-    Depths,
-    Focus,
-    Rays,
-    Reflections,
-    Fog,
-    Probes,
+/// A step among those that come again whose own table matters. (Which: read off two kept frames in a row, 2026-12-23; `--follows` of the redraw
+/// tool, local-data/scripts/newr/carried2.py.)
+struct Known {
+    /// How its name begins.
+    name: &'static str,
+    /// Where it names a result the next frame reads, and where the frame before's, which it reads itself: the two take turns. (None: there is one
+    /// alone, or the other isn't named here.)
+    hands_on: Option<(u64, Option<u64>)>,
+    /// What else in it is to be made anew, and where.
+    holds: Option<(Kind, u64)>,
 }
 
-/// (The step's name, what it is, where its table names a result the next frame reads: kept frames, 2026-12-23.)
-const STEPS: [(&str, Step, Option<u64>); 8] = [
-    ("temporalaa/cs_main", Step::Resolve, Some(0x100)),
-    ("hbao/cs_main", Step::Occlusion, Some(0xc0)),
-    ("depthsharedprep/cs_main", Step::Depths, Some(0x40)),
-    ("depthoffield/cs_dofamount_", Step::Focus, Some(0x470)),
-    ("ssrcreaterays/", Step::Rays, Some(0x60)),
-    ("ssrraymarch/", Step::Reflections, Some(0x180)),
-    (between::FOG.0, Step::Fog, None),
-    (between::PROBES.0, Step::Probes, None),
+/// One of `KNOWN`.
+type Step = u8;
+
+const KNOWN: [Known; 11] = [
+    Known { name: "temporalaa/cs_main", hands_on: Some((0x100, Some(0x90))), holds: None },
+    Known { name: "hbao/cs_main", hands_on: Some((0xc0, Some(0x80))), holds: None },
+    Known { name: "depthsharedprep/cs_main", hands_on: Some((0x40, None)), holds: None },
+    Known { name: "depthoffield/cs_dofamount_", hands_on: Some((0x470, Some(0x410))), holds: None },
+    Known { name: "ssrcreaterays/", hands_on: Some((0x60, None)), holds: None },
+    Known { name: "ssrraymarch/", hands_on: Some((0x180, Some(0x140))), holds: None },
+    Known { name: "fogscatter/cs_scatter", hands_on: Some((0x1a0, Some(0x110))), holds: Some((Kind::Rows(3), 0)) },
+    Known { name: "ambientshadowocclusioncull/", hands_on: None, holds: Some((Kind::Rows(4), 0)) },
+    Known { name: between::FOG.0, hands_on: None, holds: Some((Kind::Fog, between::FOG.1 as u64)) },
+    Known { name: between::PROBES.0, hands_on: None, holds: Some((Kind::Probes, between::PROBES.1 as u64)) },
+    Known { name: "motionblursetup/", hands_on: None, holds: Some((Kind::Blur, 0)) },
 ];
 
 /// So many words of a program tell it from all others here (`Programs`: checked when they are read).
@@ -212,7 +246,7 @@ impl Programs {
         const COPIES: &str = "cs_memset32";
         let t = Instant::now();
         let src = crate::game::source();
-        let wanted = |folder: &str| folder.starts_with(COPIES) || between::SKINS.starts_with(folder) || between::REPEATS.iter().any(|r| r.split('/').next() == Some(folder));
+        let wanted = |folder: &str| folder.starts_with(COPIES) || between::SKINS.starts_with(folder) || between::PARTICLES.starts_with(folder) || between::REPEATS.iter().any(|r| r.split('/').next() == Some(folder));
         let list = |d: &str| -> Vec<(String, bool)> {
             // (Only those folders, of all the game's programs.)
             if !(ROOT.starts_with(d) || d.starts_with(ROOT)) {
@@ -231,8 +265,10 @@ impl Programs {
                 What::Copies
             } else if name.starts_with(between::SKINS) {
                 What::Skins
+            } else if name.starts_with(between::PARTICLES) {
+                What::Particles
             } else if between::repeats(name) {
-                What::Again(STEPS.iter().find(|s| name.starts_with(s.0)).map_or(Step::Other, |s| s.1))
+                What::Again(KNOWN.iter().position(|k| name.starts_with(k.name)).map(|k| k as Step))
             } else {
                 What::Once
             };
@@ -300,12 +336,21 @@ struct Seen {
     /// Those brought there that work that comes again read; the compute queues' own.
     marks: Vec<u64>,
     others: Vec<u64>,
-    /// The tables of the steps that matter.
+    /// The tables of the steps that matter; those of the particles' passes.
     tables: Vec<(Step, u64)>,
+    passes: Vec<u64>,
     /// Records of moving things, by where on the card: where the processor's lies.
     things: HashMap<u64, u64>,
     /// Skinned meshes: where their corners are, where they were, how many.
     skins: Vec<(u64, u64, u32)>,
+}
+
+/// What a frame brought to the card of what moves. (Some things aren't brought every frame, far ones above all: with nothing from the frame right
+/// before, the two places a record names are further apart than one frame's way.)
+#[derive(Default)]
+struct Moved {
+    skins: std::collections::HashSet<u64>,
+    things: HashMap<u64, Vec<f32>>,
 }
 
 /// A frame whose pictures are to be made.
@@ -325,8 +370,9 @@ struct State {
     plan: Option<Plan>,
     index: i32,
     number: u64,
-    /// The camera a frame before, by number.
+    /// The camera a frame before, by number; what moved then: where each skinned mesh's corners were put, where each thing's record said it is.
     last: Option<(u64, Rows)>,
+    moved: Moved,
     /// Images for what is put aside, by what they are for; the corners of skinned meshes; the program for those.
     aside: Vec<(Step, Image)>,
     corners: Option<Buffer>,
@@ -347,9 +393,10 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
     let target = |s: &Seen, base: u64, size: (u32, u32)| s.size.0 != 0 && between::of_the_picture(size, s.size) && (base == 0 || base != LAYER.load(Relaxed));
     match op {
         Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
+            let groups = if let Op::Dispatch { groups, .. } = op { groups[0] } else { 0 };
             let r = regs.compute();
             match p.what(r.address) {
-                What::Once => false,
+                What::Once | What::Particles => false,
                 What::Copies => {
                     let (from, to) = (pointer(&r.user, 0), pointer(&r.user, 4));
                     let mut n = [0u32; 2];
@@ -372,7 +419,7 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     let mut u = [0u32; 8];
                     let mut t = [0u32; 0x180 / 4];
                     if read(pointer(&r.user, 0), &mut u) {
-                        let found = (0..4).map(|k| pointer(&u, 2 * k)).filter(|&a| a & 3 == 0 && a >= rdna::translate::PT_BASE).find_map(|a| read(a, &mut t).then(|| between::skinned(&t)).flatten());
+                        let found = (0..4).map(|k| pointer(&u, 2 * k)).filter(|&a| a & 3 == 0 && a >= rdna::translate::PT_BASE).find_map(|a| read(a, &mut t).then(|| between::skinned(&t, groups)).flatten());
                         match found {
                             Some(x) => s.skins.push(x),
                             None => drop(COUNTS[11].fetch_add(1, Relaxed)),
@@ -389,9 +436,10 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                         if view != s.to && view != 0 && !s.others.contains(&view) {
                             s.others.push(view);
                         }
-                        if step != Step::Other {
-                            s.tables.retain(|t| t.0 != step);
-                            s.tables.push((step, table));
+                        if let Some(k) = step
+                            && !s.tables.contains(&(k, table))
+                        {
+                            s.tables.push((k, table));
                         }
                     }
                     true
@@ -414,6 +462,27 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
         _ => false,
     }
 }
+
+/// `agc::build::Host::watches`: the programs that draw particles.
+pub fn watches(program: u64) -> bool {
+    programs().is_some_and(|p| p.what(program) == What::Particles)
+}
+
+/// `agc::build::Host::watched`: such a draw's pass.
+pub fn watched(regs: &Regs) {
+    let v = agc::draws::Stage::both(regs).0;
+    let mut u = [0u32; 2];
+    if !read(pointer(&v.user, 0), &mut u) {
+        return;
+    }
+    let t = pointer(&u, 0);
+    let mut g = STATE.lock();
+    let s = &mut g.get_or_insert_default().seen;
+    if !s.passes.contains(&t) {
+        s.passes.push(t);
+    }
+}
+
 /// The compute queue the water's simulation is in.
 const WATER: u32 = 0x20;
 
@@ -443,10 +512,12 @@ pub fn pictures(tag: u64) -> usize {
     let s = g.get_or_insert_default();
     let seen = std::mem::take(&mut s.seen);
     (s.seen.to, s.seen.from, s.seen.size) = (seen.to, seen.from, seen.size);
+    let room = s.room.frame();
     let n = match MODE.load(Relaxed) {
-        AUTO => s.room.frame(),
+        AUTO => room,
         n => n as usize,
     };
+    SHARE.store(if MODE.load(Relaxed) == AUTO && !super::upscale::active() { 1 + n as u32 } else { 1 }, Relaxed);
     COUNTS[10].fetch_add(1, Relaxed);
     let give_up = |k: usize| {
         COUNTS[k].fetch_add(1, Relaxed);
@@ -507,17 +578,40 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
 
 // --- Making them -------------------------------------------------------------------------------------------------------------
 
-/// A skinned mesh: where its corners are and were, where they are kept meanwhile (the card's addresses), how many numbers.
+/// A skinned mesh: where its corners are and were, where those are kept meanwhile (the card's addresses), how many numbers; whether it goes on (it was
+/// skinned in the frame before too).
 struct Skin {
     guest: u64,
     now: u64,
     before: u64,
     aside: u64,
     count: u32,
+    goes_on: bool,
+}
+
+/// A thing that moved: its record on the card, where it is and was (three rows each); whether it goes on.
+struct Thing {
+    at: agc::space::Place,
+    offset: u64,
+    old: Vec<f32>,
+    goes_on: bool,
+}
+
+impl Thing {
+    /// The record's two places for a picture a part `f` of the way to the next frame: there, and where this frame has it.
+    fn on(&self, f: f32) -> Vec<f32> {
+        let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
+        let now = &self.old[..12];
+        let there = self.goes_on.then(|| between::onward(&place(now), &place(&self.old[12..]), f)).flatten();
+        let mut v = there.map_or_else(|| now.to_vec(), |m| m.as_flattened().to_vec());
+        v.extend_from_slice(now);
+        v
+    }
 }
 
 /// A stretch of the game's memory the card has its own copy of, with what is in it now.
 struct Stretch {
+    guest: u64,
     at: agc::space::Place,
     offset: u64,
     old: Vec<f32>,
@@ -534,19 +628,38 @@ fn card(a: u64, n: u64) -> Option<(agc::space::Place, u64)> {
 
 fn stretch(a: u64, n: usize) -> Option<Stretch> {
     let (at, offset) = card(a, 4 * n as u64)?;
-    Some(Stretch { at, offset, old: floats(a, n)? })
+    Some(Stretch { guest: a, at, offset, old: floats(a, n)? })
 }
 
-/// What stands in a table, renewed for another camera.
+/// What stands in a table and is made anew for a picture.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     View,
     Lights,
     Fog,
     Probes,
+    /// So many rows from the world through the view.
+    Rows(u8),
+    /// How long the blur of what moved is for how far it went since the picture before: as long as in the engine's own frames.
+    Blur,
 }
 
-fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows) -> Vec<f32> {
+impl Kind {
+    /// The numbers of one record, and whether a buffer's descriptor names many of them (else they stand in the table itself).
+    fn size(self) -> (usize, bool) {
+        match self {
+            Kind::View => (between::DWORDS, false),
+            Kind::Lights => (between::LIGHT, true),
+            Kind::Fog => (between::FOG_RECORD, true),
+            Kind::Probes => (between::PROBE, true),
+            Kind::Rows(n) => (4 * n as usize, false),
+            Kind::Blur => (2, false),
+        }
+    }
+}
+
+/// `old` for a camera that looks from `to`, a part `f` of the way from this frame's (`from`) to the next one's.
+fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows, f: f32) -> Vec<f32> {
     let mut v = old.to_vec();
     match kind {
         Kind::View => {
@@ -554,7 +667,8 @@ fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows) -> Vec<f32> {
             if let Some(c) = between::camera(&v) {
                 let (far, turned) = between::apart(&c.back, from);
                 if far < 0.01 && turned < 0.05 {
-                    between::turn(&mut v, to, &c.before);
+                    between::turn(&mut v, to, &c.back);
+                    v[between::TIME_BEFORE] = v[between::TIME];
                 }
             }
         }
@@ -565,8 +679,17 @@ fn renewed(kind: Kind, old: &[f32], from: &Rows, to: &Rows) -> Vec<f32> {
         }),
         Kind::Fog => v.chunks_exact_mut(between::FOG_RECORD).filter(|b| between::fog(b, from)).for_each(|b| between::refog(b, from, to)),
         Kind::Probes => v.chunks_exact_mut(between::PROBE).filter(|b| between::probe(b, from)).for_each(|b| between::reprobe(b, to)),
+        Kind::Rows(_) => between::from_the_world_anew(&mut v, from, to),
+        Kind::Blur => v.iter_mut().for_each(|x| *x /= f),
     }
     v
+}
+
+/// An image the next frame reads this one's results in, and where they are meanwhile: the image that has the frame before's, or one of ours
+/// (`State::aside`).
+struct Carried {
+    tex: Arc<Tex>,
+    past: Result<Arc<Tex>, usize>,
 }
 
 impl State {
@@ -585,39 +708,47 @@ impl State {
                 there.push((Kind::View, s));
             }
         }
-        let mut table = |kind: Kind, at: u64, each: usize, most: u32| {
+        let mut table = |kind: Kind, at: u64| {
+            let (each, many) = kind.size();
             let mut w = [0u32; 4];
-            if !read(at, &mut w) {
-                return;
-            }
-            if let Some((a, _, n)) = between::buffer(&w).filter(|b| b.1 as usize == 4 * each && b.2 > 0 && b.2 <= most)
-                && let Some(s) = stretch(a, each * n as usize)
-            {
+            let s = if many {
+                let named = read(at, &mut w).then(|| between::buffer(&w)).flatten().filter(|b| b.1 as usize == 4 * each && b.2 > 0 && b.2 <= 1024);
+                named.and_then(|(a, _, n)| stretch(a, each * n as usize))
+            } else {
+                stretch(at, each)
+            };
+            let Some(s) = s else { return };
+            if matches!(kind, Kind::Rows(_)) && !between::from_the_world(&s.old, &from) {
+                COUNTS[15].fetch_add(1, Relaxed);
+            } else if !there.iter().any(|t| t.1.guest == s.guest) {
                 there.push((kind, s));
             }
         };
-        table(Kind::Lights, main.0 + between::LIGHTS_AT as u64, between::LIGHT, 1024);
-        for &(s, t) in &p.seen.tables {
-            match s {
-                Step::Fog => table(Kind::Fog, t + between::FOG.1 as u64, between::FOG_RECORD, 1024),
-                Step::Probes => table(Kind::Probes, t + between::PROBES.1 as u64, between::PROBE, 1024),
-                _ => {}
+        table(Kind::Lights, main.0 + between::LIGHTS_AT as u64);
+        for &(k, t) in &p.seen.tables {
+            if let Some((kind, at)) = KNOWN[k as usize].holds {
+                table(kind, t + at);
             }
         }
+        p.seen.passes.iter().for_each(|&t| table(Kind::Rows(4), t));
         // Things that moved, by their records; skinned meshes.
-        let mut things: Vec<(agc::space::Place, u64, Vec<f32>)> = Vec::new();
+        let mut things: Vec<Thing> = Vec::new();
+        let mut moved = Moved { skins: p.seen.skins.iter().map(|s| s.0).collect(), ..Moved::default() };
         for (&to, &from) in &p.seen.things {
-            let (Some((at, offset)), Some(v)) = (card(to, 48), floats(from, 24)) else { continue };
-            if v[..12] != v[12..] {
-                things.push((at, offset, v));
+            let (Some((at, offset)), Some(old)) = (card(to, 96), floats(from, 24)) else { continue };
+            moved.things.insert(to, old[..12].to_vec());
+            if old[..12] != old[12..] {
+                let goes_on = self.moved.things.get(&to).is_some_and(|l| l[..] == old[12..]);
+                things.push(Thing { at, offset, old, goes_on });
             }
         }
-        let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
         let skins = self.skins(gpu, &p.seen.skins)?;
-        COUNTS[12].fetch_add(things.len() as u64, Relaxed);
-        COUNTS[13].fetch_add(skins.iter().map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
+        self.moved = moved;
+        COUNTS[12].fetch_add(things.iter().filter(|t| t.goes_on).count() as u64, Relaxed);
+        COUNTS[13].fetch_add(skins.iter().filter(|s| s.goes_on).map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
+        COUNTS[14].fetch_add(skins.iter().filter(|s| !s.goes_on).count() as u64, Relaxed);
         let carried = self.carried(p)?;
-        let bytes = 4 * (marks.iter().map(|m| m.1.len()).sum::<usize>() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 12 * things.len()) as u64;
+        let bytes = 4 * (marks.iter().map(|m| m.1.len()).sum::<usize>() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64;
         let mut out = Vec::new();
         for k in 1..=p.n {
             let f = k as f32 / (p.n + 1) as f32;
@@ -640,14 +771,12 @@ impl State {
             }
             c.barriers();
             for (kind, s) in &there {
-                let o = put(&renewed(*kind, &s.old, &from, &now));
+                let o = put(&renewed(*kind, &s.old, &from, &now, f));
                 c.copy_buffer(&new, o, s.at.import.buffer(), s.offset, 4 * s.old.len() as u64);
             }
-            for (at, offset, v) in &things {
-                if let Some(m) = between::onward(&place(v), &place(&v[12..]), f) {
-                    let o = put(m.as_flattened());
-                    c.copy_buffer(&new, o, at.import.buffer(), *offset, 48);
-                }
+            for t in &things {
+                let o = put(&t.on(f));
+                c.copy_buffer(&new, o, t.at.import.buffer(), t.offset, 96);
             }
             self.onward(&mut c, &skins, f, if k == 1 { 1 } else { 0 });
             c.buffers(Access::Work, Access::All);
@@ -656,7 +785,7 @@ impl State {
             c.label_end();
             let views = marks
                 .iter()
-                .map(|(m, old)| Ok((*m, block(gpu, &new, put(&renewed(Kind::View, old, &from, &now)), &to)?)))
+                .map(|(m, old)| Ok((*m, block(gpu, &new, put(&renewed(Kind::View, old, &from, &now, f)), &to)?)))
                 .collect::<Result<Vec<(u64, Submission)>, String>>()?;
             schedule(number, p.of, f);
             out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number });
@@ -664,7 +793,7 @@ impl State {
         // After the last one everything is as the frame left it.
         if let Some(l) = out.last_mut() {
             let left = floats(p.seen.from, between::DWORDS).ok_or("the view's last block is gone")?;
-            let old = gpu.staging_buffer(4 * (left.len() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 12 * things.len()) as u64)?;
+            let old = gpu.staging_buffer(4 * (left.len() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64)?;
             let mut c = gpu.commands()?;
             c.label("after the pictures in between");
             c.buffers(Access::All, Access::CopyTo);
@@ -672,7 +801,7 @@ impl State {
             self.aside(&mut c, &carried, true);
             c.barriers();
             let mut at = 0u64;
-            let back = there.iter().map(|(_, s)| (&s.old[..], s.at.import.buffer(), s.offset)).chain([(&left[..], to.0.import.buffer(), to.1)]).chain(things.iter().map(|(at, o, v)| (&v[..12], at.import.buffer(), *o)));
+            let back = there.iter().map(|(_, s)| (&s.old[..], s.at.import.buffer(), s.offset)).chain([(&left[..], to.0.import.buffer(), to.1)]).chain(things.iter().map(|t| (&t.old[..], t.at.import.buffer(), t.offset)));
             for (v, buffer, offset) in back {
                 // SAFETY: as above.
                 unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, old.ptr().add(at as usize), 4 * v.len()) };
@@ -700,7 +829,8 @@ impl State {
             if out.iter().any(|s| s.guest == now) {
                 continue;
             }
-            out.push(Skin { guest: now, now: a.0.device(now), before: b.0.device(before), aside: at, count: 3 * n });
+            let goes_on = self.moved.skins.contains(&before);
+            out.push(Skin { guest: now, now: a.0.device(now), before: b.0.device(before), aside: at, count: 3 * n, goes_on });
             at += bytes.next_multiple_of(16);
         }
         if out.is_empty() {
@@ -718,26 +848,34 @@ impl State {
         Ok(out)
     }
 
-    /// Their corners a part `f` of their last step further; `what`: 1 the first time, 2 back to where they were. (Behind a barrier; the caller
-    /// asks for the one after.)
+    /// Their corners a part `f` of their last step further; `what`: 1 for the first picture, 0 for another, 2 back to how they were. (Behind a
+    /// barrier; the caller asks for the one after.)
     fn onward(&self, c: &mut Commands, l: &[Skin], f: f32, what: u32) {
         let Some(p) = &self.onward else { return };
         for s in l {
             let a = |x: u64| [x as u32, (x >> 32) as u32];
             let [n, b, k] = [a(s.now), a(s.before), a(s.aside)];
+            let f = if s.goes_on { f } else { 0.0 };
             c.compute(p, &[n[0], n[1], b[0], b[1], k[0], k[1], s.count, f.to_bits(), what], s.count.div_ceil(256), 1, 1);
         }
     }
 
-    /// The images the next frame reads of what comes again, each with one of ours to put it aside in.
-    fn carried(&mut self, p: &Plan) -> Result<Vec<(Arc<Tex>, usize)>, String> {
+    /// The images the next frame reads of what comes again, each with the one that keeps it meanwhile.
+    fn carried(&mut self, p: &Plan) -> Result<Vec<Carried>, String> {
         let (gpu, images) = (super::gpu().ok_or("no device")?, super::images().ok_or("no images")?);
-        let mut out = Vec::new();
-        for &(step, table) in &p.seen.tables {
-            let Some(at) = STEPS.iter().find(|s| s.1 == step).and_then(|s| s.2) else { continue };
+        let mut out: Vec<Carried> = Vec::new();
+        let named = |at: u64| {
             let mut w = [0u32; 8];
-            let Some(tex) = read(table + at, &mut w).then(|| images.named(&w)).flatten() else { continue };
+            read(at, &mut w).then(|| images.named(&w)).flatten()
+        };
+        for &(step, table) in &p.seen.tables {
+            let Some((at, before)) = KNOWN[step as usize].hands_on else { continue };
+            let Some(tex) = named(table + at).filter(|t| !out.iter().any(|o| Arc::ptr_eq(&o.tex, t))) else { continue };
             let d = &tex.image.desc;
+            if let Some(b) = before.and_then(|b| named(table + b)).filter(|b| !Arc::ptr_eq(b, &tex) && b.image.desc == *d) {
+                out.push(Carried { tex, past: Ok(b) });
+                continue;
+            }
             let k = match self.aside.iter().position(|a| a.0 == step) {
                 Some(k) if self.aside[k].1.desc == *d => k,
                 k => {
@@ -747,27 +885,36 @@ impl State {
                     k
                 }
             };
-            out.push((tex, k));
+            out.push(Carried { tex, past: Err(k) });
         }
         Ok(out)
     }
 
-    /// They go aside, or `back`. (Behind the barrier the caller asks for; the copies' own end stands with its next one.)
-    fn aside(&self, c: &mut Commands, l: &[(Arc<Tex>, usize)], back: bool) {
-        for (t, k) in l {
-            let (tex, ours) = (&t.image, &self.aside[*k].1);
-            c.image(tex, Access::Work, if back { Access::CopyTo } else { Access::CopyFrom });
-            c.image(ours, if back { Access::CopyTo } else { Access::Nothing }, if back { Access::CopyFrom } else { Access::CopyTo });
+    /// They go there, or `back`. (Behind the barrier the caller asks for; the copies' own end stands with its next one.)
+    fn aside(&self, c: &mut Commands, l: &[Carried], back: bool) {
+        let ours = |p: &Result<Arc<Tex>, usize>| match p {
+            Ok(_) => None,
+            Err(k) => Some(&self.aside[*k].1),
+        };
+        for t in l {
+            c.image(&t.tex.image, Access::Work, if back { Access::CopyTo } else { Access::CopyFrom });
+            match &t.past {
+                Ok(b) => c.image(&b.image, Access::Work, if back { Access::CopyFrom } else { Access::CopyTo }),
+                Err(k) => c.image(&self.aside[*k].1, if back { Access::CopyTo } else { Access::Nothing }, if back { Access::CopyFrom } else { Access::CopyTo }),
+            }
         }
         c.barriers();
-        for (t, k) in l {
-            let (tex, ours) = (&t.image, &self.aside[*k].1);
+        for t in l {
+            let (tex, other) = (&t.tex.image, t.past.as_ref().map_or_else(|_| ours(&t.past).unwrap(), |b| &b.image));
             let d = &tex.desc;
-            let r = Region { mip: 0, layer: 0, layers: d.layers.max(1), offset: [0; 3], size: [d.width, d.height, 1] };
-            if back { c.copy_image(ours, &r, tex, &r) } else { c.copy_image(tex, &r, ours, &r) }
+            let r = Region { mip: 0, layer: 0, layers: d.layers.max(1), offset: [0; 3], size: [d.width, d.height, d.depth.max(1)] };
+            if back { c.copy_image(other, &r, tex, &r) } else { c.copy_image(tex, &r, other, &r) }
         }
-        for (t, _) in l {
-            c.image(&t.image, if back { Access::CopyTo } else { Access::CopyFrom }, Access::Work);
+        for t in l {
+            c.image(&t.tex.image, if back { Access::CopyTo } else { Access::CopyFrom }, Access::Work);
+            if let Ok(b) = &t.past {
+                c.image(&b.image, if back { Access::CopyFrom } else { Access::CopyTo }, Access::Work);
+            }
         }
     }
 }
@@ -882,10 +1029,10 @@ pub fn status() -> String {
     }
     let made = (c(1) + c(2)).max(1) as f64;
     let each = TIMES.lock().as_ref().map_or(0.0, |t| t.each.as_secs_f64() * 1e3);
-    let (number, own) = STATE.lock().as_ref().map_or((0, 0.0), |s| (s.room.number, s.room.own));
+    let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, room for {number}\n",
-        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(8), c(9)
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}\n",
+        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }
 
@@ -897,14 +1044,17 @@ mod tests {
     fn only_what_there_is_room_for() {
         let none = f64::MAX;
         // The courtyard on a 4090 (2026-12-23): 11 ms of the engine, 6.7 of the card, some 4 more for a picture.
-        assert_eq!(room(0, 11.0, 11.0, (6.7, 4.0), none), 1);
+        assert_eq!(room(0, 11.0, (6.7, 4.0), none), 1);
         // The card is what holds the engine up: none.
-        assert_eq!(room(1, 11.0, 14.0, (13.0, 8.0), none), 0);
-        // A quick card: never more than three. Under a limit only as many as it lets through.
-        assert_eq!(room(0, 16.0, 16.0, (1.0, 1.0), none), 3);
-        assert_eq!(room(0, 11.0, 16.7, (4.0, 3.0), 60.0), 0);
-        assert_eq!(room(0, 11.0, 16.7, (4.0, 3.0), 120.0), 1);
+        assert_eq!(room(1, 11.0, (13.0, 8.0), none), 0);
+        // A quick card: never more than three.
+        assert_eq!(room(0, 16.0, (1.0, 1.0), none), 3);
+        // Under a limit: 60 is the engine's own; 120, 144 and 165 are two for each of its frames, which come 60 to 82 times a second; an
+        // engine that fills the limit by itself has none.
+        assert_eq!([60.0, 120.0, 144.0, 165.0].map(|l| room(0, 11.0, (4.0, 3.0), l)), [0, 1, 1, 1]);
+        assert_eq!(room(0, 8.0, (4.0, 3.0), 120.0), 0);
+        assert_eq!(room(0, 16.7, (4.0, 3.0), 165.0), 2);
         // What is there stays where it wouldn't come.
-        assert_eq!([0, 1].map(|now| room(now, 11.0, 11.0, (6.7, 6.0), none)), [0, 1]);
+        assert_eq!([0, 1].map(|now| room(now, 11.0, (6.7, 6.0), none)), [0, 1]);
     }
 }

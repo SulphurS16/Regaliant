@@ -174,6 +174,36 @@ fn ours(a: u64) -> bool {
     a >= FROM && a < END.load(Relaxed)
 }
 
+impl All {
+    /// One past the last address from `a` on that is lent to the processor (`a` itself: nothing there).
+    fn lent_upto(&self, a: u64) -> u64 {
+        let mut at = a;
+        while let Some((&lo, l)) = self.lent.range(..=at).next_back()
+            && at < lo + l.loan.size()
+        {
+            at = lo + l.loan.size();
+        }
+        at
+    }
+}
+
+/// How far from `a` on the processor has them now.
+pub fn lent_upto(a: u64) -> u64 {
+    ALL.lock().lent_upto(a)
+}
+
+/// What stands there, for our own threads: only while all of it is lent to the processor (their addresses have nothing behind them otherwise,
+/// though the game's mappings name them all: 2026-12-23, a table read past the last lent window ended a run).
+pub fn read(a: u64, out: &mut [u32]) -> bool {
+    let g = ALL.lock();
+    if g.lent_upto(a) < a + 4 * out.len() as u64 {
+        return false;
+    }
+    // SAFETY: lent, and stays so while the lock is held.
+    unsafe { std::ptr::copy_nonoverlapping(a as *const u32, out.as_mut_ptr(), out.len()) };
+    true
+}
+
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::on() && !std::env::var("DS_RENDER_OWN").is_ok_and(|v| v.trim() == "0"))

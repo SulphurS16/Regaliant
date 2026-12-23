@@ -66,6 +66,9 @@ impl agc::build::Host for GameHost {
         if addr & 3 != 0 || !crate::mem::readable(addr, n) {
             return false;
         }
+        if buffers::is_ours(addr) || buffers::is_ours(addr + n - 4) {
+            return buffers::read(addr, out);
+        }
         // SAFETY: readable memory of the game's; its words its own to change meanwhile.
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, out.as_mut_ptr(), out.len()) };
         true
@@ -104,6 +107,12 @@ impl agc::build::Host for GameHost {
     fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
         between::repeats(queue, regs, op, words, next)
     }
+    fn watches(&self, program: u64) -> bool {
+        between::watches(program)
+    }
+    fn watched(&self, _queue: u32, regs: &agc::regs::Regs) {
+        between::watched(regs)
+    }
     fn mark(&self, queue: u32) -> u64 {
         between::mark(queue)
     }
@@ -140,6 +149,9 @@ impl agc::build::Host for GameHost {
         }
     }
     fn readable_dwords(&self, addr: u64) -> usize {
+        if buffers::is_ours(addr) {
+            return ((buffers::lent_upto(addr) - addr) / 4) as usize;
+        }
         match crate::mem::readable_span(addr) {
             Some((_, e)) if e > addr => ((e - addr) / 4) as usize,
             _ => 0,
