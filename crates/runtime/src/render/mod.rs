@@ -231,6 +231,24 @@ pub fn settings() {
     }
 }
 
+/// Texture Detail (0 automatic, 1 full, 2 reduced): textures from files made from now on go without their largest level where it is
+/// reduced, automatic on cards of less than 6 GB. (Those held already stay as they are until their area is loaded again.)
+/// `DS_RENDER_DROP` decides in test runs.
+pub fn texture_detail(option: u32) {
+    let (Some(images), Some(g)) = (images(), gpu()) else { return };
+    if std::env::var_os("DS_RENDER_DROP").is_some() {
+        return;
+    }
+    let less = match option {
+        1 => 0,
+        2 => 1,
+        _ => (g.caps.video_memory < 6 << 30) as u32,
+    };
+    if images.without.swap(less, std::sync::atomic::Ordering::Relaxed) != less {
+        crate::info!("render: textures from files are made {} from now on", if less > 0 { "without their largest level" } else { "whole" });
+    }
+}
+
 /// The display took a frame or gave an image back: the builder looks at what waits for that.
 pub fn look() {
     if let Some(b) = BUILDER.get() {

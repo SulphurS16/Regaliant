@@ -18,6 +18,9 @@
 //! composite reads by a point's place over 16, are enlarged to match. The game's own composite is still drawn, for whatever else reads
 //! it.
 //!
+//! **The interface drawn smaller** (Menu & HUD Size): its layer goes into an image of the port's own, smaller about the middle
+//! (`layer.comp`), and the output pass reads that one.
+//!
 //! **Signs**, settled for the released renderer against the render's own shift from frame to frame (docs/NATIVE-UPSCALERS.md): the
 //! jitter is how far the picture was drawn from where it belongs, in points, x to the right, y down; the motion goes from where a point
 //! is to where it was. XeSS keeps to an exposure of its own.
@@ -45,8 +48,23 @@ pub enum Step {
     Output,
 }
 
-/// Their programs: how many words, and the digest's first 16 digits (`agc::programs::digest_of`).
-const STEPS: [(usize, u64, Step); 3] = [(849, 0x728c_69d5_488c_b318, Step::Resolve), (695, 0x774c_366a_c2ef_71cd, Step::Composite), (238, 0xba45_706d_879f_7239, Step::Output)];
+/// Their programs: how many words, and the digest's first 16 digits (`agc::programs::digest_of`). The composite and the output pass have
+/// several (the settings' effects; HDR10, a picture as large as the display's): all of the game's, their tables alike in what is
+/// used here (`agc/examples/whatis.rs`, 2026-12-23). The game's second anti-aliasing program, which knows no motion, is left alone.
+const STEPS: [(usize, u64, Step); 12] = [
+    (849, 0x728c_69d5_488c_b318, Step::Resolve),
+    (695, 0x774c_366a_c2ef_71cd, Step::Composite),
+    (675, 0x0498_96d7_7877_17d3, Step::Composite),
+    (684, 0x1bf7_fa02_4a7e_d9db, Step::Composite),
+    (712, 0x32bf_3303_caf4_51a0, Step::Composite),
+    (701, 0xd43d_3a4f_5168_3dc6, Step::Composite),
+    (238, 0xba45_706d_879f_7239, Step::Output),
+    (273, 0xc04c_9dbd_4e51_b568, Step::Output),
+    (185, 0x76e9_ded3_6515_d54b, Step::Output),
+    (126, 0x2f3e_dcbd_a7c4_4d99, Step::Output),
+    (90, 0xcf40_85f2_ceb7_54e1, Step::Output),
+    (38, 0x2a2a_73ed_6df5_e9cd, Step::Output),
+];
 
 const COLOR: u64 = 0x70;
 const MOTION: u64 = 0xB0;
@@ -236,6 +254,9 @@ impl Tables {
 pub struct Resolve {
     gpu: &'static Gpu,
     larger: Option<Larger>,
+    /// The interface's layer drawn smaller, and its descriptor.
+    layer: Option<(Arc<Tex>, [u32; 8])>,
+    small: Pipeline,
     tables: Option<Tables>,
     inputs: Pipeline,
     merge: Pipeline,
@@ -254,7 +275,7 @@ fn words(b: &[u8]) -> Vec<u32> {
 impl Resolve {
     pub fn new(gpu: &'static Gpu) -> Result<Resolve, String> {
         let program = |b: &[u8]| gpu.module(&words(b)).and_then(|m| gpu.compute(&m, 0));
-        Ok(Resolve { gpu, larger: None, tables: None, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), seen: Vec::new() })
+        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), seen: Vec::new() })
     }
 
     /// The upscaler lets go of all it holds (another choice, a change of size).
@@ -265,16 +286,20 @@ impl Resolve {
         }
     }
 
+    fn tables(&mut self, space: &Space) -> Result<&mut Tables, String> {
+        if self.tables.is_none() {
+            let (guest, host) = space.mine()?;
+            self.tables = Some(Tables { guest, host, turn: 0 });
+        }
+        Ok(self.tables.as_mut().unwrap())
+    }
+
     /// The images of a picture larger than the scene was drawn.
     fn larger(&mut self, images: &Images, space: &Space, n: &Named, output: (u32, u32)) -> Result<(), String> {
         if self.larger.as_ref().is_some_and(|l| (l.render, l.output) == (n.size, output)) {
             return Ok(());
         }
-        if self.tables.is_none() {
-            let (guest, host) = space.mine()?;
-            self.tables = Some(Tables { guest, host, turn: 0 });
-        }
-        let base = self.tables.as_ref().unwrap().guest + IMAGES;
+        let base = self.tables(space)?.guest + IMAGES;
         let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None }, 0);
         let (up, composite) = (own(0, Kind::Color)?, own(1, Kind::Color)?);
         let words = turned(&n.words, up.t.base, output, up.first);
@@ -467,12 +492,34 @@ impl Resolve {
         Some(Around { first: Some(Behind { work: c.finish(), held: vec![from, tiles, l.up.clone(), l.composite.clone()] }), before: None, after: Some(Snapshot::own(&list)) })
     }
 
-    /// Around the pass that brings the composite to the display: pointed at the larger one, where this frame has it.
-    pub fn output(&mut self, read: Read, r: &Regs) -> Option<Around> {
-        let (l, tables) = (self.larger.as_mut()?, self.tables.as_mut()?);
-        if l.into == 0 {
+    /// The interface's layer `w` drawn at `interface` of its size: the work, and the descriptor of what it goes into.
+    fn smaller(&mut self, images: &Images, w: &[u32; 8], interface: f32) -> Option<(Behind, [u32; 8])> {
+        let from = found(images, w)?;
+        let size = (from.t.width, from.t.height);
+        if self.layer.as_ref().is_none_or(|l| (l.0.t.width, l.0.t.height) != size) {
+            let base = self.tables.as_ref()?.guest + IMAGES + 3 * 0x1000;
+            let x = images.make(&turned(w, base, size, 0), How { kind: Kind::Color, written: true, stencil: None }, 0).ok()?;
+            let words = turned(w, base, size, x.first);
+            self.layer = Some((x, words));
+        }
+        let (to, words) = self.layer.clone()?;
+        let n = number(w);
+        let mut c = self.gpu.commands().ok()?;
+        c.label("the interface, smaller");
+        c.compute(&self.small, &[size.0, size.1, (1.0 / interface.max(0.1)).to_bits(), if n != 0 { n } else { from.first }, to.first], size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        c.buffers(Access::Work, Access::Work);
+        c.barriers();
+        c.label_end();
+        Some((Behind { work: c.finish(), held: vec![from, to] }, words))
+    }
+
+    /// Around the pass that brings the composite and the interface to the display: pointed at the larger composite, where this frame has
+    /// one, and at the interface drawn at `interface` of its size, where that isn't 1.
+    pub fn output(&mut self, images: &Images, space: &Space, read: Read, r: &Regs, interface: f32) -> Option<Around> {
+        if self.larger.as_ref().is_none_or(|l| l.into == 0) && interface >= 1.0 {
             return None;
         }
+        self.tables(space).ok()?;
         let ps = agc::draws::Stage::both(r).1;
         // Its table: the pass's own, the samplers. The pass's: the composite's size and what one point of it is, further on the images.
         let (mut u, mut p) = ([0u32; 4], [0u32; 0x60 / 4]);
@@ -481,17 +528,33 @@ impl Resolve {
         }
         let picture: [u32; 8] = p[0x40 / 4..0x60 / 4].try_into().unwrap();
         let size = |v: (u32, u32)| [v.0 as f32, v.1 as f32, 1.0 / v.0 as f32, 1.0 / v.1 as f32].map(f32::to_bits);
-        if TDesc::decode(&picture).base != l.into || p[..2] != size(l.render)[..2] {
+        let mut any = false;
+        if let Some(l) = self.larger.as_mut().filter(|l| l.into != 0 && TDesc::decode(&picture).base == l.into) {
+            // (Only the programs with a bicubic are told the size.)
+            if p[..2] == size(l.render)[..2] {
+                p[..4].copy_from_slice(&size(l.output));
+            }
+            p[0x40 / 4..0x60 / 4].copy_from_slice(&turned(&picture, l.composite.t.base, l.output, l.composite.first));
+            l.into = 0;
+            any = true;
+        }
+        let mut first = None;
+        if interface < 1.0 {
+            let w: [u32; 8] = p[0x20 / 4..0x40 / 4].try_into().unwrap();
+            if let Some((b, w)) = self.smaller(images, &w, interface) {
+                p[0x20 / 4..0x40 / 4].copy_from_slice(&w);
+                (first, any) = (Some(b), true);
+            }
+        }
+        if !any {
             return None;
         }
-        p[..4].copy_from_slice(&size(l.output));
-        p[0x40 / 4..0x60 / 4].copy_from_slice(&turned(&picture, l.composite.t.base, l.output, l.composite.first));
-        l.into = 0;
+        let tables = self.tables.as_mut()?;
         let pass = tables.put(&p);
         (u[0], u[1]) = (pass as u32, u[1] & 0xFFFF_0000 | (pass >> 32) as u32);
         let user = tables.put(&u);
         let set = |w: Vec<u32>| Snapshot::own(&[(Op::Set { space: Regions::Sh, reg: sh::PS_USER_DATA_0, words: Span::default(), filled: false, index: false }, w)]);
-        Some(Around { first: None, before: Some(set(vec![user as u32, (user >> 32) as u32])), after: Some(set(ps.user[..2].to_vec())) })
+        Some(Around { first, before: Some(set(vec![user as u32, (user >> 32) as u32])), after: Some(set(ps.user[..2].to_vec())) })
     }
 }
 

@@ -224,6 +224,12 @@ struct State {
     pictures: u32,
 }
 
+impl State {
+    fn new(gpu: &'static gpulayer::Gpu) -> Result<State, String> {
+        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, trial: None, pictures: 0 })
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FINDER: std::sync::OnceLock<resolve::Finder> = std::sync::OnceLock::new();
 /// Pictures made; steps left to the game's own, with an upscaler chosen; last passes drawn at a larger picture's size, and those not.
@@ -245,7 +251,7 @@ pub fn follows(program: u64) -> bool {
 /// Whether draws with this pixel program get commands of ours around them (`agc::build::Host::wraps`): the last passes, while the
 /// picture is larger than the scene is drawn.
 pub fn wraps(pixel: u64) -> bool {
-    LARGER.load(Relaxed) && step(pixel).is_some()
+    (LARGER.load(Relaxed) || crate::pcsettings::ui_size() < 1.0) && step(pixel).is_some()
 }
 
 /// The last picture was made larger than its scene was drawn.
@@ -253,13 +259,17 @@ static LARGER: AtomicBool = AtomicBool::new(false);
 
 /// Those commands (`agc::build::Host::around`).
 pub fn around(regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32]) -> Option<agc::build::Around> {
-    let images = super::images()?;
+    let (gpu, images, space) = (super::gpu()?, super::images()?, super::space()?);
     let which = step(agc::draws::Stage::both(regs).1.address)?;
     let mut g = STATE.lock();
+    if g.is_none() {
+        // (No upscaler ran yet: for the interface's size alone.)
+        *g = Some(State::new(gpu).inspect_err(|e| crate::error!("render: the interface stays at its size: {e}")).ok()?);
+    }
     let with = &mut g.as_mut()?.with;
     let r = match which {
         resolve::Step::Composite => with.composite(images, &read, regs, op, words),
-        resolve::Step::Output => with.output(&read, regs),
+        resolve::Step::Output => with.output(images, space, &read, regs, crate::pcsettings::ui_size()),
         resolve::Step::Resolve => None,
     };
     COUNTS[if r.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
@@ -354,7 +364,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     }
     let m = method(k);
     if g.is_none() {
-        *g = Some(State { with: resolve::Resolve::new(gpu)?, last: None, flip, cam: None, exposure: 0.0, method: m, size: (0, 0), made: 0, resets: 0, trial: None, pictures: 0 });
+        *g = Some(State::new(gpu)?);
     }
     let s = g.as_mut().unwrap();
     let now = Instant::now();

@@ -295,6 +295,12 @@ fn weight(r: &[u8]) -> u64 {
     }
 }
 
+/// A record nothing can be made of: a compute program in groups of no threads (what was read of one of 1,024 until 2026-12-22).
+pub(crate) fn dead(r: &[u8]) -> bool {
+    let at = |i: usize| r.get(4 * i..4 * i + 4) != Some(&[0; 4]);
+    r.first() == Some(&(COMPUTE as u8)) && !(at(2) && at(3) && at(4))
+}
+
 fn read_pipeline(i: &mut In) -> Option<GfxKey> {
     let (vs, ps, bits, a, b) = (i.u64()?, i.u64()?, i.u32()?, i.u32()?, i.u32()?);
     let mut k = GfxKey { vs, ps, topology: bits as u8, colors: [0; 8], blend: Default::default(), depth: (bits >> 8) as u8, clamp: bits >> 16 & 1 != 0, rect: (bits >> 17 & 1 != 0).then_some((a, b)) };
@@ -500,7 +506,7 @@ impl Programs {
             let mut i = In(&whole[STORE.len()..]);
             let mut twice = 0;
             while let Some(b) = i.bytes() {
-                if seen.insert(digest(b)) {
+                if seen.insert(digest(b)) && !dead(b) {
                     records.push(b.to_vec());
                 } else {
                     twice += 8 + b.len();
@@ -789,10 +795,18 @@ impl Programs {
         let p = Arc::new(self.make_compute(address, code, threads, rsrc2));
         self.counted(p.pipeline.is_some(), p.times);
         self.took.lock().push(("compute", (digest_words(code) >> 64) as u64, code.len() as u32, p.times.0, p.times.1));
+        self.failed("compute", address, code, p.error.as_deref());
         if p.times.1 > 10_000_000 {
             gpu::say(0, &format!("programs: a compute program of {} words took {:.1} s to compile", code.len(), p.times.1 as f64 / 1e6));
         }
         p
+    }
+
+    /// A program that can't be made: its name and why.
+    fn failed(&self, stage: &str, address: u64, code: &[u32], why: Option<&str>) {
+        if let Some(e) = why {
+            gpu::say(1, &format!("programs: the {stage} program {:016x} ({} words, at {address:#x}) can't be made: {e}", (digest_words(code) >> 64) as u64, code.len()));
+        }
     }
 
     fn counted(&self, made: bool, times: (u64, u64)) {
@@ -859,6 +873,7 @@ impl Programs {
             let sh = Arc::new(self.make_shader(d as u64 | 1, address, rsrc2, pixel, start, code));
             self.counted(sh.module.is_some(), sh.times);
             self.took.lock().push((if pixel.is_some() { "pixel" } else { "vertex" }, sh.id, code.len() as u32, sh.times.0, sh.times.1));
+            self.failed(if pixel.is_some() { "pixel" } else { "vertex" }, address, code, sh.error.as_deref());
             self.by_id.lock().insert(sh.id, sh.clone());
             sh
         })

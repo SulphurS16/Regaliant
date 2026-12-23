@@ -6,7 +6,7 @@
 //! player's own copy of the game gives the words again (`filled`): the records are then the same bytes as the runs' were.
 
 use crate::keep::{In, Out};
-use crate::programs::{digest_of, COMPUTE, PIPELINE, SHADER, STORE};
+use crate::programs::{dead, digest_of, COMPUTE, PIPELINE, SHADER, STORE};
 use std::collections::HashMap;
 
 /// An outline's first bytes (its form's number last); after them its records, compressed.
@@ -39,7 +39,7 @@ pub fn of(files: &[Vec<u8>]) -> Vec<u8> {
     for f in files.iter().filter(|f| f.starts_with(STORE)) {
         let mut i = In(&f[STORE.len()..]);
         while let Some(r) = i.bytes() {
-            if !seen.insert(r.to_vec()) {
+            if dead(r) || !seen.insert(r.to_vec()) {
                 continue;
             }
             match split(r) {

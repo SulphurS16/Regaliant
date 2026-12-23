@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+// The interface's layer drawn smaller about the picture's middle: each point the exact mean of what it covers of the layer, nothing
+// where the layer ends.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uvec2 size;
+    float larger;    // how much of the layer one point covers
+    uint from, to;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec2 middle = vec2(size) * 0.5;
+    vec2 a = (vec2(p) - middle) * larger + middle, b = (vec2(p) + 1.0 - middle) * larger + middle;
+    ivec2 lo = ivec2(floor(a)), hi = ivec2(ceil(b)) - 1;
+    vec4 sum = vec4(0.0);
+    for (int y = lo.y; y <= hi.y; y++) {
+        for (int x = lo.x; x <= hi.x; x++) {
+            if (x < 0 || y < 0 || x >= int(size.x) || y >= int(size.y)) continue;
+            vec2 part = min(b, vec2(x, y) + 1.0) - max(a, vec2(x, y));
+            sum += part.x * part.y * texelFetch(images[from], ivec2(x, y), 0);
+        }
+    }
+    imageStore(stores[to], p, sum / (larger * larger));
+}
