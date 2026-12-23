@@ -83,6 +83,7 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     };
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
+    programs.memory(super::memory_left);
     programs.warm(&cache.join("programs.bin"), threads);
     if !done(&programs) {
         match records(code_dir) {

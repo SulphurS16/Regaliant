@@ -57,6 +57,16 @@ static BUILDER: OnceLock<std::sync::Arc<agc::build::Builder>> = OnceLock::new();
 /// What the game's side gives the builder: its memory, the display's flips, the library's defaults.
 struct GameHost;
 
+/// Memory the system has left now, in MiB: of the PC's own, and of what it can still promise.
+pub fn memory_left() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain numbers, zero in all of them is one of its values.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: as large as it says.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullAvailPhys.min(m.ullAvailPageFile) >> 20 }
+}
+
 impl agc::build::Host for GameHost {
     fn read(&self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
@@ -185,6 +195,9 @@ impl agc::build::Host for GameHost {
         let list: Vec<u64> = std::env::var("DS_RENDER_DUMP").ok().map(|v| v.split(['+', ' ']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
         let dir = if list.is_empty() { None } else { crate::run_dir().map(|d| d.to_path_buf()) };
         (list, dir)
+    }
+    fn memory_left(&self) -> Option<fn() -> u64> {
+        Some(memory_left)
     }
     fn store(&self) -> Option<(std::path::PathBuf, usize)> {
         // (`DS_RENDER_AHEAD=<threads>`; 0: none made ahead, nothing kept. Half the processor's threads otherwise.)

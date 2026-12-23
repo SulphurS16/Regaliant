@@ -299,6 +299,55 @@ fn weight(r: &[u8]) -> u64 {
     }
 }
 
+/// What the driver's compiler may hold at most while it makes a record's thing, in MiB; 0: too little to count. (Measured on 2026-12-23, cold, each in a
+/// process of its own: AMD's driver 26.10.2 for an RX 6800 XT needs 0.3 to 0.7 GB for compute programs up to 14,000 words, and 0.6 to 4.8 GB and 15 to 50 s for
+/// the eight or nine above.)
+fn need(r: &[u8]) -> u64 {
+    match (r.first().map(|&k| k as u32), r.len() / 4) {
+        (Some(COMPUTE), 14_001..) => 5000,
+        (Some(COMPUTE), 2_001..) => 700,
+        _ => 0,
+    }
+}
+
+/// How many compiles that need much memory go on beside each other: as many as fit into what the system has left, one always. (All of them at once, as they
+/// come on a player's 22 threads, the largest first, took over 20 GB.)
+#[derive(Default)]
+struct Room {
+    /// What those under way may take, in MiB, and how many they are.
+    taken: Mutex<(u64, u32)>,
+    back: Condvar,
+}
+
+impl Room {
+    /// For everything else on the PC, in MiB.
+    const OTHERS: u64 = 2048;
+
+    /// Whether one that needs so much may begin, with `left` MiB there now. (What those under way hold already is counted twice: better one less.)
+    fn take(&self, need: u64, left: u64) -> bool {
+        let mut g = self.taken.lock();
+        let fits = need == 0 || g.1 == 0 || left >= Self::OTHERS + g.0 + need;
+        if fits && need > 0 {
+            *g = (g.0 + need, g.1 + 1);
+        }
+        fits
+    }
+
+    fn give_back(&self, need: u64) {
+        if need > 0 {
+            let mut g = self.taken.lock();
+            *g = (g.0 - need, g.1 - 1);
+            self.back.notify_all();
+        }
+    }
+
+    /// Until one is done, or a while: others on the PC may have given memory back.
+    fn wait(&self) {
+        let mut g = self.taken.lock();
+        self.back.wait_for(&mut g, std::time::Duration::from_millis(500));
+    }
+}
+
 /// A record nothing can be made of: a compute program in groups of no threads (what was read of one of 1,024 until 2026-12-22).
 pub(crate) fn dead(r: &[u8]) -> bool {
     let at = |i: usize| r.get(4 * i..4 * i + 4) != Some(&[0; 4]);
@@ -487,6 +536,8 @@ pub struct Programs {
     stored: Mutex<std::collections::HashSet<u128>>,
     /// What is known of each besides (`made`), by the same digests.
     made: crate::made::Made,
+    /// How much memory the system has left now, in MiB (`memory`; none: it isn't asked).
+    left: std::sync::OnceLock<fn() -> u64>,
     /// The first words of each of the store's programs.
     firsts: Mutex<Vec<[u32; KEY_WORDS]>>,
     /// What the translator could not do, by kind, and in how many programs.
@@ -518,6 +569,7 @@ impl Programs {
             store: Mutex::new(None),
             stored: Mutex::default(),
             made: Default::default(),
+            left: Default::default(),
             firsts: Mutex::default(),
             said: Mutex::new(HashMap::new()),
             dump,
@@ -591,6 +643,11 @@ impl Programs {
         n
     }
 
+    /// Who says how much memory the system has left, in MiB: so many large programs are compiled beside each other (`Room`).
+    pub fn memory(&self, left: fn() -> u64) {
+        let _ = self.left.set(left);
+    }
+
     /// How many records the store holds.
     pub fn known(&self) -> usize {
         self.stored.lock().len()
@@ -609,23 +666,48 @@ impl Programs {
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
         let (programs, pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
-        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads), std::sync::Barrier::new(threads)));
+        // (Those whose compiling needs much memory by themselves: each begins when there is room for it, the others go on meanwhile.)
+        let (large, programs): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| need(r) > 0 && self.made.get(digest(r)).is_none());
+        let large = (Mutex::new(large.into_iter().peekable()), Room::default());
+        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads), std::sync::Barrier::new(threads), large));
         for _ in 0..threads {
             let (me, work, done) = (self.clone(), work.clone(), done.clone());
             std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
-                let (programs, pipelines, next, left, all) = &*work;
+                let (programs, pipelines, next, left, all, (large, room)) = &*work;
+                let make = |r: &[u8]| {
+                    if !me.stopped.load(Relaxed) {
+                        me.make_record(r);
+                        // (Into the store once made: a start that ends early leaves the rest to the next one.)
+                        me.met(r);
+                    }
+                    me.warmed[0].fetch_add(1, Relaxed);
+                    me.weights[0].fetch_add(weight(r), Relaxed);
+                };
                 let each = |l: &[Vec<u8>]| {
                     while let Some(r) = l.get(next.fetch_add(1, Relaxed)) {
-                        if !me.stopped.load(Relaxed) {
-                            me.make_record(r);
-                            // (Into the store once made: a start that ends early leaves the rest to the next one.)
-                            me.met(r);
-                        }
-                        me.warmed[0].fetch_add(1, Relaxed);
-                        me.weights[0].fetch_add(weight(r), Relaxed);
+                        make(r);
                     }
                 };
-                each(programs);
+                loop {
+                    let (there, stopped) = (me.left.get().map_or(u64::MAX, |f| f()), me.stopped.load(Relaxed));
+                    let (one, more) = {
+                        let mut g = large.lock();
+                        let one = if stopped { g.next() } else { g.next_if(|r| room.take(need(r), there)) };
+                        (one, g.peek().is_some())
+                    };
+                    if let Some(r) = one {
+                        make(&r);
+                        if !stopped {
+                            room.give_back(need(&r));
+                        }
+                    } else if let Some(r) = programs.get(next.fetch_add(1, Relaxed)) {
+                        make(r);
+                    } else if more {
+                        room.wait();
+                    } else {
+                        break;
+                    }
+                }
                 // (A pipeline needs its programs: until the last of them is made. One begun before was passed over, and
                 // put into the store again when it was met.)
                 if all.wait().is_leader() {
@@ -1225,6 +1307,23 @@ pub fn plain_spec(stage: Stage) -> Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_programs_beside_each_other_as_memory_allows() {
+        let r = Room::default();
+        // (The first in any case, however little there is; small ones always.)
+        assert!(r.take(5000, 100) && r.take(0, 100));
+        assert!(!r.take(5000, 12_000) && !r.take(700, 7_000), "5,000 are promised, 2,048 stay for others");
+        assert!(r.take(700, 7_748) && r.take(5000, 12_748));
+        r.give_back(5000);
+        r.give_back(5000);
+        assert!(!r.take(5000, 7_747) && r.take(5000, 7_748));
+        r.give_back(700);
+        r.give_back(5000);
+        assert_eq!(*r.taken.lock(), (0, 0));
+        let record = |words: usize| compute_record(&vec![0; words], [8, 8, 1], 0);
+        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w))), [0, 700, 700, 5000]);
+    }
 
     #[test]
     fn the_stores_records_come_back() {

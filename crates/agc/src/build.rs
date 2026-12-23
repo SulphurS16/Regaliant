@@ -196,6 +196,10 @@ pub trait Host: Send + Sync {
     fn dump(&self) -> (Vec<u64>, Option<std::path::PathBuf>) {
         (Vec::new(), None)
     }
+    /// Who says how much memory the system has left, in MiB (`Programs::memory`).
+    fn memory_left(&self) -> Option<fn() -> u64> {
+        None
+    }
     /// The store of programs met before (`Programs::warm`) and the threads that make them ahead.
     fn store(&self) -> Option<(std::path::PathBuf, usize)> {
         None
@@ -447,6 +451,9 @@ impl Walker {
         let gpu = space.gpu();
         let counts = Arc::new(Counts::default());
         let programs = Arc::new(Programs::new(gpu, space.windows().is_some(), host.dump()));
+        if let Some(f) = host.memory_left() {
+            programs.memory(f);
+        }
         if let Some((path, threads)) = host.store() {
             programs.warm(&path, threads.max(1));
         }
