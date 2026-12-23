@@ -3492,9 +3492,14 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
     if v.slots & sec::WATCHED != 0 {
-        // (The frame allocators' blocks: the engine never takes one apart.)
-        crate::error!("mem: the watched memory {:#x}+{:#x} can't be split at {at:#x}", v.start, v.size);
+        // (A block of the frame allocators: none is taken apart while it is one, and it goes back to the engine as shared
+        // memory, `render::memory`. Should one be all the same: two of them, with what was in it.)
+        let r = watched_split(v, at);
         sec::split_end();
+        match r {
+            Ok(()) => crate::warn!("mem: the watched memory {:#x}+{:#x} taken apart at {at:#x}", v.start, v.size),
+            Err(e) => crate::error!("mem: the watched memory {:#x}+{:#x} can't be split at {at:#x}: {e}", v.start, v.size),
+        }
         return;
     }
     if v.slots & sec::LOOSE != 0 {
@@ -3515,6 +3520,24 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     if let Err(e) = r {
         crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
     }
+}
+
+/// Watched memory `v` as two of its kind, each with a copy on the card, what was in it kept.
+pub(crate) fn watched_split(v: &Vma, at: u64) -> Result<(), String> {
+    use crate::sections as sec;
+    // SAFETY: this mapping's own memory, there whole; who else would write it now waits (`split_begin`).
+    let was = unsafe { std::slice::from_raw_parts(v.start as *const u8, v.size as usize) }.to_vec();
+    crate::render::memory::unmapped(v.start, v.size);
+    sec::unmap_loose(v.start, v.size)?;
+    for (a, n) in [(v.start, at - v.start), (at, v.end() - at)] {
+        sec::map_watched(a, n)?;
+        // SAFETY: made just now, as large as that.
+        unsafe { std::ptr::copy_nonoverlapping(was.as_ptr().add((a - v.start) as usize), a as *mut u8, n as usize) };
+        if crate::render::on() && !crate::render::memory::twin(a, n) {
+            return Err(format!("no copy on the card for {a:#x}+{n:#x}"));
+        }
+    }
+    Ok(())
 }
 
 impl MemState {

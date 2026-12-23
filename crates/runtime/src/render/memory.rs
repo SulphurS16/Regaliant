@@ -73,10 +73,67 @@ thread_local! {
 const ASKS: u32 = 0x7ff16b;
 const REGION: u32 = 0x801d00;
 
-/// Blocks given out, and those that came out of memory mapped before.
-static BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Where they give a block back that no frame uses any more, and the region allocator's function that takes it (the allocator, the record).
+///
+/// The engine hands such a stretch on in pieces, or as part of a larger one, to whoever asks next. So none may go back as it is, memory of the
+/// process alone with a copy on the card: until 2026-12-23 it did, and when a new block lay half over an old one the old one's other half was gone
+/// (run 20261223-110809, at the start of the Tower Knight's fight). What comes back is kept for the next that is asked for (`Spare`), which
+/// spares mapping it anew in play; more than that becomes shared memory again first.
+const GIVES: u32 = 0x7fe6c4;
+const TAKES: u32 = 0x801a10;
+
+/// Blocks given out by the engine, those that came out of memory mapped before; given back and kept, given out again, given back for good.
+static BLOCKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Blocks no frame uses, for the next that is asked for: whose they are (each allocator asks for its own size), their records, their bytes.
+/// To the engine they are still given out.
+struct Spare(Vec<(u64, u64, u64)>);
+
+static SPARE: parking_lot::Mutex<Spare> = parking_lot::Mutex::new(Spare(Vec::new()));
+
+impl Spare {
+    /// So many are kept. (120 MiB each. Of the four or five in use in a fight one or two come and go.)
+    const MOST: usize = 2;
+
+    /// One comes back: whether it is kept.
+    fn keep(&mut self, allocator: u64, record: u64, size: u64) -> bool {
+        let room = self.0.len() < Self::MOST;
+        if room {
+            self.0.push((allocator, record, size));
+        }
+        room
+    }
+
+    /// One of the allocator's with at least `size` bytes.
+    fn take(&mut self, allocator: u64, size: u64) -> Option<u64> {
+        let k = self.0.iter().position(|s| s.0 == allocator && s.2 >= size)?;
+        Some(self.0.swap_remove(k).1)
+    }
+}
+
+extern "sysv64" fn back(allocator: u64, record: u64) {
+    if record != 0 {
+        // SAFETY: a record of the engine's region allocator, found by it just now.
+        let (at, size) = unsafe { (crate::own::rd::<u64>(record + 0x60), crate::own::rd::<u64>(record + 0x58)) };
+        if crate::mem::MEM.lock().find(at).is_some_and(|v| v.slots & crate::sections::WATCHED != 0) {
+            if SPARE.lock().keep(allocator, record, size) {
+                BLOCKS[2].fetch_add(1, Relaxed);
+                return;
+            }
+            BLOCKS[4].fetch_add(1, Relaxed);
+            anew(at, size, "a block the frame allocators gave back");
+        }
+    }
+    // SAFETY: the engine's function at its place in the module, as the call names it.
+    let f: extern "sysv64" fn(u64, u64) = unsafe { std::mem::transmute(crate::own::base() + TAKES as u64) };
+    f(allocator, record);
+}
 
 extern "sysv64" fn block(allocator: u64, size: u64, align: u32, kind: u32) -> u64 {
+    if let Some(r) = SPARE.lock().take(allocator, size) {
+        BLOCKS[3].fetch_add(1, Relaxed);
+        return r;
+    }
     BLOCK.set(true);
     let (r, at, size) = region(allocator, size, align, kind);
     if r != 0 {
@@ -185,8 +242,10 @@ pub fn calls() -> Vec<crate::own::Call> {
     if !super::on() {
         return Vec::new();
     }
-    let call = |at: u32, name: &'static str, ours: extern "sysv64" fn(u64, u64, u32, u32) -> u64| crate::own::Call { at, of: REGION, name, ours: ours as *const () as usize };
-    vec![call(ASKS, "the frame allocators' blocks", block)]
+    vec![
+        crate::own::Call { at: ASKS, of: REGION, name: "the frame allocators' blocks", ours: block as *const () as usize },
+        crate::own::Call { at: GIVES, of: TAKES, name: "a frame allocators' block given back", ours: back as *const () as usize },
+    ]
 }
 
 /// The card gets a copy of [guest, guest + size), memory of `sections::map_watched`, that follows it. False: it has nothing
@@ -380,7 +439,16 @@ pub fn status() -> String {
         "    render: memory: {} mappings imported, {} out of the table's reach, {} failed; {} alias views released; {} behind images only ({} MiB): {} MiB given back after their upload, {} times touched later (last at {:#x})\n",
         c(0), c(1), c(2), c(3), BEHIND[0].load(Relaxed), BEHIND[1].load(Relaxed) >> 20, l(2) >> 20, l(0), l(1)
     );
-    s += &format!("    render: memory: {} blocks of the frame allocators, {} of them out of memory mapped before\n", BLOCKS[0].load(Relaxed), BLOCKS[1].load(Relaxed));
+    let b = |i: usize| BLOCKS[i].load(Relaxed);
+    s += &format!(
+        "    render: memory: {} blocks of the frame allocators, {} of them out of memory mapped before; {} given back and kept ({} there now), {} given out again, {} given back for good\n",
+        b(0),
+        b(1),
+        b(2),
+        SPARE.lock().0.len(),
+        b(3),
+        b(4)
+    );
     if let Some((by, idle)) = pages() {
         let l: Vec<String> = by.iter().take(12).map(|(who, n, k)| format!("{who} {} MiB in {k}", n >> 20)).collect();
         s += &format!("    render: memory: the engine's page allocator has given out {} MiB: {}\n", by.iter().map(|x| x.1).sum::<u64>() >> 20, l.join(", "));
@@ -407,4 +475,21 @@ pub fn status() -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block given back goes to the next who asks for one as large, if it is the same allocator; two are kept.
+    #[test]
+    fn blocks_given_back_are_used_again() {
+        let (a, b, n) = (0x8_4158_f790, 0x8_4157_0ce0, 120u64 << 20);
+        let mut s = Spare(Vec::new());
+        assert_eq!(s.take(a, n), None);
+        assert!(s.keep(a, 0x100, n) && s.keep(b, 0x200, n) && !s.keep(a, 0x300, n), "the third goes back to the engine");
+        assert_eq!((s.take(a, n + 0x1_0000), s.take(a, n), s.take(a, n)), (None, Some(0x100), None));
+        assert!(s.keep(a, 0x300, n));
+        assert_eq!((s.take(b, n), s.take(b, n), s.take(a, n)), (Some(0x200), None, Some(0x300)));
+    }
 }

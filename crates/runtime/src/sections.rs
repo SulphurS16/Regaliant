@@ -947,6 +947,34 @@ mod tests {
         }
     }
 
+    /// Watched memory taken apart: two of its kind with what was in it, each of which can go by itself.
+    #[test]
+    fn watched_memory_in_two_pieces() {
+        let (va, n, at) = (0x5600_0000_0000u64, 4u64 << 20, 0x5600_0010_0000u64);
+        // SAFETY: an address range nothing else here uses.
+        unsafe {
+            let p = VirtualAlloc2(std::ptr::null_mut(), va as _, n as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            assert!(!p.is_null(), "a placeholder: error {}", GetLastError());
+            map_watched(va, n).unwrap();
+            let there = [va + 8, at - 4, at, va + n - 4];
+            there.iter().enumerate().for_each(|(k, &a)| (a as *mut u32).write_volatile(k as u32 + 7));
+            let v = crate::mem::Vma { start: va, size: n, kind: crate::mem::VmaKind::Direct, prot: 0xf3, phys: 0, mtype: 0, name: "test".into(), slots: WATCHED, off: 0, born: 0 };
+            crate::mem::watched_split(&v, at).unwrap();
+            assert_eq!(there.map(|a| (a as *const u32).read_volatile()), [7, 8, 9, 10]);
+            unmap_loose(va, at - va).unwrap();
+            let mut l = Vec::new();
+            written(at, va + n - at, &mut l);
+            assert_eq!(l, vec![(at, va + n - at)], "all of it is new to the card's copy");
+            (at as *mut u32).write_volatile(11);
+            l.clear();
+            written(at, va + n - at, &mut l);
+            assert_eq!((l, (there[3] as *const u32).read_volatile()), (vec![(at, 0x1000)], 10));
+            unmap_loose(at, va + n - at).unwrap();
+            VirtualFree(va as _, 0, MEM_RELEASE);
+            VirtualFree(at as _, 0, MEM_RELEASE);
+        }
+    }
+
     /// Memory lent for addresses with nothing behind them: filled at its alias, there for the guest in one step, away again
     /// with what it holds, and gone.
     #[test]
