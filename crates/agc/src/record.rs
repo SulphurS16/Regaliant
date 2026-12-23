@@ -2469,14 +2469,14 @@ impl Recorder {
             self.shared.starts.lock().entry(g.vs.address).or_insert(start.map_or(0, |s| s + 1));
         }
         let (vs, vs_told) = self.shader(&g.vs, None, start);
-        if vs.module.is_none() {
+        if vs.error.is_some() {
             let e = vs.error.clone().unwrap_or_default();
             self.once(&format!("vs-{:x}", g.vs.address), 1, &format!("render: the vertex program at {:#x} left out: {e}", g.vs.address));
             return left(self, "draw of a vertex program not made");
         }
         // (The pixel program only where the console's pixel stage runs: `Gfx::pixel_runs`.)
         let ps = if g.pixel_runs { Some(self.shader(&g.ps, Some(&g.pixel), None)) } else { None };
-        if let Some((p, _)) = ps.as_ref().filter(|p| p.0.module.is_none()) {
+        if let Some((p, _)) = ps.as_ref().filter(|p| p.0.error.is_some()) {
             let e = p.error.clone().unwrap_or_default();
             self.once(&format!("ps-{:x}", g.ps.address), 1, &format!("render: the pixel program at {:#x} left out: {e}", g.ps.address));
             return left(self, "draw of a pixel program not made");

@@ -61,8 +61,12 @@ struct Key {
 }
 
 /// A graphics stage's program: its module and where its SGPR data's parts go.
+#[derive(Default)]
 pub struct Shader {
-    pub module: Option<Module>,
+    /// Made when a pipeline of it is made that isn't in the store (`Programs::module`).
+    module: std::sync::OnceLock<Option<Module>>,
+    /// The store's record it is made of then.
+    of: Vec<u8>,
     pub sgpr_dwords: u32,
     pub code_at: u32,
     pub header_at: u32,
@@ -198,7 +202,7 @@ impl<K: std::hash::Hash + Eq + Copy, V: Clone> Once<K, V> {
 }
 
 /// A record's content in 128 bits: what programs and pipelines are known by.
-fn digest(b: &[u8]) -> u128 {
+pub(crate) fn digest(b: &[u8]) -> u128 {
     let half = |seed: u64| -> u64 {
         let mut h = seed ^ (b.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         for c in b.chunks(8) {
@@ -444,8 +448,8 @@ pub struct Programs {
     rect_stages: Once<(u32, u32), Result<Arc<Module>, String>>,
     /// Graphics stages' programs by their numbers (`Shader::id`), for the store's pipelines.
     by_id: Mutex<HashMap<u64, Arc<Shader>>>,
-    /// Programs made, failed; microseconds translating and making pipelines; the longest making.
-    pub counts: [AtomicU64; 5],
+    /// Programs made, failed; microseconds translating and making pipelines; the longest making; programs and pipelines out of the store whole.
+    pub counts: [AtomicU64; 6],
     /// The store's records made ahead so far, and all of them; the same by what each takes to compile (`weight`).
     warmed: [AtomicUsize; 2],
     weights: [AtomicU64; 2],
@@ -457,6 +461,8 @@ pub struct Programs {
     /// The store, open for what is met first now, and what it holds (`digest`s of its records).
     store: Mutex<Option<std::fs::File>>,
     stored: Mutex<std::collections::HashSet<u128>>,
+    /// What is known of each besides (`made`), by the same digests.
+    made: crate::made::Made,
     /// What the translator could not do, by kind, and in how many programs.
     said: Mutex<HashMap<String, u32>>,
     /// Programs whose words (disassembled) and translation are written into a folder as they are made
@@ -485,6 +491,7 @@ impl Programs {
             took: Mutex::default(),
             store: Mutex::new(None),
             stored: Mutex::default(),
+            made: Default::default(),
             said: Mutex::new(HashMap::new()),
             dump,
         }
@@ -497,6 +504,7 @@ impl Programs {
         if self.dumping() {
             return;
         }
+        self.made.open(&path.with_extension("made"), &crate::made::mark(&self.gpu.caps, self.windows));
         let whole = std::fs::read(path).unwrap_or_default();
         let known = whole.starts_with(STORE);
         let (mut records, mut good) = (Vec::new(), STORE.len());
@@ -628,7 +636,8 @@ impl Programs {
         match i.u32() {
             Some(COMPUTE) => {
                 let (Some(rsrc2), Some(x), Some(y), Some(z), Some(code)) = (i.u32(), i.u32(), i.u32(), i.u32(), i.words()) else { return };
-                self.compute_made.get(digest(r), || self.compute_counted(0, &code, [x, y, z], rsrc2));
+                let d = digest(r);
+                self.compute_made.get(d, || self.compute_counted(0, &code, [x, y, z], rsrc2, Some(d)));
             }
             Some(SHADER) => {
                 if let Some((code, rsrc2, pixel, start)) = read_shader(&mut i) {
@@ -753,12 +762,13 @@ impl Programs {
         let code = Self::code(address, readable, read);
         if self.probed.lock().is_some_and(|p| p.0 == address) {
             // (Not shared: it is another program.)
-            let p = self.compute_counted(address, &code, threads, rsrc2);
+            let p = self.compute_counted(address, &code, threads, rsrc2, None);
             self.compute.lock().insert(key, p.clone());
             return p;
         }
         let r = compute_record(&code, threads, rsrc2);
-        let (p, new) = self.compute_made.get(digest(&r), || self.compute_counted(address, &code, threads, rsrc2));
+        let d = digest(&r);
+        let (p, new) = self.compute_made.get(d, || self.compute_counted(address, &code, threads, rsrc2, Some(d)));
         if new {
             self.met(&r);
         }
@@ -791,8 +801,9 @@ impl Programs {
         }
     }
 
-    fn compute_counted(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Arc<Program> {
-        let p = Arc::new(self.make_compute(address, code, threads, rsrc2));
+    /// `of`: the digest of its record.
+    fn compute_counted(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32, of: Option<u128>) -> Arc<Program> {
+        let p = Arc::new(self.make_compute(address, code, threads, rsrc2, of));
         self.counted(p.pipeline.is_some(), p.times);
         self.took.lock().push(("compute", (digest_words(code) >> 64) as u64, code.len() as u32, p.times.0, p.times.1));
         self.failed("compute", address, code, p.error.as_deref());
@@ -816,7 +827,12 @@ impl Programs {
         self.counts[4].fetch_max(times.1, Relaxed);
     }
 
-    fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Program {
+    /// What was made of the record with this digest before, by the same translator. (Not where programs are written out as they are made.)
+    fn made_before(&self, of: Option<u128>) -> Option<Arc<crate::made::Entry>> {
+        of.filter(|_| !self.dumping()).and_then(|d| self.made.get(d))
+    }
+
+    fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32, of: Option<u128>) -> Program {
         let t0 = std::time::Instant::now();
         let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false };
         if threads.contains(&0) {
@@ -825,6 +841,13 @@ impl Programs {
         let probe = self.probed.lock().filter(|p| p.0 == address).map(|p| (p.1, p.2));
         let lanes = self.gpu.caps.lanes;
         let wave = (lanes.0..=lanes.1).contains(&32);
+        let at_once = if wave { 32 } else { 0 };
+        if let Some(e) = self.made_before(of) {
+            if let Some((f, p)) = e.facts.as_ref().and_then(|f| self.gpu.compute_known(&e.name, at_once).map(|p| (f, p))) {
+                self.counts[5].fetch_add(1, Relaxed);
+                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies };
+            }
+        }
         let (out, insts, plan) = match self.translated(address, code, || compute_module(code, threads, rsrc2, self.windows, wave, self.gpu.caps.lanes_seen, probe)) {
             Ok(x) => x,
             Err(e) => return failed(e),
@@ -832,12 +855,17 @@ impl Programs {
         self.dump(address, "cs", code, &insts, &out.spirv, None);
         self.warned(address, "compute", code, &out.warnings);
         let t1 = std::time::Instant::now();
-        let made = self.gpu.module(&self.declared(out.spirv)).and_then(|m| self.gpu.compute(&m, if wave { 32 } else { 0 }));
+        let made = self.gpu.module(&self.declared(out.spirv)).and_then(|m| self.gpu.compute(&m, at_once));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
+        let copies = digest_words(code) == crate::known::COPY;
+        if let (Some(d), Some(name)) = (of, made.as_ref().ok().and_then(|p| p.name())) {
+            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, res: res.clone(), ..Default::default() };
+            self.made.put(d, crate::made::Entry { name: name.to_vec(), facts: Some(facts) });
+        }
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies: digest_words(code) == crate::known::COPY },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies },
             Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false },
         }
     }
@@ -848,7 +876,7 @@ impl Programs {
     pub fn shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Shader> {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
-        let failed = |e: String| Arc::new(Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (0, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id: 0, res: Vec::new() });
+        let failed = |e: String| Arc::new(Shader { error: Some(e), ..Default::default() });
         if !read(st.address, &mut first[..n]) {
             return failed(format!("its words at {:#x} could not be read", st.address));
         }
@@ -870,8 +898,8 @@ impl Programs {
         let d = digest(record);
         self.shaders_made.get(d, || {
             // (Its number by its content: the same at every start, as the store's pipelines name it.)
-            let sh = Arc::new(self.make_shader(d as u64 | 1, address, rsrc2, pixel, start, code));
-            self.counted(sh.module.is_some(), sh.times);
+            let sh = Arc::new(self.make_shader(d, record, address, rsrc2, pixel, start, code));
+            self.counted(sh.error.is_none(), sh.times);
             self.took.lock().push((if pixel.is_some() { "pixel" } else { "vertex" }, sh.id, code.len() as u32, sh.times.0, sh.times.1));
             self.failed(if pixel.is_some() { "pixel" } else { "vertex" }, address, code, sh.error.as_deref());
             self.by_id.lock().insert(sh.id, sh.clone());
@@ -879,9 +907,29 @@ impl Programs {
         })
     }
 
-    fn make_shader(&self, id: u64, address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
+    fn make_shader(&self, d: u128, record: &[u8], address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
         let t0 = std::time::Instant::now();
-        let failed = |e: String| Shader { module: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() };
+        let id = d as u64 | 1;
+        // (What a pipeline that isn't in the store needs of it is made then.)
+        let with = |f: crate::made::Facts, times| Shader {
+            of: record.to_vec(),
+            sgpr_dwords: f.sgpr_dwords,
+            code_at: f.code_at,
+            header_at: f.header_at,
+            param_mask: f.param_mask,
+            mrt_mask: f.mrt_mask,
+            in_mask: f.in_mask,
+            writes: f.writes,
+            res: f.res,
+            times,
+            id,
+            ..Default::default()
+        };
+        if let Some(f) = self.made_before(Some(d)).and_then(|e| e.facts.clone()) {
+            self.counts[5].fetch_add(1, Relaxed);
+            return with(f, (0, 0));
+        }
+        let failed = |e: String| Shader { error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), id, ..Default::default() };
         let (out, insts, plan) = match self.translated(address, code, || drawing_module(code, rsrc2, pixel, start, self.windows, self.gpu.caps.barycentric)) {
             Ok(x) => x,
             Err(e) => return failed(e),
@@ -891,11 +939,38 @@ impl Programs {
         let t1 = std::time::Instant::now();
         let module = self.gpu.module(&self.declared(out.spirv));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
-        let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
+        let facts = crate::made::Facts {
+            sgpr_dwords: rdna::translate::sgpr_data_dwords(&plan),
+            code_at: rdna::translate::code_base_offset(&plan),
+            header_at: rdna::translate::addr_info_offset(&plan),
+            param_mask: out.param_mask,
+            mrt_mask: out.mrt_mask,
+            in_mask: out.in_mask,
+            writes: plan.resources.iter().any(|r| r.written),
+            copies: false,
+            res: plan.resources.clone(),
+        };
         match module {
-            Ok(m) => Shader { module: Some(m), sgpr_dwords, code_at, header_at, error: None, times, param_mask: out.param_mask, mrt_mask: out.mrt_mask, in_mask: out.in_mask, writes: plan.resources.iter().any(|r| r.written), id, res: plan.resources.clone() },
-            Err(e) => Shader { module: None, sgpr_dwords, code_at, header_at, error: Some(format!("its module: {e}")), times, param_mask: 0, mrt_mask: 0, in_mask: 0, writes: false, id, res: Vec::new() },
+            Ok(m) => {
+                self.made.put(d, crate::made::Entry { name: Vec::new(), facts: Some(facts.clone()) });
+                let sh = with(facts, times);
+                let _ = sh.module.set(Some(m));
+                sh
+            }
+            Err(e) => Shader { error: Some(format!("its module: {e}")), times, id, ..Default::default() },
         }
+    }
+
+    /// Its module: made now where the shader came out of the store.
+    fn module<'a>(&self, sh: &'a Shader) -> Option<&'a Module> {
+        let made = || {
+            let mut i = In(&sh.of);
+            i.u32()?;
+            let (code, rsrc2, pixel, start) = read_shader(&mut i)?;
+            let (out, ..) = drawing_module(&code, rsrc2, pixel.as_ref(), start, self.windows, self.gpu.caps.barycentric).ok()?;
+            self.gpu.module(&self.declared(out.spirv)).ok()
+        };
+        sh.module.get_or_init(made).as_ref()
     }
 
     /// The graphics pipeline of `vs` and `ps` with the fixed state `key` (made the first time; None:
@@ -925,6 +1000,34 @@ impl Programs {
             _ => gpu::Topology::Triangles,
         };
         let blend = key.blend.map(|b| gpu::Blend { enable: b.enable, color: b.color, alpha: b.alpha, mask: b.mask });
+        let d = gpu::PipelineDesc {
+            vertex: None,
+            geometry: None,
+            pixel: None,
+            topology,
+            restart: key.topology & RESTART != 0,
+            blend,
+            colors: key.colors.map(gpu::Format),
+            depth: gpu::Format(key.depth),
+            samples: 1,
+            wireframe: false,
+            clamp_depth: key.clamp,
+            alpha_to_coverage: false,
+            undrawn: false,
+        };
+        let of = digest(&pipeline_record(key));
+        let t = std::time::Instant::now();
+        let took = |t: std::time::Instant| {
+            let us = t.elapsed().as_micros() as u64;
+            self.counts[3].fetch_add(us, Relaxed);
+            self.counts[4].fetch_max(us, Relaxed);
+            self.took.lock().push(("pipeline", key.ps, 0, 0, us));
+        };
+        if let Some(p) = self.made_before(Some(of)).and_then(|e| self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()])) {
+            self.counts[5].fetch_add(1, Relaxed);
+            took(t);
+            return Ok(p);
+        }
         let gs = match key.rect {
             Some((params, out)) => Some(
                 self.rect_stages
@@ -940,27 +1043,16 @@ impl Programs {
             ),
             None => None,
         };
-        let d = gpu::PipelineDesc {
-            vertex: vs.module.as_ref(),
-            geometry: gs.as_deref(),
-            pixel: ps.and_then(|p| p.module.as_ref()),
-            topology,
-            restart: key.topology & RESTART != 0,
-            blend,
-            colors: key.colors.map(gpu::Format),
-            depth: gpu::Format(key.depth),
-            samples: 1,
-            wireframe: false,
-            clamp_depth: key.clamp,
-            alpha_to_coverage: false,
-            undrawn: false,
-        };
+        let d = gpu::PipelineDesc { vertex: self.module(vs), geometry: gs.as_deref(), pixel: ps.and_then(|p| self.module(p)), ..d };
+        if d.vertex.is_none() || d.pixel.is_none() != ps.is_none() {
+            return Err("a program of its can't be made again".into());
+        }
         let t = std::time::Instant::now();
         let r = self.gpu.graphics(&d);
-        let us = t.elapsed().as_micros() as u64;
-        self.counts[3].fetch_add(us, Relaxed);
-        self.counts[4].fetch_max(us, Relaxed);
-        self.took.lock().push(("pipeline", key.ps, 0, 0, us));
+        took(t);
+        if let Some(name) = r.as_ref().ok().and_then(|p| p.name()) {
+            self.made.put(of, crate::made::Entry { name: name.to_vec(), facts: None });
+        }
         r
     }
 
@@ -968,9 +1060,10 @@ impl Programs {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
         format!(
-            "{} programs made, {} failed ({:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
+            "{} programs made, {} failed ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
             c(0),
             c(1),
+            c(5),
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
             c(4) as f64 / 1e6,

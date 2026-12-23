@@ -26,6 +26,7 @@ pub struct Pipeline {
     pub(crate) compute: bool,
     /// What it was joined from: the interface has that live as long.
     parts: Vec<Arc<Part>>,
+    name: Option<Vec<u8>>,
 }
 
 impl Drop for Pipeline {
@@ -35,6 +36,11 @@ impl Drop for Pipeline {
 }
 
 impl Pipeline {
+    /// What its compiled form is kept by on this device (`Gpu::compute_known`, `graphics_known`). None: it isn't kept.
+    pub fn name(&self) -> Option<&[u8]> {
+        self.name.as_deref()
+    }
+
     /// What the driver says of its programs (`GPU_STATS=1`): each program's figures by name.
     pub fn stats(&self) -> String {
         let Some(d) = &self.gpu.stats else { return String::new() };
@@ -156,14 +162,24 @@ impl Gpu {
 
     /// `lanes`: how many have to run together (0: whatever the device likes).
     pub fn compute(&'static self, m: &Module, lanes: u32) -> Result<Pipeline, String> {
+        self.compute_of(m.raw, m.shard, lanes, None)
+    }
+    /// The pipeline of that name (`Pipeline::name`) out of its kept form, without its program. None: it isn't kept (any more).
+    pub fn compute_known(&'static self, name: &[u8], lanes: u32) -> Option<Pipeline> {
+        // (Statistics are asked for with a flag that belongs to the name.)
+        self.binaries.as_ref().filter(|_| self.stats.is_none())?;
+        self.compute_of(vk::ShaderModule::null(), 0, lanes, Some(name)).ok()
+    }
+
+    fn compute_of(&'static self, module: vk::ShaderModule, shard: usize, lanes: u32, known: Option<&[u8]>) -> Result<Pipeline, String> {
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m.raw).name(c"main");
+        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
         let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
         let at: *mut vk::ComputePipelineCreateInfo = &mut info;
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[m.shard] };
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
         let mut run = move |extra: u64| {
@@ -180,34 +196,52 @@ impl Gpu {
             // SAFETY: plain object creation.
             unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
         };
-        let p = match &self.binaries {
-            // SAFETY: as above.
-            Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },
-            None => run(0),
-        };
-        Ok(Pipeline { gpu: self, raw: p.map_err(|e| format!("compute pipeline: {e}"))?, compute: true, parts: vec![] })
+        // SAFETY: as above.
+        let (raw, name) = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) }.map_err(|e| format!("compute pipeline: {e}"))?;
+        Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], name })
+    }
+
+    /// A pipeline by its name, or made and kept: with its name.
+    ///
+    /// # Safety
+    /// As `Binaries::made`.
+    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<&[u8]>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
+        match (&self.binaries, known) {
+            // SAFETY: the caller's promise.
+            (Some(b), Some(k)) => unsafe { b.known(k, next, run) }.map(|p| (p, Some(k.to_vec()))).ok_or(vk::Result::PIPELINE_COMPILE_REQUIRED),
+            // SAFETY: the caller's promise.
+            (Some(b), None) => unsafe { b.made(info, next, run) },
+            (None, _) => run(0).map(|p| (p, None)),
+        }
     }
 
     /// A whole pipeline, made in one piece.
     pub fn graphics(&'static self, d: &PipelineDesc) -> Result<Pipeline, String> {
-        Ok(Pipeline { gpu: self, raw: self.make(d, None)?, compute: false, parts: vec![] })
+        let (raw, name) = self.make(d, None, None)?;
+        Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], name })
+    }
+    /// The pipeline of that name with this state, out of its kept form: `d` names no programs, `stages` which it has (vertex, geometry, pixel).
+    pub fn graphics_known(&'static self, name: &[u8], d: &PipelineDesc, stages: [bool; 3]) -> Option<Pipeline> {
+        self.binaries.as_ref().filter(|_| self.stats.is_none())?;
+        let (raw, name) = self.make(d, None, Some((name, stages))).ok()?;
+        Some(Pipeline { gpu: self, raw, compute: false, parts: vec![], name })
     }
 
     /// The topology, made ready for pipelines to be joined from parts (programs fetch their vertices themselves).
     pub fn part_input(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::VERTEX_INPUT_INTERFACE))? })
+        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::VERTEX_INPUT_INTERFACE), None)?.0 })
     }
     /// The programs before the rasterizer, with the size of patches, wireframe and the clamping of depth.
     pub fn part_front(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::PRE_RASTERIZATION_SHADERS))? })
+        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::PRE_RASTERIZATION_SHADERS), None)?.0 })
     }
     /// The pixel program (or that there is none).
     pub fn part_pixel(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_SHADER))? })
+        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_SHADER), None)?.0 })
     }
     /// The targets' formats, samples and blending.
     pub fn part_output(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_OUTPUT_INTERFACE))? })
+        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_OUTPUT_INTERFACE), None)?.0 })
     }
     /// One pipeline of the four kinds of part, there at once. (Not kept in the cache for the next run: joining again costs
     /// microseconds, and with every pipeline joined the cache grew to gigabytes.)
@@ -217,20 +251,22 @@ impl Gpu {
         let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut l)];
         // SAFETY: plain object creation.
         let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
-        Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
+        Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into(), name: None })
     }
 
     /// `part`: which part alone, None for a whole pipeline. What doesn't belong to a part is ignored by the interface's rules.
-    fn make(&self, d: &PipelineDesc, part: Option<Lib>) -> Result<vk::Pipeline, String> {
+    /// `known`: by its name, and which stages it has.
+    fn make(&self, d: &PipelineDesc, part: Option<Lib>, known: Option<(&[u8], [bool; 3])>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
         let has = |l: Lib| part.is_none_or(|p| p == l);
         let mut stages = Vec::new();
-        for (m, s, of) in [
+        for (k, (m, s, of)) in [
             (d.vertex, vk::ShaderStageFlags::VERTEX, Lib::PRE_RASTERIZATION_SHADERS),
             (d.geometry, vk::ShaderStageFlags::GEOMETRY, Lib::PRE_RASTERIZATION_SHADERS),
             (d.pixel, vk::ShaderStageFlags::FRAGMENT, Lib::FRAGMENT_SHADER),
-        ] {
-            if let (Some(m), true) = (m, has(of)) {
-                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(s).module(m.raw).name(c"main"));
+        ].into_iter().enumerate() {
+            let raw = m.map(|m| m.raw).or(known.filter(|n| n.1[k]).map(|_| vk::ShaderModule::null()));
+            if let (Some(raw), true) = (raw, has(of)) {
+                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(s).module(raw).name(c"main"));
             }
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
@@ -309,11 +345,8 @@ impl Gpu {
             unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
         };
         let t = std::time::Instant::now();
-        let p = match &self.binaries {
-            // SAFETY: as above.
-            Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },
-            None => run(0),
-        };
+        // SAFETY: as above.
+        let p = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known.map(|n| n.0), &mut run) };
         // (Under 5 ms the driver found it in a cache; over, it compiled.)
         let us = t.elapsed().as_micros() as u64;
         let k = if us < 5000 { 0 } else { 1 };

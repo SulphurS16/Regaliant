@@ -214,29 +214,40 @@ impl Binaries {
 
     /// Makes a pipeline from its create info (`info`: a pointer to the Vk*PipelineCreateInfo whose `next` this may change; `next`: where that
     /// field is). `make(flags2, cache)` creates it: with the extra flags of pipeline creation (CAPTURE, or 0) and whether the pipeline cache may
-    /// be used. From binaries if the file has them; else compiled and its binaries kept.
+    /// be used. From binaries if the file has them; else compiled and its binaries kept. With the key they are kept by (None: they aren't).
     ///
     /// # Safety
     /// `info` and `next` belong to a create info that stays alive through the call; `make` creates from it.
-    pub(crate) unsafe fn made(&self, info: *const c_void, next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<vk::Pipeline, vk::Result> {
+    pub(crate) unsafe fn made(&self, info: *const c_void, next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
         use std::sync::atomic::Ordering::Relaxed;
         let pci = PipelineCreateInfo { ty: PIPELINE_CREATE_INFO, next: info };
         let mut key = Key::new();
         // SAFETY: the caller's create info.
         if unsafe { (self.key)(self.device, &pci, &mut key) } != vk::Result::SUCCESS {
             self.counts[2].fetch_add(1, Relaxed);
-            return make(0);
+            return make(0).map(|p| (p, None));
         }
         // SAFETY: the caller's create info.
-        if let Some(p) = unsafe { self.from(key.bytes(), next, make) } {
-            self.counts[0].fetch_add(1, Relaxed);
-            return Ok(p);
+        if let Some(p) = unsafe { self.known(key.bytes(), next, make) } {
+            return Ok((p, Some(key.bytes().to_vec())));
         }
         let p = make(CAPTURE)?;
         // SAFETY: a pipeline made with its data captured.
         let kept = unsafe { self.capture(p) }.is_some_and(|l| self.write(key.bytes(), &l));
         self.counts[if kept { 1 } else { 2 }].fetch_add(1, Relaxed);
-        Ok(p)
+        Ok((p, kept.then(|| key.bytes().to_vec())))
+    }
+
+    /// The pipeline whose binaries are kept by `key`, made from them: its create info names the same state, and its stages need no programs (the
+    /// interface has them ignored beside binaries). None: there are none, or they didn't do.
+    ///
+    /// # Safety
+    /// As `made`.
+    pub(crate) unsafe fn known(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
+        // SAFETY: the caller's create info.
+        let p = unsafe { self.from(key, next, make) }?;
+        self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(p)
     }
 
     /// A pipeline made from the binaries kept for `key`. None: there are none, or they didn't do.
