@@ -412,7 +412,11 @@ pub fn show(number: u64) {
             }
             let t = Instant::now();
             match w.swap.present(i) {
-                Ok(()) => w.well(),
+                Ok(()) => {
+                    w.well();
+                    // (With pictures between the engine's frames the figures say both rates.)
+                    crate::perfhud::note_shown(crate::hle::kernel::time::process_time_us());
+                }
                 Err(e) => w.refused("a frame", e),
             }
             let us = t.elapsed().as_micros() as u64;

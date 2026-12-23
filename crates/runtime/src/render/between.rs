@@ -46,8 +46,8 @@ const PATIENCE: Duration = Duration::from_millis(4);
 const FAR: (f32, f32) = (1.5, 20.0);
 
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
-/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's.)
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -122,7 +122,7 @@ impl Room {
         let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * 0.66 };
         let busy = card + ms(now.2 - old.2) / PAST as f64;
         self.work = (card, more);
-        self.own = if self.own == 0.0 || busy < 0.85 * each { self.own * 0.9 + each * if self.own == 0.0 { 1.0 } else { 0.1 } } else { self.own.min(each) };
+        self.own = own_time(self.own, busy, each);
         let right = room(self.number, self.own, (card, more), limit());
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
@@ -131,6 +131,20 @@ impl Room {
             (self.number, self.other) = (right, None);
         }
         self.number
+    }
+}
+
+/// What the engine takes for a frame by itself, from what was held for it so far: a frame came every `each` milliseconds with the card at work for
+/// `busy` of them. Told only while the card has room to spare: near its limit it is what holds the frames up, and the pictures between with it.
+/// (Until 2026-12-23 told up to 85 % of the card: every picture more made the engine look slower and so gave room for another, three of
+/// them halved its 29 frames a second beside other ports, run 20261223-101615.)
+fn own_time(own: f64, busy: f64, each: f64) -> f64 {
+    if own == 0.0 {
+        each
+    } else if busy < 0.7 * each {
+        own * 0.9 + each * 0.1
+    } else {
+        own.min(each)
     }
 }
 
@@ -835,7 +849,10 @@ impl State {
         for k in 1..=p.n {
             let f = k as f32 / (p.n + 1) as f32;
             let now = There { from, to: between::between(&from, b, f), f, wider: 1.0 + (wider - 1.0) * f };
-            let Some((shown, number)) = super::present::more(p.index) else { break };
+            let Some((shown, number)) = super::present::more(p.index) else {
+                COUNTS[16].fetch_add((p.n + 1 - k) as u64, Relaxed);
+                break;
+            };
             let new = gpu.staging_buffer(bytes)?;
             let mut at = 0u64;
             let mut put = |v: &[f32]| {
@@ -1140,14 +1157,29 @@ pub fn status() -> String {
     let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
-        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
+        c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{opened, room, wider};
+    use super::{opened, own_time, room, wider};
+
+    #[test]
+    fn pictures_between_dont_make_room_for_more() {
+        // Beside other ports: the engine takes 34 ms by itself, the card 16.4 for a frame and 16.3 for a picture between.
+        let (mut own, mut n) = (0.0, 0);
+        for _ in 0..200 {
+            let busy = 16.4 + n as f64 * 16.3;
+            own = own_time(own, busy, 34f64.max(busy * 1.15));
+            n = room(n, own, (16.4, 16.3), 165.0);
+        }
+        assert!(n == 1 && (own - 34.0).abs() < 1.0, "{n} {own}");
+        // An engine that gets slower by itself is seen to.
+        (0..60).for_each(|_| own = own_time(own, 30.0, 60.0));
+        assert!((own - 60.0).abs() < 1.0);
+    }
 
     #[test]
     fn a_view_with_wider_edges() {
