@@ -717,6 +717,19 @@ pub fn told(number: u64) -> Option<String> {
     MADE.lock().iter().rev().find(|m| m.0 == number).map(|m| m.1.clone())
 }
 
+/// `DS_RENDER_BETWEEN_WITHOUT=<what>+<what>` (diagnosis; `betweenwithout` on the control channel): left as the frame has it in the pictures between, to find
+/// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins`, `cards`, `carried`.
+fn without(what: &str) -> bool {
+    let l = LEFT_OUT.lock();
+    let all = l.as_deref().map_or_else(|| std::env::var("DS_RENDER_BETWEEN_WITHOUT").unwrap_or_default(), str::to_string);
+    all.split('+').any(|w| w.trim() == what)
+}
+static LEFT_OUT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn leave_out(l: &str) {
+    *LEFT_OUT.lock() = Some(l.to_string());
+}
+
 // --- Making them -------------------------------------------------------------------------------------------------------------
 
 /// A skinned mesh: where its corners are and were, where those are kept meanwhile (the card's addresses), how many numbers; whether it goes on (it was
@@ -786,6 +799,17 @@ enum Kind {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::View => "view",
+            Kind::Lights => "lights",
+            Kind::Fog => "fog",
+            Kind::Probes => "probes",
+            Kind::Rows(_) => "rows",
+            Kind::Blur => "blur",
+        }
+    }
+
     /// The numbers of one record, and whether a buffer's descriptor names many of them (else they stand in the table itself).
     fn size(self) -> (usize, bool) {
         match self {
@@ -859,7 +883,7 @@ impl State {
         // (The block's own numbers: what its lights and the rest were worked out from.)
         let from = between::camera(&main.1).unwrap().back;
         let mut there: Vec<(Kind, Stretch)> = Vec::new();
-        for &o in &p.seen.others {
+        for &o in p.seen.others.iter().filter(|_| !without("others")) {
             // (Some steps have something else in that place.)
             if let Some(s) = stretch(o, between::DWORDS).filter(|s| between::camera(&s.old).is_some()) {
                 there.push((Kind::View, s));
@@ -874,7 +898,7 @@ impl State {
             } else {
                 stretch(at, each)
             };
-            let Some(s) = s else { return };
+            let Some(s) = s.filter(|_| !without(kind.name())) else { return };
             if matches!(kind, Kind::Rows(_)) && !between::from_the_world(&s.old, &from) {
                 COUNTS[15].fetch_add(1, Relaxed);
             } else if !there.iter().any(|t| t.1.guest == s.guest) {
@@ -900,15 +924,18 @@ impl State {
                 things.push(Thing { at, offset, old, goes_on });
             }
         }
-        let skins = self.skins(gpu, &p.seen.skins, cut)?;
-        let records = self.records(gpu, &p.seen.passes)?;
+        if without("things") {
+            things.clear();
+        }
+        let skins = self.skins(gpu, if without("skins") { &[] } else { &p.seen.skins }, cut)?;
+        let records = self.records(gpu, if without("cards") { &[] } else { &p.seen.passes })?;
         // (Half the view's width and height a metre ahead.)
         let view = between::camera(&main.1).map_or([0.0; 2], |c| [0, 1].map(|k| 1.0 / c.projection[k][k].abs().max(1e-3)));
         self.moved = moved;
         COUNTS[12].fetch_add(things.iter().filter(|t| t.goes_on).count() as u64, Relaxed);
         COUNTS[13].fetch_add(skins.iter().filter(|s| s.goes_on).map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
         COUNTS[14].fetch_add(skins.iter().filter(|s| !s.goes_on).count() as u64, Relaxed);
-        let carried = self.carried(p)?;
+        let carried = if without("carried") { Vec::new() } else { self.carried(p)? };
         let bytes = 4 * (marks.iter().map(|m| m.1.len()).sum::<usize>() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64;
         let mut out = Vec::new();
         for k in 1..=p.n {

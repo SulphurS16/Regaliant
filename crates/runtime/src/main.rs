@@ -871,11 +871,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 render::memory::tables(parts.next().and_then(|v| v.parse().ok()).unwrap_or(30_000));
                 Ok(())
             }
-            // `keep <name> [<frames>]`: the full-native renderer's next frames (two) kept in local-data/frames/<name>,
-            // to be drawn again without the game (`render::keep_frames`).
+            // `keep <name> [<frames>] [<x> <y> <z>]`: the full-native renderer's next frames (two) kept in local-data/frames/<name>,
+            // to be drawn again without the game (`render::keep_frames`); with a place, once the camera is put there from elsewhere (the shots of a cutscene).
             "keep" => {
                 let name: String = parts.next().unwrap_or("frame").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                render::keep_frames(&name, parts.next().and_then(|v| v.parse().ok()).unwrap_or(2));
+                let flips = parts.next().and_then(|v| v.parse().ok()).unwrap_or(2);
+                let at: Vec<f32> = parts.filter_map(|v| v.parse().ok()).collect();
+                render::keep_frames(&name, flips, <[f32; 3]>::try_from(at).ok());
                 if render::on() { Ok(()) } else { Err("only with DS_RENDERER=new".into()) }
             }
             // `half <switch> [<value>]`: the new renderer's frame builder's switches while it runs
@@ -890,6 +892,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let on = parts.next() != Some("0");
                 gpu::vk::framewatch::ON.store(on, std::sync::atomic::Ordering::Relaxed);
                 info!("control: frame watch {}", if on { "on" } else { "off" });
+                Ok(())
+            }
+            // `betweenwithout <what>+<what>` (nothing: all of it): what the pictures between leave as the frame has it, to find where a fault comes from.
+            "betweenwithout" => {
+                render::between::leave_out(parts.next().unwrap_or(""));
                 Ok(())
             }
             "picturewatch" => {

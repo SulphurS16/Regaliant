@@ -231,8 +231,20 @@ impl agc::build::Host for GameHost {
         static FLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let at = *AT.get_or_init(|| std::env::var("DS_RENDER_KEEP").ok().and_then(|v| v.trim().parse().ok()));
-        let asked = if at == Some(n) { Some((format!("flip-{n}"), 2)) } else { KEEP.lock().take() };
-        let (name, flips) = asked?;
+        let mut g = KEEP.lock();
+        let asked = if at == Some(n) {
+            Some((format!("flip-{n}"), 2, None))
+        } else if g.as_ref().is_some_and(|k| k.2.is_none_or(|to| {
+            // (The engine is at the next frame by now: that one's camera there, the one before it not.)
+            let near = |back: u64| crate::jitter::marked(crate::jitter::mark().saturating_sub(back)).and_then(|j| j.cam).map(|c| (0..3).all(|k| (c.pos[k] - to[k]).abs() < 1.0));
+            near(0) == Some(true) && near(1) == Some(false)
+        })) {
+            g.take()
+        } else {
+            None
+        };
+        drop(g);
+        let (name, flips, _) = asked?;
         // (Beside the runs' folders, so that a run's pruning leaves it: local-data/frames, never published.)
         let dir = crate::run_dir()?.parent()?.parent()?.join("frames").join(name);
         Some((dir, flips))
@@ -321,12 +333,14 @@ pub fn look() {
 }
 
 /// Frames asked to be kept from the next flip on: a name, how many flips.
-static KEEP: parking_lot::Mutex<Option<(String, u64)>> = parking_lot::Mutex::new(None);
+/// The name, how many, where the camera is to come to first.
+type Keep = (String, u64, Option<[f32; 3]>);
+static KEEP: parking_lot::Mutex<Option<Keep>> = parking_lot::Mutex::new(None);
 
 /// The next `flips` frames kept on disk (`agc::keep`: local-data/frames/<name>), to be drawn again
-/// without the game (crates/agc/examples/frame.rs).
-pub fn keep_frames(name: &str, flips: u64) {
-    *KEEP.lock() = Some((name.to_string(), flips.clamp(1, 8)));
+/// without the game (crates/agc/examples/frame.rs); `at`: those from the first one on whose camera is put there from somewhere else.
+pub fn keep_frames(name: &str, flips: u64, at: Option<[f32; 3]>) {
+    *KEEP.lock() = Some((name.to_string(), flips.clamp(1, 8), at));
 }
 
 /// The device, once `init` opened it.

@@ -233,9 +233,8 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
     Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
 }
 
-/// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (Where a
-/// scene changes, the engine moves whole walls that keep the light out from their place in the one shot to that in the next, some less than a metre: moved on
-/// once more they stood before the camera. A thing that starts to move is where the frame has it for one picture more.)
+/// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (A thing that
+/// only starts to move is where the frame has it for one picture more.)
 pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
     let way = |a: &Rows, b: &Rows| (0..3).map(|r| (a[r][3] as f64 - b[r][3] as f64).powi(2)).sum::<f64>().sqrt();
     // (How far the ends of its axes went, as a part of their length.)
