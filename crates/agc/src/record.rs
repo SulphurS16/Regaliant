@@ -966,6 +966,7 @@ impl Shared {
         let came = self.came.load(Acquire);
         let follow = l.iter().any(|f| f.news > news);
         let (mut work, mut held) = (Vec::new(), Vec::new());
+        let pictures = l.iter().any(|f| f.between.is_some());
         for f in &mut l {
             if let Some(b) = f.between.take() {
                 let from = work.len();
@@ -1018,6 +1019,9 @@ impl Shared {
             Ok(n) => {
                 up(&self.counts.card_submissions, 1);
                 d.submission = n;
+                if pictures {
+                    self.space.hold(n);
+                }
             }
             Err(e) => self.host.say(2, &format!("render: submitting: {e}")),
         }

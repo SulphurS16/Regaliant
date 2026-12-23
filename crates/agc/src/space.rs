@@ -166,6 +166,9 @@ pub struct Space {
     /// Held from the changes' recording to their submission (`Space::submit`).
     order: Mutex<()>,
     twins: RwLock<Vec<Twin>>,
+    /// What the processor writes for the twins goes over after this submission: a picture in between reads a frame's memory longer than the
+    /// engine knows of.
+    hold: std::sync::atomic::AtomicU64,
     left: std::sync::OnceLock<(Arc<Import>, Arc<Import>)>,
     watch: std::sync::OnceLock<Watch>,
     /// (A test, `frame --needs`: the 64 KiB windows of the game's addresses the recorder itself hands to the card; None: nobody asks.)
@@ -234,6 +237,7 @@ impl Space {
             used: Mutex::new(None),
             asks: Default::default(),
             sent: Default::default(),
+            hold: Default::default(),
             zero,
             sink: gpu.buffer(64 << 10)?,
             imports: Mutex::new(BTreeMap::new()),
@@ -348,13 +352,18 @@ impl Space {
             Err(e) => say(e),
         }
         // (What the processor wrote is in memory no work under way uses: the engine gives it out anew only once that is done. So
-        // it waits for nothing.)
+        // it waits for nothing but `hold`.)
         match if follow { self.follow() } else { Ok(None) } {
-            Ok(Some(s)) => drop(self.gpu.submit_for_all(Queue::Copies, vec![s], 0)?),
+            Ok(Some(s)) => drop(self.gpu.submit_for_all(Queue::Copies, vec![s], self.hold.load(std::sync::atomic::Ordering::Acquire))?),
             Ok(None) => {}
             Err(e) => say(e),
         }
         self.gpu.submit_on(queue, l, after, signal)
+    }
+
+    /// `Space::hold`.
+    pub fn hold(&self, submission: u64) {
+        self.hold.fetch_max(submission, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// How the process's own writes are found out (`twin` needs it).

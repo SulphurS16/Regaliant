@@ -187,7 +187,9 @@ impl Gpu {
         let queue = self.there(queue);
         let ready = {
             let mut g = self.ready_commands.lock();
-            g.iter().rposition(|r| r.queue == queue && !again).map(|i| g.swap_remove(i))
+            // (Each kind is begun ahead as what it was: those for more than once were made anew every time until 2026-12-23, forty a frame, and
+            // piled up here.)
+            g.iter().rposition(|r| r.queue == queue && r.again == again).map(|i| g.swap_remove(i))
         };
         let r = match ready {
             Some(r) if r.set == self.table.version() => r,
@@ -212,11 +214,11 @@ impl Gpu {
         self.free_commands.lock().retain_mut(|x| {
             let over = x.0 <= done;
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0, queue: x.1.queue, again: false });
+                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0, queue: x.1.queue, again: x.1.again });
             }
             !over
         });
-        let l: Vec<_> = free.into_iter().filter_map(|r| { let q = r.queue; self.begin(Some(r), q, false) }.map_err(|e| crate::say(2, &e)).ok()).collect();
+        let l: Vec<_> = free.into_iter().filter_map(|r| { let (q, again) = (r.queue, r.again); self.begin(Some(r), q, again) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);
     }
 

@@ -241,6 +241,8 @@ pub struct Counts {
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
+    /// Waits met by a label the processor wrote.
+    pub waits_ours: AtomicU64,
     /// Waits of one of the card's queues for work of the other.
     pub across: AtomicU64,
     pub barriers: AtomicU64,
@@ -383,7 +385,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.commands),
@@ -395,6 +397,7 @@ impl Builder {
             l(&c.waits),
             l(&c.waits_parked),
             l(&c.across),
+            l(&c.waits_ours),
             l(&c.barriers),
             l(&c.shown),
             l(&c.again),
@@ -1487,6 +1490,13 @@ impl Walker {
                         return self.park(i, wait);
                     }
                     up(&self.counts.waits, 1);
+                    // (What the processor wrote before such a label may be newer than what the card was brought with the last submission: it is
+                    // looked for again, as if one had come.)
+                    if !self.labels.contains_key(&addr) {
+                        up(&self.counts.waits_ours, 1);
+                        self.taken += 1;
+                        self.shared.came.fetch_add(1, Release);
+                    }
                     if let Some(n) = self.comes_after(k, addr, wide) {
                         if self.under[1 - k].number == n {
                             // (Its label is written where it ends.)

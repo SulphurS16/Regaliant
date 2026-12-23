@@ -29,9 +29,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How many pictures between two frames: 0 none, up to `MOST` that many.
+/// How many pictures between two frames: 0 none, up to `MOST` that many, `AUTO` as many as there is room for (`Room`).
 static MODE: AtomicU32 = AtomicU32::new(0);
 pub const MOST: u32 = 3;
+pub const AUTO: u32 = 9;
 /// This long after a frame its pictures go out without the next frame's camera, on the way the last one went.
 const PATIENCE: Duration = Duration::from_millis(4);
 /// Further than this from one frame to the next, the camera was put somewhere else: nothing lies between.
@@ -42,9 +43,9 @@ const FAR: (f32, f32) = (1.5, 20.0);
 static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 pub fn set(n: u32) {
-    let n = n.min(MOST);
+    let n = if n == AUTO { n } else { n.min(MOST) };
     if MODE.swap(n, Relaxed) != n {
-        crate::info!("render: between: {n} pictures between two frames from now on");
+        crate::info!("render: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
         crate::gpu::vk::window::RESIZED.store(true, SeqCst);
     }
@@ -54,13 +55,92 @@ pub fn set(n: u32) {
 pub fn images() -> u32 {
     match MODE.load(Relaxed) {
         0 => 0,
-        n => n + 1,
+        n => n.min(MOST) + 1,
     }
 }
 
 /// Whether the next frame's work is to be recorded for it.
 pub fn on() -> bool {
     MODE.load(Relaxed) > 0 && !super::upscale::active() && programs().is_some()
+}
+
+// --- How many ----------------------------------------------------------------------------------------------------------------
+
+/// How long the last frames took, and how many pictures there is room for. (The rule is another port's, native/between.rs.)
+#[derive(Default)]
+struct Room {
+    /// For each of the last frames: when it was over, what the card had worked on frames and on pictures between them by then (nanoseconds), how many of
+    /// these there were.
+    past: VecDeque<(Instant, u64, u64, u64)>,
+    /// So many now, and since when another number would have been right.
+    number: usize,
+    other: Option<Instant>,
+    /// Milliseconds the engine takes for a frame where the card doesn't hold it up.
+    own: f64,
+}
+
+/// Frames looked back over.
+const PAST: usize = 24;
+
+impl Room {
+    /// A frame is over: how many pictures after it.
+    fn frame(&mut self) -> usize {
+        let Some(b) = super::BUILDER.get() else { return 0 };
+        let c = &b.counts;
+        let now = (Instant::now(), c.card.load(Relaxed), c.between.load(Relaxed), c.pictures.load(Relaxed));
+        // (Something was loaded, or it stood still: counted anew.)
+        if self.past.back().is_some_and(|p| now.0 - p.0 > Duration::from_millis(100)) {
+            self.past.clear();
+        }
+        self.past.push_back(now);
+        if self.past.len() <= PAST {
+            return self.number;
+        }
+        let old = self.past.pop_front().unwrap();
+        let ms = |n: u64| n as f64 / 1e6;
+        let each = (now.0 - old.0).as_secs_f64() * 1e3 / PAST as f64;
+        let card = ms(now.1 - old.1) / PAST as f64;
+        // (Where none was made lately: two thirds of what the frame takes.)
+        let made = now.3 - old.3;
+        let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * 0.66 };
+        let busy = card + ms(now.2 - old.2) / PAST as f64;
+        self.own = if self.own == 0.0 || busy < 0.85 * each { self.own * 0.9 + each * if self.own == 0.0 { 1.0 } else { 0.1 } } else { self.own.min(each) };
+        let right = room(self.number, self.own, each, (card, more), limit());
+        // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
+        if right == self.number {
+            self.other = None;
+        } else if self.other.get_or_insert(now.0).elapsed().as_millis() >= if right > self.number { 500 } else { 150 } {
+            (self.number, self.other) = (right, None);
+        }
+        self.number
+    }
+}
+
+/// The most pictures a second: the limit that is set, and the display's own rate where frames wait for it.
+fn limit() -> f64 {
+    use crate::gpu::tune;
+    let set = if tune::uncapped() { f64::MAX } else { Some(tune::frame_cap()).filter(|&f| f > 0).map_or(59.94, |f| f as f64) };
+    let display = crate::displayclock::lock().map_or(f64::MAX, |s| 1.0 / s.period.as_secs_f64());
+    set.min(display)
+}
+
+/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between; a
+/// frame comes every `each` milliseconds. One more is right
+/// - where the card has so much time left over that nearly a third more pictures are shown with it,
+/// - where the engine's own frames hardly suffer (an eighth longer at most) or still come more than 240 times a second,
+/// - and no more than the limit lets through.
+///
+/// What there is `now` stays where it wouldn't come: the number is not to change all the time.
+fn room(now: usize, own: f64, each: f64, work: (f64, f64), limit: f64) -> usize {
+    let own = own.max(work.0);
+    // The engine's own frame with so many between, and what is shown then.
+    let with = |n: usize| own.max(work.0 + n as f64 * work.1);
+    let shown = |n: usize| (n + 1) as f64 / with(n);
+    let right = |n: usize| {
+        let (more, longer, quick, over) = if n > now { (1.3, 1.12, 3.7, 1.0) } else { (1.12, 1.3, 4.25, 1.04) };
+        with(n) <= (own * longer).max(quick) && shown(n) >= shown(n - 1) * more && (n + 1) as f64 * 1e3 <= each * limit * over
+    };
+    (1..=MOST as usize).take_while(|n| right(*n)).last().unwrap_or(0)
 }
 
 // --- Which work comes again ---------------------------------------------------------------------------------------------------
@@ -95,7 +175,7 @@ const STEPS: [(&str, Step, Option<u64>); 8] = [
     ("temporalaa/cs_main", Step::Resolve, Some(0x100)),
     ("hbao/cs_main", Step::Occlusion, Some(0xc0)),
     ("depthsharedprep/cs_main", Step::Depths, Some(0x40)),
-    ("depthoffield/cs_dofamount_", Step::Focus, None),
+    ("depthoffield/cs_dofamount_", Step::Focus, Some(0x470)),
     ("ssrcreaterays/", Step::Rays, Some(0x60)),
     ("ssrraymarch/", Step::Reflections, Some(0x180)),
     (between::FOG.0, Step::Fog, None),
@@ -251,6 +331,7 @@ struct State {
     aside: Vec<(Step, Image)>,
     corners: Option<Buffer>,
     onward: Option<Pipeline>,
+    room: Room,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -362,7 +443,10 @@ pub fn pictures(tag: u64) -> usize {
     let s = g.get_or_insert_default();
     let seen = std::mem::take(&mut s.seen);
     (s.seen.to, s.seen.from, s.seen.size) = (seen.to, seen.from, seen.size);
-    let n = MODE.load(Relaxed) as usize;
+    let n = match MODE.load(Relaxed) {
+        AUTO => s.room.frame(),
+        n => n as usize,
+    };
     COUNTS[10].fetch_add(1, Relaxed);
     let give_up = |k: usize| {
         COUNTS[k].fetch_add(1, Relaxed);
@@ -798,8 +882,29 @@ pub fn status() -> String {
     }
     let made = (c(1) + c(2)).max(1) as f64;
     let each = TIMES.lock().as_ref().map_or(0.0, |t| t.each.as_secs_f64() * 1e3);
+    let (number, own) = STATE.lock().as_ref().map_or((0, 0.0), |s| (s.room.number, s.room.own));
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next\n",
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, room for {number}\n",
         c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(8), c(9)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::room;
+
+    #[test]
+    fn only_what_there_is_room_for() {
+        let none = f64::MAX;
+        // The courtyard on a 4090 (2026-12-23): 11 ms of the engine, 6.7 of the card, some 4 more for a picture.
+        assert_eq!(room(0, 11.0, 11.0, (6.7, 4.0), none), 1);
+        // The card is what holds the engine up: none.
+        assert_eq!(room(1, 11.0, 14.0, (13.0, 8.0), none), 0);
+        // A quick card: never more than three. Under a limit only as many as it lets through.
+        assert_eq!(room(0, 16.0, 16.0, (1.0, 1.0), none), 3);
+        assert_eq!(room(0, 11.0, 16.7, (4.0, 3.0), 60.0), 0);
+        assert_eq!(room(0, 11.0, 16.7, (4.0, 3.0), 120.0), 1);
+        // What is there stays where it wouldn't come.
+        assert_eq!([0, 1].map(|now| room(now, 11.0, 11.0, (6.7, 6.0), none)), [0, 1]);
+    }
 }
