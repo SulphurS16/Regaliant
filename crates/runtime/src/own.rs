@@ -47,6 +47,8 @@ pub fn all_calls() -> Vec<Call> {
     let mut l = crate::render::pixels::calls();
     l.extend(crate::render::buffers::calls());
     l.extend(crate::render::results::calls());
+    l.extend(crate::render::rays::calls());
+    l.extend(crate::render::particles::calls());
     l.extend(crate::render::memory::calls());
     l
 }

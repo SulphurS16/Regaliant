@@ -217,8 +217,8 @@ impl Window {
         Ok(self.seen.last().unwrap().2.first)
     }
 
-    /// The commands that draw the display buffer at `addr` into image `i` of the window.
-    fn record(&mut self, i: usize, addr: u64, number: u64) -> Result<agc::build::Shown, String> {
+    /// The commands that draw the display buffer at `addr` into image `i` of the window. `between`: a picture between two of the engine's.
+    fn record(&mut self, i: usize, addr: u64, number: u64, between: bool) -> Result<agc::build::Shown, String> {
         let gpu = super::gpu().ok_or("no device")?;
         let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the display buffer")?;
         let from = self.place(&tex)?;
@@ -250,19 +250,26 @@ impl Window {
             }
         }
         c.end();
-        match wanted() {
-            Some(w) if self.swap.readable => {
+        let (want, watched) = (wanted(), super::watching::on());
+        if (want.is_some() || watched) && self.swap.readable {
+            c.image(image, Access::Color, Access::CopyFrom);
+            c.barriers();
+            if let Some(w) = want {
                 let bytes = window.0 as u64 * window.1 as u64 * crate::gpu::images::texel_bytes(image.raw().1).max(1) as u64;
                 let back = gpu.readback_buffer(bytes)?;
-                c.image(image, Access::Color, Access::CopyFrom);
-                c.barriers();
                 c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
-                c.image(image, Access::CopyFrom, Access::Present);
                 crate::info!("render: the window's frame {number} goes into {}", w.path.file_name().unwrap_or_default().to_string_lossy());
                 BACK.lock().push_back(Back { number, buffer: back, format: image.raw().1, size: window, to: w });
             }
-            Some(w) => crate::warn!("render: the window's images can't be read: no {}", w.path.display()),
-            None => c.image(image, Access::Color, Access::Present),
+            if watched {
+                super::watching::take(&mut c, image, self.swap.hdr == Some(true), number, between);
+            }
+            c.image(image, Access::CopyFrom, Access::Present);
+        } else {
+            if let Some(w) = want {
+                crate::warn!("render: the window's images can't be read: no {}", w.path.display());
+            }
+            c.image(image, Access::Color, Access::Present);
         }
         // (The next frame may draw into the display buffer as soon as this has read it.)
         c.buffers(Access::Work, Access::Work);
@@ -357,12 +364,16 @@ pub fn room(index: i32) -> bool {
 
 /// The work that draws display buffer `index` into the window, and the frame's number; None: it is shown nowhere.
 pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
+    drawn(index, false)
+}
+
+fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
     let mut g = WINDOW.lock();
     let w = g.as_mut()?;
     let i = w.hand.take()?;
     let (b, _) = crate::hle::libs::videoout::display_buffer(index)?;
     let number = NUMBER.fetch_add(1, Relaxed) + 1;
-    match w.record(i, b.addr, number) {
+    match w.record(i, b.addr, number, between) {
         Ok(s) => {
             DRAWN.lock().push_back((number, w.swap.version, i));
             Some((s, number))
@@ -389,7 +400,12 @@ pub fn more(index: i32) -> Option<(agc::build::Shown, u64)> {
         }
         w.hand?;
     }
-    draw(index)
+    drawn(index, true)
+}
+
+/// Whether the window shows HDR pictures now.
+pub fn hdr() -> bool {
+    WINDOW.lock().as_ref().is_some_and(|w| w.swap.hdr.is_some())
 }
 
 /// The frame `number` goes to the display (its flip's time has come, its work is done); `on` the display's thread, a picture in between on
@@ -517,6 +533,7 @@ fn wanted() -> Option<Wanted> {
 
 /// The pictures of the frames up to `number`, whose work is done, on their way into their files.
 fn files(number: u64) {
+    super::watching::shown(number);
     loop {
         let b = {
             let mut g = BACK.lock();
@@ -554,7 +571,7 @@ fn files(number: u64) {
 }
 
 /// An RGBA8 picture `to` pixels wide: the mean of what each covers.
-fn narrower(px: &[u8], w: u32, h: u32, to: u32) -> (Vec<u8>, u32, u32) {
+pub fn narrower(px: &[u8], w: u32, h: u32, to: u32) -> (Vec<u8>, u32, u32) {
     let th = ((h as u64 * to as u64 + w as u64 / 2) / w as u64).max(1) as u32;
     let mut out = Vec::with_capacity(to as usize * th as usize * 4);
     for y in 0..th as u64 {
@@ -576,6 +593,7 @@ fn narrower(px: &[u8], w: u32, h: u32, to: u32) -> (Vec<u8>, u32, u32) {
 
 /// Waits (at most 20 s) until the pictures under way are written.
 pub fn wait_files() {
+    super::watching::finish();
     let t = Instant::now();
     while WRITING[0].load(Relaxed) > 0 && t.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(20));

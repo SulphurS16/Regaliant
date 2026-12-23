@@ -57,6 +57,9 @@ pub const VARS: &[Var] = &[
     v("r_tessellationDensity", 0x2482e48, 0x2f2bb88, Kind::Float),
     v("r_tessellationFadeOutStart", 0x23cff49, 0x2f2be88, Kind::Float),
     v("r_tessellationSmallestEdgeLength", 0x24bc7b7, 0x2f2bd88, Kind::Float),
+    // Enums (ints): EParticleResolution High 0, Low 1 (half the size), Dynamic 2 (by the time the frame before's particles took on the card: 0xa92400).
+    v("particleResolution", 0x24a95f5, 0x2f27898, Kind::Int),
+    v("particleDistortionResolution", 0x24c5f0e, 0x2f27998, Kind::Int),
     // An enum (an int in the render settings): EAAMethods::Off 0, TAA 1 (the title's).
     v("r_aaMethod", 0x246708e, 0x2f0d5d8, Kind::Int),
     // The TAA's projection jitter (bool, built at eboot+0x9222ce) and a jitter index forced in

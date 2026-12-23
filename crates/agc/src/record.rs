@@ -598,6 +598,30 @@ impl Finished {
         Finished { number, queue, before, work: vec![b.work], news, held_tex: b.held, kept, ..Default::default() }
     }
 
+    /// The end of a frame, said behind the pictures that came after it (`build::Host::ends_frame`).
+    pub fn label(gpu: &'static Gpu, space: &Space, number: u64, before: u64, news: u64, addr: u64, vals: &[u32]) -> Finished {
+        let mut f = Finished { number, before, news, ..Default::default() };
+        let work = label_place(space, addr, vals.len()).map_err(str::to_string).and_then(|p| {
+            let mut c = gpu.commands()?;
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            c.write_buffer(p.import.buffer(), p.offset + (addr - p.guest), vals);
+            f.held.push(p.import.clone());
+            if let Some((here, at)) = space.behind(addr) {
+                c.write_buffer(here.buffer(), at, vals);
+                f.held.push(here);
+            }
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+            Ok(c.finish())
+        });
+        match work {
+            Ok(w) => f.work.push(w),
+            Err(e) => gpu::say(2, &format!("render: the end of a frame at {addr:#x} can't be said: {e}")),
+        }
+        f
+    }
+
     /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
     pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
         Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], signal: Some(s.signal), ..Default::default() }
@@ -792,6 +816,11 @@ pub(crate) struct Shared {
     pub came: AtomicU64,
     /// The card's clock is noted around each piece.
     pub clock: AtomicBool,
+    /// Stamps on their way (`build::Host::stamp`): the piece, the stamp's name, the question to the card.
+    pub stamps: Mutex<Vec<(u64, u32, u32)>>,
+    /// Recordings the last picture in between was made of, and how many were made of far fewer than the one before.
+    pub recordings: AtomicU64,
+    pub fewer: AtomicU64,
     /// This program's dispatches are left out (`Stepper::skip`; 0: none).
     pub skip: AtomicU64,
     /// Rect-list draws drawn (`Host::switch("rect")`: on unless turned off since the card's hang with them was found, a pixel
@@ -832,6 +861,9 @@ impl Shared {
             over: (0..PIECES).map(|_| AtomicU64::new(0)).collect(),
             came: AtomicU64::new(0),
             clock: AtomicBool::new(false),
+            stamps: Mutex::new(Vec::new()),
+            recordings: AtomicU64::new(0),
+            fewer: AtomicU64::new(0),
             skip: AtomicU64::new(0),
             rect_on: host.switch("rect"),
             attachless_on: host.switch("attachless"),
@@ -984,6 +1016,12 @@ impl Shared {
                 let from = work.len();
                 match self.repeat(b.frame, b.last, Some(b.first), &b.views, b.own) {
                     Ok((w, k)) => {
+                        // (As many recordings as the last had, some more, some fewer: a picture made of much less lacks something.)
+                        let (n, was) = (w.len() as u64, self.recordings.swap(w.len() as u64, Relaxed));
+                        if n * 4 < was * 3 {
+                            self.fewer.fetch_add(1, Relaxed);
+                            self.host.say(1, &format!("render: a picture in between is made of {n} recordings, the last was of {was} (the game's submissions {} to {})", b.frame.0, b.frame.1));
+                        }
                         work.extend(w);
                         f.blocks.extend(k.iter().flat_map(|k| k.blocks.iter().cloned()));
                         held.extend(k);

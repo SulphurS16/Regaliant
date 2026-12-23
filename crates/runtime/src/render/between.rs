@@ -581,8 +581,32 @@ pub fn mark(queue: u32) -> u64 {
     s.from
 }
 
+/// Where the engine has the end of a frame written, two places in turn (its backend, eboot+0x2f65f58, +0x8e8 and +0x8f0); 0: not known yet.
+static ENDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether this label tells the engine that a frame is over: it uses the frame's memory again from then on (0x904090 at the beginning of its render job), so
+/// it hears it only once the pictures after that frame are drawn. `DS_RENDER_HOLDEND=0`: at once, to compare.
+pub fn ends_frame(addr: u64) -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    addr != 0 && ENDS.iter().any(|e| e.load(Relaxed) == addr) && !*OFF.get_or_init(|| std::env::var("DS_RENDER_HOLDEND").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The engine's frame that was just flipped is number `number` in the window, from display buffer `index`.
 pub fn flipped(index: i32, number: u64) {
+    // (The backend's own two pointers, made once; looked up while they aren't there.)
+    if ENDS[1].load(Relaxed) == 0 {
+        let mut w = [0u32; 2];
+        let at = |w: [u32; 2]| w[0] as u64 | (w[1] as u64) << 32;
+        if read(crate::own::base() + 0x2f65f58, &mut w) && at(w) != 0 {
+            let backend = at(w);
+            for (k, e) in ENDS.iter().enumerate() {
+                if read(backend + 0x8e8 + 8 * k as u64, &mut w) {
+                    e.store(at(w), Relaxed);
+                }
+            }
+            crate::info!("render: between: the engine's frames end at {:#x} and {:#x}", ENDS[0].load(Relaxed), ENDS[1].load(Relaxed));
+        }
+    }
     let mut g = STATE.lock();
     let s = g.get_or_insert_default();
     (s.index, s.number) = (index, number);
@@ -648,6 +672,7 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
     }
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
     let t = Instant::now();
+    let (known, view) = (next.is_some(), p.view);
     let l = s.make(&p, &a, &b, wider).unwrap_or_else(|e| {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
@@ -657,7 +682,27 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
         Vec::new()
     });
     COUNTS[7].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    let mut m = MADE.lock();
+    for (k, x) in l.iter().enumerate() {
+        let how = format!(
+            "between, {} of {} after view {view}, the next camera {}, the engine at view {}, waited for {:.1} ms, made in {:.1}, {far:.3} m and {turned:.2} degrees on, {} blocks of the view, {} tables",
+            k + 1, l.len(), if known { "known" } else { "not known" }, crate::jitter::mark().saturating_sub(1), waited.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, x.views.len(), p.seen.tables.len()
+        );
+        m.push_back((x.ticket & !TICKET, how));
+        if m.len() > 128 {
+            m.pop_front();
+        }
+    }
+    drop(m);
     Some(l)
+}
+
+/// How the last pictures were made, by their numbers (`watching`: what a fault in one goes with).
+static MADE: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// How picture `number` was made; None: not one between two frames, or long ago.
+pub fn told(number: u64) -> Option<String> {
+    MADE.lock().iter().rev().find(|m| m.0 == number).map(|m| m.1.clone())
 }
 
 // --- Making them -------------------------------------------------------------------------------------------------------------

@@ -109,6 +109,17 @@ pub trait Host: Send + Sync {
     /// display's queue now. What it shows is all recorded so far.
     fn flip(&self, words: &[u32]) -> Option<Flip>;
     /// Whether the port has work of its own behind the dispatches of `program` (asked for those that go over a whole picture).
+    /// Whether a label written here tells the game that a frame is over and its memory free (while pictures come between frames: `Host::between`).
+    /// It is written once those after that frame are done, for they are drawn from what the frame left. The card's own waits for it go on as before.
+    fn ends_frame(&self, _addr: u64) -> bool {
+        false
+    }
+    /// Whether the card's own clock is wanted where the game has it written to `addr`, and by which name (`stamped`).
+    fn stamp(&self, _addr: u64) -> Option<u32> {
+        None
+    }
+    /// The card came to the stamp of that name, all before it done: its clock, in nanoseconds.
+    fn stamped(&self, _which: u32, _ns: u64) {}
     fn follows(&self, _program: u64) -> bool {
         false
     }
@@ -362,6 +373,18 @@ impl Builder {
                         h.say(2, &s);
                     }
                     share.ended(&d.pieces);
+                    let stamps: Vec<_> = {
+                        let mut g = share.stamps.lock();
+                        let (here, rest) = g.drain(..).partition(|s| d.pieces.contains(&s.0));
+                        *g = rest;
+                        here
+                    };
+                    for (_, which, q) in stamps {
+                        match gpu.answer(gpu::Query::Time, q) {
+                            Some(t) => h.stamped(which, (t as f64 * gpu.caps.timestamps_ns) as u64),
+                            None => gpu.forget(gpu::Query::Time, q),
+                        }
+                    }
                     for &t in &d.tickets {
                         h.flip_done(t);
                     }
@@ -507,6 +530,7 @@ impl Walker {
             under: Default::default(),
             given: 0,
             drawn: Vec::new(),
+            twins: crate::depths::Twins::new(gpu, host.switch("lostdepths")),
             round: 0,
             taken: 0,
             parked: Arc::default(),
@@ -521,6 +545,9 @@ impl Walker {
             between: false,
             frame: (0, 0),
             due: None,
+            ended: None,
+            late: Vec::new(),
+            unsaid: false,
         };
         Ok((w, record))
     }
@@ -611,6 +638,8 @@ struct Walker {
     given: u64,
     /// The colour and depth targets last drawn into together (`Host::behind`).
     drawn: Vec<(u64, u64)>,
+    /// Depth targets that programs write.
+    twins: crate::depths::Twins,
     /// Which lanes measure what textures need now.
     round: u32,
     /// Submissions of the game's taken.
@@ -635,6 +664,12 @@ struct Walker {
     frame: (u64, u64),
     /// Pictures after it on their way (`Host::made`).
     due: Option<Due>,
+    /// The end of a frame that isn't said yet (`Host::ends_frame`): the queue, the label's address and value. And those said later than the card's own
+    /// waits take them for: the address, the value, the piece that writes it (u64::MAX: none yet).
+    ended: Option<(usize, u64, Words)>,
+    late: Vec<(u64, u32, u64)>,
+    /// `ended` is to be said before the next command.
+    unsaid: bool,
 }
 
 /// Pictures in between that were asked for and aren't made yet.
@@ -648,6 +683,8 @@ struct Due {
     open: bool,
     frame: (u64, u64),
     since: std::time::Instant,
+    /// The end of their frame, said behind them: its piece's number, the label's address and value.
+    end: Option<(u64, u64, Words)>,
 }
 
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
@@ -859,6 +896,16 @@ impl Walker {
         let before = std::mem::replace(&mut self.under[k].before, number);
         let came = self.between.then_some(self.queues[i].came);
         self.shared.deliver(Finished::own(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, b, came));
+    }
+
+    /// The card's clock is noted here, by a piece of its own: what comes again in a picture between goes without it.
+    fn stamp(&mut self, i: usize, k: usize, which: u32) {
+        let Some(q) = self.gpu.query(gpu::Query::Time) else { return };
+        let Ok(mut c) = self.gpu.commands_on(if k == 0 { Side::Main } else { Side::Beside }) else { return self.gpu.forget(gpu::Query::Time, q) };
+        c.note_time(q);
+        // (Known before the piece is given out: it may be done at once.)
+        self.shared.stamps.lock().push((self.given + 1, which, q));
+        self.own(i, k, Behind { work: c.finish(), held: Vec::new(), comes: Comes::Never });
     }
 
     /// The commands [from, to) of a list, gone through, into the piece under way for the card's queue `k` (`part` came before them).
@@ -1126,6 +1173,10 @@ impl Walker {
     /// The value of a label as the next recorded work will find it.
     fn label(&self, addr: u64, wide: bool) -> Option<u64> {
         let dword = |a: u64| -> Option<u32> {
+            // (Not in the memory yet, though all it stands for is done.)
+            if let Some(l) = self.late.iter().find(|l| l.0 == a && !self.shared.over(l.2)) {
+                return Some(l.1);
+            }
             if let Some(&(v, n, _)) = self.labels.get(&a) {
                 if !self.shared.over(n) {
                     return v;
@@ -1260,6 +1311,13 @@ impl Walker {
             let mut next: Option<(usize, bool)> = None;
             let mut parked = false;
             for (e, words) in l.iter().skip(pos) {
+                if std::mem::take(&mut self.unsaid) {
+                    self.run_of(k, list, from, at);
+                    self.cut(k, true);
+                    self.say_end();
+                    self.part(i, &snap);
+                    from = at;
+                }
                 match self.queues[i].state.set(e.op, words, &cleared) {
                     Ok(true) => {
                         at += 1;
@@ -1360,6 +1418,28 @@ impl Walker {
                         self.part(i, &snap);
                         from = at;
                     }
+                    Do::Held => {
+                        self.run_of(k, list, from, at);
+                        at += 1;
+                        from = at;
+                    }
+                    Do::Stamp(which) => {
+                        at += 1;
+                        self.run_of(k, list, from, at);
+                        self.cut(k, true);
+                        self.stamp(i, k, which);
+                        self.part(i, &snap);
+                        from = at;
+                    }
+                    Do::Over(l) => {
+                        at += 1;
+                        self.under[k].work += 1;
+                        self.run_of(k, list, from, at);
+                        self.cut(k, true);
+                        l.into_iter().for_each(|b| self.own(i, k, b));
+                        self.part(i, &snap);
+                        from = at;
+                    }
                     Do::Flipped(flip) => {
                         // (What it shows is done as soon as it can be: the next frame's commands aren't waited for.)
                         at += 1;
@@ -1378,6 +1458,8 @@ impl Walker {
                         self.frame = (self.frame.1, self.queues[i].came);
                         if self.between {
                             self.ask_pictures(snap.tag);
+                        } else {
+                            self.say_end();
                         }
                         self.next_frame();
                         self.part(i, &snap);
@@ -1453,6 +1535,7 @@ impl Walker {
         self.pictures(true);
         let n = self.host.pictures(tag);
         if n == 0 {
+            self.say_end();
             if !self.host.stays() {
                 self.shared.over_with(self.frame.1);
             }
@@ -1460,8 +1543,13 @@ impl Walker {
         }
         let numbers: Vec<u64> = (1..=n as u64).map(|k| self.given + k).collect();
         self.given += n as u64;
+        let end = self.ended.take().map(|(_, a, v)| {
+            self.given += 1;
+            self.is_late(a, v.len(), self.given);
+            (self.given, a, v)
+        });
         let before = std::mem::replace(&mut self.under[0].before, self.given);
-        self.due = Some(Due { numbers, before, after: self.under[1].before, open: true, frame: self.frame, since: std::time::Instant::now() });
+        self.due = Some(Due { numbers, before, after: self.under[1].before, open: true, frame: self.frame, since: std::time::Instant::now(), end });
         self.pictures(false);
     }
 
@@ -1488,10 +1576,28 @@ impl Walker {
             self.shared.deliver(Finished::picture(number, before, if k == 0 { d.after } else { 0 }, self.taken, d.frame, k + 1 == n, l.next()));
             before = number;
         }
+        if let Some((number, a, v)) = d.end {
+            self.shared.deliver(Finished::label(self.gpu, self.space, number, before, self.taken, a, &v));
+        }
         // (What the other queue does for the next frame changes what they read: after them.)
         let end = *d.numbers.last().unwrap();
         let u = &mut self.under[1];
         u.after = u.after.max(end);
+    }
+
+    /// The end of a frame is said now, if it wasn't yet: behind the first queue's last piece.
+    fn say_end(&mut self) {
+        let Some((_, a, v)) = self.ended.take() else { return };
+        self.given += 1;
+        let number = self.given;
+        self.is_late(a, v.len(), number);
+        let before = std::mem::replace(&mut self.under[0].before, number);
+        self.shared.deliver(Finished::label(self.gpu, self.space, number, before, self.taken, a, &v));
+    }
+
+    /// The label at `addr`, `n` dwords of it, is written by piece `number`.
+    fn is_late(&mut self, addr: u64, n: usize, number: u64) {
+        self.late.iter_mut().filter(|l| l.2 == u64::MAX && (addr..addr + 4 * n as u64).contains(&l.0)).for_each(|l| l.2 = number);
     }
 
     /// A frame ended: how the next one is gone through.
@@ -1512,7 +1618,23 @@ impl Walker {
                 return Do::Work(true);
             }
             Op::Draw { .. } | Op::DrawIndirect { .. } => return Do::Work(true),
-            Op::Dispatch { groups, .. } if groups[0] as u64 * groups[1] as u64 >= WIDE && self.host.follows(self.queues[i].state.regs.compute().address) => return Do::Behind,
+            Op::Dispatch { groups, .. } if groups[0] as u64 * groups[1] as u64 >= WIDE => {
+                let r = self.queues[i].state.regs.compute();
+                if self.host.follows(r.address) {
+                    return Do::Behind;
+                }
+                let l = self.twins.written(&*self.host, self.images, &r);
+                if l.is_empty() {
+                    return Do::Work(false);
+                }
+                return match self.twins.behind(&l, if k == 0 { Side::Main } else { Side::Beside }) {
+                    Ok(b) => Do::Over(b),
+                    Err(e) => {
+                        self.once("depths", 2, &format!("render: {e}: left out"));
+                        Do::Work(false)
+                    }
+                };
+            }
             Op::Dispatch { .. } | Op::DispatchIndirect { .. } => return Do::Work(false),
             Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
                 Some(t) => return Do::Call(t, chain),
@@ -1522,11 +1644,25 @@ impl Walker {
                 Effect::Label(a, v) | Effect::Write(a, v) => {
                     let some = |v: &Words| v.iter().map(|&x| Some(x)).collect::<Vec<_>>();
                     self.writes(k, a, &some(&v));
+                    if k == 0 && self.between && self.host.ends_frame(a) {
+                        self.say_end();
+                        self.late.retain(|l| !self.shared.over(l.2));
+                        self.late.extend(v.iter().enumerate().map(|(j, &x)| (a + 4 * j as u64, x, u64::MAX)));
+                        self.ended = Some((i, a, v));
+                        return Do::Held;
+                    }
                 }
-                Effect::Clock(a) => self.writes(k, a, &[None, None]),
+                Effect::Clock(a) => {
+                    self.writes(k, a, &[None, None]);
+                    if let Some(which) = self.host.stamp(a) {
+                        return Do::Stamp(which);
+                    }
+                }
                 Effect::Copy { dst, bytes, fill, .. } => self.copies(k, dst, bytes, fill),
                 Effect::Wait { addr, wide, func, reference, mask } => {
                     let wait = Wait::Label { addr, wide, func, reference, mask };
+                    // (The queue that ended a frame goes on without having shown it: nothing comes after that one.)
+                    self.unsaid |= self.ended.as_ref().is_some_and(|e| (e.0, e.1) == (i, addr));
                     if !self.shared.waited.read().contains(&addr) {
                         self.shared.waited.write().insert(addr);
                     }
@@ -1855,6 +1991,12 @@ enum Do {
     Work(bool),
     /// A dispatch with work of the port's own behind it.
     Behind,
+    /// Work, and this behind it (`depths`).
+    Over(Vec<Behind>),
+    /// The card's clock is wanted here (`Host::stamp`).
+    Stamp(u32),
+    /// The end of a frame, said later (`Host::ends_frame`).
+    Held,
     /// A draw with commands of the port's own around it.
     Around(Box<Around>),
     Flipped(Option<Flip>),

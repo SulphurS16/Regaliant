@@ -14,8 +14,11 @@
 //! - [`buffers`]: the engine's buffers that only the card uses, in the card's own memory.
 //! - [`pixels`]: the memory of its textures, whose pixels are in the images.
 //! - [`results`]: what the card works out for the processor within a frame.
+//! - [`rays`]: the rays it casts for the processor, read only once it has answered.
 //! - [`statics`]: which objects of the static world each view sees, worked out on the processor.
+//! - [`particles`]: at which size the engine draws them, by the card's real times.
 //! - [`between`]: pictures between the engine's frames.
+//! - [`watching`]: test runs watch their own pictures for what flashes, pops or stays behind.
 
 pub mod ahead;
 pub mod between;
@@ -23,12 +26,15 @@ pub mod book;
 pub mod buffers;
 pub mod makers;
 pub mod memory;
+pub mod particles;
 pub mod pixels;
 pub mod present;
+pub mod rays;
 pub mod results;
 pub mod statics;
 pub mod textures;
 pub mod upscale;
+pub mod watching;
 
 use std::sync::OnceLock;
 
@@ -136,6 +142,15 @@ impl agc::build::Host for GameHost {
     }
     fn follows(&self, program: u64) -> bool {
         upscale::follows(program)
+    }
+    fn ends_frame(&self, addr: u64) -> bool {
+        between::ends_frame(addr)
+    }
+    fn stamp(&self, addr: u64) -> Option<u32> {
+        particles::stamp(addr)
+    }
+    fn stamped(&self, which: u32, ns: u64) {
+        particles::stamped(which, ns);
     }
     fn wraps(&self, pixel: u64) -> bool {
         upscale::wraps(pixel)
@@ -532,9 +547,12 @@ pub fn status() -> String {
     s += &buffers::status();
     s += &pixels::status();
     s += &results::status();
+    s += &rays::status();
+    s += &particles::status();
     s += &statics::status();
     s += &present::status();
     s += &between::status();
     s += &upscale::status();
+    s += &watching::status();
     s
 }

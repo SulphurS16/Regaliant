@@ -85,6 +85,11 @@ pub fn note_world(name: &str) {
     WORLD.store(id, Ordering::Release);
 }
 
+/// The world the title loaded last.
+pub fn world() -> Option<String> {
+    world_name(WORLD.load(Ordering::Acquire))
+}
+
 /// The current world's name, if the title loaded one.
 fn world_name(id: u64) -> Option<String> {
     (id > 0).then(|| WORLDS.lock().get(id as usize - 1).cloned()).flatten()

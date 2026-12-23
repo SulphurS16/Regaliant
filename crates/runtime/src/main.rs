@@ -892,6 +892,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("control: frame watch {}", if on { "on" } else { "off" });
                 Ok(())
             }
+            "picturewatch" => {
+                // `picturewatch 1|0`: the new renderer's watch over its own pictures (`render::watching`).
+                render::watching::set(parts.next() != Some("0"));
+                Ok(())
+            }
             "burst" => {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
                 let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);

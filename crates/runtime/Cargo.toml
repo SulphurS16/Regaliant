@@ -30,6 +30,8 @@ screen = { path = "../screen" }
 upscale = { path = "../upscale" }
 resolve = { path = "../resolve" }
 between = { path = "../between" }
+# (Test runs' watch over their own pictures.)
+watch = { path = "../watch" }
 rspirv = "0.13"
 parking_lot = "0.12"
 # (Small inline lists: the walk's per-command written ranges, without a heap allocation each.)

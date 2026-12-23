@@ -300,11 +300,12 @@ fn weight(r: &[u8]) -> u64 {
 }
 
 /// What the driver's compiler may hold at most while it makes a record's thing, in MiB; 0: too little to count. (Measured on 2026-12-23, cold, each in a
-/// process of its own: AMD's driver 26.10.2 for an RX 6800 XT needs 0.3 to 0.7 GB for compute programs up to 14,000 words, and 0.6 to 4.8 GB and 15 to 50 s for
-/// the eight or nine above.)
+/// process of its own: AMD's driver 26.10.2 for an RX 6800 XT needs 0.3 to 0.7 GB for compute programs up to 12,000 words, up to 1.5 GB for those up to 14,000,
+/// and 0.6 to 4.8 GB and 15 to 50 s for the eight or nine above.)
 fn need(r: &[u8]) -> u64 {
     match (r.first().map(|&k| k as u32), r.len() / 4) {
         (Some(COMPUTE), 14_001..) => 5000,
+        (Some(COMPUTE), 12_001..) => 1500,
         (Some(COMPUTE), 2_001..) => 700,
         _ => 0,
     }
@@ -831,7 +832,7 @@ impl Programs {
 
     /// The words of the program at `address`, to its end (its last instruction; all that can be read, at
     /// most `readable`, where it can't be decoded).
-    fn code(address: u64, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Vec<u32> {
+    pub(crate) fn code(address: u64, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Vec<u32> {
         // (Read in pieces, so that a program ending before an unreadable page is read whole.)
         let mut code = vec![0u32; readable];
         let mut got = 0;
@@ -1322,7 +1323,7 @@ mod tests {
         r.give_back(5000);
         assert_eq!(*r.taken.lock(), (0, 0));
         let record = |words: usize| compute_record(&vec![0; words], [8, 8, 1], 0);
-        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w))), [0, 700, 700, 5000]);
+        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w))), [0, 700, 1500, 5000]);
     }
 
     #[test]

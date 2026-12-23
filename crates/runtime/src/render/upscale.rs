@@ -509,6 +509,13 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     Ok(Some(work))
 }
 
+/// The upscaler that made the last frame's picture, from which size to which. None: the game's own step made it, whatever is chosen.
+pub fn running() -> Option<(&'static str, (u32, u32), (u32, u32))> {
+    let g = STATE.lock();
+    let s = g.as_ref().filter(|s| s.method != Method::Off && s.pictures > 0 && active() && super::present::frames() <= s.flip + 8)?;
+    Some((s.method.vendor_name(), s.size, s.now.as_ref().map_or(s.size, |n| n.2.output)))
+}
+
 pub fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Relaxed);
     if c(0) + c(1) == 0 { String::new() } else { format!("    render: upscaler: {} pictures made, {} left to the game's own step; {} last passes at the picture's size, {} left as they were\n", c(0), c(1), c(2), c(3)) }

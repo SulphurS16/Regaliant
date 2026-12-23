@@ -194,6 +194,19 @@ pub fn raw_value(name: &str) -> Option<u32> {
     Some(s.values.get(&hash).copied().unwrap_or(d.default))
 }
 
+/// The settings that aren't as they come, by their names without what all begin with: `AntiAliasing=2 Bloom=0`.
+pub fn changed() -> String {
+    let g = STORE.lock();
+    let Some(s) = g.as_ref() else { return String::new() };
+    let mut l: Vec<String> = s
+        .values
+        .iter()
+        .filter_map(|(h, v)| s.defs.get(h).filter(|d| d.default != *v).map(|d| format!("{}={}", d.name.trim_start_matches("Setting_PC_"), fmt(d.kind, *v))))
+        .collect();
+    l.sort();
+    l.join(" ")
+}
+
 /// The value of a PC setting by name.
 pub fn value(name: &str) -> Option<u32> {
     get(super::setting_hash(name))
