@@ -45,6 +45,9 @@ impl Format {
     pub const BGRA8: Format = Format(87);
     pub const D32F: Format = Format(40);
     pub const R32UI: Format = Format(42);
+    pub const R32F: Format = Format(41);
+    pub const RG16F: Format = Format(34);
+    pub const R8: Format = Format(61);
 
     pub fn name(self) -> &'static str {
         NAMES.get(self.0 as usize).copied().unwrap_or("?")

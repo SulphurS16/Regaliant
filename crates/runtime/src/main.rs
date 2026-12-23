@@ -753,6 +753,17 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     _ => Err("usage: turntest <x> <ms 2000..60000> [name]".into()),
                 }
             }
+            "upjit" => {
+                // Tests: `upjit <x> <y> <frames>` (1 1 0: as it is), `render::upscale::test_jitter`.
+                let v: Vec<f32> = parts.by_ref().filter_map(|x| x.parse().ok()).collect();
+                match v[..] {
+                    [x, y, n] => {
+                        render::upscale::test_jitter(x, y, n as i64);
+                        Ok(())
+                    }
+                    _ => Err("usage: upjit <x> <y> <frames before>".into()),
+                }
+            }
             "pcset" => {
                 // `pcset <Setting_PC_...> <value>`: a PC setting as if changed in the menu.
                 let name = parts.next().unwrap_or("");

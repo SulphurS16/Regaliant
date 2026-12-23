@@ -229,6 +229,9 @@ static DEVICE_MADE: AtomicBool = AtomicBool::new(false);
 /// Whether `k`, not ready now, may still become ready in this session: before the device is made
 /// any upscaler may; after it only DLSS, while it starts on its own thread.
 fn may_become_ready(k: Kind) -> bool {
+    if crate::render::on() {
+        return crate::render::upscale::offers(k);
+    }
     // (While native renders, its own upscalers decide: `native_rt::upscale::offers`.)
     if crate::native_rt::own() {
         return crate::native_rt::upscale::offers(k);
@@ -285,6 +288,9 @@ fn failed_flag(k: Kind) -> &'static AtomicBool {
 /// Whether `k` is ready to run in this session (DLSS: once a frame's present went through
 /// Streamline, `SL_PRESENTED`).
 fn ready(k: Kind) -> bool {
+    if crate::render::on() {
+        return crate::render::upscale::offers(k);
+    }
     // (While native renders, its own upscalers decide: `native_rt::upscale::offers`.)
     if crate::native_rt::own() {
         return crate::native_rt::upscale::offers(k);
@@ -315,6 +321,9 @@ pub fn note_sl_present() {
 
 /// Whether an upscaler replaces the title's TAA now (chosen and ready).
 pub fn active() -> bool {
+    if crate::render::on() {
+        return crate::render::upscale::active();
+    }
     // (While native renders, its own upscalers decide: `native_rt::upscale::active`.)
     if crate::native_rt::own() {
         return crate::native_rt::upscale::active();
@@ -439,7 +448,7 @@ fn lib_dir() -> PathBuf {
 /// Checks that `path` carries a valid Authenticode signature whose signer's
 /// name starts with `publisher` (no revocation check, nothing fetched from
 /// the network). DS_UPSCALER_UNSIGNED=1 skips it (development builds).
-fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
+pub(crate) fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
     use windows_sys::Win32::Security::WinTrust::*;
     if std::env::var("DS_UPSCALER_UNSIGNED").is_ok_and(|v| v == "1") {

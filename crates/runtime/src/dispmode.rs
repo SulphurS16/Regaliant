@@ -147,7 +147,9 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
     // (Inside DLSS's or XeSS's range for the mode, which may be one size of an odd width or
     // start past the rounding: Ultra Performance's 853x480 for DLSS and 854x480 for XeSS at
     // 2560x1440, `native_rt::upscale::upscaler_fit`.)
-    let (rw, rh) = if crate::native_rt::own() { crate::native_rt::upscale::upscaler_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
+    let (rw, rh) = if crate::render::on() {
+        crate::render::upscale::fit((rw, rh), (uw.min(ow), uh.min(oh)))
+    } else if crate::native_rt::own() { crate::native_rt::upscale::upscaler_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
     ((rw, rh), (uw, uh))
 }
 

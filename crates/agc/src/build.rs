@@ -50,6 +50,25 @@ pub struct Shown {
     pub signal: gpu::Semaphore,
 }
 
+/// Work of the port's own between the game's (`Host::behind`), with the textures of the game's it uses.
+pub struct Behind {
+    pub work: gpu::Submission,
+    pub held: Vec<Arc<crate::images::Tex>>,
+}
+
+/// Commands of the port's own around a draw of the game's, in the game's terms (`Host::around`): those behind it leave the registers as
+/// they were before.
+#[derive(Default)]
+pub struct Around {
+    /// Work before all of it, behind a barrier.
+    pub first: Option<Behind>,
+    pub before: Option<Snapshot>,
+    pub after: Option<Snapshot>,
+}
+
+/// Dispatches of this many groups go over a whole picture (`Host::follows`): 57x36 of 8x8, an eighth of 1280x720's.
+const WIDE: u64 = 2048;
+
 /// What the game's side gives the builder.
 pub trait Host: Send + Sync {
     /// Reads the game's memory (false where it can't).
@@ -61,6 +80,24 @@ pub trait Host: Send + Sync {
     /// A flip in a submission (the library's words: handle, index, mode, argument): reserved in the
     /// display's queue now. What it shows is all recorded so far.
     fn flip(&self, words: &[u32]) -> Option<Flip>;
+    /// Whether the port has work of its own behind the dispatches of `program` (asked for those that go over a whole picture).
+    fn follows(&self, _program: u64) -> bool {
+        false
+    }
+    /// That work, recorded now, behind the dispatch just gone through with these registers, in the same queue; `tag`: its submission's
+    /// (`Snapshot::tag`); `drawn`: the colour and depth targets last drawn into together, the newest at the end. Everything before it
+    /// ended behind a barrier, and so has it to.
+    fn behind(&self, _regs: &Regs, _tag: u64, _drawn: &[(u64, u64)]) -> Option<Behind> {
+        None
+    }
+    /// Whether the port has something to put around draws of four corners with the pixel program at `pixel`.
+    fn wraps(&self, _pixel: u64) -> bool {
+        false
+    }
+    /// What it puts around this one, whose registers these are; `op` and `words` draw it.
+    fn around(&self, _regs: &Regs, _op: Op, _words: &[u32]) -> Option<Around> {
+        None
+    }
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
     /// Whether the display buffer the words name (handle, index) is shown or queued
@@ -383,6 +420,7 @@ impl Walker {
             most: if split { 1 } else if crew == 0 { usize::MAX } else { PIECE },
             under: Default::default(),
             given: 0,
+            drawn: Vec::new(),
             round: 0,
             taken: 0,
             parked: Arc::default(),
@@ -472,6 +510,8 @@ struct Walker {
     under: [Under; 2],
     /// The last number given to one.
     given: u64,
+    /// The colour and depth targets last drawn into together (`Host::behind`).
+    drawn: Vec<(u64, u64)>,
     /// Which lanes measure what textures need now.
     round: u32,
     /// Submissions of the game's taken.
@@ -651,6 +691,24 @@ impl Walker {
         let number = self.given;
         let before = std::mem::replace(&mut self.under[k].before, number);
         self.shared.deliver(Finished::shown(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, s, ticket));
+    }
+
+    /// Commands of the port's own into the piece under way, with queue `i`'s state as it stands.
+    fn put(&mut self, i: usize, s: Option<Snapshot>) {
+        let Some(s) = s else { return };
+        let s = Arc::new(s);
+        self.part(i, &s);
+        let k = self.side(i);
+        self.run_of(k, 0, 0, s.lists[0].len());
+        self.under[k].work += 1;
+    }
+
+    /// Work of the port's own behind the piece just cut: a piece of its own, recorded already, in the card's queue `k`.
+    fn own(&mut self, k: usize, b: Behind) {
+        self.given += 1;
+        let number = self.given;
+        let before = std::mem::replace(&mut self.under[k].before, number);
+        self.shared.deliver(Finished::own(number, if k == 0 { Side::Main } else { Side::Beside }, before, self.taken, b));
     }
 
     /// The commands [from, to) of a list, gone through, into the piece under way for the card's queue `k` (`part` came before them).
@@ -1064,8 +1122,21 @@ impl Walker {
                         // (A pass that begins, past the half: with the next piece.)
                         if draw {
                             let c = &self.queues[i].state.regs.ctx;
-                            let now = [crate::draws::cx::DB_Z_WRITE_BASE, crate::draws::cx::CB_COLOR0_BASE, crate::draws::cx::DB_DEPTH_VIEW].map(|r| c[r as usize]);
-                            if std::mem::replace(&mut self.under[k].targets, now) != now && self.under[k].work >= self.most / 2 {
+                            use crate::draws::cx;
+                            let now = [cx::DB_Z_WRITE_BASE, cx::CB_COLOR0_BASE, cx::DB_DEPTH_VIEW].map(|r| c[r as usize]);
+                            let changed = std::mem::replace(&mut self.under[k].targets, now) != now;
+                            if changed {
+                                let at = |lo: u32, hi: u32| (c[lo as usize] as u64) << 8 | (c[hi as usize] as u64 & 0xFF) << 40;
+                                let pair = (at(cx::CB_COLOR0_BASE, cx::CB_COLOR0_BASE_EXT), at(cx::DB_Z_READ_BASE, cx::DB_Z_READ_BASE_HI));
+                                if pair.0 != 0 && pair.1 != 0 && c[cx::DB_Z_INFO as usize] & 3 != 0 && self.drawn.last() != Some(&pair) {
+                                    self.drawn.retain(|p| *p != pair);
+                                    self.drawn.push(pair);
+                                    if self.drawn.len() > 32 {
+                                        self.drawn.remove(0);
+                                    }
+                                }
+                            }
+                            if changed && self.under[k].work >= self.most / 2 {
                                 self.run_of(k, list, from, at);
                                 self.cut(k, false);
                                 self.part(i, &snap);
@@ -1095,6 +1166,32 @@ impl Walker {
                             up(&self.counts.across, 1);
                         }
                         at += 1;
+                    }
+                    Do::Around(a) => {
+                        self.run_of(k, list, from, at);
+                        if let Some(b) = a.first {
+                            self.cut(k, true);
+                            self.own(k, b);
+                        }
+                        self.put(i, a.before);
+                        self.part(i, &snap);
+                        (from, at) = (at, at + 1);
+                        self.under[k].work += 1;
+                        self.run_of(k, list, from, at);
+                        self.put(i, a.after);
+                        self.part(i, &snap);
+                        from = at;
+                    }
+                    Do::Behind => {
+                        at += 1;
+                        self.under[k].work += 1;
+                        self.run_of(k, list, from, at);
+                        self.cut(k, true);
+                        if let Some(b) = self.host.behind(&self.queues[i].state.regs, snap.tag, &self.drawn) {
+                            self.own(k, b);
+                        }
+                        self.part(i, &snap);
+                        from = at;
                     }
                     Do::Flipped(flip) => {
                         // (What it shows is done as soon as it can be: the next frame's commands aren't waited for.)
@@ -1154,7 +1251,14 @@ impl Walker {
     fn command(&mut self, i: usize, snap: &Snapshot, op: Op, w: &[u32]) -> Do {
         let k = self.side(i);
         match op {
+            Op::Draw { count: 4, .. } if self.host.wraps(crate::draws::Stage::both(&self.queues[i].state.regs).1.address) => {
+                if let Some(a) = self.host.around(&self.queues[i].state.regs, op, w) {
+                    return Do::Around(Box::new(a));
+                }
+                return Do::Work(true);
+            }
             Op::Draw { .. } | Op::DrawIndirect { .. } => return Do::Work(true),
+            Op::Dispatch { groups, .. } if groups[0] as u64 * groups[1] as u64 >= WIDE && self.host.follows(self.queues[i].state.regs.compute().address) => return Do::Behind,
             Op::Dispatch { .. } | Op::DispatchIndirect { .. } => return Do::Work(false),
             Op::Call { addr, dwords, chain } => match snap.by_range(addr, dwords) {
                 Some(t) => return Do::Call(t, chain),
@@ -1455,6 +1559,10 @@ enum Do {
     Next,
     /// A draw (true), a dispatch or a clear.
     Work(bool),
+    /// A dispatch with work of the port's own behind it.
+    Behind,
+    /// A draw with commands of the port's own around it.
+    Around(Box<Around>),
     Flipped(Option<Flip>),
     Call(usize, bool),
     Park,

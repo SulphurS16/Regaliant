@@ -1,0 +1,12 @@
+[package]
+name = "resolve"
+description = "This game's anti-aliasing step done by DLSS, FSR or XeSS: what the step names, what the upscalers want, their picture in the step's place"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gpu = { path = "../gpu" }
+agc = { path = "../agc" }
+upscale = { path = "../upscale" }

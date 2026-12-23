@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_image_load_formatted : require
+// What the upscalers want beside the scene's picture, out of what the game gives its own anti-aliasing: the depth as a plain picture,
+// where each point was the frame before in pixels from where it is now, where the picture's past is worth little, and the exposure.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Value { float v; };
+layout(push_constant) uniform Constants {
+    uvec2 size;
+    uvec2 exposure;      // where the game keeps it; 0: nowhere
+    uint depth, motion, mask;
+    uint depth_to, motion_to, mask_to, exposure_to;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p == ivec2(0)) {
+        float e = (exposure.x | exposure.y) != 0 ? Value(exposure).v : 1.0;
+        imageStore(stores[exposure_to], ivec2(0), vec4(e));
+    }
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    imageStore(stores[depth_to], p, vec4(texelFetch(images[depth], p, 0).r));
+    // (The game's: parts of the picture's width and height a point moved since the last frame. A few points have no number there, or
+    // more than the whole picture.)
+    vec2 m = texelFetch(images[motion], p, 0).rg;
+    if (isnan(m.x) || !(abs(m.x) <= 1.0)) m.x = 0.0;
+    if (isnan(m.y) || !(abs(m.y) <= 1.0)) m.y = 0.0;
+    imageStore(stores[motion_to], p, vec4(-m * vec2(size), 0.0, 0.0));
+    // (Its mask of what was drawn over the scene: sparks in red, a flame's body in alpha, flames and smoke in blue.)
+    vec4 k = texelFetch(images[mask], p, 0);
+    imageStore(stores[mask_to], p, vec4(min(0.9, max(max(k.r * 4.0, k.b), k.a))));
+}

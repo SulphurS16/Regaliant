@@ -53,6 +53,11 @@ static OFFERS_HDR: AtomicBool = AtomicBool::new(false);
 static DRAWN: Mutex<VecDeque<(u64, u64, usize)>> = Mutex::new(VecDeque::new());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
+/// Frames drawn so far.
+pub fn frames() -> u64 {
+    NUMBER.load(Relaxed)
+}
+
 /// Frames handed over, those the window took none of; flips that waited for room; how long handing one over took in all and at
 /// most, in microseconds.
 static SHOWN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];

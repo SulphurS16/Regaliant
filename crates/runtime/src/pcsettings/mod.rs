@@ -304,7 +304,7 @@ pub fn graphics_items() -> Vec<Item> {
     items
         .into_iter()
         .filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled())
-        .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
+        .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)) || (crate::render::on() && crate::render::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
         .collect()
 }
 
@@ -488,6 +488,7 @@ pub fn apply() {
     crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     // Frame Generation: Off or the multiplier (the card's largest at most), the native
     // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
+    crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     if crate::native_rt::own() {
         crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
         crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));

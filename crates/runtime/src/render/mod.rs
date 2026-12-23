@@ -26,6 +26,7 @@ pub mod present;
 pub mod results;
 pub mod statics;
 pub mod textures;
+pub mod upscale;
 
 use std::sync::OnceLock;
 
@@ -76,6 +77,7 @@ impl agc::build::Host for GameHost {
         let arg = w.get(3).copied().unwrap_or(0) as u64 | (w.get(4).copied().unwrap_or(0) as u64) << 32;
         // (The flip carries its picture's number: 0, none in the window.)
         let (shown, number) = present::draw(index).unzip();
+        upscale::follow();
         let ticket = match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, number.unwrap_or(0)) {
             Ok(t) => t,
             Err(e) => {
@@ -88,6 +90,18 @@ impl agc::build::Host for GameHost {
     }
     fn flip_done(&self, ticket: u64) {
         crate::hle::libs::videoout::commit_flip(ticket);
+    }
+    fn follows(&self, program: u64) -> bool {
+        upscale::follows(program)
+    }
+    fn wraps(&self, pixel: u64) -> bool {
+        upscale::wraps(pixel)
+    }
+    fn around(&self, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32]) -> Option<agc::build::Around> {
+        upscale::around(regs, op, words)
+    }
+    fn behind(&self, regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<agc::build::Behind> {
+        upscale::behind(regs, tag, drawn)
     }
     fn buffer_busy(&self, w: &[u32]) -> bool {
         w.len() >= 2 && crate::hle::libs::videoout::buffer_busy(w[0] as i32, w[1] as i32)
@@ -209,9 +223,9 @@ impl agc::build::Host for GameHost {
 /// The player's choices the renderer answers (`pcsettings::apply`, and once the device is there).
 pub fn settings() {
     let Some(s) = samplers() else { return };
-    let taste = agc::samplers::Taste { anisotropy: crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, bias16: 0 };
+    let taste = agc::samplers::Taste { anisotropy: crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, bias16: upscale::bias16() };
     match s.set(taste) {
-        Ok(true) => crate::info!("render: the surfaces' textures filtered {}", if taste.anisotropy > 1 { format!("{}x anisotropic at least", taste.anisotropy) } else { "as the engine does".into() }),
+        Ok(true) => crate::info!("render: the surfaces' textures filtered {}, their levels {:+.2}", if taste.anisotropy > 1 { format!("{}x anisotropic at least", taste.anisotropy) } else { "as the engine does".into() }, taste.bias16 as f32 / 16.0),
         Ok(false) => {}
         Err(e) => crate::warn!("render: the textures' filtering not changed: {e}"),
     }
@@ -306,7 +320,8 @@ pub fn init() {
     let _ = std::fs::create_dir_all(crate::native_rt::native_cache());
     *gpulayer::BINARIES.lock() = Some(crate::native_rt::native_cache().join("pipelines.kept"));
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
-    let made = gpulayer::Gpu::new(&compiled, validate, None).and_then(|gpu| {
+    let made = device(&compiled, validate).and_then(|gpu| {
+        upscale::opened(gpu);
         default_samplers(gpu)?;
         // (`DS_RENDER_TABLE=1`: every access looked up in a table of 4 KiB pages, to compare with the windows.)
         let table = std::env::var("DS_RENDER_TABLE").is_ok_and(|v| v.trim() == "1");
@@ -360,6 +375,21 @@ pub fn init() {
     }
 }
 
+/// The device, with what the upscalers' libraries ask of it where the player has them; without where it can't be made so (a laptop's
+/// driver refused such a device, and the game ended at its start: GitHub issue 63).
+fn device(compiled: &[u8], validate: bool) -> Result<&'static gpulayer::Gpu, String> {
+    if let Some(w) = upscale::wishes() {
+        match upscale::opening(|| gpulayer::Gpu::new(compiled, validate, Some(w))) {
+            Ok(g) => return Ok(g),
+            Err(e) => {
+                crate::warn!("render: no device with what the upscalers ask for ({e}): made without, and they stay out this session");
+                upscale::none_here(&e);
+            }
+        }
+    }
+    gpulayer::Gpu::new(compiled, validate, None)
+}
+
 /// What the driver compiled for the renderer's programs, in its own form for this driver and card.
 fn compiled_file() -> std::path::PathBuf {
     crate::native_rt::native_cache().join("pipelines.bin")
@@ -400,7 +430,9 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     }
     let Some(b) = BUILDER.get() else { return };
     let host = GameHost;
-    let snap = agc::tape::snapshot(buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
+    let mut snap = agc::tape::snapshot(buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
+    // (The camera's view it was drawn for: an upscaler wants to know how that was moved.)
+    snap.tag = crate::jitter::mark();
     b.submit(queue, snap);
 }
 
@@ -428,5 +460,6 @@ pub fn status() -> String {
     s += &results::status();
     s += &statics::status();
     s += &present::status();
+    s += &upscale::status();
     s
 }

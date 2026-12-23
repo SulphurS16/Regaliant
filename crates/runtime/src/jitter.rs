@@ -351,6 +351,18 @@ pub fn for_flip(flips: u64) -> Option<Jitter> {
     j
 }
 
+/// A mark for what is submitted now: the newest camera view's (the render thread makes a frame's view, then submits the frame's work;
+/// 0: none made yet). `marked` gives that view back.
+pub fn mark() -> u64 {
+    QUEUE.lock().back().map_or(0, |j| j.frame + 1)
+}
+
+/// The view a mark stands for, as long as it is kept.
+pub fn marked(m: u64) -> Option<Jitter> {
+    let f = m.checked_sub(1)?;
+    QUEUE.lock().iter().rev().find(|j| j.frame == f).copied()
+}
+
 /// `jitterpairs <n>` (control): the title's next n submits logged (`note_submit`).
 static PAIRLOG_LEFT: AtomicU64 = AtomicU64::new(0);
 /// The views made by the last submit (`CALLS` then).

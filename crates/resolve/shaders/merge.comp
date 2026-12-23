@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_image_load_formatted : require
+// The upscaler's picture where the frame's next passes read the game's own anti-aliased one: exposed as they want it, with what the
+// game's step left in the alpha (at the nearest of its points where the picture is larger).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Value { float v; };
+layout(push_constant) uniform Constants {
+    uvec2 size;          // of the picture
+    uvec2 exposure;
+    vec2 scale;          // one of its points in the step's
+    uint from, step_, to;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    float e = (exposure.x | exposure.y) != 0 ? Value(exposure).v : 1.0;
+    vec3 c = texelFetch(images[from], p, 0).rgb * e;
+    float a = texelFetch(images[step_], ivec2((vec2(p) + 0.5) * scale), 0).a;
+    imageStore(stores[to], p, vec4(max(c, vec3(0.0)), a));
+}

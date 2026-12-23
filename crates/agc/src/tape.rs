@@ -618,6 +618,8 @@ pub struct Snapshot {
     pub valued: bool,
     /// Those of them that could not be: (address, words).
     pub unread: Vec<(u64, u32)>,
+    /// The submitter's mark (`build::Host::behind` gets it back).
+    pub tag: u64,
 }
 
 impl Snapshot {
@@ -652,6 +654,17 @@ fn space_of(n: u32) -> Option<Space> {
 }
 
 impl Snapshot {
+    /// Commands of the port's own, one after another, each with its words (`build::Host::around`).
+    pub fn own(l: &[(Op, Vec<u32>)]) -> Snapshot {
+        let mut run = Run::default();
+        for (k, (op, w)) in l.iter().enumerate() {
+            run.push(Entry { at: 4 * k as u64, dwords: 1, op: *op }, w);
+        }
+        let n = run.entries.len();
+        let list = List { dwords: n as u32, parts: vec![Part { run: Arc::new(run), from: 0, to: n }], ..Default::default() };
+        Snapshot { lists: vec![list], top: vec![0], valued: true, ..Default::default() }
+    }
+
     /// The snapshot into bytes: every command with its words, the title's own values with them (`keep`).
     pub fn write(&self, o: &mut crate::keep::Out) {
         o.u32(self.lists.len() as u32);

@@ -938,6 +938,29 @@ impl Space {
         Ok(SHADOW + a % SHADOW_BYTES)
     }
 
+    /// A megabyte of the port's own memory that the game's programs can be pointed to: the address they know it by, and where the
+    /// processor writes it (what is there when a submission runs is what they read). It stays for good.
+    pub fn mine(&self) -> Result<(u64, *mut u8), Said> {
+        let mut g = self.shadows.lock();
+        let at = (0..SHADOW_BYTES / SHADOW_PIECE).rev().map(|k| k * SHADOW_PIECE).find(|at| !g.contains_key(at)).ok_or("no place left for memory of the port's own")?;
+        let layout = std::alloc::Layout::from_size_align(SHADOW_PIECE as usize, self.gpu.caps.import.max(PAGE) as usize).map_err(|e| e.to_string())?;
+        // SAFETY: a layout of some size; it stays for good.
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        if p.is_null() {
+            return Err("no memory of the port's own for the game's programs".into());
+        }
+        let host = p as u64;
+        // SAFETY: never freed; its owner writes only what no submission under way reads.
+        unsafe { self.import(host, SHADOW_PIECE) }?;
+        let imp = self.imports.lock().get(&host).cloned().ok_or("its import is gone")?;
+        if !self.show(SHADOW + at - PT_BASE, SHADOW_PIECE, &imp, 0) {
+            return Err("the table can't show memory of the port's own".into());
+        }
+        // (No code lies there: whatever would share the place says so.)
+        g.insert(at, u64::MAX - at);
+        Ok((SHADOW + at, p))
+    }
+
     /// The card's address of game address `g`, if a mapping shows it.
     pub fn device(&self, g: u64) -> Option<u64> {
         self.find(g).map(|x| x.device(g))

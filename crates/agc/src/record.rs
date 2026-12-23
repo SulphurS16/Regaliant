@@ -566,6 +566,11 @@ pub(crate) struct Finished {
 }
 
 impl Finished {
+    /// Work of the port's own between the game's (`build::Host::behind`).
+    pub fn own(number: u64, queue: Queue, before: u64, news: u64, b: crate::build::Behind) -> Finished {
+        Finished { number, queue, before, after: 0, cmd: Some(b.work), news, held: Vec::new(), held_tex: b.held, tickets: Vec::new(), did: Vec::new(), states: Vec::new(), span: None, blocks: Vec::new(), signal: None }
+    }
+
     /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
     pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
         Finished { number, queue, before, after: 0, cmd: Some(s.work), news, held: Vec::new(), held_tex: Vec::new(), tickets: vec![ticket], did: Vec::new(), states: Vec::new(), span: None, blocks: Vec::new(), signal: Some(s.signal) }
