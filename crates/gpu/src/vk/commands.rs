@@ -334,6 +334,15 @@ impl Commands {
     pub(crate) fn raw(&self) -> vk::CommandBuffer {
         self.cmd
     }
+    /// Leaves `n` as a mark: what comes next was begun (`fault::MARKS`; nothing else).
+    #[inline]
+    pub fn mark(&mut self, n: u64) {
+        if let Some(m) = &self.gpu.fault.marks {
+            // SAFETY: the recording is under way; the mark is only a number.
+            unsafe { m.cmd_set_checkpoint(self.cmd, n as *const std::ffi::c_void) };
+        }
+    }
+
     /// Runs a compute program of the port's own, with `words` as its constants.
     pub fn compute(&mut self, p: &Pipeline, words: &[u32], x: u32, y: u32, z: u32) {
         self.pipeline(p);

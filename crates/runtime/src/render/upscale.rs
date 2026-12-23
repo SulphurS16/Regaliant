@@ -271,7 +271,7 @@ fn read(a: u64, out: &mut [u32]) -> bool {
     agc::build::Host::read(&super::GameHost, a, out)
 }
 
-fn step(program: u64) -> Option<resolve::Step> {
+pub(super) fn step(program: u64) -> Option<resolve::Step> {
     FINDER.get_or_init(Default::default).step(program, &read)
 }
 

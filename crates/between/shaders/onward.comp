@@ -1,0 +1,23 @@
+#version 460
+// A skinned mesh's corners, on their way to the next frame: from where they were (`before`) to where they are (`now`), and so much further. `aside` keeps where
+// they are: filled the first time, and what every picture begins with.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
+layout(push_constant, scalar) uniform Constants {
+    Floats now, before, aside;
+    // How many numbers, how far; 1: the first picture, 2: back to how it was.
+    uint count;
+    float part;
+    uint what;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    if (what == 1u) aside.v[i] = now.v[i];
+    float at = what == 1u ? now.v[i] : aside.v[i];
+    // (Further than a stride in one frame, it was put somewhere else.)
+    float step = at - before.v[i];
+    now.v[i] = what == 2u || abs(step) > 0.75 ? at : at + part * step;
+}

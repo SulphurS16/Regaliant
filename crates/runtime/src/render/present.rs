@@ -88,7 +88,7 @@ fn how(hdr: bool, shared: bool) -> Showing {
         "immediate" => gpulayer::Present::Immediate,
         _ => gpulayer::Present::Wait,
     });
-    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared) }
+    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared), more: super::between::images() }
 }
 
 /// The window's surface takes HDR10 pictures (false before its first images).
@@ -379,7 +379,21 @@ pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
     }
 }
 
-/// The frame `number` goes to the display (its flip's time has come, its work is done); `on` the display's thread.
+/// The same for a picture in between, if the window has an image to spare now.
+pub fn more(index: i32) -> Option<(agc::build::Shown, u64)> {
+    {
+        let mut g = WINDOW.lock();
+        let w = g.as_mut()?;
+        if w.hand.is_none() {
+            w.hand = w.swap.take().ok().flatten();
+        }
+        w.hand?;
+    }
+    draw(index)
+}
+
+/// The frame `number` goes to the display (its flip's time has come, its work is done); `on` the display's thread, a picture in between on
+/// one of its own.
 pub fn show(number: u64) {
     if number == 0 {
         return;

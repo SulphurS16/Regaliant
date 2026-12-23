@@ -584,6 +584,12 @@ impl Images {
         self.by_base.lock().get(&base).and_then(|v| v.first().cloned())
     }
 
+    /// The image a descriptor of the game's names: by its number, else the newest one at its memory.
+    pub fn named(&self, w: &[u32; 8]) -> Option<Arc<Tex>> {
+        let (all, n) = (self.all_at(TDesc::decode(w).base), number(w));
+        all.iter().find(|x| n != 0 && x.has_number(n)).or(all.first()).cloned()
+    }
+
     /// Every image whose memory begins at `base`, the newest first (a stencil plane's: its depth
     /// texture).
     pub fn all_at(&self, base: u64) -> Vec<Arc<Tex>> {

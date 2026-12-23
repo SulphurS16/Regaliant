@@ -14,15 +14,21 @@ pub(crate) struct Fault {
     there: Mutex<BTreeMap<u64, (u64, &'static str, u64)>>,
     gone: Mutex<VecDeque<(u64, u64, &'static str, u64)>>,
     said: AtomicBool,
+    /// Marks in the recordings (`MARKS`, `Commands::mark`), and those the queues had come to when the device was lost.
+    pub marks: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    pub came_to: Mutex<Vec<(super::Queue, String, u64)>>,
 }
+
+/// Every command leaves a mark, for finding the one the device was lost in (NVIDIA's devices; `Gpu::came_to`). Set before the device is made.
+pub static MARKS: AtomicBool = AtomicBool::new(false);
 
 impl Fault {
     /// `known`: the device tells (`VK_EXT_device_fault`).
-    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool) -> Fault {
+    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, marks: bool) -> Fault {
         // SAFETY: the extension's own function by its name.
         let get = known.then(|| unsafe { instance.get_device_proc_addr(dev.handle(), c"vkGetDeviceFaultInfoEXT".as_ptr()) }).flatten();
         // SAFETY: the name's own type.
-        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), ..Default::default() }
+        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), marks: marks.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ..Default::default() }
     }
     pub fn made(&self, address: u64, size: u64, what: &'static str, submitted: u64) {
         if address != 0 {
@@ -79,5 +85,29 @@ impl Gpu {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);
             }
         }
+        if let Some(m) = &self.fault.marks {
+            let queues = *self.queue.lock();
+            for (k, q) in [super::Queue::Main, super::Queue::Beside].into_iter().zip(queues) {
+                if k != super::Queue::Main && self.there(k) == super::Queue::Main {
+                    continue;
+                }
+                // SAFETY: the queue is held by nobody now (a lost device takes no more work); room for as many as it says.
+                let l = unsafe {
+                    let mut l = vec![vk::CheckpointDataNV::default(); m.get_queue_checkpoint_data_len(q)];
+                    m.get_queue_checkpoint_data(q, &mut l);
+                    l
+                };
+                for c in &l {
+                    let (stage, mark) = (format!("{:?}", c.stage), c.p_checkpoint_marker as u64);
+                    gpu_log!(2, "  the {k:?} queue's {stage} had come to mark {mark:#x}");
+                    self.fault.came_to.lock().push((k, stage, mark));
+                }
+            }
+        }
+    }
+
+    /// The marks each queue had come to when the device was lost: the queue, the stage, the mark.
+    pub fn came_to(&self) -> Vec<(super::Queue, String, u64)> {
+        self.fault.came_to.lock().clone()
     }
 }

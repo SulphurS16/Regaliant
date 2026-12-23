@@ -23,6 +23,10 @@
 //! | +0x710 | from the world into the sun's four shadow maps (four rows each) |
 //! | +0x810 | from the view into them |
 //! | +0x960 | the sun's direction |
+//! | +0x980 to the end | descriptors: images of the frame, and at +0xc30 the list of its lights |
+//!
+//! Three more tables hold something in the view's terms: the lights (`light`), the volumes of fog (`fog`, named by the step `FOG`) and the
+//! reflections' places (`probe`, by the step `PROBES`).
 
 /// The view's block, in dwords.
 pub const DWORDS: usize = 796;
@@ -132,6 +136,163 @@ pub fn moved(back: &Rows, way: [f32; 3], right: f32, up: f32) -> Rows {
     let u2: [f32; 3] = std::array::from_fn(|k| u[k] * cp - a[k] * sp);
     let a2: [f32; 3] = std::array::from_fn(|k| a[k] * cp + u[k] * sp);
     std::array::from_fn(|k| [r[k], u2[k], a2[k], place[k]])
+}
+
+/// Between two cameras: `f` 0 the first, 1 the second.
+pub fn between(a: &Rows, b: &Rows, f: f32) -> Rows {
+    let mix = |r: usize, c: usize| a[r][c] as f64 + (b[r][c] as f64 - a[r][c] as f64) * f as f64;
+    let axis = |c: usize| -> [f64; 3] { std::array::from_fn(|r| mix(r, c)) };
+    let dot = |x: &[f64; 3], y: &[f64; 3]| (0..3).map(|k| x[k] * y[k]).sum::<f64>();
+    let one = |x: [f64; 3]| {
+        let n = dot(&x, &x).sqrt().max(1e-9);
+        x.map(|v| v / n)
+    };
+    // (The way it looks as it comes out, its side made upright to that, and its up to both.)
+    let ahead = one(axis(2));
+    let (side, up) = (axis(0), axis(1));
+    let off = dot(&side, &ahead);
+    let side = one(std::array::from_fn(|k| side[k] - off * ahead[k]));
+    let (x, y) = (dot(&up, &ahead), dot(&up, &side));
+    let up = one(std::array::from_fn(|k| up[k] - x * ahead[k] - y * side[k]));
+    std::array::from_fn(|r| [side[r] as f32, up[r] as f32, ahead[r] as f32, mix(r, 3) as f32])
+}
+
+/// A thing that moved from `before` to `now`, a part `f` of that further: turned about the same axis, moved the same way. None: it stood
+/// still, or was put somewhere else.
+pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
+    if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
+        return None;
+    }
+    let way: [f64; 3] = std::array::from_fn(|r| now[r][3] as f64 - before[r][3] as f64);
+    if way.iter().map(|x| x * x).sum::<f64>() > 1.5 * 1.5 {
+        return None;
+    }
+    let m = |a: &Rows| -> [[f64; 3]; 3] { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
+    let (n, b) = (m(now), m(before));
+    // The turn from one to the other: `n` times back from `b` (by its cofactors).
+    let co: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
+    let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
+    if size.abs() < 1e-12 {
+        return None;
+    }
+    let turn: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * co[c][k]).sum::<f64>() / size));
+    let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
+    let angle = cos.acos();
+    if !even || angle > 0.8 {
+        // (It grew, or turns too fast to say about what: its way alone.)
+        return Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { now[r][3] + f * way[r] as f32 } else { now[r][c] })));
+    }
+    // (About its axis by that part of the angle.)
+    let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
+    let l = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let part = if l < 1e-9 {
+        std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64))
+    } else {
+        let a = axis.map(|x| x / l);
+        let (s, c) = (angle * f as f64).sin_cos();
+        let cross = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
+        std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k])) as [[f64; 3]; 3]
+    };
+    Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
+}
+
+/// The program that moves a skinned mesh's corners on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
+/// addresses (now, before, aside), how many numbers, how far, what to do.
+pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
+
+/// The record of a moving thing, as each frame brings it to the card: 40 dwords, where it is and where it was a frame before (three rows each).
+pub const THING: usize = 40;
+
+/// The engine's step that skins a mesh, by its name's beginning.
+pub const SKINS: &str = "deformers/";
+
+/// What that step writes, of the tables of its own it is given: where the corners are now, where they were a frame before, how many. A mesh has one
+/// stretch of memory: corners (12 bytes each), their directions (4 each), corners again, each from a multiple of 16 bytes on; the frames
+/// take turns at the corners.
+pub fn skinned(table: &[u32]) -> Option<(u64, u64, u32)> {
+    let mut l: Vec<(u64, u32, u32)> = Vec::new();
+    for k in 0..table.len().saturating_sub(3) {
+        if let Some(b) = buffer(&table[k..]).filter(|b| matches!(b.1, 4 | 12) && b.2 > 0 && b.2 < 1 << 22) {
+            l.push(b);
+        }
+    }
+    let up = |n: u64| n.next_multiple_of(16);
+    l.iter().filter(|c| c.1 == 12).find_map(|&(at, _, n)| {
+        let (corners, ways) = (up(12 * n as u64), up(4 * n as u64));
+        let near = |a: u64| l.iter().any(|d| *d == (a, 4, n));
+        // (Behind it its directions and then the other's; or before it.)
+        if near(at + corners) {
+            Some((at, at + corners + ways, n))
+        } else if at > corners + ways && near(at - ways) {
+            Some((at, at - ways - corners, n))
+        } else {
+            None
+        }
+    })
+}
+
+/// How far one camera stands from another, and how many degrees apart they look.
+pub fn apart(a: &Rows, b: &Rows) -> (f32, f32) {
+    let far = (0..3).map(|k| (a[k][3] - b[k][3]).powi(2)).sum::<f32>().sqrt();
+    // (By the turn from one to the other as a whole: rolled over counts too.)
+    let trace: f32 = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| a[r][c] * b[r][c]).sum();
+    (far, ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees())
+}
+
+/// Where in a view's block the list of the frame's lights is named.
+pub const LIGHTS_AT: usize = 0xc30;
+
+/// A buffer's descriptor (four dwords): its address, the bytes of one record, how many.
+pub fn buffer(w: &[u32]) -> Option<(u64, u32, u32)> {
+    let w = w.get(..4)?;
+    let (at, each) = (w[0] as u64 | ((w[1] & 0xFFFF) as u64) << 32, w[1] >> 16 & 0x3FFF);
+    (at != 0 && each != 0 && w[3] >> 30 == 0).then_some((at, each, w[2]))
+}
+
+/// The steps whose own tables name the volumes of fog and the reflections' places, and at which byte.
+pub const FOG: (&str, usize) = ("fogmediacull/", 0xf0);
+pub const PROBES: (&str, usize) = ("iblfullscreen/csspecularibl", 0x40);
+/// Their records, in dwords.
+pub const FOG_RECORD: usize = 40;
+pub const PROBE: usize = 56;
+
+fn same(a: &Whole, b: &Whole, rows: usize) -> bool {
+    (0..rows).all(|r| {
+        // (Against the largest of the row: its way may be hundreds of metres.)
+        let most = b[r].iter().fold(0f64, |m, x| m.max(x.abs()));
+        most > 0.0 && most < 1e7 && (0..4).all(|c| (a[r][c] - b[r][c]).abs() <= 2e-3 * most + 1e-6)
+    })
+}
+
+/// Whether these dwords are a volume of fog under the camera `back`: from its own space to the view (+0, three rows), from the world into its
+/// own (+48).
+pub fn fog(b: &[f32], back: &Rows) -> bool {
+    let Some(b) = b.get(..FOG_RECORD).filter(|b| b[..24].iter().all(|x| x.is_finite() && x.abs() < 1e7)) else { return false };
+    let there = times(&whole(&rows(b, 0)), &times(&whole(&rows(b, 12)), &whole(back)));
+    let one: Whole = std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64));
+    // (Back and forth is where it began, to a few parts in a thousand of how far the volume is.)
+    let far = (0..3).fold(1f64, |m, r| m.max(b[4 * r + 3].abs() as f64));
+    b[..12].iter().any(|x| *x != 0.0) && (0..3).all(|r| (0..4).all(|c| (there[r][c] - one[r][c]).abs() <= if c == 3 { 5e-3 * far } else { 5e-3 }))
+}
+
+/// That record for a camera that looks from `to` and not from `from` any more.
+pub fn refog(b: &mut [f32], from: &Rows, to: &Rows) {
+    let new = times(&times(&turned_back(&whole(to)), &whole(from)), &whole(&rows(b, 0)));
+    (0..12).for_each(|k| b[k] = new[k / 4][k % 4] as f32);
+}
+
+/// Whether these dwords are one of the reflections' places under the camera `back`: from the view into its own space (+80, three rows), from
+/// the world into it (+128).
+pub fn probe(b: &[f32], back: &Rows) -> bool {
+    let Some(b) = b.get(..PROBE).filter(|b| b[20..44].iter().all(|x| x.is_finite() && x.abs() < 1e7)) else { return false };
+    same(&whole(&rows(b, 20)), &times(&whole(&rows(b, 32)), &whole(back)), 3)
+}
+
+/// That record for a camera that looks from `to`.
+pub fn reprobe(b: &mut [f32], to: &Rows) {
+    let new = times(&whole(&rows(b, 32)), &whole(to));
+    (0..12).for_each(|k| b[20 + k] = new[k / 4][k % 4] as f32);
 }
 
 /// A light's record, in dwords (docs/native/AGC.md section 17).
@@ -272,6 +433,85 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn camera_at(place: [f32; 3], right: f32, up: f32) -> Rows {
+        let m = moved(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], [0.0; 3], right, up);
+        std::array::from_fn(|r| [m[r][0], m[r][1], m[r][2], place[r]])
+    }
+
+    #[test]
+    fn a_thing_goes_on_as_it_went() {
+        let (b, n) = (camera_at([3.0, 1.0, 2.0], 10.0, 0.0), camera_at([3.1, 1.0, 2.2], 16.0, 0.0));
+        let (half, whole) = (onward(&n, &b, 0.5).unwrap(), onward(&n, &b, 1.0).unwrap());
+        let near = |a: &Rows, b: &Rows| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(near(&half, &camera_at([3.15, 1.0, 2.3], 19.0, 0.0)), "{half:?}");
+        assert!(near(&whole, &camera_at([3.2, 1.0, 2.4], 22.0, 0.0)), "{whole:?}");
+        // One twice as large in one direction keeps that.
+        let wide = |m: &Rows| -> Rows { std::array::from_fn(|r| [2.0 * m[r][0], m[r][1], m[r][2], m[r][3]]) };
+        assert!(near(&onward(&wide(&n), &wide(&b), 0.5).unwrap(), &wide(&half)));
+        assert!(onward(&n, &n, 0.5).is_none() && onward(&n, &camera_at([30.0, 1.0, 2.0], 16.0, 0.0), 0.5).is_none());
+    }
+
+    #[test]
+    fn a_skinned_mesh_names_both_its_corners() {
+        // 818 corners: 9,816 bytes, up to 9,824; their directions 3,272, up to 3,280. (Four dwords each: address, size of one, how many.)
+        let v = |a: u64, each: u32, n: u32| [a as u32, (a >> 32) as u32 | each << 16, n, 0x5204];
+        let (a, d, b) = (0x17_1e2d_2ea0u64, 0x17_1e2d_5500u64, 0x17_1e2d_61d0u64);
+        for (now, before) in [(a, b), (b, a)] {
+            let table = [v(0x17_2300_0000, 12, 818), v(0x17_2310_0000, 4, 818), v(now, 12, 818), v(d, 4, 818)].concat();
+            assert_eq!(skinned(&table), Some((now, before, 818)));
+        }
+        assert_eq!(skinned(&[v(a, 12, 818), v(d + 16, 4, 818)].concat()), None);
+    }
+
+    #[test]
+    fn half_way_between_two_cameras() {
+        let (a, b) = (camera_at([10.0, 2.0, -5.0], 20.0, 5.0), camera_at([10.4, 2.0, -4.6], 26.0, 5.0));
+        assert_eq!(between(&a, &a, 0.3).map(|r| r.map(|x| (x * 1e5).round())), a.map(|r| r.map(|x| (x * 1e5).round())));
+        let m = between(&a, &b, 0.5);
+        for c in 0..3 {
+            let l: f32 = (0..3).map(|r| m[r][c] * m[r][c]).sum();
+            let across: f32 = (0..3).map(|r| m[r][c] * m[r][(c + 1) % 3]).sum();
+            assert!((l - 1.0).abs() < 1e-5 && across.abs() < 1e-5);
+        }
+        let ((d1, t1), (d2, t2)) = (apart(&a, &m), apart(&m, &b));
+        assert!((d1 - d2).abs() < 1e-4 && (t1 - t2).abs() < 0.02 && (t1 - 3.0).abs() < 0.03, "{d1} {t1} {d2} {t2}");
+    }
+
+    #[test]
+    fn fog_and_reflections_follow_the_camera() {
+        let (a, b) = (camera_at([-206.0, 0.7, -98.0], 116.0, -5.0), camera_at([-205.6, 0.8, -97.7], 119.0, -4.0));
+        // A volume 290 m away, 170 m wide, 2 m high; from the world into its own space.
+        let own: Whole = [[0.0058, 0.0, 0.0013, 0.87], [0.0, 0.49, 0.0, 1.3], [-0.0013, 0.0, 0.0059, -1.43], [0.0, 0.0, 0.0, 1.0]];
+        // (Back from it: the turned part by its cofactors.)
+        let det = 0.0058 * 0.0059 + 0.0013 * 0.0013;
+        let mut out: Whole = [[0.0059 / det, 0.0, -0.0013 / det, 0.0], [0.0, 1.0 / 0.49, 0.0, 0.0], [0.0013 / det, 0.0, 0.0058 / det, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for r in 0..3 {
+            out[r][3] = -(0..3).map(|k| out[r][k] * own[k][3]).sum::<f64>();
+        }
+        let record = |view: &Rows| {
+            let mut b = vec![0f32; FOG_RECORD];
+            let there = times(&turned_back(&whole(view)), &out);
+            for k in 0..12 {
+                (b[k], b[12 + k]) = (there[k / 4][k % 4] as f32, own[k / 4][k % 4] as f32);
+            }
+            b
+        };
+        let (mut one, two) = (record(&a), record(&b));
+        assert!(fog(&one, &a) && fog(&two, &b) && !fog(&one, &b) && !fog(&[0.0; FOG_RECORD], &a));
+        refog(&mut one, &a, &b);
+        assert!(one.iter().zip(&two).all(|(x, y)| (x - y).abs() < 2e-3), "{one:?} {two:?}");
+        // A box of reflections: from the world and from the view into its own space.
+        let mut p = vec![0f32; PROBE];
+        for k in 0..12 {
+            p[32 + k] = [0.395f32, 0.0, 0.189, 100.29, 0.0, 0.437, 0.0, -0.667, -0.189, 0.0, 0.395, -0.14][k];
+        }
+        assert!(!probe(&p, &a));
+        reprobe(&mut p, &a);
+        assert!(probe(&p, &a) && !probe(&p, &b));
+        reprobe(&mut p, &b);
+        assert!(probe(&p, &b));
+    }
 
     #[test]
     fn what_comes_again_by_name_and_size() {

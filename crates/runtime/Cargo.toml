@@ -29,6 +29,7 @@ screen = { path = "../screen" }
 # (DLSS, FSR and XeSS behind one interface; this game's step they stand in for.)
 upscale = { path = "../upscale" }
 resolve = { path = "../resolve" }
+between = { path = "../between" }
 rspirv = "0.13"
 parking_lot = "0.12"
 # (Small inline lists: the walk's per-command written ranges, without a heap allocation each.)

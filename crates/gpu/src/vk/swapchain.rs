@@ -28,6 +28,8 @@ pub struct Showing {
     pub hdr: bool,
     /// The monitor (Windows' handle) whose screen the window is to have for itself.
     pub alone: Option<isize>,
+    /// Images beyond the usual.
+    pub more: u32,
 }
 
 /// Why the window took nothing.
@@ -118,7 +120,7 @@ impl Gpu {
             asked: None,
             width: 0,
             height: 0,
-            how: Showing { mode: Present::Wait, hdr: false, alone: None },
+            how: Showing { mode: Present::Wait, hdr: false, alone: None, more: 0 },
             version: 0,
             offers_hdr: false,
             readable: false,
@@ -224,7 +226,7 @@ impl Swapchain {
                 Present::Immediate => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
             };
             let pm = want.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
-            let n = (caps.min_image_count + 1).max(3).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            let n = ((caps.min_image_count + 1).max(3) + how.more).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
             self.readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
             let use_ = vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_SRC);
             // (The screen for itself only where it was asked for: a driver may otherwise change a display's mode for a window that

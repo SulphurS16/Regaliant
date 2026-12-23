@@ -10,6 +10,7 @@ mod resources;
 mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
+pub use fault::MARKS;
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
@@ -585,6 +586,10 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
+            let marks = fault::MARKS.load(Relaxed) && dhas(ash::nv::device_diagnostic_checkpoints::NAME);
+            if marks {
+                names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+            }
             // (What the vendors' libraries ask for beyond that, where the device has it.)
             let more: Vec<CString> = extras.map(|e| e.device(instance.handle(), pdev)).unwrap_or_default();
             for e in &more {
@@ -605,7 +610,7 @@ impl Gpu {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
             }
-            let fault = fault::Fault::new(&instance, &dev, faults);
+            let fault = fault::Fault::new(&instance, &dev, faults, marks);
             let timeline = || {
                 let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
                 err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))

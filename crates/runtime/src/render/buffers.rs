@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 /// Where they lie: addresses inside the table's span that the game's own mappings don't come near (its highest is
 /// 0x14_7810_0000).
-const FROM: u64 = 0x17_0000_0000;
+pub(super) const FROM: u64 = 0x17_0000_0000;
 const UPTO: u64 = 0x17_F000_0000;
 /// Each takes whole windows of the table, so that one can go back to shared memory without the others. Small ones share
 /// windows with others of the same maker (4,472 of the courtyard's 5,778 hold 96 or 160 bytes).

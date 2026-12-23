@@ -546,9 +546,11 @@ pub(crate) struct Piece {
     pub news: u64,
     /// Which lanes measure what textures need where it begins (`rdna::translate::native::LOD_PHASES`).
     pub round: u32,
-    /// All its work comes again with a picture in between (`build::Host::repeats`), and the game's submission it is of, counted as they came.
+    /// All its work comes again with a picture in between (`build::Host::repeats`), and the game's submission it is of, counted as they came;
+    /// `build::Host::mark` for it.
     pub again: bool,
     pub came: u64,
+    pub mark: u64,
 }
 
 /// A piece recorded.
@@ -569,8 +571,20 @@ pub(crate) struct Finished {
     blocks: Vec<Arc<Block>>,
     /// Signalled once it is done (`build::Shown`): the submission ends with it.
     signal: Option<gpu::Semaphore>,
+    /// It was a picture in between.
+    again: bool,
     /// Its work, to be done again.
     kept: Option<Kept>,
+    /// It is a picture in between: what comes again of a frame, before `work`.
+    between: Option<Between>,
+}
+
+/// A picture in between (`build::Picture`): of which frame (`Shared::repeat`), whether it is that one's last, what goes before its work.
+struct Between {
+    frame: (u64, u64),
+    last: bool,
+    first: gpu::Submission,
+    views: Vec<(u64, gpu::Submission)>,
 }
 
 impl Finished {
@@ -583,6 +597,13 @@ impl Finished {
     pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
         Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], signal: Some(s.signal), ..Default::default() }
     }
+
+    /// A picture in between, of `frame`, `last` its last: in the first queue, after piece `after` of the other. None: nothing goes there after all.
+    pub fn picture(number: u64, before: u64, after: u64, news: u64, frame: (u64, u64), last: bool, p: Option<crate::build::Picture>) -> Finished {
+        let Some(p) = p else { return Finished { number, before, news, ..Default::default() } };
+        let (shown, signal) = p.shown.map(|s| (s.work, s.signal)).unzip();
+        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, between: Some(Between { frame, last, first: p.first, views: p.views }), ..Default::default() }
+    }
 }
 
 /// A piece's work as it went to the card, to be done again for a picture in between: in the card's first queue whichever it was in, with
@@ -592,6 +613,7 @@ pub(crate) struct Kept {
     number: u64,
     before: u64,
     came: u64,
+    mark: u64,
     clean: bool,
     closes: bool,
     work: gpu::Submission,
@@ -631,10 +653,25 @@ pub(crate) struct Done {
     pub tickets: Vec<u64>,
     pub did: Vec<(Vec<Did>, Vec<DrawState>)>,
     pub spans: Vec<(u32, u32)>,
+    /// The same around pictures in between.
+    pub between: Vec<(u32, u32)>,
     pub blocks: Vec<Arc<Block>>,
 }
 
+/// A command's mark for `gpu::Commands::mark`: its piece, its place among those the piece did.
+fn mark(piece: u64, at: usize) -> u64 {
+    piece << 20 | (at as u64 & 0xF_FFFF)
+}
+
 impl Done {
+    /// The command a mark stands for, if it is one of these.
+    pub fn marked(&self, mark: u64) -> Option<String> {
+        let k = self.pieces.iter().position(|&p| p == mark >> 20)?;
+        let (did, states) = self.did.get(k)?;
+        let at = (mark & 0xF_FFFF) as usize;
+        Some(format!("command {at} of piece {}, {} of {}: {}", mark >> 20, k + 1, self.pieces.len(), did.get(at).map_or("(nothing more in it)".into(), |d| d.said(states))))
+    }
+
     /// What it holds in words, `most` commands from its end (`last`) or its beginning.
     pub fn said(&self, most: usize, last: bool) -> (usize, Vec<String>) {
         let all = self.did.iter().map(|d| d.0.len()).sum();
@@ -727,6 +764,8 @@ pub(crate) struct Shared {
     /// The pieces that can be done again, in the order they went to the card (`Shared::repeat`), and a barrier between two of them.
     kept: Mutex<Vec<Kept>>,
     between: Mutex<Option<gpu::Submission>>,
+    /// The frames up to this submission of the game's aren't done again any more: their pieces aren't kept.
+    over_with: AtomicU64,
     /// Pieces to be recorded, and whether there will be no more.
     work: Mutex<(VecDeque<Piece>, bool)>,
     go: Condvar,
@@ -771,6 +810,7 @@ impl Shared {
             blocks: Arc::new(Blocks { free: Mutex::new((0..BLOCKS).map(|k| k * BLOCK).collect()), back: Condvar::new() }),
             kept: Mutex::default(),
             between: Mutex::default(),
+            over_with: AtomicU64::new(0),
             work: Mutex::default(),
             go: Condvar::new(),
             out: Mutex::new(Outbox { ready: BTreeMap::new(), last: [0; 2], sent: vec![(0, 0); PIECES as usize], through: 0, busy: false, news: 0 }),
@@ -925,20 +965,51 @@ impl Shared {
         // (Counted before it is looked at: what these wrote before they were submitted is there.)
         let came = self.came.load(Acquire);
         let follow = l.iter().any(|f| f.news > news);
-        let work: Vec<gpu::Submission> = l.iter_mut().flat_map(|f| std::mem::take(&mut f.work)).collect();
-        self.kept.lock().extend(l.iter_mut().filter_map(|f| f.kept.take()));
+        let (mut work, mut held) = (Vec::new(), Vec::new());
+        for f in &mut l {
+            if let Some(b) = f.between.take() {
+                let from = work.len();
+                match self.repeat(b.frame, b.last, Some(b.first), &b.views) {
+                    Ok((w, k)) => {
+                        work.extend(w);
+                        f.blocks.extend(k.iter().flat_map(|k| k.blocks.iter().cloned()));
+                        held.extend(k);
+                    }
+                    Err(e) => self.once("between", 2, &format!("render: a picture in between: {e}")),
+                }
+                // (How long the card takes for it, by itself.)
+                if self.clock.load(Relaxed) {
+                    let q = [self.gpu.query(gpu::Query::Time), self.gpu.query(gpu::Query::Time)];
+                    let note = |q: u32| self.gpu.commands().ok().map(|mut c| {
+                        c.note_time(q);
+                        c.finish()
+                    });
+                    if let [Some(a), Some(b)] = q {
+                        work.splice(from..from, note(a));
+                        work.extend(note(b));
+                        f.span = Some((a, b));
+                    }
+                }
+                f.again = true;
+            }
+            work.append(&mut f.work);
+            if let Some(k) = f.kept.take().filter(|k| k.came > self.over_with.load(Relaxed)) {
+                self.kept.lock().push(k);
+            }
+        }
         let mut failed = None;
         let signal = l.last().and_then(|f| f.signal);
         let sent = self.space.submit_to(queue, after, work, follow, signal, &mut |e| failed = Some(e));
         if let Some(e) = failed {
             self.once("settle", 2, &format!("render: {e}"));
         }
-        let mut d = Done { submission: 0, queue, pieces: Vec::new(), tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), blocks: Vec::new() };
+        drop(held);
+        let mut d = Done { submission: 0, queue, pieces: Vec::new(), tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), between: Vec::new(), blocks: Vec::new() };
         for f in l {
             d.pieces.push(f.number);
             d.tickets.extend(f.tickets);
             d.did.push((f.did, f.states));
-            d.spans.extend(f.span);
+            if f.again { &mut d.between } else { &mut d.spans }.extend(f.span);
             d.blocks.extend(f.blocks);
             // (The imports and textures it named go back now: the device frees them after this submission.)
             drop((f.held, f.held_tex));
@@ -971,14 +1042,19 @@ impl Shared {
 
     /// The work that comes again of one frame, the game's submissions behind the `frame.0`th up to the `frame.1`th, in the order it went to
     /// the card: recordings for its first queue, to be submitted after all of it. `last`: it isn't wanted any more after this. What it
-    /// needs is in the second list: held until these are submitted, and its blocks until they are done.
-    pub fn repeat(&self, frame: (u64, u64), last: bool) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
+    /// needs is in the second list: held until these are submitted, and its blocks until they are done. `first` goes before all of it, and
+    /// of `views` the one whose number a piece has (`Piece::mark`) before that piece, wherever another was in force: each behind a barrier
+    /// and with one of its own at its end.
+    pub fn repeat(&self, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)]) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
         let l: Vec<Kept> = {
             let mut g = self.kept.lock();
             let l = g.iter().filter(|k| k.came > frame.0 && k.came <= frame.1).cloned().collect();
             g.retain(|k| k.came > if last { frame.1 } else { frame.0 });
             l
         };
+        if last {
+            self.over_with.fetch_max(frame.1, Relaxed);
+        }
         let barrier = {
             let mut g = self.between.lock();
             if g.is_none() {
@@ -989,11 +1065,15 @@ impl Shared {
             }
             g.clone().unwrap()
         };
-        let mut out = Vec::with_capacity(2 * l.len() + 1);
-        let mut before: Option<&Kept> = None;
+        let mut out: Vec<gpu::Submission> = Vec::with_capacity(2 * l.len() + 2);
+        out.extend(first);
+        let (mut before, mut view): (Option<&Kept>, u64) = (None, 0);
         for k in &l {
-            // (Where one follows right on the other they are as they were: a pass goes on, or it begins with a barrier of its own.)
-            if !before.is_some_and(|b| k.before == b.number && (b.closes || !k.clean)) {
+            let other = k.mark != 0 && std::mem::replace(&mut view, k.mark) != k.mark;
+            if let Some(v) = views.iter().find(|v| other && v.0 == k.mark) {
+                out.push(v.1.clone());
+            } else if !before.is_some_and(|b| k.before == b.number && (b.closes || !k.clean)) {
+                // (Where one follows right on the other they are as they were: a pass goes on, or it begins with a barrier of its own.)
                 out.push(barrier.clone());
             }
             out.push(k.work.clone());
@@ -1001,6 +1081,12 @@ impl Shared {
         }
         out.push(barrier);
         Ok((out, l))
+    }
+
+    /// The frames up to the game's `came`th submission aren't done again: what was kept of them goes, and so does what is still to come.
+    pub fn over_with(&self, came: u64) {
+        self.over_with.fetch_max(came, Relaxed);
+        self.kept.lock().retain(|k| k.came > came);
     }
 
     /// What can be done again now, in words.
@@ -1246,7 +1332,7 @@ impl Recorder {
         }
         let mut f = Finished { queue: p.queue, before: p.before, after: p.after, ..self.finish(p.number, p.closes, p.news, p.tickets) };
         if let Some(k) = &mut f.kept {
-            (k.before, k.came, k.clean) = (p.before, p.came, p.clean);
+            (k.before, k.came, k.mark, k.clean) = (p.before, p.came, p.mark, p.clean);
         }
         // (Nothing here keeps what others let go: whoever records next may be another.)
         self.last = None;
@@ -1293,7 +1379,7 @@ impl Recorder {
             work.extend(self.head.take());
             if let Some(c) = self.cmd.take().map(|c| c.finish()) {
                 work.push(c.clone());
-                kept = Some(Kept { number, before: 0, came: 0, clean: false, closes, work: c, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() { self.did.clone() } else { Vec::new() } });
+                kept = Some(Kept { number, before: 0, came: 0, mark: 0, clean: false, closes, work: c, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() { self.did.clone() } else { Vec::new() } });
             }
             if self.copy {
                 (self.sync.late, self.sync.early, self.sync.left, self.sync.work) = Default::default();
@@ -1341,8 +1427,8 @@ impl Recorder {
             states: std::mem::take(&mut self.states),
             span,
             blocks: std::mem::take(&mut self.blocks),
-            signal: None,
             kept,
+            ..Default::default()
         }
     }
 
@@ -1929,6 +2015,7 @@ impl Recorder {
             c.label(&format!("dispatch {:x}", r.address));
         }
         // (The program lives in the programs' cache as long as the builder.)
+        c.mark(mark(self.recording, self.did.len()));
         c.pipeline(pipe);
         c.words(0, &[address as u32, (address >> 32) as u32]);
         match (groups, indirect) {
@@ -2590,6 +2677,7 @@ impl Recorder {
                 c.clamp_depth(r.g.clamp);
             }
         }
+        c.mark(mark(self.recording, self.did.len()));
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
         // (A direct draw's first vertex, GE_INDX_OFFSET, and its start instance.)
         let base_vertex = self.q.regs.uconfig[crate::draws::uc::GE_INDX_OFFSET as usize];

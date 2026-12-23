@@ -574,6 +574,13 @@ impl Resolve {
     }
 }
 
+/// Where the interface's layer lies, as the output pass whose registers these are names it.
+pub fn layer(read: Read, r: &Regs) -> Option<u64> {
+    let ps = agc::draws::Stage::both(r).1;
+    let (mut u, mut w) = ([0u32; 4], [0u32; 8]);
+    (read(address(&ps.user), &mut u) && read(address(&u) + 0x20, &mut w)).then(|| TDesc::decode(&w).base)
+}
+
 /// The steps by their programs' words: each address looked at once.
 #[derive(Default)]
 pub struct Finder(std::sync::Mutex<std::collections::HashMap<u64, Option<Step>>>);

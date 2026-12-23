@@ -223,9 +223,10 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
         let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
         crate::gpu::upscale::framegen::note_camera(j.frame, vc);
     }
-    // (The view's camera: its constants read at the next frame's call, when they are written
-    // whole; the frame before's taken now.)
+    // (The view's camera: its constants are there by now (0xa11940 has them worked out by 0xa0ccb0 before it asks for the jitter); read
+    // again at the next frame's call, and said should they have changed since.)
     let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
+    let j = Jitter { cam: cam_of(vc), ..j };
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {
@@ -234,7 +235,14 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let (prev_vc, prev_frame) = *LAST_VIEW.lock();
     if prev_frame != j.frame {
         if let Some(e) = q.iter_mut().rev().find(|e| e.frame == prev_frame) {
-            e.cam = cam_of(prev_vc);
+            let late = cam_of(prev_vc);
+            if late != e.cam {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::warn!("jitter: the camera of view {prev_frame} was {:?} when it was made and is {:?} a frame later", e.cam, late);
+                }
+            }
+            e.cam = late;
         }
     }
     *LAST_VIEW.lock() = (vc, j.frame);
@@ -361,6 +369,11 @@ pub fn mark() -> u64 {
 pub fn marked(m: u64) -> Option<Jitter> {
     let f = m.checked_sub(1)?;
     QUEUE.lock().iter().rev().find(|j| j.frame == f).copied()
+}
+
+/// The camera of view `f`, as soon as the engine has worked it out: first thing of its frame.
+pub fn view(f: u64) -> Option<Cam> {
+    QUEUE.lock().iter().rev().find(|j| j.frame == f).and_then(|j| j.cam)
 }
 
 /// `jitterpairs <n>` (control): the title's next n submits logged (`note_submit`).

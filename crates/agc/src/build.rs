@@ -50,6 +50,20 @@ pub struct Shown {
     pub signal: gpu::Semaphore,
 }
 
+/// A picture between two of the engine's frames: what comes again of the first (`Host::repeats`), for a camera on its way to the second's.
+pub struct Picture {
+    /// Before its work: new contents for constants the card has a copy of, what the next frame needs put aside. Behind a barrier, and with one of
+    /// its own at its end.
+    pub first: gpu::Submission,
+    /// New contents of the view's block, by the number of the pieces they are for (`Host::mark`), each in the same way.
+    pub views: Vec<(u64, gpu::Submission)>,
+    /// What brings it to a window, behind all of it; and after the last one what puts back what the next frame needs.
+    pub shown: Option<Shown>,
+    pub last: Option<gpu::Submission>,
+    /// Told to `Host::flip_done` once it is done.
+    pub ticket: u64,
+}
+
 /// Work of the port's own between the game's (`Host::behind`), with the textures of the game's it uses.
 pub struct Behind {
     pub work: gpu::Submission,
@@ -108,6 +122,19 @@ pub trait Host: Send + Sync {
     /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it).
     fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> bool {
         false
+    }
+    /// Which contents of the view's block the work of `queue` that comes again reads now (`Picture::views`; 0: none of its own).
+    fn mark(&self, _queue: u32) -> u64 {
+        0
+    }
+    /// At a flip whose frame was recorded for it: how many pictures are to come between it and the next one's; `tag`: its submission's.
+    fn pictures(&self, _tag: u64) -> usize {
+        0
+    }
+    /// Those pictures, as soon as it is known where the camera goes on to (None: not yet, `waited` since they were asked for; at
+    /// `Duration::MAX` it is now or never). Nothing of the next frame goes to the card before. Fewer than asked for, or none, will do.
+    fn made(&self, _waited: std::time::Duration) -> Option<Vec<Picture>> {
+        Some(Vec::new())
     }
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
@@ -233,6 +260,9 @@ pub struct Counts {
     pub busy: AtomicU64,
     pub recorded: AtomicU64,
     pub card: AtomicU64,
+    /// Pictures in between, and what the card worked on them (not in `card`).
+    pub pictures: AtomicU64,
+    pub between: AtomicU64,
 }
 
 /// What comes to the builder: a submission of a queue, or (None) that something it may wait for happened.
@@ -275,7 +305,16 @@ impl Builder {
             let run = move || {
                 let mut told = 0;
                 while let Ok(d) = done_rx.recv() {
-                    if !gpu.wait_on(d.queue, d.submission) && told < 3 {
+                    let answered = gpu.wait_on(d.queue, d.submission);
+                    if !answered {
+                        // (Which of these commands the queues had come to: `gpu::MARKS`.)
+                        for (q, stage, mark) in gpu.came_to() {
+                            if let Some(s) = d.marked(mark) {
+                                h.say(2, &format!("render: the card had come to this in its {q:?} queue ({stage}), submission {}: {s}", d.submission));
+                            }
+                        }
+                    }
+                    if !answered && told < 3 {
                         // (What it held, and the loop watchdog's record: a program stopped there names itself.)
                         told += 1;
                         let (n, l) = d.said(48, false);
@@ -303,6 +342,12 @@ impl Builder {
                             let mut to = covered.lock();
                             count.card.fetch_add((b.saturating_sub(a.max(*to)) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
                             *to = b.max(*to);
+                        }
+                    }
+                    for &(a, b) in &d.between {
+                        if let (Some(a), Some(b)) = (gpu.answer(gpu::Query::Time, a), gpu.answer(gpu::Query::Time, b)) {
+                            count.pictures.fetch_add(1, Relaxed);
+                            count.between.fetch_add((b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
                         }
                     }
                     drop(d);
@@ -442,6 +487,7 @@ impl Walker {
             keep_due: None,
             between: false,
             frame: (0, 0),
+            due: None,
         };
         Ok((w, record))
     }
@@ -508,6 +554,7 @@ struct Under {
     /// `Piece::again`, `Piece::came`.
     again: bool,
     came: u64,
+    mark: u64,
 }
 
 struct Walker {
@@ -551,6 +598,21 @@ struct Walker {
     /// `Host::between`, for what is gone through now; the last frame, the game's submissions behind the first up to the second.
     between: bool,
     frame: (u64, u64),
+    /// Pictures after it on their way (`Host::made`).
+    due: Option<Due>,
+}
+
+/// Pictures in between that were asked for and aren't made yet.
+struct Due {
+    /// Their pieces' numbers, and the one before them in the first queue.
+    numbers: Vec<u64>,
+    before: u64,
+    /// The last piece of the other queue that was given out without waiting for anything after them: they come after it. False: one has
+    /// waited since.
+    after: u64,
+    open: bool,
+    frame: (u64, u64),
+    since: std::time::Instant,
 }
 
 /// A compute program a submission names: its address, COMPUTE_PGM_RSRC2, its group's threads, how many
@@ -614,6 +676,7 @@ impl Walker {
             for (q, s) in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok()).flatten()) {
                 self.take(q, Arc::new(s));
             }
+            self.pictures(false);
             let from = std::time::Instant::now();
             let any = self.drain();
             if any {
@@ -691,7 +754,8 @@ impl Walker {
     }
 
     /// Everything cut so far is recorded and submitted.
-    fn rest(&self) {
+    fn rest(&mut self) {
+        self.pictures(true);
         self.shared.rest(self.given);
     }
 
@@ -718,7 +782,14 @@ impl Walker {
         let u = std::mem::take(&mut self.under[k]);
         self.under[k] = Under { before: u.number, clean: closes, targets: u.targets, ..Default::default() };
         let queue = if k == 0 { Side::Main } else { Side::Beside };
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: u.again, came: u.came };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: u.again, came: u.came, mark: u.mark };
+        if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open) {
+            // (What came after something behind the pictures can't be waited for by them.)
+            d.open = p.after < d.numbers[0];
+            if d.open {
+                d.after = p.number;
+            }
+        }
         match &mut self.here {
             Some(r) => {
                 let f = r.run(p);
@@ -1172,8 +1243,9 @@ impl Walker {
                         self.part(i, &snap);
                         from = at;
                     }
+                    let mark = if again { self.host.mark(self.queues[i].state.id) } else { 0 };
                     let u = self.under(k);
-                    (u.again, u.came) = (again, came);
+                    (u.again, u.came, u.mark) = (again, came, mark);
                 }
                 match self.command(i, &snap, e.op, words) {
                     Do::Next => at += 1,
@@ -1268,6 +1340,9 @@ impl Walker {
                             None => self.cut(k, true),
                         }
                         self.frame = (self.frame.1, self.queues[i].came);
+                        if self.between {
+                            self.ask_pictures(snap.tag);
+                        }
                         self.next_frame();
                         self.part(i, &snap);
                         from = at;
@@ -1325,6 +1400,50 @@ impl Walker {
             Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None)),
             _ => None,
         }
+    }
+
+    /// The pictures between the frame just flipped and the next one get their places in the first queue: before anything that comes now.
+    fn ask_pictures(&mut self, tag: u64) {
+        // (The last frame's are there by now, or never.)
+        self.pictures(true);
+        let n = self.host.pictures(tag);
+        if n == 0 {
+            return self.shared.over_with(self.frame.1);
+        }
+        let numbers: Vec<u64> = (1..=n as u64).map(|k| self.given + k).collect();
+        self.given += n as u64;
+        let before = std::mem::replace(&mut self.under[0].before, self.given);
+        self.due = Some(Due { numbers, before, after: self.under[1].before, open: true, frame: self.frame, since: std::time::Instant::now() });
+        self.pictures(false);
+    }
+
+    /// The pictures that are due go to the card, if the host has made them by now (`last`: it is now or never).
+    fn pictures(&mut self, last: bool) {
+        let Some(since) = self.due.as_ref().map(|d| d.since) else { return };
+        let Some(l) = self.host.made(if last { std::time::Duration::MAX } else { since.elapsed() }) else {
+            if last {
+                self.give_pictures(Vec::new());
+            }
+            return;
+        };
+        self.give_pictures(l);
+    }
+
+    fn give_pictures(&mut self, l: Vec<Picture>) {
+        let Some(d) = self.due.take() else { return };
+        if l.is_empty() {
+            self.shared.over_with(d.frame.1);
+        }
+        let (n, mut before) = (l.len(), d.before);
+        let mut l = l.into_iter();
+        for (k, &number) in d.numbers.iter().enumerate() {
+            self.shared.deliver(Finished::picture(number, before, if k == 0 { d.after } else { 0 }, self.taken, d.frame, k + 1 == n, l.next()));
+            before = number;
+        }
+        // (What the other queue does for the next frame changes what they read: after them.)
+        let end = *d.numbers.last().unwrap();
+        let u = &mut self.under[1];
+        u.after = u.after.max(end);
     }
 
     /// A frame ended: how the next one is gone through.
@@ -1516,7 +1635,7 @@ impl Stepper {
     /// before and after: how many recordings, and the milliseconds the card worked on them. `last`: not wanted any more.
     pub fn again(&mut self, last: bool) -> Result<(usize, f64), String> {
         let gpu = self.w.gpu;
-        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last)?;
+        let (mut l, _held) = self.w.shared.repeat(self.w.frame, last, None, &[])?;
         let n = l.len();
         let clock = [gpu.query(gpu::Query::Time), gpu.query(gpu::Query::Time)];
         for (at, q) in [0, n + 1].into_iter().zip(clock) {

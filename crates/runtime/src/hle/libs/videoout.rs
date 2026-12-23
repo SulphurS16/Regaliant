@@ -805,6 +805,7 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
     // (The full-native renderer drew it into the window's image already: `render::present`.)
     if crate::render::on() {
         crate::render::present::show(tag);
+        crate::render::between::shown(tag);
         return;
     }
     // (Native running on its own: its pictures only, through its own presenter; main's device is

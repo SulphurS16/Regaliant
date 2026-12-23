@@ -15,8 +15,10 @@
 //! - [`pixels`]: the memory of its textures, whose pixels are in the images.
 //! - [`results`]: what the card works out for the processor within a frame.
 //! - [`statics`]: which objects of the static world each view sees, worked out on the processor.
+//! - [`between`]: pictures between the engine's frames.
 
 pub mod ahead;
+pub mod between;
 pub mod book;
 pub mod buffers;
 pub mod makers;
@@ -77,6 +79,7 @@ impl agc::build::Host for GameHost {
         let arg = w.get(3).copied().unwrap_or(0) as u64 | (w.get(4).copied().unwrap_or(0) as u64) << 32;
         // (The flip carries its picture's number: 0, none in the window.)
         let (shown, number) = present::draw(index).unzip();
+        between::flipped(index, number.unwrap_or(0));
         upscale::follow();
         let ticket = match crate::hle::libs::videoout::reserve_flip(handle, index, arg as i64, number.unwrap_or(0)) {
             Ok(t) => t,
@@ -89,7 +92,26 @@ impl agc::build::Host for GameHost {
         Some(agc::build::Flip { ticket, shown })
     }
     fn flip_done(&self, ticket: u64) {
+        // (u64::MAX: a flip the display refused.)
+        if ticket & between::TICKET != 0 && ticket != u64::MAX {
+            return between::done(ticket);
+        }
         crate::hle::libs::videoout::commit_flip(ticket);
+    }
+    fn between(&self) -> bool {
+        between::on()
+    }
+    fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
+        between::repeats(queue, regs, op, words, next)
+    }
+    fn mark(&self, queue: u32) -> u64 {
+        between::mark(queue)
+    }
+    fn pictures(&self, tag: u64) -> usize {
+        between::pictures(tag)
+    }
+    fn made(&self, waited: std::time::Duration) -> Option<Vec<agc::build::Picture>> {
+        between::made(waited)
     }
     fn follows(&self, program: u64) -> bool {
         upscale::follows(program)
@@ -337,6 +359,12 @@ pub fn init() {
     // program of the PC together, and lets go of ours.)
     let _ = std::fs::create_dir_all(crate::native_rt::native_cache());
     *gpulayer::BINARIES.lock() = Some(crate::native_rt::native_cache().join("pipelines.kept"));
+    // (`DS_RENDER_BETWEEN=<n>`: so many pictures between two frames; the control command `between` changes it.)
+    if let Some(n) = std::env::var("DS_RENDER_BETWEEN").ok().and_then(|v| v.trim().parse().ok()) {
+        between::set(n);
+    }
+    // (`DS_RENDER_MARKS=1`: each command leaves a mark, so that a lost device says which one it was in. In every test run.)
+    gpulayer::MARKS.store(std::env::var("DS_RENDER_MARKS").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = device(&compiled, validate).and_then(|gpu| {
         upscale::opened(gpu);
@@ -478,6 +506,7 @@ pub fn status() -> String {
     s += &results::status();
     s += &statics::status();
     s += &present::status();
+    s += &between::status();
     s += &upscale::status();
     s
 }
