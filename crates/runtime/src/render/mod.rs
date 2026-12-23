@@ -16,6 +16,7 @@
 //! - [`results`]: what the card works out for the processor within a frame.
 //! - [`statics`]: which objects of the static world each view sees, worked out on the processor.
 
+pub mod ahead;
 pub mod book;
 pub mod buffers;
 pub mod makers;
@@ -261,6 +262,11 @@ fn default_samplers(g: &'static gpulayer::Gpu) -> Result<(), String> {
     let d = SamplerDesc { min: Filter::Linear, mag: Filter::Linear, mip: Filter::Linear, wrap: [Wrap::Repeat; 3], anisotropy: 1, compare: None, bias: 0, min_lod: 0f32.to_bits(), max_lod: 16f32.to_bits(), border: [0; 4] };
     let c = SamplerDesc { compare: Some(Compare::LessEqual), wrap: [Wrap::Clamp; 3], ..d };
     g.samplers_fill(&[d, c, d, c])
+}
+
+/// What the renderer's general parts say goes into the port's log.
+fn log_here() {
+    gpulayer::set_log(gpu_log);
 }
 
 fn gpu_log(level: u8, text: &str) {

@@ -1,0 +1,182 @@
+//! Which of a game's programs are used, how, and in what order they are first needed, without the programs: what a port can carry so
+//! that a new player's device makes them before they are needed (docs/native/PLAN.md, "Programs").
+//!
+//! It comes from the stores of test runs (`programs::Programs::warm`'s files): each record as it is, but a program's words left out
+//! and only their number and digests kept; a pipeline's record names its programs by their numbers, which are digests themselves. The
+//! player's own copy of the game gives the words again (`filled`): the records are then the same bytes as the runs' were.
+
+use crate::keep::{In, Out};
+use crate::programs::{digest_of, COMPUTE, PIPELINE, SHADER, STORE};
+use std::collections::HashMap;
+
+/// An outline's first bytes (its form's number last); after them its records, compressed.
+const OUTLINE: &[u8; 8] = b"AGCLST01";
+/// Words a program is first looked up by.
+const FIRST: usize = 16;
+
+fn digest(w: &[u32]) -> u64 {
+    (digest_of(w) >> 64) as u64
+}
+
+/// Where a program's record keeps its words: the bytes before their number. (`programs`' records: the words come last.)
+fn split(record: &[u8]) -> Option<(&[u8], Vec<u32>)> {
+    // (A compute program's head is five numbers long; a drawing program's ends where the number after it says what is left.)
+    let at = |i: usize| record.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let head = match at(0)? {
+        COMPUTE => 5,
+        SHADER if at(3)? == 0 => 4,
+        SHADER => 15 + at(14)? as usize,
+        _ => return None,
+    };
+    let n = at(head)? as usize;
+    (record.len() == 4 * (head + 1 + n)).then(|| (&record[..4 * head], (head + 1..head + 1 + n).map(|i| at(i).unwrap()).collect()))
+}
+
+/// The outline of what the stores `files` hold, in their order, each record once.
+pub fn of(files: &[Vec<u8>]) -> Vec<u8> {
+    let mut o = Out::default();
+    let mut seen = std::collections::HashSet::new();
+    for f in files.iter().filter(|f| f.starts_with(STORE)) {
+        let mut i = In(&f[STORE.len()..]);
+        while let Some(r) = i.bytes() {
+            if !seen.insert(r.to_vec()) {
+                continue;
+            }
+            match split(r) {
+                Some((head, w)) => {
+                    o.u32(1);
+                    o.bytes(head);
+                    o.u32(w.len() as u32);
+                    o.u64(digest(&w[..w.len().min(FIRST)]));
+                    o.u64(digest(&w));
+                }
+                None if r.first() == Some(&(PIPELINE as u8)) => {
+                    o.u32(0);
+                    o.bytes(r);
+                }
+                None => {}
+            }
+        }
+    }
+    let mut out = OUTLINE.to_vec();
+    out.extend(zstd::bulk::compress(&o.0, 19).unwrap_or_default());
+    out
+}
+
+/// What an outline asks for, being filled with the player's programs.
+pub struct Outline {
+    /// Each record: its bytes (before the words' number, or whole), and the program it wants.
+    records: Vec<(Vec<u8>, Option<usize>)>,
+    /// The programs wanted: how many words, their digest, and the words once found.
+    programs: Vec<(u32, u64, Option<Vec<u32>>)>,
+    /// The same by their first words' digest; and those shorter than that.
+    by_first: HashMap<u64, Vec<usize>>,
+    short: Vec<usize>,
+}
+
+impl Outline {
+    pub fn read(bytes: &[u8]) -> Option<Outline> {
+        let body = zstd::bulk::decompress(bytes.strip_prefix(&OUTLINE[..])?, 64 << 20).ok()?;
+        let mut o = Outline { records: Vec::new(), programs: Vec::new(), by_first: HashMap::new(), short: Vec::new() };
+        let mut known: HashMap<(u32, u64), usize> = HashMap::new();
+        let mut i = In(&body);
+        while let Some(kind) = i.u32() {
+            let head = i.bytes()?.to_vec();
+            if kind == 0 {
+                o.records.push((head, None));
+                continue;
+            }
+            let (n, first, whole) = (i.u32()?, i.u64()?, i.u64()?);
+            let at = *known.entry((n, whole)).or_insert_with(|| {
+                let at = o.programs.len();
+                o.programs.push((n, whole, None));
+                if (n as usize) < FIRST { o.short.push(at) } else { o.by_first.entry(first).or_default().push(at) }
+                at
+            });
+            o.records.push((head, Some(at)));
+        }
+        Some(o)
+    }
+
+    /// A program of the player's game (from its first word on; more may follow its end): taken where one is wanted that begins so.
+    pub fn offer(&mut self, w: &[u32]) {
+        let mut take = |at: usize| {
+            let p = &mut self.programs[at];
+            if p.2.is_none() && w.len() >= p.0 as usize && digest(&w[..p.0 as usize]) == p.1 {
+                p.2 = Some(w[..p.0 as usize].to_vec());
+            }
+        };
+        self.short.iter().for_each(|&at| take(at));
+        if w.len() >= FIRST {
+            if let Some(l) = self.by_first.get(&digest(&w[..FIRST])) {
+                l.iter().for_each(|&at| take(at));
+            }
+        }
+    }
+
+    /// Programs wanted, and how many of them the game has not given.
+    pub fn missing(&self) -> (usize, usize) {
+        (self.programs.len(), self.programs.iter().filter(|p| p.2.is_none()).count())
+    }
+
+    /// The records, in the order they were first met, as a store holds them (those of programs not found left out).
+    pub fn filled(self) -> Vec<Vec<u8>> {
+        let Outline { records, programs, .. } = self;
+        records
+            .into_iter()
+            .filter_map(|(head, want)| match want {
+                None => Some(head),
+                Some(at) => {
+                    let w = programs[at].2.as_ref()?;
+                    let mut o = Out(head);
+                    o.words(w);
+                    Some(o.0)
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programs::{compute_record, shader_record};
+
+    #[test]
+    fn records_come_back_with_the_games_words() {
+        let long: Vec<u32> = (0..40).map(|i| i * 77).collect();
+        let facts = crate::draws::PixelFacts {
+            input_addr: 2,
+            inputs: [rdna::translate::PsInput { param: 3, flat: true, default: None }].into_iter().collect(),
+            mrt: Default::default(),
+            wave64: false,
+            early_tests: true,
+            early_ok: false,
+        };
+        let records = [compute_record(&long, [8, 8, 1], 5), shader_record(&long[..20], 9, Some(&facts), None), shader_record(&[7, 8, 9], 1, None, Some(2)), {
+            let mut o = Out::default();
+            o.u32(PIPELINE);
+            o.u64(11);
+            o.0
+        }];
+        let mut store = Out(STORE.to_vec());
+        records.iter().chain(&records[..1]).for_each(|r| store.bytes(r));
+        let outline = of(&[store.0]);
+        // (None of the words is in it.)
+        let body = zstd::bulk::decompress(&outline[8..], 1 << 20).unwrap();
+        assert!(!body.windows(8).any(|b| b == [77, 0, 0, 0, 154, 0, 0, 0]));
+        let mut o = Outline::read(&outline).unwrap();
+        assert_eq!(o.missing(), (3, 3));
+        o.offer(&[1, 2, 3, 4]);
+        // (The game's copy goes on after a program's end; two programs begin alike.)
+        let mut more = long.clone();
+        more.extend([5, 6, 7]);
+        o.offer(&more);
+        o.offer(&[7, 8, 9, 10]);
+        assert_eq!(o.missing(), (3, 0));
+        assert_eq!(o.filled(), records);
+        let mut o = Outline::read(&outline).unwrap();
+        o.offer(&more);
+        assert_eq!(o.filled(), [records[0].clone(), records[1].clone(), records[3].clone()]);
+    }
+}

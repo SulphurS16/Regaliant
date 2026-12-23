@@ -3090,7 +3090,10 @@ This happens when other software takes that range. Restart the PC and try again.
     half::init();
     // The full-native renderer's device and address space (`DS_RENDERER=new`), before the game's
     // first mapping of GPU memory.
-    render::init();
+    // (Its preparation opens a device of its own, `render::ahead::prepare`.)
+    if !cfg.native_prepare {
+        render::init();
+    }
     // (`DS_SAMPLE_THREADS`: a flat profile of named native threads, diagnosis.)
     sample::start();
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
@@ -3133,6 +3136,7 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     game::set(cfg.source.clone());
     prepplay::start();
+    render::ahead::start(cfg.code_dir.clone());
     exception::install();
     heapsites::start();
     recslab::start();
@@ -3342,10 +3346,11 @@ This happens when other software takes that range. Restart the PC and try again.
         gpu::fe2::specs_as_hosted();
     }
     if cfg.native_prepare {
-        let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        let new = render::on();
+        let code = if new { render::ahead::prepare(&cfg.code_dir, cfg.progress.as_deref()) } else { native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref()) };
         // (A finished preparation's store compacted here when it wants it, not at the game's
         // start, `libprep::compact_store`.)
-        if code == 0 {
+        if code == 0 && !new {
             native_rt::libprep::compact_store();
         }
         // (Its health line as the compute step's, for the launcher's log and tools/prephealth.py:

@@ -217,13 +217,13 @@ fn digest_words(w: &[u32]) -> u128 {
 }
 
 /// What the store keeps, as bytes: a compute program, a graphics stage's, a pipeline.
-const COMPUTE: u32 = 1;
-const SHADER: u32 = 2;
-const PIPELINE: u32 = 3;
+pub(crate) const COMPUTE: u32 = 1;
+pub(crate) const SHADER: u32 = 2;
+pub(crate) const PIPELINE: u32 = 3;
 /// The store's first bytes (its form's number last).
-const STORE: &[u8; 8] = b"AGCPRG01";
+pub(crate) const STORE: &[u8; 8] = b"AGCPRG01";
 
-fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
+pub(crate) fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
     let mut o = Out::default();
     o.u32(COMPUTE);
     o.u32(rsrc2);
@@ -232,7 +232,7 @@ fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
     o.0
 }
 
-fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>) -> Vec<u8> {
+pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>) -> Vec<u8> {
     let mut o = Out::default();
     o.u32(SHADER);
     o.u32(rsrc2);
@@ -283,6 +283,16 @@ fn pipeline_record(k: &GfxKey) -> Vec<u8> {
         o.u32(u32::from_le_bytes([b.alpha[0], b.alpha[1], b.alpha[2], 0]));
     }
     o.0
+}
+
+/// About what making a record's thing takes in the driver, in milliseconds (measured cold on an RTX 4090's driver, 2026-12-23: a compute
+/// program of 300 words a third of a second, one of 4,500 up to 17 s; a pipeline 0.18 s; a drawing program's module only its translation).
+fn weight(r: &[u8]) -> u64 {
+    match r.first().map(|&k| k as u32) {
+        Some(COMPUTE) => ((r.len() as f64 / 4.0).powf(1.25) / 4.0) as u64 + 1,
+        Some(PIPELINE) => 180,
+        _ => 5,
+    }
 }
 
 fn read_pipeline(i: &mut In) -> Option<GfxKey> {
@@ -430,8 +440,14 @@ pub struct Programs {
     by_id: Mutex<HashMap<u64, Arc<Shader>>>,
     /// Programs made, failed; microseconds translating and making pipelines; the longest making.
     pub counts: [AtomicU64; 5],
-    /// The store's records made ahead so far, and all of them.
+    /// The store's records made ahead so far, and all of them; the same by what each takes to compile (`weight`).
     warmed: [AtomicUsize; 2],
+    weights: [AtomicU64; 2],
+    /// Nothing more is begun ahead (`stop`).
+    stopped: std::sync::atomic::AtomicBool,
+    /// What each program and pipeline took to make (for tools): its kind (compute, vertex, pixel, pipeline), its number, words, microseconds
+    /// translating and in the driver.
+    pub took: Mutex<Vec<(&'static str, u64, u32, u64, u64)>>,
     /// The store, open for what is met first now, and what it holds (`digest`s of its records).
     store: Mutex<Option<std::fs::File>>,
     stored: Mutex<std::collections::HashSet<u128>>,
@@ -458,6 +474,9 @@ impl Programs {
             by_id: Mutex::new(HashMap::new()),
             counts: Default::default(),
             warmed: Default::default(),
+            weights: Default::default(),
+            stopped: Default::default(),
+            took: Mutex::default(),
             store: Mutex::new(None),
             stored: Mutex::default(),
             said: Mutex::new(HashMap::new()),
@@ -513,24 +532,55 @@ impl Programs {
             Ok(f) => *self.store.lock() = Some(f),
             Err(e) => gpu::say(1, &format!("programs: the store at {} can't be written: {e}", path.display())),
         }
+        self.ahead(records, threads, "of the store", || {});
+    }
+
+    /// Records from elsewhere (`outline`) that the store at hand doesn't have yet: kept in it, and made on `threads` threads in the
+    /// background, the ones that take longest first (so that the threads end together), the programs before the pipelines made of them;
+    /// `done` once the last is. How many they are.
+    pub fn more(self: &Arc<Self>, records: Vec<Vec<u8>>, threads: usize, done: impl FnOnce() + Send + 'static) -> usize {
+        let mut new: Vec<_> = {
+            let g = self.stored.lock();
+            records.into_iter().filter(|r| !g.contains(&digest(r))).collect()
+        };
+        new.sort_by_key(|r| std::cmp::Reverse(weight(r)));
+        let n = new.len();
+        self.ahead(new, threads, "of the list the port brings", done);
+        n
+    }
+
+    /// How many records the store holds.
+    pub fn known(&self) -> usize {
+        self.stored.lock().len()
+    }
+
+    fn ahead(self: &Arc<Self>, records: Vec<Vec<u8>>, threads: usize, whose: &'static str, done: impl FnOnce() + Send + 'static) {
         let n = records.len();
-        self.warmed[1].store(n, Relaxed);
+        self.warmed[1].fetch_add(n, Relaxed);
+        self.weights[1].fetch_add(records.iter().map(|r| weight(r)).sum(), Relaxed);
         if n == 0 {
+            done();
             return;
         }
-        gpu::say(0, &format!("programs: {n} programs and pipelines of the store made ahead on {threads} threads"));
+        let done = Arc::new(Mutex::new(Some(done)));
+        gpu::say(0, &format!("programs: {n} programs and pipelines {whose} made ahead on {threads} threads"));
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
         let (programs, pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
         let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads), std::sync::Barrier::new(threads)));
         for _ in 0..threads {
-            let (me, work) = (self.clone(), work.clone());
+            let (me, work, done) = (self.clone(), work.clone(), done.clone());
             std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
                 let (programs, pipelines, next, left, all) = &*work;
                 let each = |l: &[Vec<u8>]| {
                     while let Some(r) = l.get(next.fetch_add(1, Relaxed)) {
-                        me.make_record(r);
+                        if !me.stopped.load(Relaxed) {
+                            me.make_record(r);
+                            // (Into the store once made: a start that ends early leaves the rest to the next one.)
+                            me.met(r);
+                        }
                         me.warmed[0].fetch_add(1, Relaxed);
+                        me.weights[0].fetch_add(weight(r), Relaxed);
                     }
                 };
                 each(programs);
@@ -542,10 +592,29 @@ impl Programs {
                 all.wait();
                 each(pipelines);
                 if left.fetch_sub(1, Relaxed) == 1 {
-                    gpu::say(0, &format!("programs: the store made ahead in {:.1} s: {}", t.elapsed().as_secs_f64(), me.line()));
+                    gpu::say(0, &format!("programs: those {whose} made ahead in {:.1} s: {}", t.elapsed().as_secs_f64(), me.line()));
+                    if let Some(f) = done.lock().take().filter(|_| !me.stopped.load(Relaxed)) {
+                        f();
+                    }
                 }
             }).expect("a thread");
         }
+    }
+
+    /// How many of the store's records are made ahead so far, and how many there are.
+    pub fn warmed(&self) -> (usize, usize) {
+        (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed))
+    }
+
+    /// How much of all that is made ahead is done, 0 to 1, by what each thing takes; 1 where nothing is.
+    pub fn progress(&self) -> f64 {
+        let (done, of) = (self.weights[0].load(Relaxed), self.weights[1].load(Relaxed));
+        if of == 0 { 1.0 } else { done as f64 / of as f64 }
+    }
+
+    /// Nothing more is made ahead: what is under way ends, the rest is left to the next start.
+    pub fn stop(&self) {
+        self.stopped.store(true, Relaxed);
     }
 
     fn make_record(&self, r: &[u8]) {
@@ -719,6 +788,7 @@ impl Programs {
     fn compute_counted(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32) -> Arc<Program> {
         let p = Arc::new(self.make_compute(address, code, threads, rsrc2));
         self.counted(p.pipeline.is_some(), p.times);
+        self.took.lock().push(("compute", (digest_words(code) >> 64) as u64, code.len() as u32, p.times.0, p.times.1));
         if p.times.1 > 10_000_000 {
             gpu::say(0, &format!("programs: a compute program of {} words took {:.1} s to compile", code.len(), p.times.1 as f64 / 1e6));
         }
@@ -788,6 +858,7 @@ impl Programs {
             // (Its number by its content: the same at every start, as the store's pipelines name it.)
             let sh = Arc::new(self.make_shader(d as u64 | 1, address, rsrc2, pixel, start, code));
             self.counted(sh.module.is_some(), sh.times);
+            self.took.lock().push((if pixel.is_some() { "pixel" } else { "vertex" }, sh.id, code.len() as u32, sh.times.0, sh.times.1));
             self.by_id.lock().insert(sh.id, sh.clone());
             sh
         })
@@ -874,6 +945,7 @@ impl Programs {
         let us = t.elapsed().as_micros() as u64;
         self.counts[3].fetch_add(us, Relaxed);
         self.counts[4].fetch_max(us, Relaxed);
+        self.took.lock().push(("pipeline", key.ps, 0, 0, us));
         r
     }
 

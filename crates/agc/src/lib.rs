@@ -15,12 +15,14 @@
 //! - [`images`]: the game's textures as native images, numbered in their descriptors, and [`samplers`],
 //!   its samplers the same way.
 //! - [`keep`]: a stretch of frames kept on disk and drawn again without the game.
+//! - [`outline`]: which programs a game uses and how, without the programs: what a new player's first start makes ahead.
 
 pub mod build;
 pub mod draws;
 pub mod images;
 pub mod keep;
 pub mod known;
+pub mod outline;
 pub mod programs;
 pub mod quick;
 mod record;
