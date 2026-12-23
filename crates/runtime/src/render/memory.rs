@@ -28,7 +28,7 @@ pub enum For {
     /// none of it (what it gets is held in the PC's memory whole), and the process has it only where something writes
     /// (`sections::map_loose`). Its textures' own memory never comes here (`pixels`).
     Images,
-    /// The frame allocators' blocks (asked for at 0x7ff170, three of 120 MiB): each frame's constants, descriptors and
+    /// The frame allocators' blocks (asked for in `block`, three or four of 120 MiB): each frame's constants, descriptors and
     /// lists, filled anew by the processor and read by the card's programs over and over, which out of the PC's memory
     /// took 25 of 121 ms of two frames' work in the courtyard (`frame --own`, 2026-12-22). The card has a copy that
     /// follows (`twin`). What programs write there (particles) lies in pages of its own and stays with the card.
@@ -41,6 +41,9 @@ pub fn asked_for(size: u64) -> For {
     if size < 64 << 20 || !super::on() || import_all() || base == 0 {
         return For::Any;
     }
+    if BLOCK.get() {
+        return For::Frames;
+    }
     // (The memory map's lock is held here: the system's own word on what can be read.)
     for a in crate::exception::current_guest_returns(12, &crate::exception::readable) {
         match a.wrapping_sub(base) {
@@ -49,11 +52,141 @@ pub fn asked_for(size: u64) -> For {
                 BEHIND[1].fetch_add(size, Relaxed);
                 return For::Images;
             }
-            0x7ff170 => return For::Frames,
             _ => {}
         }
     }
     For::Any
+}
+
+thread_local! {
+    /// The engine asks for a frame allocator's block on this thread now (`block`).
+    static BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The one place where the frame allocators ask for a block, and the engine's region allocator it asks (the allocator, bytes, alignment,
+/// kind; what comes back: a record with the bytes at +0x58, the address at +0x60, or 0).
+///
+/// **Here and not where memory is mapped** (`asked_for`), which until 2026-12-23 was all there was: the region allocator keeps what was given
+/// back to it mapped and hands it on where it is large enough. A block that came out of a loader's old buffer (135 MiB, in every kept frame)
+/// was missed, and each frame that used it read its constants, its lights and two tables of 4 and 8 MiB out of the PC's memory: 8-1's two kept
+/// frames took the card 34 ms with it there and 13.4 with it on the card.
+const ASKS: u32 = 0x7ff16b;
+const REGION: u32 = 0x801d00;
+
+/// Blocks given out, and those that came out of memory mapped before.
+static BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+extern "sysv64" fn block(allocator: u64, size: u64, align: u32, kind: u32) -> u64 {
+    BLOCK.set(true);
+    let (r, at, size) = region(allocator, size, align, kind);
+    if r != 0 {
+        BLOCKS[0].fetch_add(1, Relaxed);
+        let ours = |a: u64| super::space().is_some_and(|s| s.behind(a).is_some());
+        if super::space().is_some() && !(ours(at) && ours(at + size - 1)) && anew(at, size, "a block of the frame allocators") {
+            BLOCKS[1].fetch_add(1, Relaxed);
+        }
+    }
+    BLOCK.set(false);
+    r
+}
+
+/// The engine's region allocator: what it gives back, and where and how large that stretch is.
+fn region(allocator: u64, size: u64, align: u32, kind: u32) -> (u64, u64, u64) {
+    // SAFETY: the engine's function at its place in the module, as the calls name it.
+    let f: extern "sysv64" fn(u64, u64, u32, u32) -> u64 = unsafe { std::mem::transmute(crate::own::base() + REGION as u64) };
+    let r = f(allocator, size, align, kind);
+    if r == 0 {
+        return (0, 0, 0);
+    }
+    // SAFETY: the record it just gave.
+    unsafe { (r, crate::own::rd(r + 0x60), crate::own::rd::<u64>(r + 0x58).max(1)) }
+}
+
+/// [at, at + size), a stretch the engine keeps mapped and has just given to nobody but the one who asks, is mapped again as what it is
+/// for now.
+fn anew(at: u64, size: u64, what: &str) -> bool {
+    let mut m = crate::mem::MEM.lock();
+    let Some(v) = m.find(at).cloned().filter(|v| v.kind == crate::mem::VmaKind::Direct) else {
+        crate::warn!("render: memory: {what} at {at:#x}+{size:#x} is no direct memory: it stays as it is");
+        return false;
+    };
+    match m.map(at, size, v.kind, v.prot, v.phys + (at - v.start), v.mtype, &v.name) {
+        Ok(_) => {
+            crate::info!("render: memory: {at:#x}+{size:#x}: {what} out of memory mapped before ({:#x}+{:#x}), mapped anew", v.start, v.size);
+            true
+        }
+        Err(e) => {
+            crate::error!("render: memory: {what} at {at:#x}+{size:#x} could not be mapped anew: {e:?}");
+            false
+        }
+    }
+}
+
+/// The engine's page allocator, which the region allocator asks: where its state's address lies, and the lock around it (0 free, -1 taken).
+/// Two pools of 0xa0 bytes, flexible memory and direct: at +0x00 the head of the list of stretches given out, at +0x28 of those it keeps mapped
+/// for nobody (a head: 0, the first at +0x10; a stretch: itself at +0x20, the next one's list part at +0x30, whose it is at +0x40, its bytes at
+/// +0x58, its address at +0x60). Whose it is: an allocator of the engine's, its name at +0x10.
+const PAGES: u64 = 0x2ee_4d60;
+const PAGES_LOCK: u64 = 0x2ee_4b60;
+
+/// What it holds, by who has it; and what it keeps for nobody: bytes, stretches, the largest.
+fn pages() -> Option<(Vec<(String, u64, u64)>, [(u64, u64, u64); 2])> {
+    use crate::own::rd;
+    let base = crate::own::base();
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the engine's state and its lock, taken as the engine takes it (0x80d640), given back below; nothing in between waits for it.
+    unsafe {
+        let state = rd::<u64>(base + PAGES);
+        if state == 0 {
+            return None;
+        }
+        let lock = &*((base + PAGES_LOCK) as *const AtomicU64);
+        let since = std::time::Instant::now();
+        while lock.compare_exchange(0, u64::MAX, std::sync::atomic::Ordering::Acquire, Relaxed).is_err() {
+            if since.elapsed().as_millis() > 100 {
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+        let list = |head: u64| {
+            let (mut l, mut at) = (Vec::new(), rd::<u64>(head + 0x10));
+            while l.len() < 1 << 16 {
+                let r = rd::<u64>(at);
+                if r == 0 {
+                    break;
+                }
+                l.push((rd::<u64>(r + 0x40), rd::<u64>(r + 0x58), rd::<u64>(r + 0x60)));
+                at = rd::<u64>(r + 0x30);
+            }
+            l
+        };
+        let pools = [state, state + 0xa0].map(|p| (list(p), list(p + 0x28)));
+        lock.store(0, std::sync::atomic::Ordering::Release);
+        let mut by = std::collections::BTreeMap::<u64, (u64, u64)>::new();
+        for &(who, n, _) in pools.iter().flat_map(|p| &p.0) {
+            let e = by.entry(who).or_default();
+            (e.0, e.1) = (e.0 + n, e.1 + 1);
+        }
+        let name = |who: u64| {
+            let at = if who == 0 { 0 } else { rd::<u64>(who + 0x10) };
+            let text = if at < base || at >= base + 0x300_0000 { String::new() } else { (0..32).map(|k| rd::<u8>(at + k)).take_while(|&c| c != 0).map(char::from).collect() };
+            format!("{text} at {:#x}", who.wrapping_sub(base))
+        };
+        let mut l: Vec<_> = by.into_iter().map(|(who, (n, k))| (name(who), n, k)).collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.1));
+        Some((l, pools.map(|p| (p.1.iter().map(|x| x.1).sum(), p.1.len() as u64, p.1.iter().map(|x| x.1).max().unwrap_or(0)))))
+    }
+}
+
+/// The calls answered here (`own::calls`).
+pub fn calls() -> Vec<crate::own::Call> {
+    if !super::on() {
+        return Vec::new();
+    }
+    let call = |at: u32, name: &'static str, ours: extern "sysv64" fn(u64, u64, u32, u32) -> u64| crate::own::Call { at, of: REGION, name, ours: ours as *const () as usize };
+    vec![call(ASKS, "the frame allocators' blocks", block)]
 }
 
 /// The card gets a copy of [guest, guest + size), memory of `sections::map_watched`, that follows it. False: it has nothing
@@ -247,6 +380,13 @@ pub fn status() -> String {
         "    render: memory: {} mappings imported, {} out of the table's reach, {} failed; {} alias views released; {} behind images only ({} MiB): {} MiB given back after their upload, {} times touched later (last at {:#x})\n",
         c(0), c(1), c(2), c(3), BEHIND[0].load(Relaxed), BEHIND[1].load(Relaxed) >> 20, l(2) >> 20, l(0), l(1)
     );
+    s += &format!("    render: memory: {} blocks of the frame allocators, {} of them out of memory mapped before\n", BLOCKS[0].load(Relaxed), BLOCKS[1].load(Relaxed));
+    if let Some((by, idle)) = pages() {
+        let l: Vec<String> = by.iter().take(12).map(|(who, n, k)| format!("{who} {} MiB in {k}", n >> 20)).collect();
+        s += &format!("    render: memory: the engine's page allocator has given out {} MiB: {}\n", by.iter().map(|x| x.1).sum::<u64>() >> 20, l.join(", "));
+        let l: Vec<String> = idle.iter().zip(["flexible", "direct"]).map(|(x, k)| format!("{} MiB of {k} memory in {} stretches (the largest {} MiB)", x.0 >> 20, x.1, x.2 >> 20)).collect();
+        s += &format!("    render: memory: it keeps mapped for nobody: {}\n", l.join(", "));
+    }
     if let Some(sp) = super::space() {
         let c = |i: usize| sp.sent[i].load(Relaxed);
         if c(2) > 0 {

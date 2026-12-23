@@ -499,6 +499,22 @@ fn draw_trace(what: &str, count: u32) {
 
 /// `DS_INDIRECT_TRACE=1`: each distinct guest call chain of the indirect
 /// draw builders, once (up to 32), with the guest stack above the call;
+/// `DS_WIDE_CHAINS=1` (diagnosis): who asks for dispatches of 8,192 groups and more in one line, the engine's copies of whole tables among
+/// them: said once for each chain of callers.
+fn wide_trace(groups: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: parking_lot::Mutex<Vec<(u32, String)>> = parking_lot::Mutex::new(Vec::new());
+    if !*ON.get_or_init(|| std::env::var("DS_WIDE_CHAINS").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let who = crate::exception::current_guest_frames(10).join(" <- ");
+    let mut g = SEEN.lock();
+    if g.len() < 64 && !g.iter().any(|x| x.0 == groups && x.1 == who) {
+        crate::info!("agc: a dispatch of {groups} groups on '{}' for {who}", crate::log::thread_name());
+        g.push((groups, who));
+    }
+}
+
 /// only the first 20000 calls are unwound (the unwinding is slow).
 fn indirect_trace(what: &str, offset: u32) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -860,6 +876,9 @@ sysv! {
     fn sceAgcCbDispatch(cb: u64, x: u32, y: u32, z: u32, modifier: u32) -> u64 {
         if emit_census() {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if (y, z) == (1, 1) && x >= 8192 {
+            wide_trace(x);
         }
         let init = dispatch_initiator(modifier);
         emit_op(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, init], Op::Dispatch { groups: [x, y, z], initiator: init, leaves: crate::render::results::leaves() }, &[])
