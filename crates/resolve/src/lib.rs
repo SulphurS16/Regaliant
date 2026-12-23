@@ -269,7 +269,7 @@ pub struct Resolve {
     made: Option<Made>,
     making: Option<Making>,
     /// Upscalers of other sizes, by the submission after which the card is done with them.
-    old: Vec<(u64, Box<dyn Backend>)>,
+    old: Vec<(gpu::Point, Box<dyn Backend>)>,
     /// Views of the game's pictures.
     seen: Vec<(Arc<Tex>, View)>,
 }
@@ -297,7 +297,7 @@ impl Resolve {
     pub fn rest(&mut self, images: &Images) {
         self.let_go(images);
         if let Some(m) = self.made.take() {
-            self.old.push((self.gpu.next_submission() + 8, m.backend));
+            self.old.push((self.gpu.point(), m.backend));
         }
     }
 
@@ -339,8 +339,9 @@ impl Resolve {
     /// The commands that make the picture anew behind the step (`n`), in its place; `exposure`: where the card finds the exposure (0:
     /// nowhere). They go to the queue the step ran in, behind it. None: the upscaler is still being made, the game's own picture stays.
     pub fn behind(&mut self, images: &Images, space: &Space, n: Named, a: &Ask) -> Result<Option<Behind>, String> {
-        let done = self.gpu.finished();
-        self.old.retain(|o| o.0 > done);
+        // (Its commands may still wait to be sent.)
+        let gpu = self.gpu;
+        self.old.retain_mut(|o| !gpu.passed(&mut o.0));
         let exposure = space.device(n.exposure).unwrap_or(0);
         let output = (a.output.0.max(n.size.0), a.output.1.max(n.size.1));
         // (XeSS keeps to an exposure of its own.)

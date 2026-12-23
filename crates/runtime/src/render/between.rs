@@ -47,7 +47,7 @@ const FAR: (f32, f32) = (1.5, 20.0);
 
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
 /// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
-static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -422,6 +422,79 @@ struct Seen {
     things: HashMap<u64, u64>,
     /// Skinned meshes: where their corners are, where they were, how many.
     skins: Vec<(u64, u64, u32)>,
+    /// What all of these held when the frame's commands were gone through, by where it lies. (The pictures are made after the frame's flip. The engine may have written
+    /// something else there by then.)
+    words: HashMap<u64, Vec<u32>>,
+}
+
+impl Seen {
+    /// `n` dwords at `a` as they are now, for later.
+    fn keep(&mut self, a: u64, n: usize) {
+        if self.words.get(&a).is_none_or(|w| w.len() < n) {
+            let mut w = vec![0u32; n];
+            if read(a, &mut w) {
+                self.words.insert(a, w);
+            }
+        }
+    }
+
+    fn read(&self, a: u64, out: &mut [u32]) -> bool {
+        match self.words.get(&a) {
+            Some(w) if w.len() >= out.len() => {
+                out.copy_from_slice(&w[..out.len()]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn floats(&self, a: u64, n: usize) -> Option<Vec<f32>> {
+        let w = self.words.get(&a)?.get(..n)?;
+        Some(w.iter().map(|x| f32::from_bits(*x)).collect())
+    }
+
+    /// The records a buffer's descriptor at `at` names, `each` dwords one: where they lie, how many.
+    fn named(&self, at: u64, each: usize) -> Option<(u64, usize)> {
+        let mut w = [0u32; 4];
+        let b = self.read(at, &mut w).then(|| between::buffer(&w)).flatten().filter(|b| b.1 as usize == 4 * each && b.2 > 0 && b.2 <= 1024)?;
+        Some((b.0, b.2 as usize))
+    }
+
+    /// What stands in a table at `at`, kept: a buffer's descriptor with the records it names, or the numbers themselves.
+    fn keep_kind(&mut self, kind: Kind, at: u64) {
+        let (each, many) = kind.size();
+        if !many {
+            self.keep(at, each);
+            return;
+        }
+        self.keep(at, 4);
+        if let Some((a, n)) = self.named(at, each) {
+            self.keep(a, each * n);
+        }
+    }
+
+    /// (While the watch is on.) What of it isn't there any more as it was: said the first times.
+    fn check(&self, view: u64) {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        for (&a, was) in &self.words {
+            let mut now = vec![0u32; was.len()];
+            let read = read(a, &mut now);
+            let Some(k) = (0..was.len()).find(|&k| !read || was[k] != now[k]) else { continue };
+            COUNTS[17].fetch_add(1, Relaxed);
+            if SAID.fetch_add(1, Relaxed) < 24 {
+                let off = was.iter().zip(&now).filter(|x| x.0 != x.1).count();
+                let what = [
+                    (self.tables.iter().any(|t| (t.1..t.1 + 0x600).contains(&a)), "in a step's table"),
+                    (self.others.contains(&a), "a compute queue's view"),
+                    (self.passes.contains(&a), "a pass's table"),
+                    (self.things.values().any(|t| *t == a), "a thing's record"),
+                    (was.len() == between::DWORDS, "a view's block"),
+                ];
+                let what = what.iter().find(|w| w.0).map_or("records", |w| w.1);
+                crate::info!("render: between: view {view}: {what} at {a:#x}, {} dwords, written over before its pictures were made: {off} of them, the first {k} ({:#x}, now {:#x})", was.len(), was[k], now[k]);
+            }
+        }
+    }
 }
 
 /// What a frame brought to the card of what moves. (Some things aren't brought every frame, far ones above all: with nothing from the frame right
@@ -488,9 +561,12 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     let any = read(count, &mut n);
                     if any && n[0] as usize == between::THING && n[1] >= n[0] && to >= super::buffers::FROM {
                         s.things.insert(to, from);
+                        s.keep(from, 24);
                     }
                     if queue == agc::tape::GRAPHICS && any && n[0] as usize == between::DWORDS {
                         (s.to, s.from) = (to, from);
+                        s.keep(from, between::DWORDS);
+                        s.keep_kind(Kind::Lights, from + between::LIGHTS_AT as u64);
                         if let Some(z) = floats(from + 0x2a0, 2).filter(|z| z.iter().all(|x| (1.0..=16384.0).contains(x))) {
                             s.size = (z[0] as u32, z[1] as u32);
                         }
@@ -523,11 +599,19 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                         let (view, table) = (pointer(&u, 0), pointer(&u, 2));
                         if view != s.to && view != 0 && !s.others.contains(&view) {
                             s.others.push(view);
+                            s.keep(view, between::DWORDS);
                         }
                         if let Some(k) = step
                             && !s.tables.contains(&(k, table))
                         {
                             s.tables.push((k, table));
+                            let known = &KNOWN[k as usize];
+                            for at in known.hands_on.iter().flat_map(|h| [Some(h.0), h.1]).flatten() {
+                                s.keep(table + at, 8);
+                            }
+                            if let Some((kind, at)) = known.holds {
+                                s.keep_kind(kind, table + at);
+                            }
                         }
                     }
                     true
@@ -573,6 +657,8 @@ pub fn watched(regs: &Regs) {
     let s = &mut g.get_or_insert_default().seen;
     if !s.passes.contains(&t) {
         s.passes.push(t);
+        s.keep_kind(Kind::Rows(4), t);
+        s.keep(t + between::PARTICLE_RECORDS.0, 4);
     }
 }
 
@@ -685,6 +771,9 @@ pub fn made(waited: Duration) -> Option<Vec<Picture>> {
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
     let t = Instant::now();
     let (known, view) = (next.is_some(), p.view);
+    if super::watching::on() {
+        p.seen.check(view);
+    }
     let l = s.make(&p, &a, &b, wider, cut).unwrap_or_else(|e| {
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
@@ -780,9 +869,10 @@ fn card(a: u64, n: u64) -> Option<(agc::space::Place, u64)> {
     })
 }
 
-fn stretch(a: u64, n: usize) -> Option<Stretch> {
-    let (at, offset) = card(a, 4 * n as u64)?;
-    Some(Stretch { guest: a, at, offset, old: floats(a, n)? })
+/// The stretch at `a` that holds `old`.
+fn stretch(a: u64, old: Vec<f32>) -> Option<Stretch> {
+    let (at, offset) = card(a, 4 * old.len() as u64)?;
+    Some(Stretch { guest: a, at, offset, old })
 }
 
 /// What stands in a table and is made anew for a picture.
@@ -819,6 +909,16 @@ impl Kind {
             Kind::Probes => (between::PROBE, true),
             Kind::Rows(n) => (4 * n as usize, false),
             Kind::Blur => (2, false),
+        }
+    }
+
+    /// Whether these numbers stand in the terms of the camera `from`, so that they are made anew.
+    fn ours(self, b: &[f32], from: &Rows) -> bool {
+        match self {
+            Kind::Lights => between::light(b, from).is_some(),
+            Kind::Fog => between::fog(b, from),
+            Kind::Probes => between::probe(b, from),
+            _ => true,
         }
     }
 }
@@ -878,31 +978,36 @@ impl State {
         let gpu = super::gpu().ok_or("no device")?;
         let to = card(p.seen.to, 4 * between::DWORDS as u64).ok_or("the view's block isn't on the card")?;
         // The view's blocks, by the pieces they are for; what is renewed where it lies.
-        let marks: Vec<(u64, Vec<f32>)> = p.seen.marks.iter().filter_map(|&m| Some((m, floats(m, between::DWORDS)?))).collect();
+        let marks: Vec<(u64, Vec<f32>)> = p.seen.marks.iter().filter_map(|&m| Some((m, p.seen.floats(m, between::DWORDS)?))).collect();
         let main = marks.iter().find(|m| between::camera(&m.1).is_some_and(|c| { let d = between::apart(&c.back, a); d.0 < 0.01 && d.1 < 0.05 })).ok_or("no block of the frame's camera")?;
         // (The block's own numbers: what its lights and the rest were worked out from.)
         let from = between::camera(&main.1).unwrap().back;
         let mut there: Vec<(Kind, Stretch)> = Vec::new();
         for &o in p.seen.others.iter().filter(|_| !without("others")) {
             // (Some steps have something else in that place.)
-            if let Some(s) = stretch(o, between::DWORDS).filter(|s| between::camera(&s.old).is_some()) {
+            if let Some(s) = p.seen.floats(o, between::DWORDS).filter(|v| between::camera(v).is_some()).and_then(|v| stretch(o, v)) {
                 there.push((Kind::View, s));
             }
         }
         let mut table = |kind: Kind, at: u64| {
             let (each, many) = kind.size();
-            let mut w = [0u32; 4];
-            let s = if many {
-                let named = read(at, &mut w).then(|| between::buffer(&w)).flatten().filter(|b| b.1 as usize == 4 * each && b.2 > 0 && b.2 <= 1024);
-                named.and_then(|(a, _, n)| stretch(a, each * n as usize))
-            } else {
-                stretch(at, each)
-            };
-            let Some(s) = s.filter(|_| !without(kind.name())) else { return };
-            if matches!(kind, Kind::Rows(_)) && !between::from_the_world(&s.old, &from) {
+            let (a, n) = if many { p.seen.named(at, each).unwrap_or_default() } else { (at, 1) };
+            let Some(old) = p.seen.floats(a, each * n).filter(|_| n > 0 && !without(kind.name())) else { return };
+            if matches!(kind, Kind::Rows(_)) && !between::from_the_world(&old, &from) {
                 COUNTS[15].fetch_add(1, Relaxed);
-            } else if !there.iter().any(|t| t.1.guest == s.guest) {
-                there.push((kind, s));
+                return;
+            }
+            // (A descriptor names more records than there are: behind the last lies something else. Those alone that stand in the camera's terms, as they follow one another.)
+            let ours = |k: usize| kind.ours(&old[each * k..each * (k + 1)], &from);
+            let mut k = 0;
+            while k < n {
+                let to = (k..n).find(|&j| !ours(j)).unwrap_or(n);
+                if to > k {
+                    if let Some(s) = stretch(a + 4 * (each * k) as u64, old[each * k..each * to].to_vec()).filter(|s| !there.iter().any(|t| t.1.guest == s.guest)) {
+                        there.push((kind, s));
+                    }
+                }
+                k = to + 1;
             }
         };
         table(Kind::Lights, main.0 + between::LIGHTS_AT as u64);
@@ -916,7 +1021,7 @@ impl State {
         let mut things: Vec<Thing> = Vec::new();
         let mut moved = Moved { skins: p.seen.skins.iter().map(|s| s.0).collect(), ..Moved::default() };
         for (&to, &from) in &p.seen.things {
-            let (Some((at, offset)), Some(old)) = (card(to, 96), floats(from, 24)) else { continue };
+            let (Some((at, offset)), Some(old)) = (card(to, 96), p.seen.floats(from, 24)) else { continue };
             moved.things.insert(to, old.clone());
             if old[..12] != old[12..] {
                 let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
@@ -928,7 +1033,7 @@ impl State {
             things.clear();
         }
         let skins = self.skins(gpu, if without("skins") { &[] } else { &p.seen.skins }, cut)?;
-        let records = self.records(gpu, if without("cards") { &[] } else { &p.seen.passes })?;
+        let records = if without("cards") { None } else { self.records(gpu, &p.seen)? };
         // (Half the view's width and height a metre ahead.)
         let view = between::camera(&main.1).map_or([0.0; 2], |c| [0, 1].map(|k| 1.0 / c.projection[k][k].abs().max(1e-3)));
         self.moved = moved;
@@ -989,7 +1094,7 @@ impl State {
         }
         // After the last one everything is as the frame left it.
         if let Some(l) = out.last_mut() {
-            let left = floats(p.seen.from, between::DWORDS).ok_or("the view's last block is gone")?;
+            let left = p.seen.floats(p.seen.from, between::DWORDS).ok_or("the view's last block is gone")?;
             let old = gpu.staging_buffer(4 * (left.len() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64)?;
             let mut c = gpu.commands()?;
             c.label("after the pictures in between");
@@ -1049,10 +1154,10 @@ impl State {
     }
 
     /// Where the particles' records lie on the card, and how many: named by the tables of their passes, all the same.
-    fn records(&mut self, gpu: &'static gpulayer::Gpu, passes: &[u64]) -> Result<Option<(u64, u32)>, String> {
+    fn records(&mut self, gpu: &'static gpulayer::Gpu, seen: &Seen) -> Result<Option<(u64, u32)>, String> {
         let (at, each) = between::PARTICLE_RECORDS;
         let mut w = [0u32; 4];
-        let named = passes.iter().find_map(|&t| read(t + at, &mut w).then(|| between::buffer(&w)).flatten().filter(|b| b.1 == each && b.2 > 0 && b.2 <= 1 << 20));
+        let named = seen.passes.iter().find_map(|&t| seen.read(t + at, &mut w).then(|| between::buffer(&w)).flatten().filter(|b| b.1 == each && b.2 > 0 && b.2 <= 1 << 20));
         let Some((a, _, n)) = named else { return Ok(None) };
         let Some((there, _)) = card(a, each as u64 * n as u64) else { return Ok(None) };
         if self.cards.is_none() {
@@ -1096,7 +1201,7 @@ impl State {
         let mut out: Vec<Carried> = Vec::new();
         let named = |at: u64| {
             let mut w = [0u32; 8];
-            read(at, &mut w).then(|| images.named(&w)).flatten()
+            p.seen.read(at, &mut w).then(|| images.named(&w)).flatten()
         };
         for &(step, table) in &p.seen.tables {
             let Some((at, before)) = KNOWN[step as usize].hands_on else { continue };
@@ -1287,8 +1392,9 @@ pub fn status() -> String {
     let made = (c(1) + c(2)).max(1) as f64;
     let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
+    let over = if c(17) > 0 { format!(", {} of the places their steps read written over by the engine before they were made", c(17)) } else { String::new() };
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}\n",
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {}; none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}{over}\n",
         c(10), c(0), c(1), c(2), c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }

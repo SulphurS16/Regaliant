@@ -19,8 +19,18 @@ pub(crate) struct Recorder {
     pub again: bool,
 }
 
+/// A recording's number among those begun (`rest`), until it is sent or thrown away.
+struct Begun(&'static Gpu, u64);
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.0.garbage.end(self.1);
+    }
+}
+
 pub struct Commands {
     gpu: &'static Gpu,
+    begun: Begun,
     queue: Queue,
     r: Option<Recorder>,
     cmd: vk::CommandBuffer,
@@ -66,6 +76,7 @@ struct Held {
     gpu: &'static Gpu,
     /// The last submission it was part of.
     last: AtomicU64,
+    begun: Begun,
 }
 unsafe impl Send for Held {}
 unsafe impl Sync for Held {}
@@ -204,7 +215,7 @@ impl Gpu {
                 self.begin(free, queue, again)?
             }
         };
-        Ok(Commands { gpu: self, queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), set: Set::default() })
+        Ok(Commands { gpu: self, begun: Begun(self, self.garbage.begin()), queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), set: Set::default() })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -303,7 +314,9 @@ impl Gpu {
         self.submitted.store(n, Release);
         drop(q);
         for s in &l {
-            s.0.last.store(n, Release);
+            if s.0.last.swap(n, AcqRel) == 0 {
+                self.garbage.end(s.0.begun.1);
+            }
         }
         Ok(n)
     }
@@ -327,7 +340,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0) }))
+        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun }))
     }
 
     pub fn gpu(&self) -> &'static Gpu {

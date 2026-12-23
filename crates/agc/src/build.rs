@@ -267,6 +267,9 @@ pub static NULL: AtomicBool = AtomicBool::new(false);
 /// past the half of that begins the next piece: a pass cut in two costs the card a little.
 const PIECE: usize = 400;
 
+/// For so many frames in a row what is held may have to go first (`Walker::let_go`) until nothing is held any more.
+const LET_GO: u32 = 3;
+
 /// Counts for the status report.
 #[derive(Default)]
 pub struct Counts {
@@ -279,6 +282,8 @@ pub struct Counts {
     pub labels: AtomicU64,
     pub waits: AtomicU64,
     pub waits_parked: AtomicU64,
+    /// Submissions of a later frame that waited for the pictures after one before it (`Walker::held`).
+    pub held: AtomicU64,
     /// Waits met by a label the processor wrote.
     pub waits_ours: AtomicU64,
     /// Waits of one of the card's queues for work of the other.
@@ -435,9 +440,10 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
+            l(&c.held),
             l(&c.commands),
             l(&c.dispatches),
             l(&c.indirect),
@@ -548,6 +554,9 @@ impl Walker {
             ended: None,
             late: Vec::new(),
             unsaid: false,
+            flipping: VecDeque::new(),
+            still: None,
+            let_go: 0,
         };
         Ok((w, record))
     }
@@ -587,6 +596,8 @@ struct Queue {
     turn: u64,
     came: u64,
     parked: Option<Wait>,
+    /// What it has next was held (`Walker::held`).
+    waited: bool,
     /// The targets its last draw went into, and whether such draws come again (`Host::repeats`).
     into: [u32; 3],
     repeats: bool,
@@ -670,6 +681,11 @@ struct Walker {
     late: Vec<(u64, u32, u64)>,
     /// `ended` is to be said before the next command.
     unsaid: bool,
+    /// The game's submissions that flip and aren't gone through that far yet, as they came: with pictures in between what came after one waits for it
+    /// (`held`). Since when nothing went on while something waits so, and for how many frames in a row it was let go.
+    flipping: VecDeque<u64>,
+    still: Option<std::time::Instant>,
+    let_go: u32,
 }
 
 /// Pictures in between that were asked for and aren't made yet.
@@ -735,7 +751,7 @@ impl Walker {
         loop {
             // New submissions: wait for one while nothing can go on, but look at parked waits every
             // millisecond (the processor may meet them).
-            let parked_only = self.queues.iter().all(|q| q.walk.is_none() && q.pending.is_empty() || q.parked.is_some());
+            let parked_only = self.queues.iter().enumerate().all(|(i, q)| q.walk.is_none() && (q.pending.is_empty() || self.held(i)) || q.parked.is_some());
             let first = if parked_only {
                 match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                     Ok(x) => x,
@@ -754,6 +770,7 @@ impl Walker {
             if any {
                 up(&self.counts.busy, from.elapsed().as_nanos() as u64);
             }
+            self.let_go(any);
             if let Some((dir, flips)) = self.keep_due.take() {
                 self.keep_frames(&rx, dir, flips);
             }
@@ -1167,7 +1184,34 @@ impl Walker {
             }
         };
         let n = self.taken;
+        if self.between && self.let_go < LET_GO && s.flips() {
+            self.flipping.push_back(n);
+        }
         self.queues[i].pending.push_back((s, n));
+    }
+
+    /// Whether what queue `i` has next is a later frame's and waits: for the flip that came before it, and for the pictures after that one to get their places. They
+    /// read what a frame's steps left on the card (the lists of lamps, of fog, of what to draw), and the next one's begin with writing over it. (The engine's own graphics
+    /// keep their order anyway. Until 2026-12-23 a builder that was late, on a crowded PC, took the next frame's compute work first: single pictures with black, coloured or
+    /// half-dark fog.)
+    fn held(&self, i: usize) -> bool {
+        let Some(&(_, came)) = self.queues[i].pending.front() else { return false };
+        self.queues[i].state.id != crate::tape::GRAPHICS && (self.flipping.front().is_some_and(|&f| came > f) || self.due.is_some() && came > self.frame.1)
+    }
+
+    /// A frame whose flip waits for work that came after it would stand still for ever: none was seen, but if nothing goes on for a tenth of a second what is held goes.
+    /// (While the engine loads, its frames stand that long by themselves.)
+    fn let_go(&mut self, any: bool) {
+        if any || self.flipping.is_empty() || !(0..self.queues.len()).any(|i| self.queues[i].walk.is_none() && self.held(i)) {
+            self.still = None;
+        } else if self.still.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_millis(100) {
+            self.flipping.clear();
+            self.still = None;
+            self.let_go += 1;
+            if self.let_go == LET_GO {
+                self.host.say(1, "render: frame after frame isn't flipped before what came after it: that goes first from now on, and pictures in between may show what the next frame does");
+            }
+        }
     }
 
     /// The value of a label as the next recorded work will find it.
@@ -1261,6 +1305,13 @@ impl Walker {
                 if self.keep_due.is_some() {
                     // (The frame just flipped is the last before those kept.)
                     return moved;
+                }
+                if self.held(i) {
+                    self.queues[i].waited = true;
+                    return moved;
+                }
+                if std::mem::take(&mut self.queues[i].waited) {
+                    up(&self.counts.held, 1);
                 }
                 let Some((s, came)) = self.queues[i].pending.pop_front() else { return moved };
                 self.turn += 1;
@@ -1444,6 +1495,15 @@ impl Walker {
                         // (What it shows is done as soon as it can be: the next frame's commands aren't waited for.)
                         at += 1;
                         self.run_of(k, list, from, at);
+                        let came = self.queues[i].came;
+                        if self.flipping.contains(&came) {
+                            self.let_go = 0;
+                        }
+                        self.flipping.retain(|&f| f > came);
+                        if self.between {
+                            // (The pictures in between come after all of the frame, the other queue's work too.)
+                            self.cut(1 - k, true);
+                        }
                         match flip {
                             Some(Flip { ticket, shown: None }) => {
                                 self.under(k).tickets.push(ticket);
@@ -1603,6 +1663,9 @@ impl Walker {
     /// A frame ended: how the next one is gone through.
     fn next_frame(&mut self) {
         self.between = self.host.between();
+        if !self.between {
+            self.flipping.clear();
+        }
         // (The same targets may mean something else now.)
         self.queues.iter_mut().for_each(|q| q.into = [u32::MAX; 3]);
     }
