@@ -4,31 +4,65 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_shader_image_load_formatted : require
-// What the upscalers want beside the scene's picture, out of what the game gives its own anti-aliasing: the depth as a plain picture,
-// where each point was the frame before in pixels from where it is now, where the picture's past is worth little, and the exposure.
+// What the upscalers want, out of what the game gives its own anti-aliasing: the scene's picture, the depth as a plain picture, where each point was the frame before in pixels from where it is
+// now, where the picture's past is worth little, and the exposure. Nothing without a number among it: an upscaler takes it into its memory and never gets rid of it (seen on 2026-12-24: DLSS black
+// until the setting was changed, after one bad frame between two sizes).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D images[];
 layout(set = 0, binding = 1) uniform writeonly image2D stores[];
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Value { float v; };
+// Points of the picture that had no number, frames whose exposure was none, all frames (counted on and on).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Wrong { uint points, exposures, frames; };
 layout(push_constant) uniform Constants {
     uvec2 size;
     uvec2 exposure;      // where the game keeps it; 0: nowhere
-    uint depth, motion, mask;
-    uint depth_to, motion_to, mask_to, exposure_to;
+    uvec2 wrong;
+    uint color, depth, motion, mask;
+    uint color_to, depth_to, motion_to, mask_to, exposure_to;
+    uint first;          // 1: the pictures it goes into hold nothing yet
 };
+// (By the bits: a compiler may take it for granted that there is none.)
+bool number(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) != 0x7F800000u;
+}
+bool number(vec3 c) {
+    return number(c.r) && number(c.g) && number(c.b);
+}
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p == ivec2(0)) {
+        atomicAdd(Wrong(wrong).frames, 1u);
         float e = (exposure.x | exposure.y) != 0 ? Value(exposure).v : 1.0;
-        imageStore(stores[exposure_to], ivec2(0), vec4(e));
+        // (Else the last one stays.)
+        if (number(e) && e > 0.0) {
+            imageStore(stores[exposure_to], ivec2(0), vec4(e));
+        } else {
+            atomicAdd(Wrong(wrong).exposures, 1u);
+            if (first != 0u) imageStore(stores[exposure_to], ivec2(0), vec4(1.0));
+        }
     }
     if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec4 c = texelFetch(images[color], p, 0);
+    if (!number(c.rgb)) {
+        // (What its neighbours are.)
+        vec3 sum = vec3(0.0);
+        float n = 0.0;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                vec3 v = texelFetch(images[color], clamp(p + ivec2(x, y), ivec2(0), ivec2(size) - 1), 0).rgb;
+                if (number(v)) { sum += v; n += 1.0; }
+            }
+        }
+        c.rgb = n > 0.0 ? sum / n : vec3(0.0);
+        atomicAdd(Wrong(wrong).points, 1u);
+    }
+    imageStore(stores[color_to], p, vec4(c.rgb, number(c.a) ? c.a : 1.0));
     imageStore(stores[depth_to], p, vec4(texelFetch(images[depth], p, 0).r));
     // (The game's: parts of the picture's width and height a point moved since the last frame. A few points have no number there, or
     // more than the whole picture.)
     vec2 m = texelFetch(images[motion], p, 0).rg;
-    if (isnan(m.x) || !(abs(m.x) <= 1.0)) m.x = 0.0;
-    if (isnan(m.y) || !(abs(m.y) <= 1.0)) m.y = 0.0;
+    if (!number(m.x) || abs(m.x) > 1.0) m.x = 0.0;
+    if (!number(m.y) || abs(m.y) > 1.0) m.y = 0.0;
     imageStore(stores[motion_to], p, vec4(-m * vec2(size), 0.0, 0.0));
     // (Its mask of what was drawn over the scene: sparks in red, a flame's body in alpha, flames and smoke in blue.)
     vec4 k = texelFetch(images[mask], p, 0);

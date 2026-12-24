@@ -241,6 +241,9 @@ pub fn follow() {
 
 // --- The frames ---------------------------------------------------------------------------------------------------------------
 
+/// So many pictures at most are recorded and not made yet: more than there ever are.
+const UNDER_WAY: u32 = 24;
+
 struct State {
     with: resolve::Resolve,
     last: Option<Instant>,
@@ -251,6 +254,11 @@ struct State {
     size: (u32, u32),
     made: u64,
     resets: u64,
+    /// The state of the engine's targets (`Images::version`); what had no number so far (`Resolve::wrong`).
+    targets: u64,
+    wrong: [u32; 2],
+    /// Pictures that got lost on their way to the card, as last said.
+    lost: u32,
     /// Held from the making of an upscaler to its third picture.
     trial: Option<Trial>,
     pictures: u32,
@@ -261,7 +269,7 @@ struct State {
 
 impl State {
     fn new(gpu: &'static gpulayer::Gpu) -> Result<State, String> {
-        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, trial: None, pictures: 0, now: None, between: 0 })
+        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, targets: 0, wrong: [0; 2], lost: 0, trial: None, pictures: 0, now: None, between: 0 })
     }
 }
 
@@ -390,7 +398,7 @@ pub fn between(k: usize, n: usize, tag: u64) -> Option<agc::build::Behind> {
     let s = g.as_mut().filter(|_| active())?;
     let (_, named, mut ask) = s.now.clone().filter(|x| x.0 == tag)?;
     // (All that moves is said to have gone from the frame's place to this picture's: the last picture between was on that way.)
-    (ask.went, ask.reset) = (1.0 / k as f32, false);
+    (ask.went, ask.reset, ask.again) = (1.0 / k as f32, false, true);
     ask.dt_ms /= (n + 1) as f32;
     match s.with.behind(images, space, named, &ask) {
         Ok(b) => {
@@ -446,6 +454,26 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     if s.made > 0 && flip > s.flip + 2 {
         why.push(format!("none for {} frames", flip - s.flip));
     }
+    // (Another size, another upscaler: the engine makes its targets anew, twice in a row at that, and its first frames then hold anything.)
+    let targets = images.version();
+    if std::mem::replace(&mut s.targets, targets) != targets && s.made > 0 {
+        why.push("the frame's targets were made anew".into());
+    }
+    let wrong = s.with.wrong();
+    if wrong != s.wrong {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed).is_power_of_two() {
+            crate::info!("render: upscaler: {} points of its pictures had no number so far and got their neighbours', {} frames no exposure and got the last one's", wrong[0], wrong[1]);
+        }
+        s.wrong = wrong;
+    }
+    // (What was recorded has to come to the card: an upscaler whose first commands got lost never works again.)
+    let (given, made) = s.with.given();
+    let lost = given.wrapping_sub(made).saturating_sub(UNDER_WAY);
+    if lost > s.lost {
+        crate::warn!("render: upscaler: {lost} of its {given} pictures never came to the card");
+        s.lost = lost * 2;
+    }
     // (A scene's own exposure against another's; the eye's adaptation moves it by a few percent a frame.)
     let mut e = [0u32];
     let e = if read(n.exposure, &mut e) { f32::from_bits(e[0]) } else { 0.0 };
@@ -472,6 +500,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         // (It made pictures since the frame before: the last of them was nearer.)
         went: 1.0 / (std::mem::take(&mut s.between) + 1) as f32,
         reset: !why.is_empty(),
+        again: false,
         raw: RAW.load(Relaxed),
         dt_ms: s.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0),
         near: c.map_or(0.05, |c| c.near),
@@ -487,7 +516,9 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     }
     let size = n.size;
     HELD.store(true, Relaxed);
-    s.now = Some((tag, n.clone(), ask));
+    // (For the pictures between this frame and the next, once it has one of the upscaler's itself.)
+    s.now = None;
+    let now_ = (tag, n.clone(), ask);
     let made = s.with.behind(images, space, n, &ask);
     LARGER.store(matches!(made, Ok(Some(_))) && ask.output != size, Relaxed);
     if made.is_err() {
@@ -496,6 +527,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     (s.flip, s.cam) = (flip, cam);
     // (Being made, on a thread of its own.)
     let Some(work) = made? else { return Ok(None) };
+    s.now = Some(now_);
     if s.pictures == 0 {
         crate::info!("render: {} makes the picture, {}x{} from {}x{}", m.vendor_name(), ask.output.0, ask.output.1, size.0, size.1);
     }

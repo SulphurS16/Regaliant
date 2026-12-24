@@ -1354,6 +1354,42 @@ mod tests {
         assert_eq!(read_pipeline(&mut In(&pipeline_record(&k)[4..])), Some(k));
     }
 
+    /// The variants of samplers (`rdna::translate::native::SAMPLER_VARIANTS`) a module reads: what is added to a sampler's number times four.
+    fn sampler_variants(spirv: &[u32]) -> Vec<u32> {
+        let (mut at, mut numbers, mut rows, mut out) = (5, HashMap::new(), Vec::new(), Vec::new());
+        while at < spirv.len() {
+            let (n, op) = ((spirv[at] >> 16) as usize, spirv[at] & 0xFFFF);
+            let w = &spirv[at..at + n];
+            match op {
+                // (OpConstant, OpIMul, OpIAdd.)
+                43 if n == 4 => drop(numbers.insert(w[2], w[3])),
+                132 if numbers.get(&w[4]) == Some(&rdna::translate::native::SAMPLER_VARIANTS) => rows.push(w[2]),
+                128 if rows.contains(&w[3]) => out.push(numbers[&w[4]]),
+                _ => {}
+            }
+            at += n;
+        }
+        out
+    }
+
+    /// A level a program chose itself is never moved by the upscalers' finer levels, whether its sampler reads otherwise too or not
+    /// (sprites took the light of others, 2026-12-24).
+    #[test]
+    fn a_level_a_program_chose() {
+        // s_load_dwordx8 s[8:15], s[0:1], 0x0; s_load_dwordx8 s[16:23], s[0:1], 0x20; s_load_dwordx4 s[4:7], s[0:1], 0x40; v_mov_b32 v0 to v2, 0
+        let begin = [0xF40C_0200, 0xFA00_0000, 0xF40C_0400, 0xFA00_0020, 0xF408_0100, 0xFA00_0040, 0x7E00_0280, 0x7E02_0280, 0x7E04_0280];
+        // image_sample_l v3, v[0:2], s[8:15], s[4:7] dmask 1 dim 2d; image_sample v3, v[0:1], the same; image_store v3, v[0:1], s[16:23]; s_endpgm
+        let (chosen, plain, end) = ([0xF090_0108, 0x0022_0300], [0xF080_0108, 0x0022_0300], [0xF020_0108, 0x0004_0300, 0xBF81_0000]);
+        let of = |l: &[&[u32]]| {
+            let (out, ..) = compute_module(&[&begin[..], &l.concat(), &end].concat(), [8, 8, 1], 2 << 1, false, false, false, None).unwrap();
+            let mut v = sampler_variants(&out.spirv);
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        assert_eq!((of(&[&chosen]), of(&[&plain]), of(&[&chosen, &end[..2], &plain])), (vec![2], vec![0], vec![0, 2]));
+    }
+
     /// Two who need one thing at once: made once, both have it.
     #[test]
     fn a_thing_is_made_once() {

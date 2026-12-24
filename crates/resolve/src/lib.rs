@@ -168,6 +168,8 @@ pub struct Ask {
     pub went: f32,
     /// What came before says nothing about this frame.
     pub reset: bool,
+    /// For a picture between two frames: the upscaler that made the frame's makes it too, and none is made or put away for it.
+    pub again: bool,
     /// The scene's picture as it was drawn in place of the upscaler's (a test: how far each frame was moved).
     pub raw: bool,
     pub dt_ms: f32,
@@ -202,6 +204,7 @@ struct Made {
     method: Method,
     key: Key,
     backend: Box<dyn Backend>,
+    color: Own,
     depth: Own,
     motion: Own,
     mask: Own,
@@ -270,8 +273,10 @@ pub struct Resolve {
     making: Option<Making>,
     /// Upscalers of other sizes, by the submission after which the card is done with them.
     old: Vec<(gpu::Point, Box<dyn Backend>)>,
-    /// Views of the game's pictures.
-    seen: Vec<(Arc<Tex>, View)>,
+    /// What the inputs' program counted of what had no number, on the card and as the processor reads it; whether there is nothing in it yet.
+    wrong: Option<(gpu::Buffer, gpu::Buffer, bool)>,
+    /// How many pictures were recorded.
+    given: u32,
 }
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -281,7 +286,7 @@ fn words(b: &[u8]) -> Vec<u32> {
 impl Resolve {
     pub fn new(gpu: &'static Gpu) -> Result<Resolve, String> {
         let program = |b: &[u8]| gpu.module(&words(b)).and_then(|m| gpu.compute(&m, 0));
-        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), seen: Vec::new() })
+        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), wrong: None, given: 0 })
     }
 
     /// The images of a larger picture go, once no work under way holds them.
@@ -323,17 +328,20 @@ impl Resolve {
         Ok(())
     }
 
-    fn view(&mut self, t: &Arc<Tex>) -> Result<Img, String> {
-        if let Some((x, v)) = self.seen.iter().find(|s| Arc::ptr_eq(&s.0, t)) {
-            return Ok(Img::of(&x.image, v));
-        }
-        let v = self.gpu.view(&t.image, &ViewDesc { kind: ViewKind::D2, format: t.image.desc.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpu::IDENTITY, usage: usage::SAMPLED })?;
-        if self.seen.len() >= 4 {
-            self.seen.remove(0);
-        }
-        self.seen.push((t.clone(), v));
-        let (x, v) = self.seen.last().unwrap();
-        Ok(Img::of(&x.image, v))
+    /// Points of the pictures that had no number so far, frames whose exposure was none (as the card had counted a few frames ago).
+    pub fn wrong(&self) -> [u32; 2] {
+        let n = self.counted();
+        [n[0], n[1]]
+    }
+
+    /// The upscalers' pictures recorded so far, and how many the card has made of them: those under way are missing, no others.
+    pub fn given(&self) -> (u32, u32) {
+        (self.given, self.counted()[2])
+    }
+
+    fn counted(&self) -> [u32; 3] {
+        // SAFETY: mapped, as large; the card writes it now and then.
+        self.wrong.as_ref().map_or([0; 3], |w| unsafe { (w.1.ptr() as *const [u32; 3]).read_volatile() })
     }
 
     /// The commands that make the picture anew behind the step (`n`), in its place; `exposure`: where the card finds the exposure (0:
@@ -347,6 +355,11 @@ impl Resolve {
         // (XeSS keeps to an exposure of its own.)
         let key = Key { render: n.size, output, ldr: false, exposed: exposure != 0 && a.method != Method::Xess, masked: true, preset: a.preset };
         if self.made.as_ref().is_none_or(|m| (m.method, m.key) != (a.method, key)) {
+            // (Its work would take the place of the frame's own, which had none: it would never reach the card. An upscaler that began in
+            // such a picture was never set up: DLSS black, or its first picture for good, until 2026-12-24.)
+            if a.again {
+                return Ok(None);
+            }
             self.rest(images);
             let making = match self.making.take() {
                 Some(x) if (x.method, x.key) == (a.method, key) => x,
@@ -369,6 +382,7 @@ impl Resolve {
                 method: a.method,
                 key,
                 backend,
+                color: own(Format::RGBA16F, n.size)?,
                 depth: own(Format::R32F, n.size)?,
                 motion: own(Format::RG16F, n.size)?,
                 mask: own(Format::R8, n.size)?,
@@ -387,11 +401,18 @@ impl Resolve {
             (l.result, l.into) = (n.output.t.base, 0);
             l.up.first
         };
-        let color = self.view(&n.color)?;
+        if self.wrong.is_none() {
+            self.wrong = Some((gpu.buffer(16)?, gpu.readback_buffer(16)?, true));
+        }
+        let (wrong, told, new) = self.wrong.as_mut().map(|w| (&w.0, &w.1, std::mem::take(&mut w.2))).unwrap();
         let m = self.made.as_mut().unwrap();
         let mut c = self.gpu.commands()?;
         c.label("the upscaler");
-        let own = [&m.depth, &m.motion, &m.mask, &m.exposure, &m.output];
+        if new {
+            c.fill_buffer(wrong, 0, 16, 0);
+            c.buffers(Access::CopyTo, Access::Compute);
+        }
+        let own = [&m.color, &m.depth, &m.motion, &m.mask, &m.exposure, &m.output];
         for x in own {
             // (Their first use: into the layout every image here keeps.)
             c.image(&x.image, if m.fresh { Access::Nothing } else { Access::Compute }, Access::Compute);
@@ -400,9 +421,14 @@ impl Resolve {
         let groups = |s: (u32, u32)| (s.0.div_ceil(8), s.1.div_ceil(8));
         let e = [exposure as u32, (exposure >> 32) as u32];
         let g = groups(n.size);
-        c.compute(&self.inputs, &[n.size.0, n.size.1, e[0], e[1], n.numbers[1], n.numbers[2], n.numbers[3], m.depth.slots.first, m.motion.slots.first, m.mask.slots.first, m.exposure.slots.first], g.0, g.1, 1);
+        let w = [wrong.address as u32, (wrong.address >> 32) as u32];
+        let to_ = [&m.color, &m.depth, &m.motion, &m.mask, &m.exposure].map(|o| o.slots.first);
+        c.compute(&self.inputs, &[n.size.0, n.size.1, e[0], e[1], w[0], w[1], n.numbers[0], n.numbers[1], n.numbers[2], n.numbers[3], to_[0], to_[1], to_[2], to_[3], to_[4], m.fresh as u32], g.0, g.1, 1);
         c.buffers(Access::Compute, Access::Work);
-        let (depth, motion, mask, expo, output) = (m.depth.img(), m.motion.img(), m.mask.img(), m.exposure.img(), m.output.img());
+        c.buffers(Access::Work, Access::CopyFrom);
+        c.barriers();
+        c.copy_buffer(wrong, 0, told, 0, 16);
+        let (color, depth, motion, mask, expo, output) = (m.color.img(), m.depth.img(), m.motion.img(), m.mask.img(), m.exposure.img(), m.output.img());
         let f = Frame {
             color: &color,
             mv: &motion,
@@ -431,12 +457,13 @@ impl Resolve {
         c.barriers();
         let g = groups(key.output);
         let scale = (n.size.0 as f32 / key.output.0 as f32, n.size.1 as f32 / key.output.1 as f32);
-        c.compute(&self.merge, &[key.output.0, key.output.1, e[0], e[1], scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to], g.0, g.1, 1);
+        c.compute(&self.merge, &[key.output.0, key.output.1, scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to, m.exposure.slots.first], g.0, g.1, 1);
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
         let mut held = vec![n.color, n.depth, n.motion, n.mask, n.output];
         held.extend(self.larger.as_ref().map(|l| l.up.clone()));
+        self.given = self.given.wrapping_add(1);
         Ok(Some(Behind { work: c.finish(), held, comes: Comes::Anew }))
     }
 

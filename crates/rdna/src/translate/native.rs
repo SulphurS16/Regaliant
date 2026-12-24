@@ -934,10 +934,13 @@ pub(crate) fn sampler_placeholder(tr: &mut T, i: usize, compare: bool) -> R<Word
 
 /// The placeholder of sampler resource `i` for an explicit-level sample (`explicit_lod`): its
 /// handle's third dword when the program's other samples use it too (`Handle::unbiased`), else
-/// its plain one.
+/// its plain one, which the executor fills with the sampler without the bias. With numbers
+/// (`Spec::numbers`) nobody fills anything: the variant without the bias always. (Until 2026-12-24
+/// only where other samples used it too: with an upscaler the light of sprites was read a level
+/// too fine, which holds other sprites' light, and reflections were too sharp.)
 pub(crate) fn sampler_placeholder_unbiased(tr: &mut T, i: usize) -> R<Word> {
     let h = heap(tr)?.handle(i)?;
-    if h.dwords < 3 {
+    if h.dwords < 3 && !tr.spec.numbers {
         return sampler_placeholder(tr, i, false);
     }
     if let Some(&v) = tr.unbiased_sampler_vars.get(&i) {
