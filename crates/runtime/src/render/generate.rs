@@ -1,8 +1,8 @@
 //! Generated pictures (the owner, 2026-12-24: frame generation as an option for players): between every two pictures shown, the engine's and those between them alike, up to
 //! three more by NVIDIA's DLSS Frame Generation or one by AMD's FSR (`upscale::generate`).
 //!
-//! What they are made from: the finished picture and the same without the interface (the output pass drawn once more with an empty layer, `resolve::Resolve::output`), how much
-//! of each point the interface covers, the scene's depth and motion (behind the anti-aliasing, `Resolve::moves`), the camera of both pictures. Made right before the picture is
+//! What they are made from: the finished picture without the interface (the output pass drawn once more with an empty layer, `resolve::Resolve::output`), the scene's depth and motion (behind the anti-aliasing, `Resolve::moves`), the camera of both pictures. The interface is laid over what comes of
+//! it (`Resolve::lay_over`): given the whole picture, NVIDIA's pulled the ends of the bars along with what moved behind them, whatever it was told of the interface. Made right before the picture is
 //! drawn into the window (`present`), in the same commands, and as large as it is shown there (the game's own is 3840x2160 whatever the window is, and what they cost goes by
 //! the size): each generated one goes into an image of the window's of its own and is shown first, the finished one after them,
 //! each at its share of the time to the next picture (`present::show`). So everything comes that much later: the price of all frame generation, and why it is off by default.
@@ -209,8 +209,7 @@ struct Made {
     by: Box<dyn Generator>,
     /// The finished picture and the one without the interface, as large as they are shown.
     whole: [Own; 2],
-    /// What the interface covers; the generated ones.
-    covered: Own,
+    /// The generated ones.
     out: Vec<Own>,
     /// Nothing in them yet.
     fresh: bool,
@@ -345,7 +344,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
             };
             let out = (0..by.most()).map(|_| Own::new(gpu, f.format, size, false)).collect::<Result<Vec<_>, String>>()?;
             crate::info!("render: generated pictures: {} makes up to {} between two, {}x{} {:?}, the scene's {}x{}", maker.name(), by.most(), size.0, size.1, key.format, render.0, render.1);
-            s.made = Some(Made { maker, key, by, whole: [Own::new(gpu, f.format, size, true)?, Own::new(gpu, f.format, size, true)?], covered: Own::new(gpu, Format::R8, size, false)?, out, fresh: true, pictures: 0 });
+            s.made = Some(Made { maker, key, by, whole: [Own::new(gpu, f.format, size, true)?, Own::new(gpu, f.format, size, true)?], out, fresh: true, pictures: 0 });
         }
         let m = s.made.as_mut().unwrap();
         if s.bare.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.0, bare)) {
@@ -364,7 +363,6 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         c.label("generated pictures");
         // (All it reads was drawn before in this queue.)
         let first = if std::mem::take(&mut m.fresh) { Access::Nothing } else { Access::Work };
-        c.image(&m.covered.image, first, Access::Work);
         m.out.iter().for_each(|o| c.image(&o.image, first, Access::Work));
         m.whole.iter().for_each(|o| c.image(&o.image, first, Access::Color));
         c.buffers(Access::Work, Access::Work);
@@ -375,19 +373,17 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
             c.end();
         }
         m.whole.iter().for_each(|o| c.image(&o.image, Access::Color, Access::Work));
-        c.barriers();
-        with.cover(c, size, m.covered.slots.first);
-        c.buffers(Access::Compute, Access::All);
+        c.buffers(Access::Work, Access::All);
         c.barriers();
         let of = |o: &Own| Img::of(&o.image, &o.view);
-        let (picture, plain, covered) = (of(&m.whole[0]), of(&m.whole[1]), of(&m.covered));
+        let plain = of(&m.whole[1]);
         // (Where none is to come, one that is shown nowhere: both makers' keep the picture for the next time as they make one.)
         let to: Vec<Img> = m.out[..n.max(1)].iter().map(of).collect();
         m.pictures += 1;
         let given = Given {
-            picture: &picture,
-            bare: Some(&plain),
-            covered: Some(&covered),
+            picture: &plain,
+            bare: None,
+            covered: None,
             depth: &depth,
             motion: &motion,
             scale: (went, went),
@@ -402,6 +398,11 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         c.lend(|cb| r = m.by.generate(cb, &given, &to));
         r?;
         c.buffers(Access::All, Access::Work);
+        c.barriers();
+        for o in &m.out[..n] {
+            with.lay_over(c, size, m.whole[0].slots.first, m.whole[1].slots.first, o.slots.first);
+        }
+        c.buffers(Access::Compute, Access::Work);
         c.barriers();
         c.label_end();
         // (It came through its first pictures: a start that ends later wasn't ended by it.)

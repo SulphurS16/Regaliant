@@ -26,6 +26,7 @@ pub mod keep;
 pub mod known;
 pub mod made;
 pub mod outline;
+pub mod places;
 pub mod programs;
 pub mod quick;
 mod record;

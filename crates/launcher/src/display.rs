@@ -16,6 +16,7 @@ const ID_RES: i32 = 403;
 const ID_RATE: i32 = 404;
 const ID_SCALE: i32 = 405;
 const ID_LIMIT: i32 = 406;
+const ID_NUMBER: i32 = 407;
 
 /// The page's index among the tabs.
 pub const PAGE: usize = 1;
@@ -23,7 +24,6 @@ pub const PAGE: usize = 1;
 const MODES: [&str; 3] = ["Windowed", "Borderless fullscreen", "Fullscreen"];
 /// The game's Render Scale options (the PC tab's: option 0 the Visual Mode's own size).
 const SCALES: [&str; 10] = ["Visual Mode (the game's own)", "50%", "60%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"];
-const LIMITS: [&str; 3] = ["30 FPS", "60 FPS (the original)", "Uncapped"];
 
 #[derive(Default)]
 pub struct Page {
@@ -33,12 +33,16 @@ pub struct Page {
     rate: usize,
     scale: usize,
     limit: usize,
+    /// The player's own number for it.
+    number: usize,
     note: usize,
     /// The monitors listed (device names, the primary first) and the chosen one's resolutions
     /// and rates as listed.
     monitors: Vec<disp::Monitor>,
     resolutions: Vec<(u32, u32)>,
     rates: Vec<u32>,
+    /// The number is being put in by the page, not typed.
+    filling: bool,
 }
 
 fn h(v: usize) -> HWND {
@@ -68,6 +72,16 @@ unsafe fn selected(c: HWND) -> usize {
 fn setting(app: &App, id: &str) -> Option<u32> {
     let key = format!("Setting_PC_{id}");
     dsconfig::paths::read_kv(&app.paths.settings_file()).into_iter().find(|(k, _)| *k == key).and_then(|(_, v)| v.parse().ok())
+}
+
+/// Which of the frame rate limits is set (by its number until 0.2.3, where only that is there).
+fn limit(app: &App) -> u32 {
+    setting(app, "FrameLimit").or_else(|| setting(app, "FrameRateLimit").map(disp::limit_of_old)).unwrap_or(1)
+}
+
+/// The player's own number for the limit.
+fn number(app: &App) -> u32 {
+    setting(app, "FrameLimitNumber").unwrap_or(disp::NUMBERS.2).clamp(disp::NUMBERS.0, disp::NUMBERS.1)
 }
 
 /// Sets PC settings in pcsettings.txt (its other lines kept as they are).
@@ -105,6 +119,14 @@ pub fn build(app: &mut App) {
             hs.push(app.put(PAGE, combo(&b, r, *id), r) as usize);
         }
         (app.display.mode, app.display.monitor, app.display.res, app.display.rate, app.display.scale, app.display.limit) = (hs[0], hs[1], hs[2], hs[3], hs[4], hs[5]);
+        let y = 108 + 40 * 5;
+        let r = (570, y, 60, 25);
+        let n = app.put(PAGE, b.edit("", r, ID_NUMBER), r);
+        SetWindowLongPtrW(n, GWL_STYLE, GetWindowLongPtrW(n, GWL_STYLE) | ES_NUMBER as isize);
+        SendMessageW(n, windows_sys::Win32::UI::Controls::EM_LIMITTEXT, 3, 0);
+        app.display.number = n as usize;
+        let r = (638, y + 4, 100, 22);
+        app.put(PAGE, b.label("FPS (custom)", r, -1), r);
         let r = (16, 356, 748, 60);
         app.display.note = app.put(PAGE, b.label("", r, -1), r) as usize;
     }
@@ -126,8 +148,11 @@ pub fn refresh(app: &mut App) {
         fill(h(app.display.mode), &MODES.iter().map(|s| s.to_string()).collect::<Vec<_>>(), setting(app, "WindowMode").unwrap_or(0) as usize);
         fill(h(app.display.monitor), &mons, mon_i);
         fill(h(app.display.scale), &SCALES.iter().map(|s| s.to_string()).collect::<Vec<_>>(), setting(app, "RenderScale").unwrap_or(0) as usize);
-        fill(h(app.display.limit), &LIMITS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), setting(app, "FrameRateLimit").unwrap_or(1) as usize);
+        fill(h(app.display.limit), &disp::LIMITS.iter().map(|l| if l.1 == 60 { format!("{} (the original)", l.0) } else { l.0.to_string() }).collect::<Vec<_>>(), limit(app) as usize);
     }
+    app.display.filling = true;
+    unsafe { ui::set_text(h(app.display.number), &number(app).to_string()) };
+    app.display.filling = false;
     modes_for(app, mon_i, &choice);
     update(app);
     crate::dlss::refresh(app);
@@ -170,6 +195,7 @@ pub fn update(app: &App) {
         for c in [app.display.res, app.display.rate] {
             ui::enable(h(c), !running && fullscreen);
         }
+        ui::enable(h(app.display.number), !running && disp::LIMITS.get(selected(h(app.display.limit))).is_some_and(|l| l.1 == disp::CUSTOM));
         let note = if running {
             "The game is running. Change these in its SETTINGS > PC tab, or here after it ends."
         } else if fullscreen {
@@ -190,8 +216,13 @@ fn save(app: &mut App) {
         res: res_i.checked_sub(1).and_then(|i| app.display.resolutions.get(i).copied()),
         hz: rate_i.checked_sub(1).and_then(|i| app.display.rates.get(i).copied()).unwrap_or(0),
     };
-    let r = set_settings(app, &[("WindowMode", mode as u32), ("RenderScale", scale as u32), ("FrameRateLimit", limit as u32)]).and_then(|_| disp::write_choice(&app.paths.display_file(), &choice));
+    // (While it is being typed the number may be too small still: the one there was stays until it isn't.)
+    let own = unsafe { ui::get_text(h(app.display.number)) }.trim().parse::<u32>().ok().filter(|n| (disp::NUMBERS.0..=disp::NUMBERS.1).contains(n));
+    let mut values = vec![("WindowMode", mode as u32), ("RenderScale", scale as u32), ("FrameLimit", limit as u32)];
+    values.extend(own.filter(|&n| n != number(app)).map(|n| ("FrameLimitNumber", n)));
+    let r = set_settings(app, &values).and_then(|_| disp::write_choice(&app.paths.display_file(), &choice));
     match r {
+        Ok(()) if own.is_none() => app.set_status(&format!("The custom frame rate can be {} to {}.", disp::NUMBERS.0, disp::NUMBERS.1)),
         Ok(()) => app.set_status("Display settings saved for the next start."),
         Err(e) => app.set_status(&format!("Could not save the display settings: {e}")),
     }
@@ -199,6 +230,19 @@ fn save(app: &mut App) {
 }
 
 pub fn command(app: &mut App, id: i32, code: u32) {
+    if id == ID_NUMBER {
+        match code {
+            EN_CHANGE if !app.display.filling => save(app),
+            // (Left with something that is no such number: the one that counts shows again.)
+            EN_KILLFOCUS => {
+                app.display.filling = true;
+                unsafe { ui::set_text(h(app.display.number), &number(app).to_string()) };
+                app.display.filling = false;
+            }
+            _ => {}
+        }
+        return;
+    }
     if code != CBN_SELCHANGE {
         return;
     }

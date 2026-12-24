@@ -277,10 +277,12 @@ fn vblank_thread() {
         // (With pictures between them the engine's frames have their share of it: `render::between::share`.)
         let share = crate::render::between::share();
         let limit_gap = |flip_rate: u32| -> Duration {
-            if uncapped {
-                return crate::render::between::least_apart();
-            }
             let cap = crate::gpu::tune::frame_cap();
+            if uncapped {
+                // (A limit above the title's own: 90 frames a second and more.)
+                let least = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { Duration::ZERO };
+                return crate::render::between::least_apart().max(least);
+            }
             let own = base * (flip_rate + 1);
             // (And so many refreshes as there are pictures to show for each, generated ones with them.)
             if cap > 0 { own.max(Duration::from_secs_f64(share as f64 / cap as f64)).max(if crate::render::generate::share() > 1 { crate::render::between::least_apart() } else { Duration::ZERO }) } else { own }
@@ -345,10 +347,12 @@ fn vblank_thread() {
             let cap = crate::gpu::tune::frame_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
-            let limit_fps: Option<f64> = (!uncapped).then(|| {
+            let limit_fps: Option<f64> = if uncapped {
+                (cap > 0).then(|| cap as f64 / share as f64)
+            } else {
                 let own = 1.0 / (base * (p.flip_rate + 1)).as_secs_f64();
-                if cap > 0 { own.min(cap as f64 / share as f64) } else { own }
-            });
+                Some(if cap > 0 { own.min(cap as f64 / share as f64) } else { own })
+            };
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
             let (interval, pace): (u64, Duration) = match locked {
                 Some(display) if grid => {
@@ -379,13 +383,14 @@ fn vblank_thread() {
                     if cap > 0 {
                         interval = interval.max((min_gap.as_secs_f64() / period.as_secs_f64() - 0.01).ceil().max(1.0) as u64);
                     }
-                    (interval, if uncapped || hz.is_some() { Duration::ZERO } else { period * interval as u32 })
+                    (interval, if uncapped && cap == 0 || hz.is_some() { Duration::ZERO } else { period * interval as u32 })
                 }
             };
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
             let mixed = grid && locked.is_some() && mix_r > 0.0;
             let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if mixed { mix_r.floor() as u32 } else if locked.is_some() && grid { interval as u32 } else { 0 }, (pace.as_micros() as u64 + 50) / 100);
-            if kind != logged || cap != last_cap {
+            // (And by a fiftieth no other one: at 165 Hz the measured period lies on the border between two tenths, and every tick had its line.)
+            if (kind.0, kind.1) != (logged.0, logged.1) || kind.2.abs_diff(logged.2) > 1 + logged.2 / 50 || cap != last_cap {
                 logged = kind;
                 last_cap = cap;
                 crate::displayclock::FLIPS_APART.store(kind.1, std::sync::atomic::Ordering::Relaxed);

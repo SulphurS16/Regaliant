@@ -52,6 +52,8 @@ impl Own {
 /// A picture that stays on the card.
 struct Kept {
     number: u64,
+    /// Made between two others.
+    made: bool,
     /// As it was shown; its brightness four and sixteen times smaller.
     whole: Own,
     small: [Own; 2],
@@ -113,7 +115,7 @@ impl Watch {
         let mut kept = Vec::new();
         for _ in 0..STAY {
             let small = |by: u32| Own::new(gpu, (size.0.div_ceil(by), size.1.div_ceil(by)), Format(54), true);
-            kept.push(Kept { number: 0, whole: Own::new(gpu, size, format, false)?, small: [small(4)?, small(16)?], ways: [gpu.buffer(ways)?, gpu.buffer(ways)?] });
+            kept.push(Kept { number: 0, made: false, whole: Own::new(gpu, size, format, false)?, small: [small(4)?, small(16)?], ways: [gpu.buffer(ways)?, gpu.buffer(ways)?] });
         }
         Ok(Watch { gpu, programs, size, format, linear, kept, steps: [gpu.buffer(ways)?, gpu.buffer(ways)?], cells: gpu.buffer(cells)?, next: 0, spare: Vec::new() })
     }
@@ -141,16 +143,16 @@ impl Watch {
         self.kept.iter().position(|k| number > 0 && k.number == number)
     }
 
-    /// Takes the picture `image` (readable for copies now) as number `number`, one more than the last (from 1 on), and records what there is to say of the
-    /// pictures before it that it completes.
-    pub fn take(&mut self, c: &mut Commands, image: &Image, number: u64) -> Result<Vec<Look>, String> {
+    /// Takes the picture `image` (readable for copies now) as number `number`, one more than the last (from 1 on), `made` between two others or not, and records what
+    /// there is to say of the pictures before it that it completes.
+    pub fn take(&mut self, c: &mut Commands, image: &Image, number: u64, made: bool) -> Result<Vec<Look>, String> {
         let i = self.next;
         self.next = (i + 1) % STAY;
         c.label("the watch");
         let (size, grid) = (self.size, self.grid());
         let all = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [size.0, size.1, 1] };
         let k = &mut self.kept[i];
-        k.number = number;
+        (k.number, k.made) = (number, made);
         c.image(&k.whole.image, Access::Nothing, Access::CopyTo);
         c.barriers();
         c.copy_image(image, &all, &k.whole.image, &all);
@@ -197,7 +199,7 @@ impl Watch {
             c.barriers();
             let [l, e, o] = [two(&now.ways[at]), two(&then.ways[at]), two(&self.cells)];
             let mut w = vec![l[0], l[1], e[0], e[1], o[0], o[1], size.0, size.1, grid.0, grid.1];
-            w.extend([self.kept[f].whole.slot.first, then.whole.slot.first, now.whole.slot.first, self.linear as u32, NEAR.to_bits(), FAR.to_bits()]);
+            w.extend([self.kept[f].whole.slot.first, then.whole.slot.first, now.whole.slot.first, self.linear as u32 | (then.made as u32) << 1, NEAR.to_bits(), FAR.to_bits()]);
             c.compute(&self.programs[2], &w, size.0.div_ceil(8), size.1.div_ceil(8), 1);
             c.buffers(Access::Compute, Access::CopyFrom);
             c.barriers();

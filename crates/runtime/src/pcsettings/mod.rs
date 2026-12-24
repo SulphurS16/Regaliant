@@ -49,6 +49,8 @@ pub enum ItemKind {
     /// Options and the default's index.
     Choice(Vec<String>, u32),
     Slider { min: f32, max: f32, default: f32 },
+    /// A whole number from one to another, each an option with this text after it. Kept as the number.
+    Number { min: u32, max: u32, default: u32, unit: &'static str },
     /// A trophy's state (Locked, Unlocked: the port answers it live, changes are ignored).
     Status(u32),
     /// The trophies of a grade unlocked: "k / all" (live, read-only).
@@ -83,6 +85,7 @@ impl Item {
             ItemKind::Toggle(_) => vec![("BOOL_OFF".into(), None), ("BOOL_ON".into(), None)],
             ItemKind::Choice(opts, _) | ItemKind::Preset(opts) => opts.iter().enumerate().map(|(i, o)| (self.text_key(&format!("_{i}")), Some(o.clone()))).collect(),
             ItemKind::Slider { .. } => Vec::new(),
+            ItemKind::Number { min, max, unit, .. } => (*min..=*max).map(|n| (self.text_key(&format!("_{n}")), Some(format!("{n}{unit}")))).collect(),
             ItemKind::Status(_) => vec![("PC_TROPHY_LOCKED".into(), Some("Locked".into())), ("PC_TROPHY_UNLOCKED".into(), Some("Unlocked".into()))],
             ItemKind::Count(g, all) => (0..=*all).map(|k| (format!("PC_TROPHY_COUNT_{g}_{k}"), Some(format!("{k} / {all}")))).collect(),
             ItemKind::Binding(_) => bindings::inputs()
@@ -115,6 +118,7 @@ impl Item {
             ItemKind::Toggle(on) => (store::Kind::Int, *on as u32, None),
             ItemKind::Choice(_, d) => (store::Kind::Int, *d, None),
             ItemKind::Slider { default, .. } => (store::Kind::Float, default.to_bits(), None),
+            ItemKind::Number { min, max, default, .. } => (store::Kind::Int, *default, Some(store::Live::Number(*min, *max))),
             ItemKind::Status(id) => (store::Kind::Int, 0, Some(store::Live::Trophy(*id))),
             ItemKind::Count(g, _) => (store::Kind::Int, 0, Some(store::Live::Count(*g))),
             ItemKind::Binding(a) => (store::Kind::Int, 0, Some(store::Live::Binding(*a))),
@@ -175,10 +179,16 @@ pub fn items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Native AA"), s("Quality"), s("Balanced"), s("Performance"), s("Ultra Performance")], 1),
         },
         Item {
-            id: s("FrameRateLimit"),
+            id: s("FrameLimit"),
             label: s("Frame Rate Limit"),
-            tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready."),
-            kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped")], 1),
+            tooltip: s("60 FPS is the original. Display Rate follows the screen, and Uncapped goes beyond it."),
+            kind: ItemKind::Choice(dsconfig::display::LIMITS.iter().map(|l| s(l.0)).collect(), 1),
+        },
+        Item {
+            id: s("FrameLimitNumber"),
+            label: s("Custom Frame Rate"),
+            tooltip: s("The limit when Frame Rate Limit is set to Custom."),
+            kind: ItemKind::Number { min: dsconfig::display::NUMBERS.0, max: dsconfig::display::NUMBERS.1, default: dsconfig::display::NUMBERS.2, unit: " FPS" },
         },
         Item {
             id: s("MouseSensitivity"),
@@ -459,20 +469,30 @@ pub fn apply() {
     convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));
     crate::hle::libs::audio2::OUTPUT_CHOICE.store(get("AudioOutput").unwrap_or(0).min(5), std::sync::atomic::Ordering::Relaxed);
     crate::hle::libs::audio2::PAD_SPEAKER.store(get("PadSpeaker") == Some(1), std::sync::atomic::Ordering::Relaxed);
-    // Frame Rate Limit: 0 30 FPS (`tune frame_cap` 30), 1 60 FPS (the original's: the title
-    // flips at every 59.94 Hz vblank), 2 Uncapped (`tune uncapped`). Set when it changes (at
-    // start only away from the default), and as defaults: DS_FRAME_CAP and DS_UNCAPPED, and
-    // scripts' `tune` lines, still decide where they are given.
-    static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    let limit = get("FrameRateLimit").unwrap_or(1).min(2);
-    let was = FRAME_LIMIT.swap(limit, std::sync::atomic::Ordering::Relaxed);
-    if was != limit && !(was == u32::MAX && limit == 1) {
-        crate::gpu::tune::set_default("frame_cap", if limit == 0 { 30 } else { 0 });
-        crate::gpu::tune::set_default("uncapped", (limit == 2) as u64);
-        crate::info!("pc settings: Frame Rate Limit {}", ["30 FPS", "60 FPS", "Uncapped"][limit as usize]);
+    // Frame Rate Limit: 30 FPS (`tune frame_cap` 30), 60 FPS (the original's: the title flips at
+    // every 59.94 Hz vblank); above, none of the title's own (`tune uncapped`) and the number as
+    // the cap, or none (the display's rate, or not even that: `render::present::beyond`). Set when
+    // it changes (at start only away from the default), and as defaults: DS_FRAME_CAP and
+    // DS_UNCAPPED, and scripts' `tune` lines, still decide where they are given.
+    // (Kept as what it stands for: the frames a second, 0 the display's rate, `u32::MAX` none.)
+    static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NOT_YET);
+    const NOT_YET: u32 = u32::MAX - 7;
+    let fps = dsconfig::display::limit_fps(get("FrameLimit").unwrap_or(1), store::raw_value("Setting_PC_FrameLimitNumber").unwrap_or(dsconfig::display::NUMBERS.2));
+    // (More than the title's own 60 a second.)
+    let above = |fps: u32| fps == 0 || fps > 60;
+    let was = FRAME_LIMIT.swap(fps, std::sync::atomic::Ordering::Relaxed);
+    if was != fps && !(was == NOT_YET && fps == 60) {
+        crate::gpu::tune::set_default("frame_cap", if fps == 60 || fps == u32::MAX { 0 } else { fps as u64 });
+        crate::gpu::tune::set_default("uncapped", above(fps) as u64);
+        crate::render::present::beyond(fps == u32::MAX);
+        crate::info!("pc settings: Frame Rate Limit {}", match fps {
+            0 => "the display's rate".to_string(),
+            u32::MAX => "none".to_string(),
+            n => format!("{n} a second"),
+        });
         // (In exclusive fullscreen at the Automatic refresh rate the mode follows the limit:
-        // a whole multiple of 60 Hz while limited, the highest rate uncapped: `display`.)
-        let uncapped_changed = if was == u32::MAX { limit == 2 } else { (was == 2) != (limit == 2) };
+        // a whole multiple of 60 Hz up to 60 frames a second, else the highest rate: `display`.)
+        let uncapped_changed = above(fps) != (was != NOT_YET && above(was));
         if uncapped_changed && crate::gpu::vk::window::window_mode() == 2 {
             crate::gpu::vk::window::reapply_mode();
         }
@@ -657,7 +677,7 @@ pub fn state_report() {
         format!("TextureDetail {} (top levels left out {})", v("TextureDetail"), ::native::exec::tex_less()),
         format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
-        format!("FrameRateLimit {} (frame cap {}, uncapped {})", v("FrameRateLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
+        format!("FrameLimit {} (frame cap {}, uncapped {})", v("FrameLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
         format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
         format!("PerfOverlay {} ({})", v("PerfOverlay"), crate::perfhud::status()),
         format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
@@ -1001,6 +1021,7 @@ fn edit_data_source(p: &mut Payload, item: &Item) -> Result<(), String> {
             let n = opts.len().max(1) as u32;
             (raw_u32(*d), Some(raw_u32(0)), Some(raw_u32(n - 1)))
         }
+        ItemKind::Number { min, max, default, .. } => (raw_u32(default - min), Some(raw_u32(0)), Some(raw_u32(max - min))),
         ItemKind::Slider { min, max, default } => (raw_u32(default.to_bits()), Some(raw_u32(min.to_bits())), Some(raw_u32(max.to_bits()))),
     };
     *fld(e, F_DEFAULT)? = default.clone();
@@ -1477,7 +1498,7 @@ fn start_menu(orig: &[u8]) -> Result<Vec<u8>, String> {
         let mut kids = Vec::new();
         for item in &tab.items {
             let (ti, t) = match item.kind {
-                ItemKind::Toggle(_) | ItemKind::Choice(..) | ItemKind::Status(_) | ItemKind::Count(..) | ItemKind::Binding(_) | ItemKind::PadBinding(_) | ItemKind::AudioDevice | ItemKind::Display(_) | ItemKind::AntiAliasing | ItemKind::Preset(_) => (ti_choice, &CHOICE),
+                ItemKind::Toggle(_) | ItemKind::Choice(..) | ItemKind::Number { .. } | ItemKind::Status(_) | ItemKind::Count(..) | ItemKind::Binding(_) | ItemKind::PadBinding(_) | ItemKind::AudioDevice | ItemKind::Display(_) | ItemKind::AntiAliasing | ItemKind::Preset(_) => (ti_choice, &CHOICE),
                 ItemKind::Slider { .. } => (ti_slider, &SLIDER),
             };
             let tpl = f.roots[ri].at(&page_path).at(&contents_rel).kids[ti].clone();

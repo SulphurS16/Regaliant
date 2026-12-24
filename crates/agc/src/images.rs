@@ -536,13 +536,15 @@ pub struct Images {
     /// By the memory they stand for, the newest first (targets may share memory: the engine makes
     /// several over the same memory and uses one at a time).
     by_base: Mutex<BTreeMap<u64, Vec<Arc<Tex>>>>,
+    /// Targets the engine gave up lately, and when: work that came before and is recorded only now finds them here (`target_at`).
+    past: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<Tex>)>>,
     /// Depth textures by the memory of their stencil planes, the newest first.
     by_stencil: Mutex<BTreeMap<u64, Vec<Weak<Tex>>>>,
     /// The first entries of the table, kept empty: number 0 (a descriptor nobody numbered) and the
     /// levels after it name nothing.
     _none: Option<Slots>,
-    /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go; grown, shrunk.
-    pub counts: [AtomicU64; 8],
+    /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go; grown, shrunk; targets found that had been given up, targets not found of their size.
+    pub counts: [AtomicU64; 10],
     /// How often what can be drawn into was made, replaced or let go (`version`).
     version: AtomicU64,
     /// How many of their largest levels textures from files are made without (test runs beside other
@@ -563,7 +565,7 @@ impl Images {
         if none.is_none() {
             gpu::say(1, "images: the table's first entries were taken before: a descriptor without a number may name an image");
         }
-        Images { gpu, by_base: Mutex::new(BTreeMap::new()), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default() }
+        Images { gpu, by_base: Mutex::new(BTreeMap::new()), past: Default::default(), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default() }
     }
 
     /// Changes whenever a target is made, replaced or let go: what `target_at` said before is right as long as this, read
@@ -603,13 +605,41 @@ impl Images {
         self.by_base.lock().values().flatten().cloned().collect()
     }
 
-    /// The image at `base` of size `width` by `height` that can be drawn into as `kind` (the newest
-    /// such; any there of that kind when none has the size).
+    /// The image at `base` of size `width` by `height` that can be drawn into as `kind`: the newest such, one the engine has given up since the work asked for it, or one that is nearly
+    /// as large. (Until 2026-12-24 any there, of whatever size: a character's map of blood, 512x512, was drawn into the picture's upper left corner for one frame, since the engine had
+    /// given it up before a busy PC came to record that frame, and the picture's memory begins at the same place. Run 20261224-172236.)
     pub fn target_at(&self, base: u64, width: u32, height: u32, kind: Kind) -> Option<Arc<Tex>> {
-        let g = self.by_base.lock();
-        let v = g.get(&base)?;
-        let fit = |x: &&Arc<Tex>| x.target && x.kind == kind;
-        v.iter().filter(fit).find(|x| x.t.width == width && x.t.height == height).or_else(|| v.iter().find(fit)).cloned()
+        let fit = |x: &Arc<Tex>| x.target && x.kind == kind;
+        let own = |x: &Arc<Tex>| fit(x) && (x.t.width, x.t.height) == (width, height);
+        let v = self.by_base.lock().get(&base).cloned().unwrap_or_default();
+        if let Some(x) = v.iter().find(|x| own(x)) {
+            return Some(x.clone());
+        }
+        let past = self.past.lock().iter().rev().find(|(_, x)| x.t.base == base && own(x)).map(|(t, x)| (t.elapsed(), x.clone()));
+        if let Some((since, x)) = past {
+            if self.counts[8].fetch_add(1, Relaxed) < 6 {
+                gpu::say(0, &format!("images: a target at {base:#x} ({width}x{height}) is drawn into {:.1} ms after the engine gave it up", since.as_secs_f64() * 1e3));
+            }
+            return Some(x);
+        }
+        let near = |x: &&Arc<Tex>| fit(x) && x.t.width.abs_diff(width) < 64 && x.t.height.abs_diff(height) < 64;
+        let x = v.iter().find(near).cloned();
+        if let Some(o) = v.iter().find(|x| fit(x))
+            && self.counts[9].fetch_add(1, Relaxed) < 6
+        {
+            gpu::say(1, &format!("images: no target of {width}x{height} at {base:#x}, one of {}x{} is there: {}", o.t.width, o.t.height, if x.is_some() { "taken" } else { "left alone" }));
+        }
+        x
+    }
+
+    /// What of these can be drawn into stays findable for work that came before.
+    fn passed(&self, l: impl Iterator<Item = Arc<Tex>>) {
+        let now = std::time::Instant::now();
+        let mut g = self.past.lock();
+        g.extend(l.filter(|x| x.target).map(|x| (now, x)));
+        while g.front().is_some_and(|p| now - p.0 > std::time::Duration::from_secs(2)) || g.len() > 256 {
+            g.pop_front();
+        }
     }
 
     /// The number of the entries that are what descriptor `w` says, over the image made at its memory
@@ -645,6 +675,7 @@ impl Images {
             if let Some(v) = g.remove(&k) {
                 self.changed(&v);
                 self.counts[5].fetch_add(v.len() as u64, Relaxed);
+                self.passed(v.into_iter());
             }
         }
         drop(g);
@@ -665,6 +696,7 @@ impl Images {
         let Some(v) = g.get_mut(&t.base) else { return };
         let before = v.len();
         self.changed(v);
+        self.passed(v.iter().filter(|x| x.first == n).cloned());
         v.retain(|x| x.first != n);
         self.counts[5].fetch_add((before - v.len()) as u64, Relaxed);
         if v.is_empty() {

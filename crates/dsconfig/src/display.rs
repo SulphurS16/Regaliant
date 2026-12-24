@@ -325,6 +325,30 @@ pub fn write_choice(path: &Path, c: &Choice) -> std::io::Result<()> {
     std::fs::write(path, format!("# Display choices (the PC tab's Monitor, Resolution and Refresh Rate); written by the port\nmonitor={}\nresolution={res}\nrefresh={}\n", c.monitor, c.hz))
 }
 
+/// The game's frame rate limits, as its settings number them: the name, and the frames a second (0: as many as the display shows; `u32::MAX`: no limit at all).
+pub const LIMITS: [(&str, u32); 10] =
+    [("30 FPS", 30), ("60 FPS", 60), ("90 FPS", 90), ("120 FPS", 120), ("144 FPS", 144), ("165 FPS", 165), ("240 FPS", 240), ("Display Rate", 0), ("Uncapped", u32::MAX), ("Custom", CUSTOM)];
+/// The entry for a number of the player's own (`Setting_PC_FrameLimitNumber`: from, to, and what it is until it is chosen).
+pub const CUSTOM: u32 = u32::MAX - 1;
+pub const NUMBERS: (u32, u32, u32) = (30, 500, 100);
+
+/// The frames a second that limit `choice` of `LIMITS` stands for (0: the display's rate, `u32::MAX`: none), `number` the player's own.
+pub fn limit_fps(choice: u32, number: u32) -> u32 {
+    match LIMITS[(choice as usize).min(LIMITS.len() - 1)].1 {
+        CUSTOM => number.clamp(NUMBERS.0, NUMBERS.1),
+        n => n,
+    }
+}
+
+/// Which of them the setting of 0.2.3 and before stands for (30, 60, uncapped, which showed every frame at a refresh of the display's).
+pub fn limit_of_old(v: u32) -> u32 {
+    match v {
+        0 => 0,
+        2 => 7,
+        _ => 1,
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::hdr_by;
@@ -332,5 +356,22 @@ mod tests {
     #[test]
     fn a_display_whose_colours_windows_manages_is_no_hdr_one() {
         assert_eq!([0b0000, 0b0001, 0b0011, 0b0111, 0b1011].map(hdr_by), [(false, false), (true, false), (true, true), (true, false), (true, false)]);
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    #[test]
+    fn an_old_limit_stays_what_it_was() {
+        let of = |v| LIMITS[limit_of_old(v) as usize].1;
+        assert_eq!([of(0), of(1), of(2), of(9)], [30, 60, 0, 60]);
+    }
+
+    #[test]
+    fn a_number_of_ones_own_counts_only_where_it_is_chosen() {
+        let custom = LIMITS.iter().position(|l| l.1 == CUSTOM).unwrap() as u32;
+        assert_eq!([limit_fps(custom, 141), limit_fps(custom, 5), limit_fps(custom, 9000), limit_fps(1, 141), limit_fps(7, 141), limit_fps(8, 141)], [141, 30, 500, 60, 0, u32::MAX]);
     }
 }

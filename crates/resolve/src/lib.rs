@@ -305,7 +305,7 @@ pub struct Resolve {
     given: u32,
     generated: ForGenerated,
     moves: Pipeline,
-    covered: Pipeline,
+    over: Pipeline,
 }
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -315,7 +315,7 @@ fn words(b: &[u8]) -> Vec<u32> {
 impl Resolve {
     pub fn new(gpu: &'static Gpu) -> Result<Resolve, String> {
         let program = |b: &[u8]| gpu.module(&words(b)).and_then(|m| gpu.compute(&m, 0));
-        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), wrong: None, given: 0, generated: ForGenerated::default(), moves: program(include_bytes!("../shaders/moves.comp.spv"))?, covered: program(include_bytes!("../shaders/covered.comp.spv"))? })
+        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), wrong: None, given: 0, generated: ForGenerated::default(), moves: program(include_bytes!("../shaders/moves.comp.spv"))?, over: program(include_bytes!("../shaders/over.comp.spv"))? })
     }
 
     /// The images of a larger picture go, once no work under way holds them.
@@ -385,11 +385,11 @@ impl Resolve {
         self.generated.drawn.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How much of each point of a picture of `size` the interface covers, into the image with number `to`.
-    pub fn cover(&self, c: &mut gpu::Commands, size: (u32, u32), to: u32) {
+    /// Lays the interface over the generated picture with number `made`: `whole` and `plain`, as large as that one, are the finished picture and the same without the interface.
+    pub fn lay_over(&self, c: &mut gpu::Commands, size: (u32, u32), whole: u32, plain: u32, made: u32) {
         let Some(b) = &self.generated.bare else { return };
         let l = &b.layer.0.t;
-        c.compute(&self.covered, &[size.0, size.1, l.width, l.height, b.layer.1, to], size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        c.compute(&self.over, &[size.0, size.1, l.width, l.height, b.layer.1, whole, plain, made], size.0.div_ceil(8), size.1.div_ceil(8), 1);
     }
 
     /// Records the depth and motion of the picture whose step names `n`.
@@ -778,14 +778,14 @@ pub fn layer(read: Read, r: &Regs) -> Option<u64> {
     (read(address(&ps.user), &mut u) && read(address(&u) + 0x20, &mut w)).then(|| TDesc::decode(&w).base)
 }
 
-/// The steps by their programs' words: each address looked at once.
+/// The steps by their programs' words: each program looked at once.
 #[derive(Default)]
-pub struct Finder(std::sync::Mutex<std::collections::HashMap<u64, Option<Step>>>);
+pub struct Finder(agc::places::ByPlace<Option<Step>>);
 
 impl Finder {
     /// Which step the program at `address` is, if one.
     pub fn step(&self, address: u64, read: Read) -> Option<Step> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert_with(|| {
+        self.0.get(address, read, || {
             STEPS.iter().find_map(|&(n, digest, step)| {
                 let mut w = vec![0u32; n];
                 (read(address, &mut w) && (agc::programs::digest_of(&w) >> 64) as u64 == digest).then_some(step)

@@ -480,6 +480,8 @@ sysv! {
                     SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     if crate::render::on() {
+                        // (What the renderer knows of the one that lay there goes.)
+                        agc::places::put(addr);
                         let k = agc::programs::KEY_WORDS.min(size as usize / 4);
                         let mut first = [0u32; agc::programs::KEY_WORDS];
                         core::ptr::copy_nonoverlapping(addr as *const u32, first.as_mut_ptr(), k);

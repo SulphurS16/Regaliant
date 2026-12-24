@@ -14,7 +14,7 @@ layout(push_constant, scalar) uniform Constants {
     Cells cells;
     uvec2 size, grid;
     uint before, mid, after;
-    uint linear;
+    uint how;       // 1: linear light, 2: `mid` was made between two others
     float near;     // as far off is no difference
     float far;      // as far off is a plain one
 };
@@ -25,7 +25,7 @@ shared uint sums[SUMS];
 shared uint old[3];
 
 vec3 look(uint picture, ivec2 p) {
-    return seen(texelFetch(images[picture], clamp(p, ivec2(0), ivec2(size) - 1), 0).rgb, linear != 0u);
+    return seen(texelFetch(images[picture], clamp(p, ivec2(0), ivec2(size) - 1), 0).rgb, (how & 1u) != 0u);
 }
 float most(vec3 c) {
     return max(c.r, max(c.g, c.b));
@@ -132,14 +132,14 @@ void main() {
             uvec3 x[3] = uvec3[3](uvec3(1023.0 * look(before, o) + 0.5), uvec3(1023.0 * m + 0.5), uvec3(1023.0 * look(after, n) + 0.5));
             for (int k = 0; k < 9; k++) atomicAdd(sums[13 + k], x[k / 3][k % 3]);
         }
-        // Where things move: what should stand here comes from half way back and half way on, whatever way the picture itself went. (Or from where the picture is by its own ways, unless that is
-        // next to one of the two: the game's steps aren't all as long and don't follow a line. Until 2026-12-24 a fifth of all that moves counted as double in the engine's pictures.) What of the one before at this very
-        // place is in it all the same? (Only where both ends of the way show the same, and something else than the old one here. What stands here in the one after too is a sign on the
+        // Where things move: what should stand here comes from where the picture is by its own ways: the game's steps aren't all as long and don't follow a line, and a camera that shakes comes back. (One made
+        // between two others is half way, whatever way it went, where its own is next to one of the two. Until 2026-12-24 that held for the engine's too, and a camera that shook counted as double.) What of the
+        // one before at this very place is in it all the same? (Only where both ends of the way show the same, and something else than the old one here. What stands here in the one after too is a sign on the
         // picture, not in the scene.)
         ivec2 back = way(early, (p + w) / CELL), whole = w + back;
         if (dot(vec2(whole), vec2(whole)) >= 36.0) {
             float at = dot(vec2(back), vec2(whole)) / dot(vec2(whole), vec2(whole));
-            bool own = at > 0.15 && at < 0.85;
+            bool own = (how & 2u) == 0u || at > 0.15 && at < 0.85;
             ivec2 from = p + (own ? back : whole / 2), to = own ? p - w : from - whole;
             if (there(from) && there(to)) {
                 float x = bright(look(before, from)), y = bright(look(after, to)), was = bright(look(before, p)), r = 0.5 * (x + y);

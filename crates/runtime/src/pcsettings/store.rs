@@ -60,6 +60,8 @@ pub enum Live {
     /// Anti-Aliasing: the menu shows the session list's index of the code kept
     /// (`super::aa_list`); a change keeps the code.
     AntiAliasing,
+    /// A whole number between two: the menu shows how far it is from the least, the number is kept.
+    Number(u32, u32),
     /// The Quality Preset: the preset the settings match (`presets::current`); a change sets
     /// the preset's settings.
     Preset,
@@ -122,6 +124,13 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
                 }
                 continue;
             }
+            // Frame Rate Limit (until 0.2.3 one of three): the same among those there are now.
+            if k.trim() == "Setting_PC_FrameRateLimit" && by_name.contains_key("Setting_PC_FrameLimit") {
+                if let Ok(x) = v.trim().parse::<u32>() {
+                    carried.push((super::setting_hash("Setting_PC_FrameLimit"), dsconfig::display::limit_of_old(x)));
+                }
+                continue;
+            }
             match by_name.get(k.trim()) {
                 Some(&(h, kind)) => match parse(kind, v.trim()) {
                     Some(bits) => {
@@ -180,6 +189,8 @@ pub fn get(hash: u32) -> Option<u32> {
             drop(g);
             return Some(super::aa_list().iter().position(|(c, _)| *c == code).unwrap_or(0) as u32);
         }
+        // (Its option: how far the number is from the least.)
+        Some(Live::Number(min, max)) => return Some(s.values.get(&hash).copied().unwrap_or(d.default).clamp(min, max) - min),
         Some(Live::Display(k)) => {
             return Some(match k {
                 0 => crate::display::monitor_index(),
@@ -268,7 +279,8 @@ fn set(hash: u32, bits: u32) -> bool {
         }
         return true;
     }
-    if d.live.is_some() && !matches!(d.live, Some(Live::AntiAliasing)) {
+    let bits = if let Some(Live::Number(min, max)) = d.live { min.saturating_add(bits).min(max) } else { bits };
+    if d.live.is_some() && !matches!(d.live, Some(Live::AntiAliasing | Live::Number(..))) {
         // A row showing the achievements; the menu cannot change it.
         return true;
     }

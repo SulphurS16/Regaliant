@@ -12,16 +12,17 @@
 
 use crate::build::{Behind, Comes, Host};
 use crate::images::{Images, Kind, TDesc, Tex, number};
-use crate::programs::{KEY_WORDS, eval_prov};
+use crate::places::Lies;
+use crate::programs::eval_prov;
 use crate::regs::ComputeRegs;
 use gpu::{Access, Format, Gpu, ImageDesc, ImageKind, Queue, Region, Submission, View, ViewDesc, ViewKind, usage};
 use rdna::analysis::{Prov, ResKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// A program's images that it writes: where their descriptors' words come from. (Its first words: another may come to lie there.)
+/// A program's images that it writes: where their descriptors' words come from. (What lay there: another may come to.)
 struct Writes {
-    first: [u32; KEY_WORDS],
+    lies: Lies,
     images: Vec<Vec<Prov>>,
 }
 
@@ -45,15 +46,11 @@ pub struct Written {
 impl Written {
     fn of(&mut self, host: &dyn Host, r: &ComputeRegs) -> &[Vec<Prov>] {
         let read = |a: u64, out: &mut [u32]| host.read(a, out);
-        let mut first = [0u32; KEY_WORDS];
-        let n = host.readable_dwords(r.address).min(KEY_WORDS);
-        if !read(r.address, &mut first[..n]) {
-            return &[];
-        }
-        let known = self.programs.get(&r.address).is_some_and(|w| w.first == first);
+        let Some(lies) = Lies::now(r.address, host.readable_dwords(r.address), &read) else { return &[] };
+        let known = self.programs.get(&r.address).is_some_and(|w| w.lies == lies);
         if !known {
             let words = crate::programs::Programs::code(r.address, host.readable_dwords(r.address), &read);
-            self.programs.insert(r.address, Writes { first, images: written_by(&words, r.rsrc2) });
+            self.programs.insert(r.address, Writes { lies, images: written_by(&words, r.rsrc2) });
         }
         &self.programs[&r.address].images
     }

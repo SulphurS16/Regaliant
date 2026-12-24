@@ -13,6 +13,7 @@
 //! translator or the driver changes). It holds the game's programs: made on the player's device from the
 //! player's copy, never published. (The plan's form makes them ahead, from the game's files.)
 
+use crate::places::Lies;
 use crate::quick::Map;
 use gpu::{Gpu, Module, Pipeline};
 use crate::keep::{In, Out};
@@ -24,7 +25,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// Words of a program the key holds (its address and these identify it).
+/// So many of its first words tell of a program that the engine has it loaded (`loaded`: a guess for what is made first, no more).
 pub const KEY_WORDS: usize = 16;
 /// The longest program read (dwords).
 pub const MOST_DWORDS: usize = 1 << 17;
@@ -57,7 +58,6 @@ pub struct Program {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     address: u64,
-    first: [u32; KEY_WORDS],
     rsrc2: u32,
     threads: [u32; 3],
 }
@@ -277,7 +277,6 @@ pub fn rect_out(param_mask: u32, ps_in: u32) -> u32 {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShaderKey {
     address: u64,
-    first: [u32; KEY_WORDS],
     rsrc2: u32,
     pixel: Option<crate::draws::PixelFacts>,
     start: Option<u32>,
@@ -314,6 +313,50 @@ impl std::hash::Hash for GfxKey {
 
 /// In a key's topology: the largest index begins a strip or a fan anew.
 pub const RESTART: u8 = 0x80;
+
+/// The drawing programs being compiled in pipelines right now, by their numbers.
+///
+/// NVIDIA's driver (621.40) takes no kept pipeline while a program of it is being compiled in another one (VK_PIPELINE_COMPILE_REQUIRED), and takes it a moment later:
+/// tried 2026-12-24 with the game's own store, 2,183 kept ones and 100 new among them on twelve threads: every time the same one, the direct neighbour of a new one with
+/// its pixel program; none on one thread. So who is refused looks here whether that was so, waits, and asks again.
+#[derive(Default)]
+struct Compiling {
+    /// How many pipelines with it are being compiled, and how many ever were.
+    now: Mutex<Map<u64, (u32, u32)>>,
+    less: Condvar,
+}
+
+impl Compiling {
+    /// While what comes back lives, these are being compiled.
+    fn begin(&self, programs: [u64; 2]) -> impl Drop + '_ {
+        struct End<'a>(&'a Compiling, [u64; 2]);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.now.lock();
+                self.1.iter().filter(|p| **p != 0).for_each(|p| g.entry(*p).or_default().0 -= 1);
+                drop(g);
+                self.0.less.notify_all();
+            }
+        }
+        let mut g = self.now.lock();
+        for p in programs.iter().filter(|p| **p != 0) {
+            let e = g.entry(*p).or_default();
+            *e = (e.0 + 1, e.1 + 1);
+        }
+        End(self, programs)
+    }
+    /// How many were begun with them so far, and how many are under way.
+    fn seen(&self, programs: [u64; 2]) -> (u32, u32) {
+        let g = self.now.lock();
+        programs.iter().filter_map(|p| g.get(p)).fold((0, 0), |(a, b), x| (a + x.1, b + x.0))
+    }
+    /// Until none is under way (or a second has gone by: others may begin all the time).
+    fn wait(&self, programs: [u64; 2]) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut g = self.now.lock();
+        while programs.iter().any(|p| g.get(p).is_some_and(|x| x.0 > 0)) && !self.less.wait_until(&mut g, end).timed_out() {}
+    }
+}
 
 /// Things made once each, by whoever asks first; another who asks meanwhile waits.
 struct Once<K, V> {
@@ -713,9 +756,9 @@ pub struct Programs {
     /// `probe`.
     probed: Mutex<Option<(u64, u32, u32)>>,
     windows: bool,
-    /// By where they lie: address, first words, the facts beside them.
-    compute: Mutex<Map<Key, Arc<Program>>>,
-    shaders: Mutex<Map<ShaderKey, Arc<Shader>>>,
+    /// By where they lie and the facts beside them, with what lay there (`places`: another program may come to).
+    compute: Mutex<Map<Key, (Lies, Arc<Program>)>>,
+    shaders: Mutex<Map<ShaderKey, (Lies, Arc<Shader>)>>,
     /// By what they are (`digest` of their records).
     compute_made: Once<u128, Arc<Program>>,
     shaders_made: Once<u128, Arc<Shader>>,
@@ -728,7 +771,11 @@ pub struct Programs {
     /// Pipelines of such asked for, in their order, those asked for before, and whoever makes them waits here.
     asked: Mutex<(std::collections::VecDeque<Asked>, crate::quick::Set<(GfxKey, Formats)>, bool)>,
     more_asked: Condvar,
-    /// How `fixed` goes: 0 not at all, 1 on a thread of its own, 2 at once (for tools).
+    compiling: Compiling,
+    /// Programs put where another had lain that begins with the same words (`places`).
+    alike: std::sync::atomic::AtomicU64,
+    /// How `fixed` goes: 0 not at all, 1 on a thread of its own, 2 at once (for tools), 3 at once and only where colours are drawn, 4 only where none are (to see
+    /// whether both kinds of vertex program put a corner at the same place to the last bit: the colours are drawn where the depth is equal).
     pub fixes: std::sync::atomic::AtomicU32,
     /// Programs made, failed; microseconds translating and making pipelines; the longest making; programs and pipelines out of the store whole.
     pub counts: [AtomicU64; 6],
@@ -773,6 +820,8 @@ impl Programs {
             fixed: Mutex::default(),
             asked: Mutex::default(),
             more_asked: Condvar::new(),
+            compiling: Compiling::default(),
+            alike: Default::default(),
             fixes: std::sync::atomic::AtomicU32::new(std::env::var("AGC_FORMATS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)),
             counts: Default::default(),
             warmed: Default::default(),
@@ -889,10 +938,12 @@ impl Programs {
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
         let (programs, mut pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
-        // (What draws were first drawn with until the program for their formats was there isn't needed again: made when it is met.)
+        // (What draws were first drawn with until the program for their formats was there isn't needed again: made when it is met. Without such programs all of them are.)
         let before = pipelines.len();
-        let covered = covered(&programs, &pipelines);
+        let covered = if self.fixes.load(Relaxed) == 0 { Default::default() } else { covered(&programs, &pipelines) };
         pipelines.retain(|r| !read_pipeline(&mut In(&r[4..])).is_some_and(|k| covered.contains(&k)));
+        // (Those that are kept first: the driver refuses them beside a compile of one of their programs, `Compiling`.)
+        pipelines.sort_by_cached_key(|r| !self.made.get(digest(r)).is_some_and(|e| self.gpu.keeps(&e.name)));
         let left_out = before - pipelines.len();
         self.warmed[0].fetch_add(left_out, Relaxed);
         self.weights[0].fetch_add(left_out as u64 * weight(&[PIPELINE as u8]), Relaxed);
@@ -1091,20 +1142,19 @@ impl Programs {
     /// dwords from there on may be read (`read`: the game's memory, false where it can't), its first
     /// words always, the rest only to make it.
     pub fn compute(&self, address: u64, threads: [u32; 3], rsrc2: u32, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Program> {
-        let mut first = [0u32; KEY_WORDS];
-        let n = readable.min(KEY_WORDS);
-        if !read(address, &mut first[..n]) {
+        let Some(lies) = Lies::now(address, readable, read) else {
             return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false });
-        }
-        let key = Key { address, first, rsrc2, threads };
-        if let Some(p) = self.compute.lock().get(&key) {
+        };
+        let key = Key { address, rsrc2, threads };
+        let before = self.compute.lock().get(&key).cloned();
+        if let Some((_, p)) = before.as_ref().filter(|p| p.0 == lies) {
             return p.clone();
         }
         let code = Self::code(address, readable, read);
         if self.probed.lock().is_some_and(|p| p.0 == address) {
             // (Not shared: it is another program.)
             let p = self.compute_counted(address, &code, threads, rsrc2, None);
-            self.compute.lock().insert(key, p.clone());
+            self.compute.lock().insert(key, (lies, p.clone()));
             return p;
         }
         let r = compute_record(&code, threads, rsrc2);
@@ -1113,7 +1163,8 @@ impl Programs {
         if new {
             self.met(&r);
         }
-        self.compute.lock().insert(key, p.clone());
+        self.alike.fetch_add(before.is_some_and(|b| b.0.first == lies.first && !Arc::ptr_eq(&b.1, &p)) as u64, Relaxed);
+        self.compute.lock().insert(key, (lies, p.clone()));
         p
     }
 
@@ -1217,14 +1268,11 @@ impl Programs {
     /// stage with those facts), read as `compute` reads programs. `start`: the user SGPR a vertex
     /// program takes its draw's start instance in (from Vulkan's base instance here).
     pub fn shader(&self, st: &crate::draws::Stage, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Shader> {
-        let mut first = [0u32; KEY_WORDS];
-        let n = readable.min(KEY_WORDS);
         let failed = |e: String| Arc::new(Shader { error: Some(e), ..Default::default() });
-        if !read(st.address, &mut first[..n]) {
-            return failed(format!("its words at {:#x} could not be read", st.address));
-        }
-        let key = ShaderKey { address: st.address, first, rsrc2: st.rsrc2, pixel: pixel.copied(), start };
-        if let Some(p) = self.shaders.lock().get(&key) {
+        let Some(lies) = Lies::now(st.address, readable, read) else { return failed(format!("its words at {:#x} could not be read", st.address)) };
+        let key = ShaderKey { address: st.address, rsrc2: st.rsrc2, pixel: pixel.copied(), start };
+        let before = self.shaders.lock().get(&key).cloned();
+        if let Some((_, p)) = before.as_ref().filter(|p| p.0 == lies) {
             return p.clone();
         }
         let code = Self::code(st.address, readable, read);
@@ -1233,7 +1281,8 @@ impl Programs {
         if new {
             self.met(&r);
         }
-        self.shaders.lock().insert(key, sh.clone());
+        self.alike.fetch_add(before.is_some_and(|b| b.0.first == lies.first && !Arc::ptr_eq(&b.1, &sh)) as u64, Relaxed);
+        self.shaders.lock().insert(key, (lies, sh.clone()));
         sh
     }
 
@@ -1245,11 +1294,12 @@ impl Programs {
         }
     }
 
-    /// The pipeline `key` of the general programs `vs` and `ps`, with the vertex program made for a draw's `formats` in its place. None: it isn't there (yet).
-    /// It is asked for then, and made on a thread of its own while the general one draws: the same picture, to the last bit.
-    pub fn fixed(self: &Arc<Self>, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Option<Arc<Pipeline>> {
+    /// The pipeline `key` of the general programs `vs` and `ps`, with the vertex program made for a draw's `formats` in its place. None: it isn't there (yet): to be
+    /// asked for (`ask_fixed`) once the general one is at hand.
+    pub fn fixed(&self, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Option<Arc<Pipeline>> {
         let how = self.fixes.load(Relaxed);
-        if how == 0 || self.dumping() {
+        let colours = key.colors.iter().any(|c| *c != 0);
+        if how == 0 || self.dumping() || how == 3 && !colours || how == 4 && colours {
             return None;
         }
         let there = |me: &Self| {
@@ -1259,14 +1309,23 @@ impl Programs {
         if let Some(p) = there(self) {
             return p;
         }
-        let ask = Asked { key: *key, vs: vs.clone(), ps: ps.cloned(), formats: *formats };
-        if how == 2 {
-            self.make_fixed(&ask);
+        if how >= 2 {
+            self.make_fixed(&Asked { key: *key, vs: vs.clone(), ps: ps.cloned(), formats: *formats });
             return there(self).flatten();
+        }
+        None
+    }
+
+    /// Asks for what `fixed` didn't have: made on a thread of its own while the general one draws, the same picture to the last bit. (Not before the general one is made:
+    /// while a program is being compiled, NVIDIA's driver refuses every kept pipeline it is part of, `VK_PIPELINE_COMPILE_REQUIRED`. The general one, kept, was refused so and
+    /// compiled again in the middle of a frame: 0.3 to 0.6 s of standstill, found 2026-12-24, some fifty times that evening.)
+    pub fn ask_fixed(self: &Arc<Self>, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) {
+        if self.fixes.load(Relaxed) != 1 || self.dumping() {
+            return;
         }
         let mut g = self.asked.lock();
         if g.1.insert((*key, *formats)) {
-            g.0.push_back(ask);
+            g.0.push_back(Asked { key: *key, vs: vs.clone(), ps: ps.cloned(), formats: *formats });
             if !std::mem::replace(&mut g.2, true) {
                 for _ in 0..2 {
                     let me = self.clone();
@@ -1287,7 +1346,6 @@ impl Programs {
             drop(g);
             self.more_asked.notify_one();
         }
-        None
     }
 
     fn make_fixed(&self, a: &Asked) {
@@ -1438,10 +1496,31 @@ impl Programs {
             self.counts[4].fetch_max(us, Relaxed);
             self.took.lock().push(("pipeline", key.ps, 0, 0, us));
         };
-        if let Some(p) = self.made_before(Some(of)).and_then(|e| self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()])) {
-            self.counts[5].fetch_add(1, Relaxed);
-            took(t);
-            return Ok(p);
+        let both = [key.vs, key.ps];
+        if let Some(e) = self.made_before(Some(of)) {
+            // (Asked again as long as another pipeline with one of its programs was being compiled meanwhile.)
+            for again in (0..8).rev() {
+                let before = self.compiling.seen(both).0;
+                let beside = |me: &Self| { let (begun, now) = me.compiling.seen(both); now > 0 || begun != before };
+                match self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()], again == 0) {
+                    Ok(p) => {
+                        self.counts[5].fetch_add(1, Relaxed);
+                        took(t);
+                        return Ok(p);
+                    }
+                    Err(gpu::Unkept::Nothing) => break,
+                    // (Refused for good only where nothing was beside it: asked once more, and forgotten then.)
+                    Err(gpu::Unkept::Refused) if !beside(self) => {
+                        if let Ok(p) = self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()], true) {
+                            self.counts[5].fetch_add(1, Relaxed);
+                            took(t);
+                            return Ok(p);
+                        }
+                        break;
+                    }
+                    Err(gpu::Unkept::Refused) => self.compiling.wait(both),
+                }
+            }
         }
         let gs = match key.rect {
             Some((params, out)) => Some(
@@ -1463,7 +1542,10 @@ impl Programs {
             return Err("a program of its can't be made again".into());
         }
         let t = std::time::Instant::now();
-        let r = self.gpu.graphics(&d);
+        let r = {
+            let _here = self.compiling.begin(both);
+            self.gpu.graphics(&d)
+        };
         took(t);
         if let Some(name) = r.as_ref().ok().and_then(|p| p.name()) {
             self.made.put(of, crate::made::Entry { name: name.to_vec(), facts: None });
@@ -1477,7 +1559,7 @@ impl Programs {
         let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
         let (asked, waiting) = { let g = self.asked.lock(); (g.1.len(), g.0.len()) };
         format!(
-            "{} programs made, {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
+            "{} programs made, {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{}); {} came to lie where another had that begins with the same words, {} kept pipelines refused for good",
             c(0),
             c(1),
             self.fixed.lock().len(),
@@ -1487,7 +1569,9 @@ impl Programs {
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
             c(4) as f64 / 1e6,
-            if of > 0 { format!("; {done} of the store's {of} made ahead; the engine has loaded {all} programs, {has} of the store's {} among them", self.firsts.lock().len()) } else { String::new() }
+            if of > 0 { format!("; {done} of the store's {of} made ahead; the engine has loaded {all} programs, {has} of the store's {} among them", self.firsts.lock().len()) } else { String::new() },
+            self.alike.load(Relaxed),
+            self.gpu.refused()
         )
     }
 }

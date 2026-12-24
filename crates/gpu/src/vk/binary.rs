@@ -52,6 +52,15 @@ const PIPELINE: u32 = 2;
 
 type Handle = u64;
 
+/// Why there is no pipeline out of its kept form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unkept {
+    /// None is kept by that name.
+    Nothing,
+    /// The driver didn't take it. (NVIDIA's takes none while a program of it is being compiled in another pipeline: asked again later it does. Found 2026-12-24.)
+    Refused,
+}
+
 /// VkPhysicalDevicePipelineBinaryPropertiesKHR: what the driver's own cache does.
 #[repr(C)]
 pub(crate) struct Properties {
@@ -228,7 +237,7 @@ impl Binaries {
             return make(0).map(|p| (p, None));
         }
         // SAFETY: the caller's create info.
-        if let Some(p) = unsafe { self.known(key.bytes(), next, make) } {
+        if let Ok(p) = unsafe { self.known(key.bytes(), next, make, true) } {
             return Ok((p, Some(key.bytes().to_vec())));
         }
         let p = make(CAPTURE)?;
@@ -239,27 +248,40 @@ impl Binaries {
     }
 
     /// The pipeline whose binaries are kept by `key`, made from them: its create info names the same state, and its stages need no programs (the
-    /// interface has them ignored beside binaries). None: there are none, or they didn't do.
+    /// interface has them ignored beside binaries). `last`: refused ones are forgotten, for what is compiled in their place.
     ///
     /// # Safety
     /// As `made`.
-    pub(crate) unsafe fn known(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
+    pub(crate) unsafe fn known(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>, last: bool) -> Result<vk::Pipeline, Unkept> {
         // SAFETY: the caller's create info.
-        let p = unsafe { self.from(key, next, make) }?;
+        let p = unsafe { self.from(key, next, make, last) }?;
         self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(p)
+        Ok(p)
     }
 
-    /// A pipeline made from the binaries kept for `key`. None: there are none, or they didn't do.
-    unsafe fn from(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
-        let names = self.file.lock().pipelines.get(key)?.clone();
+    /// Whether there are binaries for `key`.
+    pub(crate) fn keeps(&self, key: &[u8]) -> bool {
+        self.file.lock().pipelines.contains_key(key)
+    }
+
+    /// Refused ones, those given up for good.
+    pub(crate) fn given_up(&self) -> u32 {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A pipeline made from the binaries kept for `key`.
+    unsafe fn from(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>, last: bool) -> Result<vk::Pipeline, Unkept> {
+        let names = self.file.lock().pipelines.get(key).ok_or(Unkept::Nothing)?.clone();
         // (Its own ones go once the pipeline is made; those it shares stay.)
         let (mut handles, mut own) = (Vec::with_capacity(names.len()), Vec::new());
         let mut whole = true;
         let mut why = String::new();
+        // (Where each came from, for `say`.)
+        let mut held: Vec<&str> = Vec::new();
         for name in &names {
             if let Some(&h) = self.shared.lock().get(name) {
                 handles.push(h);
+                held.push("held before");
                 continue;
             }
             // SAFETY: as `make`.
@@ -276,10 +298,12 @@ impl Binaries {
                         own.push(h);
                     }
                     handles.push(kept);
+                    held.push(if kept != h { "made twice at once" } else { "made to be held" });
                 }
                 Ok((h, _)) => {
                     own.push(h);
                     handles.push(h);
+                    held.push("its own");
                 }
                 Err(e) => {
                     (whole, why) = (false, e);
@@ -300,15 +324,21 @@ impl Binaries {
             unsafe { (self.destroy)(self.device, b, std::ptr::null()) };
         }
         let p = p.flatten();
-        if p.is_none() {
+        if p.is_none() && last {
             let n = self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 6 {
+            if n < 6 || say() {
                 crate::gpu_log!(1, "a kept pipeline is compiled again: {why}");
+            }
+            if say() {
+                let hex = |k: &[u8]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let f = self.file.lock();
+                let l: Vec<String> = names.iter().zip(&held).map(|(n, h)| format!("{} ({h}, named by {})", hex(n), f.uses.get(n).copied().unwrap_or(0))).collect();
+                crate::gpu_log!(1, "  refused {}: {}", hex(key), l.join(", "));
             }
             // (Forgotten: what is compiled now is kept in their place.)
             self.file.lock().forget(key);
         }
-        p
+        p.ok_or(Unkept::Refused)
     }
 
     /// One binary from its key and data, as the driver handed them out before.
@@ -477,6 +507,12 @@ impl File {
             self.binaries.remove(&k);
         }
     }
+}
+
+/// `GPU_BINARY_SAY=1`: every refusal is said, with where its programs came from.
+fn say() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GPU_BINARY_SAY").is_ok_and(|v| v == "1"))
 }
 
 /// The key NVIDIA's driver gives its dictionary, whatever that holds.

@@ -141,7 +141,7 @@ pub fn take(c: &mut Commands, image: &Image, linear: bool, number: u64, between:
             e.cams.pop_front();
         }
     }
-    match e.watch.take(c, image, number) {
+    match e.watch.take(c, image, number, between) {
         Ok(l) => {
             COUNTS[0].fetch_add(1, Relaxed);
             e.looks.extend(l.into_iter().map(|l| (number, l)));

@@ -1,7 +1,7 @@
 //! Finding what goes by the frame instead of by time (tests only).
 //!
 //! `pretend <n>` on the control channel tells the game that its frames last exactly 1/n s, however long they really take (0: as measured), so that any rate can be looked at
-//! without reaching it. `pretend steps [low] [high]` follows every number in the game's own memory (what only the processor writes, and the program's variables): what grows
+//! without reaching it. `pretend steps [low] [high]` follows every number in the game's own memory (nearly all of it may be seen by the card too) and the program's variables: what grows
 //! steadily over a second of the game's time at the low rate is followed over a second at the high one. What goes by time moves as far at both, what goes by the frame
 //! high / low times as far. `steps.txt` in the run's folder: each of those, where it lies, and the class of the object it is in, as far as its table of functions tells.
 //! (After another port of the owner's, their `steps.rs` and `bytime.rs`.)
@@ -25,7 +25,7 @@ pub fn told() -> Option<f64> {
 }
 
 /// So much of memory at a time (a copy of it is held for half a second of the game's), frames to settle after the rate changed, threads that look.
-const PART: u64 = 768 << 20;
+const PART: u64 = 512 << 20;
 const SETTLE: u32 = 24;
 const THREADS: usize = 6;
 
@@ -56,10 +56,9 @@ struct Search {
 }
 static SEARCH: Mutex<Option<Search>> = Mutex::new(None);
 
-/// The game's memory that only its processor code writes and reads, and its variables.
+/// The game's memory that its processor code writes, and its variables.
 fn ranges() -> Vec<(u64, u64)> {
     const CPU_WRITE: u32 = 2;
-    const GPU: u32 = 0x30;
     let l: Vec<(u64, u64)> = {
         let m = crate::mem::MEM.lock();
         let mut kinds: std::collections::BTreeMap<String, (u64, u32)> = Default::default();
@@ -68,7 +67,7 @@ fn ranges() -> Vec<(u64, u64)> {
             (e.0, e.1) = (e.0 + v.size, e.1 + 1);
         }
         kinds.iter().for_each(|(k, (b, n))| crate::info!("speeds: memory {k}: {} MiB in {n}", b >> 20));
-        m.vmas.values().filter(|v| v.prot & CPU_WRITE != 0 && v.prot & GPU == 0 && !matches!(v.kind, crate::mem::VmaKind::Internal | crate::mem::VmaKind::Reserved)).map(|v| (v.start, v.start + v.size)).collect()
+        m.vmas.values().filter(|v| v.prot & CPU_WRITE != 0 && !matches!(v.kind, crate::mem::VmaKind::Internal | crate::mem::VmaKind::Reserved)).map(|v| (v.start, v.start + v.size)).collect()
     };
     l.into_iter().flat_map(|(a, b)| there(a, b)).collect()
 }

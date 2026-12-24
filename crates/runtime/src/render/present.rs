@@ -95,15 +95,23 @@ const ROW: u32 = 3;
 const TRIES: u32 = 3;
 const FOR_GOOD: Duration = Duration::from_secs(120);
 
+/// More frames than the display shows are wanted (Frame Rate Limit's Uncapped).
+static BEYOND: AtomicBool = AtomicBool::new(false);
+pub fn beyond(on: bool) {
+    BEYOND.store(on, Relaxed);
+}
+
 /// How the frames are to be shown now; `hdr`: the game draws for an HDR10 display.
 fn how(hdr: bool, shared: bool) -> Showing {
     // (`DS_PRESENT_MODE=mailbox|immediate`: without waiting for the display's refresh, for measurements.)
-    static MODE: std::sync::OnceLock<gpulayer::Present> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("DS_PRESENT_MODE").unwrap_or_default().trim() {
-        "mailbox" => gpulayer::Present::Newest,
-        "immediate" => gpulayer::Present::Immediate,
-        _ => gpulayer::Present::Wait,
+    static MODE: std::sync::OnceLock<Option<gpulayer::Present>> = std::sync::OnceLock::new();
+    let asked = *MODE.get_or_init(|| match std::env::var("DS_PRESENT_MODE").unwrap_or_default().trim() {
+        "mailbox" => Some(gpulayer::Present::Newest),
+        "immediate" => Some(gpulayer::Present::Immediate),
+        _ => None,
     });
+    // (Uncapped: the newest at each refresh, whole.)
+    let mode = asked.unwrap_or(if BEYOND.load(Relaxed) { gpulayer::Present::Newest } else { gpulayer::Present::Wait });
     Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) }
 }
 

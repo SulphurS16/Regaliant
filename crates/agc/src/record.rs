@@ -12,7 +12,8 @@
 use crate::draws::Gfx;
 use crate::build::{Counts, Host};
 use crate::images::{Images, Kind, Tex};
-use crate::programs::{Formats, GfxKey, Program, Programs, Shader, KEY_WORDS};
+use crate::places::{self, Lies};
+use crate::programs::{Formats, GfxKey, Program, Programs, Shader};
 use crate::quick::{Map, Set};
 use crate::regs::Regs;
 use crate::space::Space;
@@ -83,10 +84,11 @@ pub(crate) fn readable(space: &Space, host: &Arc<dyn Host>, a: u64) -> usize {
     .min(crate::programs::MOST_DWORDS)
 }
 
-/// A program known by its place: its first words as they were, the submission they were last looked at in (while one is
+/// A program known by its place: what lay there (`places`), how many had been put anywhere when it was last looked for, the submission it was last looked at in (while one is
 /// carried out its programs stay), the address it is told.
 struct Known<T> {
-    first: [u32; KEY_WORDS],
+    lies: Option<Lies>,
+    count: u64,
     turn: u64,
     it: T,
     told: u64,
@@ -94,14 +96,22 @@ struct Known<T> {
 
 impl<T> Known<T> {
     fn new(host: &dyn Host, a: u64, turn: u64, it: T, told: u64) -> Known<T> {
-        let mut first = [0; KEY_WORDS];
+        let count = places::count();
         // (One that can't be read, near a mapping's end: looked up again each time.)
-        let turn = if host.read(a, &mut first) { turn } else { 0 };
-        Known { first, turn, it, told }
+        let lies = Lies::now(a, places::WORDS, &|a, out| host.read(a, out));
+        Known { turn: if lies.is_some() { turn } else { 0 }, lies, count, it, told }
     }
-    fn still(&self, host: &dyn Host, a: u64) -> bool {
-        let mut now = [0; KEY_WORDS];
-        host.read(a, &mut now) && now == self.first
+    fn still(&mut self, host: &dyn Host, a: u64) -> bool {
+        let Some(l) = &self.lies else { return false };
+        let count = places::count();
+        if count != self.count {
+            if places::number(a) != l.number {
+                return false;
+            }
+            self.count = count;
+        }
+        let mut now = [0; places::WORDS];
+        host.read(a, &mut now) && now == l.first
     }
 }
 
@@ -827,7 +837,7 @@ pub(crate) struct Shared {
     /// Recordings the last picture in between was made of, and how many were made of far fewer than the one before.
     pub recordings: AtomicU64,
     pub fewer: AtomicU64,
-    /// This program's dispatches are left out (`Stepper::skip`; 0: none).
+    /// This program's dispatches and draws are left out (`Stepper::skip`; 0: none).
     pub skip: AtomicU64,
     /// Rect-list draws drawn (`Host::switch("rect")`: on unless turned off since the card's hang with them was found, a pixel
     /// program run where the console's pixel stage does not run, `Gfx::pixel_runs`); draws with no target that write memory
@@ -1236,8 +1246,12 @@ pub(crate) struct Recorder {
     pipelines: Map<GfxKey, Arc<gpu::Pipeline>>,
     /// The same with their vertex programs made for formats; the formats behind a table of descriptors, as read in the submission under way.
     fixed: Map<(GfxKey, Formats), Arc<gpu::Pipeline>>,
+    /// Those it asked for (`Programs::ask_fixed`): once is enough.
+    wanted: Set<(GfxKey, Formats)>,
+    /// The last commands it went through, for whoever asks what came before one (`AGC_TRAIL=1`).
+    trail: Option<std::collections::VecDeque<String>>,
     formats: Map<(u64, u64), (u64, Formats)>,
-    starts: Set<u64>,
+    starts: Map<u64, u32>,
     /// The last draw's state.
     last: Option<Box<Ready>>,
     /// Passes begun so far; those whose draws read arguments.
@@ -1324,8 +1338,10 @@ impl Recorder {
             shaders: Map::default(),
             pipelines: Map::default(),
             fixed: Map::default(),
+            wanted: Set::default(),
+            trail: std::env::var("AGC_TRAIL").is_ok_and(|v| v == "1").then(Default::default),
             formats: Map::default(),
-            starts: Set::default(),
+            starts: Map::default(),
             last: None,
             pass_no: 0,
             indirect_passes: Set::default(),
@@ -1406,6 +1422,12 @@ impl Recorder {
             (self.queue, self.turn) = (part.queue, part.turn);
             for &(list, from, to) in &part.runs {
                 for (e, w) in part.snap.lists[list].iter().skip(from).take(to - from) {
+                    if let Some(t) = &mut self.trail {
+                        if t.len() >= 160 {
+                            t.pop_front();
+                        }
+                        t.push_back(format!("{list}:{:#x} {:?} {:x?}", e.at, e.op, &w[..w.len().min(16)]));
+                    }
                     self.command(e.op, w);
                 }
                 self.tally.commands += (to - from) as u64;
@@ -2454,11 +2476,17 @@ impl Recorder {
                 return Ok(p);
             }
         }
-        if let Some(p) = self.pipelines.get(key) {
-            return Ok(p.clone());
+        let p = match self.pipelines.get(key) {
+            Some(p) => p.clone(),
+            None => {
+                let p = self.programs.pipeline(key, vs, ps.map(|p| &**p))?;
+                self.pipelines.insert(*key, p.clone());
+                p
+            }
+        };
+        if formats.any() && self.wanted.insert((*key, *formats)) {
+            self.programs.ask_fixed(key, vs, ps, formats);
         }
-        let p = self.programs.pipeline(key, vs, ps.map(|p| &**p))?;
-        self.pipelines.insert(*key, p.clone());
         Ok(p)
     }
 
@@ -2523,6 +2551,11 @@ impl Recorder {
         if g.rect && !self.shared.rect_on {
             return left(self, "rect-list draw (off)");
         }
+        let skip = self.shared.skip.load(Relaxed);
+        if skip != 0 && (skip == g.ps.address || skip == g.vs.address) {
+            self.tally.skipped += 1;
+            return None;
+        }
         if g.rect && !self.gpu.caps.geometry {
             return left(self, "rect-list draw (the device has no geometry stage)");
         }
@@ -2577,8 +2610,9 @@ impl Recorder {
         // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
         // base instance, `Spec::base_instance_sgpr`: the arguments' own, or what the register holds for a direct draw.)
         let start = asked.instance.flatten().or_else(|| self.host.start_instance(g.vs.address)).filter(|&s| s < 32);
-        if self.starts.insert(g.vs.address) {
-            self.shared.starts.lock().entry(g.vs.address).or_insert(start.map_or(0, |s| s + 1));
+        let said = start.map_or(0, |s| s + 1);
+        if self.starts.insert(g.vs.address, said) != Some(said) {
+            self.shared.starts.lock().insert(g.vs.address, said);
         }
         let (vs, vs_told) = self.shader(&g.vs, None, start);
         if vs.error.is_some() {
@@ -2671,6 +2705,24 @@ impl Recorder {
         let mut formats = [0u8; 9];
         formats[..8].copy_from_slice(&key.colors);
         formats[8] = key.depth;
+        // (Said once for each pixel program: a draw into the upper left corner of a much larger target. The engine does that with maps it makes in the picture's memory.)
+        if let Some((t, _, mip, _)) = colors.iter().flatten().next()
+            && (viewport.x, viewport.y.min(viewport.y + viewport.height)) == (0.0, 0.0)
+            && (viewport.width.abs() as u32 * 2 < width && viewport.height.abs() as u32 * 2 < height && viewport.width.abs() >= 128.0)
+        {
+            let (vw, vh, f) = (viewport.width.abs(), viewport.height.abs(), key.colors[0]);
+            let what = format!(
+                "render: a draw into a corner: {vw}x{vh} of the {}x{} at {:#x} (format {f}, level {mip}, number {}), programs {:#x} and {:#x}, blend {:?}, rect {}, scissor {:?}",
+                t.t.width, t.t.height, t.t.base, t.first, g.vs.address, g.ps.address, key.blend[0], g.rect, (scissor.x, scissor.y, scissor.width, scissor.height)
+            );
+            self.once(&format!("corner-{:x}-{vw}", g.ps.address), 0, &what);
+            // (`AGC_TRAIL=1`: and what came before it.)
+            if let Some(t) = &self.trail
+                && self.times_said(&format!("trail-{:x}", g.ps.address)) <= 1
+            {
+                self.host.say(0, &format!("render: the commands before it:\n{}", t.iter().cloned().collect::<Vec<_>>().join("\n")));
+            }
+        }
         let state = DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size: depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m)) };
         Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, pass, pass_no: 0, state, state_at: None })
     }

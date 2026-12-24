@@ -26,6 +26,7 @@
 
 use agc::build::{Again, Picture};
 use agc::images::Tex;
+use agc::places::ByPlace;
 use agc::regs::Regs;
 use agc::tape::Op;
 use between::Rows;
@@ -167,7 +168,7 @@ fn own_time(own: f64, busy: f64, each: f64) -> f64 {
 /// (Generated pictures are on the display as well, but the limit that is set is the game's own.)
 fn limit() -> f64 {
     use crate::gpu::tune;
-    let set = if tune::uncapped() { f64::MAX } else { Some(tune::frame_cap()).filter(|&f| f > 0).map_or(59.94, |f| f as f64) };
+    let set = Some(tune::frame_cap()).filter(|&f| f > 0).map_or(if tune::uncapped() { f64::MAX } else { 59.94 }, |f| f as f64);
     set.min(display().map_or(f64::MAX, |d| d / super::generate::share() as f64))
 }
 
@@ -323,12 +324,12 @@ struct Programs {
     by_words: HashMap<[u32; FIRST], What>,
     /// Those that are shorter, whole.
     short: Vec<(Vec<u32>, What)>,
-    /// By address, once met.
-    seen: Mutex<HashMap<u64, What>>,
+    /// By where they lie, once met.
+    seen: ByPlace<What>,
     /// Which of its data names a program's table, if it makes the entries of particles drawn as meshes (`notes::meshes`).
-    meshes: Mutex<HashMap<u64, Option<u32>>>,
+    meshes: ByPlace<Option<u32>>,
     /// Where a vertex program takes its corners from (`agc::corners`).
-    corners: Mutex<HashMap<u64, Option<Arc<agc::corners::Corners>>>>,
+    corners: ByPlace<Option<Arc<agc::corners::Corners>>>,
 }
 
 static PROGRAMS: OnceLock<Option<Programs>> = OnceLock::new();
@@ -404,16 +405,16 @@ impl Programs {
             return None;
         }
         short.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
-        Some(Programs { by_words, short, seen: Mutex::default(), meshes: Mutex::default(), corners: Mutex::default() })
+        Some(Programs { by_words, short, seen: ByPlace::default(), meshes: ByPlace::default(), corners: ByPlace::default() })
     }
 
     /// The list of corners a draw of the interface's takes them from: where it lies, bytes from one to the next, how many there are; whether they are points of the target.
     fn corners(&self, v: &agc::draws::Stage) -> Option<(u64, u32, u32, bool)> {
-        let own = self.corners.lock().entry(v.address).or_insert_with(|| {
+        let own = self.corners.get(v.address, &read, || {
             let words = [1024usize, 512, 256, 128, 64, 32].iter().find_map(|&n| { let mut w = vec![0u32; n]; read(v.address, &mut w).then_some(w) })?;
             let code = rdna::decode_program(&words).ok()?;
             agc::corners::of(&code, &rdna::analysis::analyze(&code, v.user_sgprs(), 8)).map(Arc::new)
-        }).clone()?;
+        })?;
         let mut w = [0u32; 4];
         for (x, p) in w.iter_mut().zip(&own.list) {
             *x = agc::programs::eval_prov(p, &v.user, v.address, &read)?;
@@ -436,7 +437,7 @@ impl Programs {
             if table < rdna::translate::PT_BASE || table & 3 != 0 || !read(table + MESHES as u64, &mut d) || d[1] >> 16 & 0x3FFF != MESH || !(1..=1 << 16).contains(&d[2]) {
                 return None;
             }
-            let own = *self.meshes.lock().entry(r.address).or_insert_with(|| {
+            let own = self.meshes.get(r.address, &read, || {
                 let words = [8192usize, 4096, 2048, 1024].iter().find_map(|&n| { let mut v = vec![0u32; n]; read(r.address, &mut v).then_some(v) })?;
                 let code = rdna::decode_program(&words).ok()?;
                 meshes(&code, &rdna::analysis::analyze(&code, (r.rsrc2 >> 1 & 0x1F).min(16) as u16, 0))
@@ -446,7 +447,7 @@ impl Programs {
     }
 
     fn what(&self, a: u64) -> What {
-        *self.seen.lock().entry(a).or_insert_with(|| {
+        self.seen.get(a, &read, || {
             let mut w = [0u32; FIRST];
             if !read(a, &mut w) {
                 return What::Once;

@@ -168,10 +168,10 @@ impl Gpu {
     pub fn compute_known(&'static self, name: &[u8], lanes: u32) -> Option<Pipeline> {
         // (Statistics are asked for with a flag that belongs to the name.)
         self.binaries.as_ref().filter(|_| self.stats.is_none())?;
-        self.compute_of(vk::ShaderModule::null(), 0, lanes, Some(name)).ok()
+        self.compute_of(vk::ShaderModule::null(), 0, lanes, Some((name, true))).ok()
     }
 
-    fn compute_of(&'static self, module: vk::ShaderModule, shard: usize, lanes: u32, known: Option<&[u8]>) -> Result<Pipeline, String> {
+    fn compute_of(&'static self, module: vk::ShaderModule, shard: usize, lanes: u32, known: Option<(&[u8], bool)>) -> Result<Pipeline, String> {
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
         let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
@@ -201,14 +201,14 @@ impl Gpu {
         Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], name })
     }
 
-    /// A pipeline by its name, or made and kept: with its name.
+    /// A pipeline by its name (and whether a refused one is forgotten), or made and kept: with its name.
     ///
     /// # Safety
     /// As `Binaries::made`.
-    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<&[u8]>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
+    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<(&[u8], bool)>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
         match (&self.binaries, known) {
             // SAFETY: the caller's promise.
-            (Some(b), Some(k)) => unsafe { b.known(k, next, run) }.map(|p| (p, Some(k.to_vec()))).ok_or(vk::Result::PIPELINE_COMPILE_REQUIRED),
+            (Some(b), Some((k, last))) => unsafe { b.known(k, next, run, last) }.map(|p| (p, Some(k.to_vec()))).map_err(|_| vk::Result::PIPELINE_COMPILE_REQUIRED),
             // SAFETY: the caller's promise.
             (Some(b), None) => unsafe { b.made(info, next, run) },
             (None, _) => run(0).map(|p| (p, None)),
@@ -220,11 +220,24 @@ impl Gpu {
         let (raw, name) = self.make(d, None, None)?;
         Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], name })
     }
-    /// The pipeline of that name with this state, out of its kept form: `d` names no programs, `stages` which it has (vertex, geometry, pixel).
-    pub fn graphics_known(&'static self, name: &[u8], d: &PipelineDesc, stages: [bool; 3]) -> Option<Pipeline> {
-        self.binaries.as_ref().filter(|_| self.stats.is_none())?;
-        let (raw, name) = self.make(d, None, Some((name, stages))).ok()?;
-        Some(Pipeline { gpu: self, raw, compute: false, parts: vec![], name })
+    /// The pipeline of that name with this state, out of its kept form: `d` names no programs, `stages` which it has (vertex, geometry, pixel). `last`: the driver won't be
+    /// asked again if it refuses, and what is compiled then is kept in its place.
+    pub fn graphics_known(&'static self, name: &[u8], d: &PipelineDesc, stages: [bool; 3], last: bool) -> Result<Pipeline, super::binary::Unkept> {
+        use super::binary::Unkept;
+        let b = self.binaries.as_ref().filter(|_| self.stats.is_none()).ok_or(Unkept::Nothing)?;
+        if !b.keeps(name) {
+            return Err(Unkept::Nothing);
+        }
+        let (raw, name) = self.make(d, None, Some((name, stages, last))).map_err(|_| Unkept::Refused)?;
+        Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], name })
+    }
+    /// Whether a pipeline of that name is kept.
+    pub fn keeps(&self, name: &[u8]) -> bool {
+        self.binaries.as_ref().filter(|_| self.stats.is_none()).is_some_and(|b| b.keeps(name))
+    }
+    /// How many kept pipelines the driver refused for good.
+    pub fn refused(&self) -> u32 {
+        self.binaries.as_ref().map_or(0, |b| b.given_up())
     }
 
     /// The topology, made ready for pipelines to be joined from parts (programs fetch their vertices themselves).
@@ -255,8 +268,8 @@ impl Gpu {
     }
 
     /// `part`: which part alone, None for a whole pipeline. What doesn't belong to a part is ignored by the interface's rules.
-    /// `known`: by its name, and which stages it has.
-    fn make(&self, d: &PipelineDesc, part: Option<Lib>, known: Option<(&[u8], [bool; 3])>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
+    /// `known`: by its name, which stages it has, and whether it is forgotten when refused.
+    fn make(&self, d: &PipelineDesc, part: Option<Lib>, known: Option<(&[u8], [bool; 3], bool)>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
         let has = |l: Lib| part.is_none_or(|p| p == l);
         let mut stages = Vec::new();
         for (k, (m, s, of)) in [
@@ -346,7 +359,7 @@ impl Gpu {
         };
         let t = std::time::Instant::now();
         // SAFETY: as above.
-        let p = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known.map(|n| n.0), &mut run) };
+        let p = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known.map(|n| (n.0, n.2)), &mut run) };
         // (Under 5 ms the driver found it in a cache; over, it compiled.)
         let us = t.elapsed().as_micros() as u64;
         let k = if us < 5000 { 0 } else { 1 };

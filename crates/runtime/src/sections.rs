@@ -405,7 +405,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
                 None => Vec::new(),
             };
             for (a, e) in stale {
-                std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
+                clear(va + (a - off), (e - a) as usize);
                 ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
             }
         }
@@ -415,6 +415,33 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         }
     }
     Ok(())
+}
+
+/// Zeros at [a, a + n), new pages of a view: each is put there by the system at its first touch, 9 us a page of 4 KiB on a busy PC. A movie's 80 MiB took a single thread 185 ms, and
+/// the game stood still for it (2026-12-24, the title's second movie): so several do it from 8 MiB on.
+unsafe fn clear(a: u64, n: usize) {
+    const PIECE: usize = 2 << 20;
+    let few = std::thread::available_parallelism().map_or(2, |k| k.get() / 2).clamp(2, 8).min(n / (4 << 20));
+    if few < 2 {
+        // SAFETY: the caller's range.
+        return unsafe { std::ptr::write_bytes(a as *mut u8, 0, n) };
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let some = || loop {
+        let at = next.fetch_add(PIECE, Ordering::Relaxed);
+        if at >= n {
+            break;
+        }
+        // SAFETY: a piece of the caller's range, each taken once.
+        unsafe { std::ptr::write_bytes((a + at as u64) as *mut u8, 0, PIECE.min(n - at)) };
+    };
+    std::thread::scope(|s| {
+        for _ in 1..few {
+            // (One that can't be had now leaves its share to the others.)
+            let _ = std::thread::Builder::new().name("clear".into()).spawn_scoped(s, &some);
+        }
+        some();
+    });
 }
 
 /// Unmaps the view starting at `va` (its range becomes a placeholder).

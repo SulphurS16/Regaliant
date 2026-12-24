@@ -127,6 +127,7 @@ extern "sysv64" fn movie_made(a: u64, info: u64, c: u64) -> u64 {
     let m = game(a, info, c);
     if m != 0 {
         COUNTS[5].fetch_add(1, Relaxed);
+        crate::info!("render: makers: a movie opened at {m:#x}, frame {}", crate::gpu::FRAMES.load(Relaxed));
         for p in MOVIE_PLANES {
             number_at(m + p, "a movie's plane", false);
         }
@@ -136,8 +137,18 @@ extern "sysv64" fn movie_made(a: u64, info: u64, c: u64) -> u64 {
 
 extern "sysv64" fn movie_picture(m: u64) {
     let Some(game) = own::movie_picture() else { return };
+    // (The first ones of each movie are said, with whether there was one to make at all: its player's +0x210.)
+    let there = rd::<u32>(m + 0x210).unwrap_or(0) != 0;
     game(m);
     COUNTS[6].fetch_add(1, Relaxed);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(m, Relaxed) != m {
+        SAID.store(0, Relaxed);
+    }
+    if SAID.fetch_add(1, Relaxed) < 6 {
+        crate::info!("render: makers: the movie at {m:#x}: {}, frame {}", if there { "a picture made" } else { "no picture to make yet" }, crate::gpu::FRAMES.load(Relaxed));
+    }
     // (The planes of the picture just decoded: the player changed the copies' addresses.)
     for p in MOVIE_PLANES {
         number_at(m + p, "a movie's plane", false);

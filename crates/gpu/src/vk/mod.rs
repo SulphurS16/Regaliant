@@ -10,6 +10,7 @@ mod resources;
 mod rest;
 mod swapchain;
 
+pub use binary::Unkept;
 pub use commands::{Commands, Pass, Submission};
 pub use fault::MARKS;
 pub use memory::{MappedRange, Memory};

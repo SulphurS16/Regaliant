@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+// A generated picture gets the interface: it was made from pictures without one, so that nothing of it is pulled along by what moves behind it. Of the finished picture that comes next
+// both are there, with it and without it, and how much of the scene shows through it is its layer's alpha: what the scene behind it differs in here is all that changes.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uvec2 size;     // of the pictures
+    uvec2 layer;    // of the interface's layer
+    uint from;      // that layer
+    uint whole, plain;  // the finished picture, and without the interface
+    uint made;      // the generated one, read and written
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec3 w = texelFetch(images[whole], p, 0).rgb, b = texelFetch(images[plain], p, 0).rgb;
+    if (w == b) return;
+    // (The exact mean of what a point covers of the layer.)
+    vec2 by = vec2(layer) / vec2(size);
+    vec2 c = vec2(p) * by, d = (vec2(p) + 1.0) * by;
+    ivec2 lo = ivec2(floor(c)), hi = min(ivec2(ceil(d)) - 1, ivec2(layer) - 1);
+    float sum = 0.0, all_ = 0.0;
+    for (int y = lo.y; y <= hi.y; y++) {
+        for (int x = lo.x; x <= hi.x; x++) {
+            vec2 part = min(d, vec2(x, y) + 1.0) - max(c, vec2(x, y));
+            float n = max(part.x, 0.0) * max(part.y, 0.0);
+            sum += n * clamp(texelFetch(images[from], ivec2(x, y), 0).a, 0.0, 1.0);
+            all_ += n;
+        }
+    }
+    float through = 1.0 - sum / max(all_, 1e-6);
+    vec3 g = texelFetch(images[made], p, 0).rgb;
+    imageStore(stores[made], p, vec4(clamp(w + through * (g - b), 0.0, 1.0), 1.0));
+}
