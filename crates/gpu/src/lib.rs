@@ -7,6 +7,7 @@
 
 pub mod declare;
 mod format;
+pub mod guard;
 mod vk;
 
 pub use format::{Format, FormatClass};
@@ -329,6 +330,10 @@ pub struct Region {
     pub offset: [i32; 3],
     pub size: [u32; 3],
 }
+
+/// Called once should the device be lost, after what is known of it was logged: nothing is drawn any more. (From whichever thread met it, with locks of this
+/// layer's held: whoever ends the program does it on a thread of its own.)
+pub static ON_LOST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Where messages of this crate go.
 pub type Log = fn(level: u8, text: &str);

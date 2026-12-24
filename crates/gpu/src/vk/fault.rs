@@ -67,6 +67,12 @@ impl Gpu {
         if self.fault.said.swap(true, Relaxed) {
             return;
         }
+        self.say_lost();
+        if let Some(f) = crate::ON_LOST.get() {
+            f();
+        }
+    }
+    fn say_lost(&self) {
         let Some(get) = self.fault.get else { return gpu_log!(2, "the device is lost; it doesn't say why") };
         let mut n = vk::DeviceFaultCountsEXT::default();
         // SAFETY: the extension's two-step question, with room for as much as it says.

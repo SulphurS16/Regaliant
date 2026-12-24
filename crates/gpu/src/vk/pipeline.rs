@@ -11,6 +11,8 @@ pub struct Module {
     pub(crate) raw: vk::ShaderModule,
     /// Which of the pipeline caches keeps what is made of it (a hash of its words: the same in every run).
     pub(crate) shard: usize,
+    /// That hash.
+    pub(crate) hash: u64,
 }
 
 impl Drop for Module {
@@ -156,22 +158,22 @@ impl Gpu {
         };
         // SAFETY: the words come from this port's own translators, checked by the validator in development.
         let raw = err("program", unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) })?;
-        let shard = spirv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) as usize % super::CACHES;
-        Ok(Module { gpu: self, raw, shard })
+        let hash = spirv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3));
+        Ok(Module { gpu: self, raw, shard: hash as usize % super::CACHES, hash })
     }
 
     /// `lanes`: how many have to run together (0: whatever the device likes).
     pub fn compute(&'static self, m: &Module, lanes: u32) -> Result<Pipeline, String> {
-        self.compute_of(m.raw, m.shard, lanes, None)
+        self.compute_of(m.raw, m.shard, m.hash ^ lanes as u64, lanes, None)
     }
     /// The pipeline of that name (`Pipeline::name`) out of its kept form, without its program. None: it isn't kept (any more).
     pub fn compute_known(&'static self, name: &[u8], lanes: u32) -> Option<Pipeline> {
         // (Statistics are asked for with a flag that belongs to the name.)
         self.binaries.as_ref().filter(|_| self.stats.is_none())?;
-        self.compute_of(vk::ShaderModule::null(), 0, lanes, Some((name, true))).ok()
+        self.compute_of(vk::ShaderModule::null(), 0, 0, lanes, Some((name, true))).ok()
     }
 
-    fn compute_of(&'static self, module: vk::ShaderModule, shard: usize, lanes: u32, known: Option<(&[u8], bool)>) -> Result<Pipeline, String> {
+    fn compute_of(&'static self, module: vk::ShaderModule, shard: usize, key: u64, lanes: u32, known: Option<(&[u8], bool)>) -> Result<Pipeline, String> {
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
         let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
@@ -194,11 +196,26 @@ impl Gpu {
                 i.p_next = &f2 as *const _ as *const std::ffi::c_void;
             }
             // SAFETY: plain object creation.
-            unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+            self.compiled(key, || unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1))
         };
         // SAFETY: as above.
-        let (raw, name) = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) }.map_err(|e| format!("compute pipeline: {e}"))?;
+        let (raw, name) = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) }.map_err(|e| format!("compute pipeline: {}", why(e)))?;
         Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], name })
+    }
+
+    /// `f` asks the driver to compile the pipeline of that key; 0: only to take what was kept of one.
+    fn compiled(&self, key: u64, f: impl FnOnce() -> Result<vk::Pipeline, vk::Result>) -> Result<vk::Pipeline, vk::Result> {
+        if key == 0 {
+            return f();
+        }
+        self.guard.run(key, f).map_err(|b| match b {
+            crate::guard::Broken::Refused(e) => e,
+            crate::guard::Broken::Crashed => CRASHED,
+        })
+    }
+    /// The program ends as it should: what is being compiled now is no sign of a crash.
+    pub fn ended(&self) {
+        self.guard.ended();
     }
 
     /// A pipeline by its name (and whether a refused one is forgotten), or made and kept: with its name.
@@ -340,6 +357,16 @@ impl Gpu {
         }
         let at: *mut vk::GraphicsPipelineCreateInfo = &mut info;
         let shard = d.vertex.or(d.pixel).map_or(0, |m| m.shard);
+        // (What it is made of, the same in every run. Those out of their kept form name no programs.)
+        let key = if known.is_some() {
+            0
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut h = crate::guard::Fnv::default();
+            ([d.vertex, d.geometry, d.pixel].map(|m| m.map_or(0, |m| m.hash)), d.topology, d.restart, d.blend, d.colors, d.depth).hash(&mut h);
+            (d.samples, d.wireframe, d.clamp_depth, d.alpha_to_coverage, d.undrawn, part.map_or(0, |p| p.as_raw())).hash(&mut h);
+            h.finish().max(1)
+        };
         let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
@@ -355,7 +382,7 @@ impl Gpu {
                 i.p_next = &f2 as *const _ as *const std::ffi::c_void;
             }
             // SAFETY: plain object creation.
-            unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+            self.compiled(key, || unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1))
         };
         let t = std::time::Instant::now();
         // SAFETY: as above.
@@ -373,8 +400,14 @@ impl Gpu {
             Some(_) => 4,
         };
         KINDS[kind * 2 + k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.map_err(|e| format!("{}: {e}", if part.is_some() { "part of a pipeline" } else { "pipeline" }))
+        p.map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, why(e)))
     }
+}
+
+/// What stands for a crash of the driver among its own answers.
+const CRASHED: vk::Result = vk::Result::ERROR_INVALID_SHADER_NV;
+fn why(e: vk::Result) -> String {
+    if e == CRASHED { "the driver crashes in it".into() } else { e.to_string() }
 }
 
 pub(crate) fn stencil_op(o: u8) -> vk::StencilOp {

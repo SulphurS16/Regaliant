@@ -2684,16 +2684,8 @@ pub fn no_gpu_exit(reason: &str) -> ! {
     }
 }
 
-/// A compile the game went on from when the driver crashed in it (`native::crashguard`'s
-/// `recovered`): the watch below starts watching.
-static COMPILE_RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn compile_recovered() {
-    COMPILE_RECOVERED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// The watch after a compile the game went on from when the driver crashed in it
-/// (`native::crashguard`): a lock one of the abandoned driver frames held could stop anything
+/// (`gpulayer::guard`): a lock one of the abandoned driver frames held could stop anything
 /// after it (the next compile, a shader module, a submit, an allocation): the game would freeze
 /// for good, with no word, worse than the crash. Once a recovery happened it ends the game as a
 /// stopped graphics card when for two minutes the game's frames stand still (where it runs: the
@@ -2709,10 +2701,10 @@ fn compile_watch() {
         let (mut done, mut flip, mut still) = (0u64, 0u64, 0u32);
         loop {
             std::thread::sleep(WAKE);
-            let (d, f) = (::native::crashguard::DONE.load(Relaxed), native_rt::exec::WALK_FLIP.load(Relaxed));
-            let moved = if f != 0 { f != flip } else { d != done || ::native::crashguard::ACTIVE.load(Relaxed) == 0 };
+            let (d, f) = (gpulayer::guard::DONE.load(Relaxed), gpu::FRAMES.load(Relaxed));
+            let moved = if f != 0 { f != flip } else { d != done || gpulayer::guard::ACTIVE.load(Relaxed) == 0 };
             (done, flip) = (d, f);
-            if moved || !COMPILE_RECOVERED.load(Relaxed) {
+            if moved || gpulayer::guard::RECOVERED.load(Relaxed) == 0 {
                 still = 0;
                 continue;
             }
@@ -2821,6 +2813,10 @@ pub fn shutdown(code: i32) -> ! {
     ::native::store::clear_crash_suspects();
     gpu::upscale::streamline_trial_end();
     render::upscale::leaving();
+    // (What is still being compiled is no sign of a crash.)
+    if let Some(g) = render::gpu() {
+        g.ended();
+    }
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
     info!("shutdown with status {code}\n{}", thread_summary());
@@ -3204,12 +3200,6 @@ This happens when other software takes that range. Restart the PC and try again.
     recslab::start();
     hosted::init();
     hosted::self_test_maybe();
-    let _ = ::native::crashguard::HOOKS.set(::native::crashguard::Hooks {
-        arm: hosted::guard_arm,
-        disarm: hosted::guard_disarm,
-        describe: |a| exception::module_offset(a).map_or_else(|| format!("{a:#x}"), |(m, o)| format!("{m}+{o:#x}")),
-        recovered: compile_recovered,
-    });
     compile_watch();
     if cfg.dispatch_bench {
         let code = gpu::dispbench::run();

@@ -233,6 +233,7 @@ fn vblank_thread() {
         if std::mem::take(&mut ticked) {
             crate::input::motion_tick();
             crate::pcsettings::mouse_blur_tick();
+            crate::render::pool::tick();
             crate::pcsettings::convar::tick();
             crate::pcsettings::popup::tick();
             crate::pcsettings::pointer::tick();

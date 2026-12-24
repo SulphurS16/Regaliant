@@ -14,6 +14,7 @@
 //! - [`buffers`]: the engine's buffers that only the card uses, in the card's own memory.
 //! - [`pixels`]: the memory of its textures, whose pixels are in the images.
 //! - [`results`]: what the card works out for the processor within a frame.
+//! - [`pool`]: how much of the card's memory its textures may take.
 //! - [`rays`]: the rays it casts for the processor, read only once it has answered.
 //! - [`statics`]: which objects of the static world each view sees, worked out on the processor.
 //! - [`particles`]: at which size the engine draws them, by the card's real times.
@@ -29,6 +30,7 @@ pub mod makers;
 pub mod memory;
 pub mod particles;
 pub mod pixels;
+pub mod pool;
 pub mod present;
 pub mod rays;
 pub mod results;
@@ -328,24 +330,6 @@ pub fn settings() {
     }
 }
 
-/// Texture Detail (0 automatic, 1 full, 2 reduced): textures from files made from now on go without their largest level where it is
-/// reduced, automatic on cards of less than 6 GB. (Those held already stay as they are until their area is loaded again.)
-/// `DS_RENDER_DROP` decides in test runs.
-pub fn texture_detail(option: u32) {
-    let (Some(images), Some(g)) = (images(), gpu()) else { return };
-    if std::env::var_os("DS_RENDER_DROP").is_some() {
-        return;
-    }
-    let less = match option {
-        1 => 0,
-        2 => 1,
-        _ => (g.caps.video_memory < 6 << 30) as u32,
-    };
-    if images.without.swap(less, std::sync::atomic::Ordering::Relaxed) != less {
-        crate::info!("render: textures from files are made {} from now on", if less > 0 { "without their largest level" } else { "whole" });
-    }
-}
-
 /// The display took a frame or gave an image back: the builder looks at what waits for that.
 pub fn look() {
     if let Some(b) = BUILDER.get() {
@@ -416,6 +400,9 @@ pub fn init() {
         return;
     }
     gpulayer::set_log(gpu_log);
+    let _ = gpulayer::ON_LOST.set(|| {
+        let _ = std::thread::Builder::new().name("render-lost".into()).spawn(|| crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics device was lost"));
+    });
     // (Every mapping must be a view with an alias the card can import: section-backed memory, which
     // the guest range's reservation chose already for `DS_RENDERER=new` in the environment. Asked
     // for later, from the player's diagnostics.txt, it came too late.)
@@ -586,6 +573,7 @@ pub fn status() -> String {
     }
     s += &memory::status();
     s += &textures::status();
+    s += &pool::status();
     s += &makers::status();
     s += &buffers::status();
     s += &pixels::status();

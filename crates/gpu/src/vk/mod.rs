@@ -82,6 +82,9 @@ pub struct Gpu {
     pub(crate) sparse: bool,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
+    pub(crate) guard: crate::guard::Guard,
+    /// The system says how much of the card's memory this program may have (`memory_share`).
+    says_budget: bool,
 }
 
 /// Pipeline caches, kept in one file: NVIDIA's driver holds a limited amount in one cache and lets the oldest go for anything new
@@ -589,6 +592,10 @@ impl Gpu {
                 names.push(ash::ext::custom_border_color::NAME.as_ptr());
                 info = info.push_next(&mut w_border);
             }
+            let says_budget = dhas(ash::ext::memory_budget::NAME);
+            if says_budget {
+                names.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             // (Why it was lost, should it be.)
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -616,6 +623,7 @@ impl Gpu {
             let queue = families.map(|f| if offline { vk::Queue::null() } else { dev.get_device_queue(f, 0) });
             let shows = shows.then(|| Mutex::new(dev.get_device_queue(family, 1)));
             let binaries = if keep && !stats { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
+            let guard = crate::guard::Guard::new(BINARIES.lock().clone(), &caps.driver.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>());
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
@@ -686,6 +694,8 @@ impl Gpu {
                 fault,
                 sparse,
                 binaries,
+                guard,
+                says_budget,
             }));
             // (Every entry of the table of images names nothing until an image is put there: one that was never written is
             // undefined for a program that reads it anyway.)
@@ -883,6 +893,23 @@ impl Gpu {
     /// Video memory in use by this layer and reserved from the device, in bytes.
     pub fn memory_used(&self) -> (u64, u64) {
         self.memory.used()
+    }
+
+    /// The card's own memory: what this program has of it, and how much the system lets it have as things stand (it falls while
+    /// other programs need some). None: the device doesn't say. `GPU_BUDGET_MIB=<n>`: no more than that, as on a smaller card.
+    pub fn memory_share(&self) -> Option<(u64, u64)> {
+        if !self.says_budget {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        // SAFETY: the structures above.
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p) };
+        let m = p.memory_properties;
+        let i = m.memory_heaps_as_slice().iter().enumerate().filter(|h| h.1.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|h| h.1.size)?.0;
+        static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let most = *MOST.get_or_init(|| std::env::var("GPU_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |n| n << 20));
+        Some((b.heap_usage[i], b.heap_budget[i].min(most)))
     }
 
     pub fn validating(&self) -> bool {

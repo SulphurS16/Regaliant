@@ -1,0 +1,126 @@
+//! How much of the card's memory the engine's textures may take.
+//!
+//! The engine loads its textures' larger levels as the picture needs them (the card tells it which it read) and keeps to a budget it reads anew at every round,
+//! `texturePoolSizeMiBs`: 8 GiB, on the PS5 where all memory is one. Over it, it lets go of what no picture needs any more, then of what matters least (0xac9ea0). A
+//! PC's card has memory of its own, often less than that, shared with other programs, and the system says at any time how much of it a program may have. So the
+//! budget is what that leaves for textures: the engine itself then keeps the ones that matter, instead of every one losing its largest level (as the renderer before did).
+//!
+//! Texture Detail: Automatic is this, Full leaves the engine its own 8 GiB, Reduced is at most `REDUCED`.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+
+const MIB: u64 = 1 << 20;
+/// The engine's own budget, the least it gets, and the most with Texture Detail at Reduced, in MiB.
+const FULL: u64 = 8192;
+const LEAST: u64 = 512;
+const REDUCED: u64 = 1536;
+/// The engine's keeper of its textures (a pointer to it), and what they take together now, in bytes, as it counts them.
+const KEEPER: u64 = 0x2f684b0;
+const HELD: u64 = 0x286048;
+
+static CHOICE: AtomicU32 = AtomicU32::new(0);
+/// The budget as given last, in MiB (0: none given), when, how often.
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// What was last seen: textures, all of this program's, what the system lets it have, in MiB.
+static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The player's Texture Detail (0 automatic, 1 full, 2 reduced), in effect at once.
+pub fn choose(option: u32) {
+    if CHOICE.swap(option, Relaxed) != option {
+        look(true);
+    }
+}
+
+/// What the engine's textures take now, by its own count.
+fn held() -> Option<u64> {
+    let base = crate::own::base();
+    let read = |a: u64| crate::mem::readable(a, 8).then(|| unsafe { (a as *const u64).read_volatile() });
+    let k = read((base != 0).then_some(base + KEEPER)?).filter(|&k| k != 0)?;
+    read(k + HELD).filter(|&n| n < 64 << 30)
+}
+
+/// The budget for textures of `held` where the program has `used` of the `budget` the system lets it have, all in MiB.
+fn share(held: u64, used: u64, budget: u64) -> u64 {
+    // (Kept free for what comes and goes: targets of another resolution, an upscaler, uploads.)
+    let spare = (budget / 12).max(384);
+    budget.saturating_sub(spare).saturating_sub(used.saturating_sub(held)).clamp(LEAST, FULL)
+}
+
+/// The next budget after `now`, where `want` would be right: less at once, more only where it is worth the engine's trouble.
+fn next(now: u64, want: u64) -> u64 {
+    let far = want + 64 < now || want >= now + 256 || want == FULL;
+    if far { want } else { now }
+}
+
+fn look(at_once: bool) {
+    let option = CHOICE.load(Relaxed);
+    let now = GIVEN.load(Relaxed);
+    let want = match option {
+        1 => FULL,
+        _ => {
+            let most = if option == 2 { REDUCED } else { FULL };
+            let seen = super::gpu().and_then(|g| g.memory_share()).zip(held());
+            match seen {
+                Some(((used, budget), held)) => {
+                    let v = [held, used, budget].map(|b| b / MIB);
+                    SEEN.iter().zip(v).for_each(|(s, v)| s.store(v, Relaxed));
+                    share(v[0], v[1], v[2]).min(most)
+                }
+                // (The device doesn't say: by its size, a third of it for everything else.)
+                None => super::gpu().map_or(FULL, |g| g.caps.video_memory / MIB * 2 / 3).clamp(LEAST, most),
+            }
+        }
+    };
+    let n = if now == 0 || at_once { want } else { next(now, want) };
+    if n != now {
+        GIVEN.store(n, Relaxed);
+        CHANGES.fetch_add(1, Relaxed);
+        crate::pcsettings::convar::want("texturePoolSizeMiBs", (n != FULL).then_some(n as u32));
+    }
+}
+
+/// Once a frame shown.
+pub fn tick() {
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let mut l = LAST.lock();
+    if l.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+        *l = Some(std::time::Instant::now());
+        drop(l);
+        look(false);
+    }
+}
+
+pub fn status() -> String {
+    let [held, used, budget] = SEEN.each_ref().map(|s| s.load(Relaxed));
+    format!("    render: the engine's textures: {held} MiB, may take {} ({} changes); this program has {used} MiB of the card's memory, the system lets it have {budget}\n", GIVEN.load(Relaxed), CHANGES.load(Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn textures_get_what_the_rest_leaves() {
+        // (A card of 24 GB: the engine's own budget. One of 8 GB with 4 GB in use for the rest: what is left but the spare part.)
+        assert_eq!(share(5000, 9000, 22000), FULL);
+        assert_eq!(share(5000, 9000, 7200), 7200 - 600 - 4000);
+        // (Nothing left: the least.)
+        assert_eq!(share(1000, 5000, 4000), LEAST);
+    }
+
+    #[test]
+    fn it_settles() {
+        // (The rest stays as it is, the textures follow the budget: after one step it holds.)
+        let (rest, budget) = (3500, 7000);
+        let mut now = FULL;
+        let mut changes = 0;
+        for k in 0..20 {
+            let held = now.min(5000) + 20 * (k % 3);
+            let n = next(now, share(held, rest + held, budget));
+            changes += (n != now) as u32;
+            now = n;
+        }
+        assert!(changes == 1 && now < 3000, "{changes} {now}");
+    }
+}

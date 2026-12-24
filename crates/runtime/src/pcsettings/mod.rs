@@ -411,7 +411,7 @@ pub fn apply() {
     // (`native_rt::exec::request_tex_remake`): the setting takes effect at once.
     static TEX_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     let td = get("TextureDetail").unwrap_or(0).min(2);
-    crate::render::texture_detail(td);
+    crate::render::pool::choose(td);
     let was = TEX_DETAIL.swap(td, std::sync::atomic::Ordering::Relaxed);
     if was != td {
         if ::native::exec::set_tex_detail(td as u8) {
