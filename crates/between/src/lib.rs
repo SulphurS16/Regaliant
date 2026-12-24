@@ -242,16 +242,18 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
     })
 }
 
-/// A thing a part `f` of its way from where it is (`now`) to where the next frame has it (`next`). None: it stands still, or is put somewhere else.
-pub fn midway(now: &Rows, next: &Rows, f: f32) -> Option<Rows> {
-    Some(match went(now, next, FAR as f64)? {
+/// A thing a part `f` of its way from where it is (`now`) to where the next frame has it (`next`), which went so far (`last`, metres) in the step before. None: it stands still, or is
+/// put somewhere else.
+pub fn midway(now: &Rows, next: &Rows, last: f32, f: f32) -> Option<Rows> {
+    Some(match went(now, next, (3.0 * last + 0.1).max(FAR) as f64)? {
         (way, Some((axis, angle))) => gone_on(now, &way, &axis, angle, f),
         // (It grows: so far grown.)
         _ => std::array::from_fn(|r| std::array::from_fn(|c| now[r][c] + f * (next[r][c] - now[r][c]))),
     })
 }
 
-/// Further than this from one frame to the next (metres), a thing or a figure was put somewhere else.
+/// Further than this from one frame to the next (metres), a thing was put somewhere else, unless it went as fast in the step before. (Until 2026-12-24 it was this alone: the dragon that
+/// flies through 1-1's cutscene goes further in one step, and hung in the air in every picture between while its wings went on.)
 pub const FAR: f32 = 2.5;
 
 /// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (A thing that
@@ -451,6 +453,16 @@ impl Sets {
         let other = self.l.range(..end).next_back().filter(|x| x.1.end > at && (*x.0, x.1.end, x.1.corners) != (at, end, s.2));
         other.filter(|x| self.frame - x.1.frame < DRAWN).map(|x| (*x.0, x.1.corners))
     }
+}
+
+/// So far, and so many degrees, a camera goes from one frame to the next as a rule.
+pub const STEP: (f32, f32) = (1.5, 20.0);
+
+/// Whether a camera's step (`apart`) is a cut to another place: further than `STEP`, and much further than the step before it (None: that was one). (Until 2026-12-24 by `STEP` alone: a flight
+/// or a quick turn in a slow scene had no pictures between.)
+pub fn cut(step: (f32, f32), before: Option<(f32, f32)>) -> bool {
+    let b = before.unwrap_or_default();
+    step.0 > STEP.0.max(2.5 * b.0) || step.1 > STEP.1.max(2.5 * b.1)
 }
 
 /// How far one camera stands from another, and how many degrees apart they look.
@@ -691,6 +703,24 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 mod tests {
     use super::*;
 
+    /// A camera that flies or turns fast isn't cut; one that is suddenly somewhere else is.
+    #[test]
+    fn a_fast_camera_is_no_cut() {
+        assert!(!cut((1.0, 15.0), None) && cut((1.6, 0.0), None) && cut((0.0, 21.0), None));
+        assert!(!cut((2.0, 26.0), Some((1.4, 19.0))) && !cut((3.0, 60.0), Some((2.0, 26.0))));
+        assert!(cut((40.0, 5.0), Some((2.0, 3.0))) && cut((0.5, 90.0), Some((0.5, 10.0))));
+    }
+
+    /// What flies fast goes on, what is put somewhere else doesn't: by how far it went in the step before.
+    #[test]
+    fn a_thing_that_flies_fast() {
+        let at = |x: f32| -> Rows { [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, -300.0]] };
+        assert!(midway(&at(0.0), &at(4.2), 0.0, 0.5).is_none());
+        assert!((midway(&at(0.0), &at(4.2), 4.0, 0.5).unwrap()[0][3] - 2.1).abs() < 1e-5);
+        assert!(midway(&at(0.0), &at(90.0), 4.0, 0.5).is_none());
+        assert!((midway(&at(0.0), &at(2.0), 0.0, 0.25).unwrap()[0][3] - 0.5).abs() < 1e-6);
+    }
+
     /// A thing that only moves doesn't turn between two frames, however its numbers are rounded: its far end lies where the way says.
     #[test]
     fn a_thing_that_moves_does_not_turn() {
@@ -703,7 +733,7 @@ mod tests {
                 b[r][..3].iter_mut().for_each(|x| *x *= 1.0 + 2e-7);
                 b[r][3] += 0.02;
             }
-            let m = midway(&a, &b, 0.5).unwrap();
+            let m = midway(&a, &b, 0.0, 0.5).unwrap();
             // (Forty metres along each of its axes.)
             let end = |t: &Rows, c: usize, r: usize| t[r][c] as f64 * 40.0 + t[r][3] as f64;
             assert!((0..3).all(|c| (0..3).all(|r| (end(&m, c, r) - end(&a, c, r) - 0.01).abs() < 2e-4)), "{k}");
@@ -790,10 +820,10 @@ mod tests {
         let at = |x: f32, turn: f32, size: f32| -> Rows { let (s, c) = turn.sin_cos(); [[size * c, -size * s, 0.0, x], [size * s, size * c, 0.0, 1.0], [0.0, 0.0, size, 5.0]] };
         let near = |a: &Rows, b: &Rows| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-5);
         let (a, b) = (at(0.0, 0.2, 2.0), at(2.0, 1.8, 2.0));
-        assert!(near(&midway(&a, &b, 0.0).unwrap(), &a) && near(&midway(&a, &b, 1.0).unwrap(), &b));
-        assert!(near(&midway(&a, &b, 0.5).unwrap(), &at(1.0, 1.0, 2.0)));
-        assert!(near(&midway(&at(0.0, 0.0, 1.0), &at(0.0, 0.0, 3.0), 0.5).unwrap(), &at(0.0, 0.0, 2.0)));
-        assert!(midway(&a, &a, 0.5).is_none() && midway(&a, &at(2.6, 0.2, 2.0), 0.5).is_none());
+        assert!(near(&midway(&a, &b, 0.0, 0.0).unwrap(), &a) && near(&midway(&a, &b, 0.0, 1.0).unwrap(), &b));
+        assert!(near(&midway(&a, &b, 0.0, 0.5).unwrap(), &at(1.0, 1.0, 2.0)));
+        assert!(near(&midway(&at(0.0, 0.0, 1.0), &at(0.0, 0.0, 3.0), 0.0, 0.5).unwrap(), &at(0.0, 0.0, 2.0)));
+        assert!(midway(&a, &a, 0.0, 0.5).is_none() && midway(&a, &at(2.6, 0.2, 2.0), 0.0, 0.5).is_none());
         // (On as it went: the same step once more.)
         assert!(near(&onward(&at(0.5, 0.4, 2.0), &at(0.0, 0.2, 2.0), 1.0).unwrap(), &at(1.0, 0.6, 2.0)));
     }

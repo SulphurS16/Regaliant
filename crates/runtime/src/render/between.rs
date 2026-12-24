@@ -45,9 +45,6 @@ pub const AUTO: u32 = 9;
 pub fn patience() -> Duration {
     TIMES.lock().as_ref().map_or(Duration::ZERO, |t| t.each / 4).clamp(Duration::from_millis(4), Duration::from_millis(12))
 }
-/// Further than this from one frame to the next, the camera was put somewhere else: nothing lies between.
-const FAR: (f32, f32) = (1.5, 20.0);
-
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
 /// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
 /// (18, 19: made between two known poses; the microseconds they waited for what they were made from.)
@@ -207,14 +204,19 @@ static WIDER: AtomicU32 = AtomicU32::new(0);
 /// A frame's camera is known, and the one before it. The engine leaves out what this frame doesn't see before the next camera is known, so it is
 /// taken to go on as it went, somewhat faster; with that much more to every side nothing is missing along the edge it turns to.
 pub fn turned(constants: u64, now: &crate::jitter::Cam, last: Option<&crate::jitter::Cam>) {
-    let (far, turned) = last.map_or((0.0, 0.0), |l| between::apart(&rows(l), &rows(now)));
+    let step = last.map(|l| between::apart(&rows(l), &rows(now)));
+    static BEFORE: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+    let mut b = BEFORE.lock();
+    // (Behind a cut nobody knows where it goes on to.)
+    let step = step.filter(|d| !between::cut(*d, *b));
+    *b = step;
     VIEW.store(constants, Relaxed);
-    WIDER.store(wider(far, turned).to_bits(), Relaxed);
+    WIDER.store(step.map_or(0.0, |d| wider(d.0, d.1)).to_bits(), Relaxed);
 }
 
 /// (Something two metres away goes by at the side as fast as the way says.)
 fn wider(far: f32, turned: f32) -> f32 {
-    if far > FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far / 2.0).atan() }
+    (0.3 + 1.25 * turned.min(40.0)).to_radians() + (far / 2.0).atan()
 }
 
 /// eboot+0x99b170 entry (`titlefix`): rsi a view's matrix (three rows), rdx its projection (four columns). Of the main view's the planes are
@@ -445,6 +447,9 @@ struct Seen {
     to: u64,
     from: u64,
     size: (u32, u32),
+    /// Whether the last block is another view's: a lamp's, the sun's. The shadow maps cleared this frame that come again.
+    other: bool,
+    cleared: Vec<u64>,
     /// (While the watch is on.) The size the last block says, whosever; what came up in the frame's order, and how often one after another.
     said: (u32, u32),
     judged: Vec<(Judged, u32)>,
@@ -591,6 +596,8 @@ struct State {
     number: u64,
     /// The camera a frame before, by number; what moved then: where each skinned mesh's corners were put, where each thing's record said it is.
     last: Option<(u64, Rows)>,
+    /// How far it came in the last step, and how many degrees it turned (None: there was a cut).
+    came: Option<(f32, f32)>,
     moved: Moved,
     /// What each thing's record said last, by where it lies: whose it was until the next frame's came.
     records: HashMap<u64, [u32; between::THING]>,
@@ -599,6 +606,8 @@ struct State {
     sets: between::Sets,
     wait: bool,
     poses: Poses,
+    /// Depth targets that were drawn under another view than the frame's own: shadow maps of what moves (`shadow`).
+    shadows: std::collections::HashSet<u64>,
     /// Images for what is put aside, by what they are for; the corners of skinned meshes; the program for those.
     aside: Vec<(Step, Image)>,
     corners: Option<Buffer>,
@@ -632,10 +641,10 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
     let Some(p) = programs() else { return false };
     let mut g = STATE.lock();
     let state = g.get_or_insert_default();
-    let (s, written) = (&mut state.seen, &mut state.written);
+    let (s, written, shadows) = (&mut state.seen, &mut state.written, &mut state.shadows);
     let watched = super::watching::on();
-    let target = |s: &mut Seen, base: u64, size: (u32, u32), depth: bool| {
-        let again = s.size.0 != 0 && between::of_the_picture(size, s.size) && (base == 0 || base != LAYER.load(Relaxed));
+    let target = |s: &mut Seen, base: u64, size: (u32, u32), depth: bool, shadow: bool| {
+        let again = shadow || s.size.0 != 0 && between::of_the_picture(size, s.size) && (base == 0 || base != LAYER.load(Relaxed));
         if watched {
             let was = s.said.0 != 0 && between::of_the_picture(size, s.said) && (base == 0 || base != LAYER.load(Relaxed));
             s.judged(Judged::Target { size, depth, again, other: again != was });
@@ -675,6 +684,7 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                         if let Some(v) = s.floats(from, between::DWORDS) {
                             s.said = (v[0x2a0 / 4] as u32, v[0x2a4 / 4] as u32);
                             let own = between::camera(&v).is_some_and(|c| crate::jitter::looked_from(&c.back));
+                            s.other = !own;
                             if own {
                                 s.size = s.said;
                             }
@@ -775,10 +785,30 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
             if color != 0 && s.size.0 != 0 && crate::hle::libs::videoout::is_display_buffer(color) {
                 true
             } else if color != 0 {
-                target(s, color, ((a >> 14 & 0x3FFF) + 1, (a & 0x3FFF) + 1), false)
-            } else { target(s, 0, ((z & 0x3FFF) + 1, (z >> 16 & 0x3FFF) + 1), true) }
+                target(s, color, ((a >> 14 & 0x3FFF) + 1, (a & 0x3FFF) + 1), false, false)
+            } else {
+                // The shadows of what moves are drawn anew in every frame, into maps of their own: what stands has others, drawn once (AGC.md section 24). They come again too, with the
+                // figures where they are in the picture. (Until 2026-12-24 a figure's shadow stood still in every picture between while the figure went on.) A map that wasn't cleared this
+                // frame would hold both; one is known by its first frame.
+                let base = (c(cx::DB_Z_WRITE_BASE) as u64) << 8 | (c(cx::DB_Z_WRITE_BASE_HI) as u64 & 0xFF) << 40;
+                if s.other && base != 0 {
+                    if shadows.len() > 256 {
+                        shadows.clear();
+                    }
+                    shadows.insert(base);
+                }
+                let shadow = s.other && s.cleared.contains(&base);
+                target(s, 0, ((z & 0x3FFF) + 1, (z >> 16 & 0x3FFF) + 1), true, shadow)
+            }
         }
-        Op::Private { op: agc::tape::CLEAR_COLOR | agc::tape::CLEAR_DEPTH, .. } => target(s, w[0] as u64 | (w[1] as u64) << 32, (w[2], w[3]), false),
+        Op::Private { op: op @ (agc::tape::CLEAR_COLOR | agc::tape::CLEAR_DEPTH), .. } => {
+            let base = w[0] as u64 | (w[1] as u64) << 32;
+            let shadow = op == agc::tape::CLEAR_DEPTH && shadows.contains(&base) && !without("shadows");
+            if shadow && !s.cleared.contains(&base) {
+                s.cleared.push(base);
+            }
+            target(s, base, (w[2], w[3]), false, shadow)
+        }
         _ => false,
     }
 }
@@ -854,7 +884,7 @@ pub fn pictures(tag: u64) -> usize {
     let mut g = STATE.lock();
     let s = g.get_or_insert_default();
     let seen = std::mem::take(&mut s.seen);
-    (s.seen.to, s.seen.from, s.seen.size, s.seen.said) = (seen.to, seen.from, seen.size, seen.said);
+    (s.seen.to, s.seen.from, s.seen.size, s.seen.said, s.seen.other) = (seen.to, seen.from, seen.size, seen.said, seen.other);
     let noted = NOTED.fetch_add(1, Relaxed);
     for (&to, from) in &seen.things {
         if let Some(w) = seen.words.get(from).and_then(|w| w.first_chunk()) {
@@ -953,16 +983,15 @@ pub fn made(waited: Duration, next_there: bool) -> Option<Vec<Picture>> {
         _ => a,
     };
     let (far, turned) = between::apart(&a, &b);
-    let cut = before.is_none_or(|l| {
-        let d = between::apart(&l, &a);
-        d.0 > FAR.0 || d.1 > FAR.1
-    });
+    let came = before.map(|l| between::apart(&l, &a));
+    let cut = came.is_none_or(|d| between::cut(d, s.came));
+    s.came = came.filter(|_| !cut);
     // (How much more the next one sees to every side.)
     let wider = next.as_ref().map_or(1.0, |(c, _)| (c.fov_y / 2.0).tan() / (p.cam.fov_y / 2.0).tan());
     // (And how long the game's step to it is, against the last one.)
     let step = next.as_ref().map_or(p.time.1, |(_, t)| t.1);
     let pace = pace(p.time.1, step);
-    if far > FAR.0 || turned > FAR.1 || !(0.8..1.25).contains(&wider) {
+    if between::cut((far, turned), s.came) || !(0.8..1.25).contains(&wider) {
         COUNTS[5].fetch_add(1, Relaxed);
         return Some(Vec::new());
     }
@@ -1046,7 +1075,7 @@ pub fn told(number: u64) -> Option<String> {
 }
 
 /// `DS_RENDER_BETWEEN_WITHOUT=<what>+<what>` (diagnosis; `betweenwithout` on the control channel): left as the frame has it in the pictures between, to find
-/// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins` (`cloth`, `fur` of them), `particles`, `thrown`, `cards`, `carried`.
+/// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins` (`cloth`, `fur` of them), `particles`, `thrown`, `cards`, `carried`, `shadows`.
 fn without(what: &str) -> bool {
     let l = LEFT_OUT.lock();
     let all = l.as_deref().map_or_else(|| std::env::var("DS_RENDER_BETWEEN_WITHOUT").unwrap_or_default(), str::to_string);
@@ -1164,6 +1193,8 @@ struct Thing {
     now: Rows,
     other: Rows,
     goes: Goes,
+    /// (On its way to the next frame's place.) How far it went in the step before this frame.
+    last: f32,
     /// The rest of the record, where the next frame has another thing's there. Else nothing.
     rest: Vec<f32>,
 }
@@ -1176,7 +1207,7 @@ impl Thing {
     /// The record's two places for a picture a part `f` of the way to the next frame: there, and where this frame has it.
     fn on(&self, f: f32) -> Vec<f32> {
         let there = match self.goes {
-            Goes::There => between::midway(&self.now, &self.other, f),
+            Goes::There => between::midway(&self.now, &self.other, self.last, f),
             Goes::On(pace) => between::onward(&self.now, &self.other, f * pace),
             Goes::Again(_) | Goes::Not => None,
         };
@@ -1368,7 +1399,9 @@ impl State {
                 let (Some((at, offset)), Some(mut old)) = (card(to, 4 * between::THING as u64), self.seen.floats(from, between::THING)) else { continue };
                 // A record may be another thing's by now (behind the two places stand a thing's flags and its number, then how far it has faded), or the thing be put somewhere else: then
                 // it is as this frame had it, whole.
+                let mut last = 0.0;
                 if let Some(l) = self.records.get(&to) {
+                    last = [3, 7, 11].map(|k| f32::from_bits(l[k]) - f32::from_bits(l[k + 12])).iter().map(|x| x * x).sum::<f32>().sqrt();
                     let same = |a: usize, b: usize, n: usize| (0..n).all(|k| l[a + k] == old[b + k].to_bits());
                     if !same(24, 24, 4) || !same(0, 12, 12) {
                         COUNTS[20].fetch_add(1, Relaxed);
@@ -1378,13 +1411,13 @@ impl State {
                             crate::info!("render: between: the record at {to:#x} is another's in the next frame: at {:?} with {:?}, then at {:?} with {:?}", [l[3], l[7], l[11]], &l[24..], [old[15], old[19], old[23]], &old[24..]);
                         }
                         let now = place(&l);
-                        things.push(Thing { at, offset, now, other: now, old, goes: Goes::Not, rest: l[24..].to_vec() });
+                        things.push(Thing { at, offset, now, other: now, old, goes: Goes::Not, last: 0.0, rest: l[24..].to_vec() });
                         continue;
                     }
                 }
                 old.truncate(24);
                 if old[..12] != old[12..] {
-                    things.push(Thing { at, offset, now: place(&old[12..]), other: place(&old), old, goes: Goes::There, rest: Vec::new() });
+                    things.push(Thing { at, offset, now: place(&old[12..]), other: place(&old), old, goes: Goes::There, last, rest: Vec::new() });
                 }
             }
         }
@@ -1399,7 +1432,7 @@ impl State {
                 Some(pace) if goes_on => Goes::On(pace),
                 _ => Goes::Not,
             };
-            things.push(Thing { at, offset, now: place(&old), other: place(&old[12..]), old, goes, rest: Vec::new() });
+            things.push(Thing { at, offset, now: place(&old), other: place(&old[12..]), old, goes, last: 0.0, rest: Vec::new() });
         }
         if without("things") {
             things.clear();
@@ -1689,12 +1722,13 @@ impl State {
         for (i, s) in l.iter().enumerate() {
             let a = |x: u64| [x as u32, (x >> 32) as u32];
             let [n, b, k] = [a(s.now), a(s.other), a(s.aside)];
-            let (part, far) = match s.goes {
-                Goes::There => (f, between::FAR),
+            let (part, far): (f32, f32) = match s.goes {
+                // (However far: both sets are the mesh's own, and the tips of a dragon's wings go metres in a step. Until 2026-12-24 each number that went further than 2.5 stayed.)
+                Goes::There => (f, 1e6),
                 // (Further than a stride in one frame, it was put somewhere else.)
                 Goes::On(pace) => (-f * pace, 0.75),
                 // (From where the next frame has it, which lies there now, to where this one had it.)
-                Goes::Again(true) => (1.0 - f, between::FAR),
+                Goes::Again(true) => (1.0 - f, 1e6),
                 Goes::Again(false) | Goes::Not => (0.0, 0.0),
             };
             // (What the next frame left there is kept for its own pictures.)
@@ -2075,8 +2109,8 @@ mod tests {
         opened(&mut p, 2f32.to_radians());
         assert!(((1.0 / p[0]).atan().to_degrees() - 37.0).abs() < 1e-3 && ((1.0 / p[5]).atan().to_degrees() - 23.5).abs() < 1e-3);
         assert_eq!((p[11], p[14]), (1.0, 0.1));
-        // A camera that stands: a third of a degree; one put somewhere else: nothing lies between.
-        assert!((wider(0.0, 0.0).to_degrees() - 0.3).abs() < 1e-4 && wider(5.0, 0.0) == 0.0 && wider(0.05, 3.0).to_degrees() > 4.0);
+        // A camera that stands: a third of a degree; one that turns fast: no more than for forty degrees a step.
+        assert!((wider(0.0, 0.0).to_degrees() - 0.3).abs() < 1e-4 && wider(0.05, 3.0).to_degrees() > 4.0 && wider(0.0, 90.0) == wider(0.0, 40.0));
     }
 
     #[test]
