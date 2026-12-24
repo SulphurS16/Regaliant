@@ -50,6 +50,8 @@ pub struct Program {
     pub res: Vec<rdna::analysis::Resource>,
     /// It is the engine's copy (`known::COPY`).
     pub copies: bool,
+    /// It notes how far its particles go (`rdna::translate::notes`): the last `WORDS` dwords of its data say where.
+    pub notes: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -864,7 +866,7 @@ impl Programs {
         let mut first = [0u32; KEY_WORDS];
         let n = readable.min(KEY_WORDS);
         if !read(address, &mut first[..n]) {
-            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false });
+            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false });
         }
         let key = Key { address, first, rsrc2, threads };
         if let Some(p) = self.compute.lock().get(&key) {
@@ -945,7 +947,7 @@ impl Programs {
 
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32, of: Option<u128>) -> Program {
         let t0 = std::time::Instant::now();
-        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false };
+        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
         }
@@ -956,7 +958,7 @@ impl Programs {
         if let Some(e) = self.made_before(of) {
             if let Some((f, p)) = e.facts.as_ref().and_then(|f| self.gpu.compute_known(&e.name, at_once).map(|p| (f, p))) {
                 self.counts[5].fetch_add(1, Relaxed);
-                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies };
+                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies, notes: f.notes };
             }
         }
         let (out, insts, plan) = match self.translated(address, code, || compute_module(code, threads, rsrc2, self.windows, wave, self.gpu.caps.lanes_seen, probe)) {
@@ -964,20 +966,22 @@ impl Programs {
             Err(e) => return failed(e),
         };
         self.dump(address, "cs", code, &insts, &out.spirv, None);
+        let notes = out.notes_at.is_some();
         self.warned(address, "compute", code, &out.warnings);
         let t1 = std::time::Instant::now();
         let made = self.gpu.module(&self.declared(out.spirv)).and_then(|m| self.gpu.compute(&m, at_once));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
-        let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan), rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
+        let more = if notes { rdna::translate::notes::WORDS } else { 0 };
+        let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan) + more, rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
         let copies = digest_words(code) == crate::known::COPY;
         if let (Some(d), Some(name)) = (of, made.as_ref().ok().and_then(|p| p.name())) {
-            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, res: res.clone(), ..Default::default() };
+            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, notes, res: res.clone(), ..Default::default() };
             self.made.put(d, crate::made::Entry { name: name.to_vec(), facts: Some(facts) });
         }
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies },
-            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies, notes },
+            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false, notes: false },
         }
     }
 
@@ -1059,6 +1063,7 @@ impl Programs {
             in_mask: out.in_mask,
             writes: plan.resources.iter().any(|r| r.written),
             copies: false,
+            notes: false,
             res: plan.resources.clone(),
         };
         match module {

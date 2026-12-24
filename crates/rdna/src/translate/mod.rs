@@ -68,6 +68,7 @@ mod alu;
 pub mod gs;
 pub mod mem;
 pub mod native;
+pub mod notes;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -1058,6 +1059,8 @@ pub struct Output {
     /// The input Locations the stage declares (bit n = Location n; a pixel
     /// stage's: a rect-list draw's geometry shader outputs each of them).
     pub in_mask: u32,
+    /// It notes how far its particles go (`notes`): the dword of its data where `notes::WORDS` more begin.
+    pub notes_at: Option<u32>,
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
@@ -1355,6 +1358,8 @@ pub(crate) struct T<'a> {
     pub probe_var: Option<Word>,
     /// The same for the wave's high half, where an invocation runs a lane of each.
     pub probe_high: Option<Word>,
+    /// What a program that moves particles notes (`notes`; `Spec::numbers`).
+    pub notes: Option<notes::Notes>,
     /// `DEBUG_LINES`' file name.
     pub line_file: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
@@ -3401,6 +3406,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         pc_var: 0,
         probe_var: None,
         probe_high: None,
+        notes: None,
         line_file: None,
         watchdog: None,
         loop_ctr: None,
@@ -3680,6 +3686,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         tr.probe_high = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+    }
+    if spec.numbers && spec.stage == Stage::Compute && let Some(f) = notes::find(code, plan) {
+        notes::declare(&mut tr, f, sgpr_data_dwords(plan));
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().copied().collect();
     table_pcs.sort();
@@ -4035,7 +4044,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), bary_gs: tr.bary_io })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`

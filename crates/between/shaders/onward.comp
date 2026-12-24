@@ -3,23 +3,33 @@
 // them, or where the one before had them. The picture follows this frame, so what was `now` becomes `other`, the ones before, and `now` goes a part of the way to where `other`
 // was: `part` above 0 to the next frame's, below 0 on, away from the one before's. `aside` keeps both, one after the other.
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Span { uint low[6], high[6], stay; };
 layout(push_constant, scalar) uniform Constants {
     Floats now, other, aside;
-    // How many numbers, how far; 1: the first picture, 0: another, 2: back to how it was. Further than `far` along an axis from one to the other, it was put somewhere else.
+    // How many numbers, how far; 1: the first picture, 0: another, 2: back to how it was; 3: back too, and `other` keeps where this frame leaves `now`. Further than `far` along an axis from
+    // one to the other, it was put somewhere else.
     uint count;
     float part;
     uint what;
     float far;
+    // (Diagnosis; 0: nowhere.) From where to where the corners reach along each axis, here and there; how many numbers stayed.
+    Span span;
 };
+// Numbers in the order of their bits.
+uint ordered(float x) {
+    uint u = floatBitsToUint(x);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= count) return;
-    if (what == 2u) {
+    if (what >= 2u) {
         now.v[i] = aside.v[2u * i];
-        other.v[i] = aside.v[2u * i + 1u];
+        other.v[i] = aside.v[2u * i + (what == 2u ? 1u : 0u)];
         return;
     }
     if (what == 1u) {
@@ -28,5 +38,15 @@ void main() {
         other.v[i] = now.v[i];
     }
     float at = aside.v[2u * i], step = aside.v[2u * i + 1u] - at;
-    now.v[i] = abs(step) > far ? at : at + part * step;
+    // (By the bits: what is no number is further than any.)
+    bool put = (floatBitsToUint(step) & 0x7FFFFFFFu) > floatBitsToUint(far);
+    now.v[i] = put ? at : at + part * step;
+    if (uvec2(span) != uvec2(0u)) {
+        uint a = i % 3u, x = ordered(at), y = ordered(aside.v[2u * i + 1u]);
+        atomicMin(span.low[a], x);
+        atomicMax(span.high[a], x);
+        atomicMin(span.low[a + 3u], y);
+        atomicMax(span.high[a + 3u], y);
+        if (put) atomicAdd(span.stay, 1u);
+    }
 }

@@ -217,9 +217,10 @@ fn went(a: &Rows, b: &Rows, far: f64) -> Option<([f64; 3], Option<([f64; 3], f64
     if !even {
         return Some((way, None));
     }
-    let angle = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
     let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
     let l = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+    // (From its sine and its cosine, twice each: by the cosine alone a thing that only moves turned by up to 0.07 degrees about any axis, the last digits of its numbers.)
+    let angle = l.atan2(turn[0][0] + turn[1][1] + turn[2][2] - 1.0);
     Some((way, Some(if l < 1e-9 { ([1.0, 0.0, 0.0], 0.0) } else { (axis.map(|x| x / l), angle) })))
 }
 
@@ -268,23 +269,31 @@ pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
 }
 
 /// The program that puts a figure's corners between two frames, or moves them on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
-/// addresses (now, the next frame's or those before, aside: twice as many), how many numbers, how far on the way to the others, what to do, from how far on they were put there.
+/// addresses (now, the next frame's or those before, aside: twice as many), how many numbers, how far on the way to the others, what to do, from how far on they were put there, where
+/// to measure how far they reach (0: nowhere).
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
-
-/// (Diagnosis.) A vertex program that writes down what it sees of the game's memory (`shaders/look.vert`, made as `ONWARD`).
-pub const LOOK: &[u8] = include_bytes!("../shaders/look.vert.spv");
 
 /// The program that takes along the particles which belong to the camera (`shaders/cards.comp`, made as `ONWARD`): its constants are two addresses (the
 /// records, what it found), a camera (`Rows`), two numbers, how many records, what to do.
 pub const CARDS: &[u8] = include_bytes!("../shaders/cards.comp.spv");
 /// Bytes of what it finds: how many, and 63 of them.
 pub const CARDS_FOUND: u64 = 4 + 63 * 76;
+/// The program that moves the other particles on (`shaders/ways.comp`, made as `ONWARD`): its constants are three addresses (the records, the ways the game's own programs noted beside them
+/// (`rdna::translate::notes`), what it keeps meanwhile), how many records, the frame's mark, how far on, what to do.
+pub const WAYS: &[u8] = include_bytes!("../shaders/ways.comp.spv");
+/// Bytes of what it keeps for so many records: how many went, the longest step in millimetres, how many pieces of ribbons, one that says nothing; then where each stood.
+pub const fn ways_kept(records: u32) -> u64 {
+    16 + 12 * records as u64
+}
+/// The program that carries stones and splinters on, particles drawn as solid meshes (`shaders/thrown.comp`, made as `ONWARD`): its constants are two addresses (their entries, `THROWN_KEPT`
+/// bytes for each aside), how many, how far on, what to do, how far one goes at most from one frame to the next.
+pub const THROWN: &[u8] = include_bytes!("../shaders/thrown.comp.spv");
+pub const THROWN_KEPT: u64 = 96;
 /// Where the table of a particles' pass names their records (a buffer's descriptor), and the bytes of one.
 pub const PARTICLE_RECORDS: (u64, u32) = (0xf8, 120);
 
 /// Whether a copy of so many dwords in front of a step that comes again comes again too: the step's own counters are, as they were. The view's block and the things' records never, a picture
-/// has its own there. (Until 2026-12-23 the view's block in front of the frame's first depth levels was too. The camera that stands still in some pictures of the Tower Knight's intro
-/// doesn't come from that: as many stand still without it.)
+/// has its own there. (Until 2026-12-23 the view's block in front of the frame's first depth levels was too.)
 pub fn copied_again(dwords: usize) -> bool {
     dwords <= 32
 }
@@ -368,12 +377,90 @@ pub fn once(l: &[(u64, u64, u32)]) -> Vec<(u64, u64, u32)> {
     l.iter().filter(|s| !now.contains(&s.1) && seen.insert(s.0)).copied().collect()
 }
 
+/// How the next frame writes a mesh's corners (`Sets::turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Into its other set: those this frame draws stay, and are what the next one names as before.
+    Other,
+    /// Into the same again: over those this frame draws. Its other set may never have been written.
+    Same,
+    /// This frame can't have drawn it: it wasn't there yet.
+    New,
+}
+
+/// Where the skinned meshes and cloths lie that were drawn so far, each with its two sets of corners in one stretch of memory (`skinned`), and which of the two was written last. The
+/// frames take turns at them, but not always: a part that is written anew each time (its own frame before isn't asked for) stays in one of them, and what lies in the other is what
+/// was in that memory before. (Until 2026-12-24 taken for granted: the rubbish was put over what such a part is drawn from, and a strap at the player's neck stood across the whole
+/// picture.) A stretch belongs to the last mesh written there.
+#[derive(Default)]
+pub struct Sets {
+    l: std::collections::BTreeMap<u64, Set>,
+    frame: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Set {
+    end: u64,
+    corners: u32,
+    /// (0: both, in one frame: it came into sight.)
+    last: u64,
+    /// The frame that wrote it.
+    frame: u32,
+}
+
+/// So many frames after it was skinned a mesh may still be drawn: far figures aren't in every one. (Nothing says when the engine gives a mesh's memory back.)
+const DRAWN: u32 = 30;
+
+impl Sets {
+    fn stretch(s: &(u64, u64, u32)) -> (u64, u64) {
+        (s.0.min(s.1), s.0.max(s.1) + 12 * s.2 as u64)
+    }
+
+    /// What a frame skinned: where each mesh's corners are now, where the ones before, how many.
+    pub fn put(&mut self, l: &[(u64, u64, u32)]) {
+        self.frame += 1;
+        if self.l.len() > 1 << 16 {
+            self.l.clear();
+        }
+        let now: std::collections::HashSet<u64> = l.iter().map(|s| s.0).collect();
+        for s in l {
+            let (at, end) = Self::stretch(s);
+            let last = if now.contains(&s.1) { 0 } else { s.0 };
+            if self.l.get(&at).is_none_or(|x| (x.end, x.corners) != (end, s.2)) {
+                while let Some((&k, _)) = self.l.range(..end).next_back().filter(|x| x.1.end > at) {
+                    self.l.remove(&k);
+                }
+            }
+            self.l.insert(at, Set { end, corners: s.2, last, frame: self.frame });
+        }
+    }
+
+    /// How a mesh is written that a later frame skins.
+    pub fn turn(&self, s: &(u64, u64, u32)) -> Turn {
+        let (at, end) = Self::stretch(s);
+        match self.l.get(&at).filter(|x| (x.end, x.corners) == (end, s.2)) {
+            None => Turn::New,
+            Some(x) if x.last == s.0 => Turn::Same,
+            Some(_) => Turn::Other,
+        }
+    }
+
+    /// The other mesh whose corners it lies in, if that may still be drawn: where, how many.
+    pub fn taken(&self, s: &(u64, u64, u32)) -> Option<(u64, u32)> {
+        let (at, end) = Self::stretch(s);
+        let other = self.l.range(..end).next_back().filter(|x| x.1.end > at && (*x.0, x.1.end, x.1.corners) != (at, end, s.2));
+        other.filter(|x| self.frame - x.1.frame < DRAWN).map(|x| (*x.0, x.1.corners))
+    }
+}
+
 /// How far one camera stands from another, and how many degrees apart they look.
 pub fn apart(a: &Rows, b: &Rows) -> (f32, f32) {
     let far = (0..3).map(|k| (a[k][3] - b[k][3]).powi(2)).sum::<f32>().sqrt();
-    // (By the turn from one to the other as a whole: rolled over counts too.)
-    let trace: f32 = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| a[r][c] * b[r][c]).sum();
-    (far, ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees())
+    // (By the turn from one to the other as a whole: rolled over counts too. From how far the ends of their axes lie apart, not from the angle's cosine: near one that takes the last
+    // digit of a number for a turn. Axes 7 parts in 10 million short made a camera 0.07 degrees turned against itself. So until 2026-12-24 its block was taken for another camera's now
+    // and then, by the way its numbers were rounded, and stayed as the frame had it: whole pictures between were drawn from where the frame's own was, and everything stood double.)
+    let off: f64 = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| (a[r][c] as f64 - b[r][c] as f64).powi(2)).sum();
+    (far, (2.0 * (off / 8.0).sqrt().min(1.0).asin()).to_degrees() as f32)
 }
 
 /// Where in a view's block the list of the frame's lights is named.
@@ -603,6 +690,72 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thing that only moves doesn't turn between two frames, however its numbers are rounded: its far end lies where the way says.
+    #[test]
+    fn a_thing_that_moves_does_not_turn() {
+        for k in 0..200 {
+            let up: Rows = [[1.0, 0.0, 0.0, -15.0], [0.0, 1.0, 0.0, 48.0], [0.0, 0.0, 1.0, 455.0]];
+            let mut a = moved(&up, [0.0; 3], k as f32 * 1.7, (k % 40) as f32 - 20.0);
+            let mut b = a;
+            for r in 0..3 {
+                a[r][..3].iter_mut().for_each(|x| *x *= 1.0 - 3e-7);
+                b[r][..3].iter_mut().for_each(|x| *x *= 1.0 + 2e-7);
+                b[r][3] += 0.02;
+            }
+            let m = midway(&a, &b, 0.5).unwrap();
+            // (Forty metres along each of its axes.)
+            let end = |t: &Rows, c: usize, r: usize| t[r][c] as f64 * 40.0 + t[r][3] as f64;
+            assert!((0..3).all(|c| (0..3).all(|r| (end(&m, c, r) - end(&a, c, r) - 0.01).abs() < 2e-4)), "{k}");
+        }
+    }
+
+    /// Which of its two sets a mesh was written into last: the frames take turns, or don't; it came into sight; another one lies in its memory.
+    #[test]
+    fn a_mesh_that_does_not_take_turns() {
+        let mut l = Sets::default();
+        let (a, b, n) = (0x1000, 0x3000, 100);
+        assert_eq!(l.turn(&(a, b, n)), Turn::New);
+        l.put(&[(a, b, n), (0x9000, 0x8000, 50)]);
+        assert_eq!((l.turn(&(b, a, n)), l.turn(&(a, b, n)), l.turn(&(a, b, 99))), (Turn::Other, Turn::Same, Turn::New));
+        assert_eq!((l.turn(&(0x8000, 0x9000, 50)), l.turn(&(0x9000, 0x8000, 50))), (Turn::Other, Turn::Same));
+        // (The next frame, and one that skins it twice: where it is, and where it was.)
+        l.put(&[(b, a, n)]);
+        assert_eq!((l.turn(&(a, b, n)), l.turn(&(b, a, n))), (Turn::Other, Turn::Same));
+        l.put(&[(a, b, n), (b, a, n)]);
+        assert_eq!((l.turn(&(a, b, n)), l.turn(&(b, a, n))), (Turn::Other, Turn::Other));
+        // Its own memory isn't another's; that of a larger one there is, and of one that ends in it, but not what lies right behind.
+        assert_eq!((l.taken(&(a, b, n)), l.taken(&(b, a, n)), l.taken(&(0x34b0, 0x4000, 10))), (None, None, None));
+        assert_eq!((l.taken(&(a, 0x5000, 200)), l.taken(&(0x800, 0xc00, 200)), l.taken(&(0x34a0, 0x4000, 10))), (Some((a, n)), Some((a, n)), Some((a, n))));
+        // (What is written there takes it over.)
+        l.put(&[(a, 0x5000, 200)]);
+        assert_eq!((l.turn(&(b, a, n)), l.turn(&(0x5000, a, 200)), l.taken(&(a, b, n))), (Turn::New, Turn::Other, Some((a, 200))));
+        l.put(&[(0x800, 0xc00, 200), (0x8000, 0x8400, 30)]);
+        assert_eq!((l.turn(&(0x5000, a, 200)), l.turn(&(0x8000, 0x9000, 50))), (Turn::New, Turn::New));
+        // (Long not skinned any more: nobody draws it.)
+        assert!(l.taken(&(0x8000, 0x9000, 50)).is_some());
+        (1..DRAWN).for_each(|_| l.put(&[]));
+        assert!(l.taken(&(0x8000, 0x9000, 50)).is_some());
+        l.put(&[]);
+        assert_eq!((l.taken(&(0x8000, 0x9000, 50)), l.turn(&(0x8000, 0x8400, 30))), (None, Turn::Same));
+    }
+
+    /// A camera whose axes are a few parts in 10 million short of one, as the engine's come out of its own rounding, isn't turned against itself; a real turn is told as large as it is.
+    #[test]
+    fn a_camera_is_not_apart_from_itself() {
+        for k in 0..400 {
+            let (y, p) = (k as f32 * 0.9, (k % 50) as f32 - 25.0);
+            let up: Rows = [[1.0, 0.0, 0.0, -15.2739], [0.0, 1.0, 0.0, 60.0798], [0.0, 0.0, 1.0, 470.6302]];
+            let mut a = moved(&up, [0.0; 3], y, p);
+            a.iter_mut().for_each(|r| r[..3].iter_mut().for_each(|x| *x *= 1.0 - 4e-7));
+            assert_eq!(apart(&a, &a), (0.0, 0.0));
+            for turn in [0.01f32, 0.3, 5.0, 120.0] {
+                let (far, by) = apart(&a, &moved(&a, [0.0, 0.0, 0.25], turn, 0.0));
+                // (Looking up or down it turns about the upright all the same.)
+                assert!((far - 0.25).abs() < 1e-3 && (by - turn).abs() < 0.002 + 1e-3 * turn, "{y} {p} {turn}: {far} {by}");
+            }
+        }
+    }
 
     #[test]
     fn counters_come_again_and_no_views() {

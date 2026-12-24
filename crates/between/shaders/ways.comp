@@ -1,0 +1,79 @@
+#version 460
+// Particles for a picture between two frames: the middle of each record goes a part of its own last step further (`rdna::translate::notes`: the game's programs that move particles note it beside
+// the record). The pieces a ribbon is smoothed with are made of its own ones by another program, which notes nothing: they go as their neighbours do.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+// 30 numbers a record: its middle at 0, the number of the next piece of its ribbon at 11 (its own: none; -1: it is no ribbon's).
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Records { uint v[]; };
+// How far each went, and the mark of the frame that says so.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Ways { uvec4 w[]; };
+// What was found: how many records go, the longest step (in millimetres), how many pieces of ribbons got their neighbours' ways, how many records say that they stand; then where each stood.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Stood { uint go, longest, pieces, stand; vec3 p[]; };
+layout(push_constant, scalar) uniform Constants {
+    Records records;
+    Ways ways;
+    Stood stood;
+    // How many records there may be; the frame's mark; how far on.
+    uint count, mark;
+    float part;
+    // 0: the smoothed pieces get their neighbours' ways. 1: where all stand is kept, and they go on. 2: they go on from there. 3: back.
+    uint what;
+};
+const uint EACH = 30u, NEXT = 11u, MOST = 64u;
+
+bool noted(uint i) {
+    return ways.w[i].w == mark;
+}
+vec3 way(uint i) {
+    return uintBitsToFloat(ways.w[i].xyz);
+}
+// The piece behind this one that says itself how far it went, and how many lie between; `count` where there is none.
+uvec2 behind(uint i) {
+    uint at = i;
+    for (uint n = 0u; n < MOST; n++) {
+        uint to = records.v[at * EACH + NEXT];
+        if (to >= count || to == at) return uvec2(count, n);
+        if (noted(to)) return uvec2(to, n);
+        at = to;
+    }
+    return uvec2(count, 0u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    if (what == 0u) {
+        if (!noted(i)) return;
+        uvec2 b = behind(i);
+        vec3 from = way(i), to = b.x < count ? way(b.x) : from;
+        uint at = i;
+        for (uint k = 1u; k <= b.y; k++) {
+            at = records.v[at * EACH + NEXT];
+            // (Another mark, of this frame's too: that the piece got its way here.)
+            ways.w[at] = uvec4(floatBitsToUint(mix(from, to, float(k) / float(b.y + 1u))), ~mark);
+        }
+        if (b.y > 0u) atomicAdd(stood.pieces, b.y);
+        return;
+    }
+    if (!noted(i) && ways.w[i].w != ~mark) return;
+    uint o = i * EACH;
+    vec3 at;
+    if (what == 1u) {
+        at = uintBitsToFloat(uvec3(records.v[o], records.v[o + 1u], records.v[o + 2u]));
+        stood.p[i] = at;
+        float far = length(way(i));
+        if (far > 0.0) {
+            atomicAdd(stood.go, 1u);
+            atomicMax(stood.longest, uint(min(far, 1e4) * 1e3));
+        } else {
+            atomicAdd(stood.stand, 1u);
+        }
+    } else {
+        at = stood.p[i];
+    }
+    uvec3 to = floatBitsToUint(what == 3u ? at : at + part * way(i));
+    records.v[o] = to.x;
+    records.v[o + 1u] = to.y;
+    records.v[o + 2u] = to.z;
+}

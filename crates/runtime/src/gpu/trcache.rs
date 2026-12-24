@@ -406,6 +406,8 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         known_active,
         unchecked_res,
         in_mask,
+        // (The new renderer's alone.)
+        notes_at: None,
         bary_gs,
     })
 }
@@ -435,6 +437,7 @@ mod tests {
             known_active: 99,
             unchecked_res: 0b101,
             in_mask: 0b1011,
+            notes_at: None,
             bary_gs: Some(rdna::translate::gs::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }),
         };
         let b = encode(&o, 0x1234, 0x5678);

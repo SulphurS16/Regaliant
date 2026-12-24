@@ -28,6 +28,7 @@ pub struct Facts {
     pub in_mask: u32,
     pub writes: bool,
     pub copies: bool,
+    pub notes: bool,
     pub res: Vec<Resource>,
 }
 
@@ -113,7 +114,7 @@ fn write(digest: u128, e: &Entry) -> Vec<u8> {
     o.bytes(&e.name);
     o.u32(e.facts.is_some() as u32);
     if let Some(f) = &e.facts {
-        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
+        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1 | (f.notes as u32) << 2, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
         for r in &f.res {
             let kind = [ResKind::Buffer, ResKind::Image, ResKind::Sampler, ResKind::Global, ResKind::ImageTable].iter().position(|k| *k == r.kind).unwrap_or(0);
             o.u32(kind as u32 | (r.written as u32) << 8 | (r.read as u32) << 9 | (r.formatted as u32) << 10 | (r.atomic as u32) << 11 | (r.table.is_some() as u32) << 12 | (r.extent.is_some() as u32) << 13);
@@ -136,7 +137,7 @@ fn read(i: &mut In) -> Option<(u128, Entry)> {
         return Some((digest, Entry { name, facts: None }));
     }
     let [sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, bits, n] = [i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?];
-    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, res: Vec::new() };
+    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, notes: bits & 4 != 0, res: Vec::new() };
     for _ in 0..n {
         let (b, table, extent, k) = (i.u32()?, i.u32()?, i.u32()?, i.u32()?);
         let kind = *[ResKind::Buffer, ResKind::Image, ResKind::Sampler, ResKind::Global, ResKind::ImageTable].get(b as usize & 0xff)?;
@@ -208,7 +209,7 @@ mod tests {
         let chain = Ptr::Mem(Box::new(Ptr::Mem(Box::new(Ptr::User(4)), 0x30)), 0x110);
         let all = [Prov::Unknown, Prov::User(7), Prov::Const(9), Prov::Mem(chain.clone(), 12), Prov::PtrLo(chain, 1), Prov::PtrHi(Ptr::Pc(0x1234_5678_9abc), 2), Prov::Table(0x44, 3)];
         let r = Resource { kind: ResKind::ImageTable, dwords: all.to_vec(), written: true, read: false, formatted: true, atomic: false, table: Some(0), extent: None };
-        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
+        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, notes: true, res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
         let pipeline = Entry { name: vec![1, 2, 3], facts: None };
         let (a, b) = (1u128 << 100 | 5, 6u128);
         let m = Made::default();

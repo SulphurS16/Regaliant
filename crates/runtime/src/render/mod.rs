@@ -125,6 +125,9 @@ impl agc::build::Host for GameHost {
     fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
         between::repeats(queue, regs, op, words, next)
     }
+    fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
+        between::notes()
+    }
     fn watches(&self, program: u64) -> bool {
         between::watches(program)
     }
@@ -143,7 +146,7 @@ impl agc::build::Host for GameHost {
     fn patience(&self) -> std::time::Duration {
         between::patience()
     }
-    fn early(&self, queue: u32, runs: &[(u64, [u32; 16])]) -> bool {
+    fn early(&self, queue: u32, runs: &[agc::build::Run]) -> bool {
         between::early(queue, runs)
     }
     fn follows(&self, program: u64) -> bool {
@@ -151,9 +154,6 @@ impl agc::build::Host for GameHost {
     }
     fn put_together(&self, ticket: u64, pieces: usize, views: usize, strange: usize) {
         between::put_together(ticket, pieces, views, strange)
-    }
-    fn look(&self, ticket: u64, at: usize, what: &dyn Fn() -> String) -> Option<gpulayer::Submission> {
-        between::look(ticket, at, what)
     }
     fn ends_frame(&self, addr: u64) -> bool {
         between::ends_frame(addr)
@@ -467,7 +467,6 @@ pub fn init() {
             p.space.in_use(Box::new(memory::in_use));
             let _ = PARTS.set(p);
             let parts = PARTS.get().unwrap();
-            between::witnesses();
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);

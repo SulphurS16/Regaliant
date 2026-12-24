@@ -1123,15 +1123,7 @@ impl Shared {
             g.clone().unwrap()
         };
         let mut out: Vec<gpu::Submission> = Vec::with_capacity(2 * l.len() + 2);
-        let mut looks = 0;
-        let mut look = |out: &mut Vec<gpu::Submission>, what: &dyn Fn() -> String| {
-            if let Some(s) = self.host.look(ticket, looks, what) {
-                out.push(s);
-                looks += 1;
-            }
-        };
         out.extend(first);
-        look(&mut out, &|| "what comes first".into());
         let (mut before, mut view): (Option<&Kept>, u64) = (None, 0);
         // (For who looks for a fault: how often a view's block was put, how many pieces read one that isn't among them.)
         let (mut put, mut strange) = (0, 0);
@@ -1141,7 +1133,6 @@ impl Shared {
             if let Some(v) = views.iter().find(|v| other && v.0 == k.mark) {
                 put += 1;
                 out.push(v.1.clone());
-                look(&mut out, &|| format!("the view {:#x}", k.mark));
             } else if !before.is_some_and(|b| k.before == b.number && (b.closes || !k.clean)) {
                 // (Where one follows right on the other they are as they were: a pass goes on, or it begins with a barrier of its own.)
                 out.push(barrier.clone());
@@ -1152,7 +1143,6 @@ impl Shared {
             } else if let Some(o) = own.take() {
                 out.push(o);
             }
-            look(&mut out, &|| k.said());
             before = Some(k);
         }
         out.push(barrier);
@@ -2078,7 +2068,8 @@ impl Recorder {
             self.inventory_lines.push(format!("dispatch of {:#x} ({groups:?} groups, indirect {indirect:x?}): {t}", r.address));
         }
         // The command's SGPR data: user data, the program's address, the address block's header.
-        let address = self.sgpr_block(prog.sgpr_dwords, &r.user[..user], prog.code_at, prog.header_at, told);
+        let notes = if prog.notes { self.host.notes() } else { None };
+        let address = self.sgpr_block(prog.sgpr_dwords, &r.user[..user], prog.code_at, prog.header_at, told, notes);
         let arguments = indirect.and_then(|a| self.near(a));
         self.end_pass();
         self.before_work(arguments.is_some());
@@ -2228,7 +2219,7 @@ impl Recorder {
 
     /// The device address of a command's SGPR data in its block: `user` (its first dwords), the
     /// program's address at `code_at` as it is told (`Known::told`), the address block's header at `header_at`.
-    fn sgpr_block(&mut self, dwords: u32, user: &[u32], code_at: u32, header_at: u32, told: u64) -> u64 {
+    fn sgpr_block(&mut self, dwords: u32, user: &[u32], code_at: u32, header_at: u32, told: u64, last: Option<[u32; rdna::translate::notes::WORDS as usize]>) -> u64 {
         let dwords = dwords.max(rdna::translate::SGPR_DATA_USER) as usize;
         let at = self.data(dwords as u64 * 4);
         let (mut few, mut many) = ([0u32; 64], Vec::new());
@@ -2247,6 +2238,9 @@ impl Recorder {
         }
         if ha + 4 <= dwords {
             data[ha..ha + 4].copy_from_slice(&self.header);
+        }
+        if let Some(l) = last.filter(|l| l.len() <= dwords) {
+            data[dwords - l.len()..].copy_from_slice(&l);
         }
         // SAFETY: inside a block that is this recorder's alone, a stretch of it nobody uses yet (`data`).
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.shared.data.ptr().add(at as usize) as *mut u32, dwords) };
@@ -2721,9 +2715,9 @@ impl Recorder {
             self.once("indices", 1, &format!("render: an indexed draw (opcode {kind:#x}) of {:#x} and {:#x} left out: no mapping the card has shows its indices at {index_base:#x} ({index_size} of them)", vs.address, ps.address));
             return self.leave("indexed draw whose indices no imported mapping shows");
         }
-        let vs_at = self.sgpr_block(r.vs.0.sgpr_dwords, &vs.user[..vs.user_sgprs() as usize], r.vs.0.code_at, r.vs.0.header_at, r.vs.1);
+        let vs_at = self.sgpr_block(r.vs.0.sgpr_dwords, &vs.user[..vs.user_sgprs() as usize], r.vs.0.code_at, r.vs.0.header_at, r.vs.1, None);
         let ps_at = match &r.ps {
-            Some((p, told)) => self.sgpr_block(p.sgpr_dwords, &ps.user[..ps.user_sgprs() as usize], p.code_at, p.header_at, *told),
+            Some((p, told)) => self.sgpr_block(p.sgpr_dwords, &ps.user[..ps.user_sgprs() as usize], p.code_at, p.header_at, *told, None),
             None => 0,
         };
         self.cmd();

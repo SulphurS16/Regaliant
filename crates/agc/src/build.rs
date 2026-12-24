@@ -139,10 +139,6 @@ pub trait Host: Send + Sync {
     }
     /// The picture in between with this ticket was put together: from so many pieces, the view's block put before them so many times, so many that read another one.
     fn put_together(&self, _ticket: u64, _pieces: usize, _views: usize, _strange: usize) {}
-    /// (Diagnosis.) Work that looks at something after each of the `at`th recordings the picture with this ticket is put together from, `what` that one is; None: nothing is looked at.
-    fn look(&self, _ticket: u64, _at: usize, _what: &dyn Fn() -> String) -> Option<gpu::Submission> {
-        None
-    }
     /// Whether what comes from here on may be done again, for pictures between this frame and the next (asked at every flip): then each
     /// piece holds only work that comes again (`repeats`) or only work that doesn't.
     fn between(&self) -> bool {
@@ -153,6 +149,10 @@ pub trait Host: Send + Sync {
     /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it).
     fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> bool {
         false
+    }
+    /// Where the programs that move particles note how far each goes, for the pictures after the frame (`rdna::translate::notes`: its words). None: they don't.
+    fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
+        None
     }
     /// Whether the host wants to see every draw that comes again with this vertex program (`watched`).
     fn watches(&self, _program: u64) -> bool {
@@ -182,8 +182,8 @@ pub trait Host: Send + Sync {
         std::time::Duration::from_millis(4)
     }
     /// With pictures asked for: whether the submission that comes next in `queue`, the first there of the frame after them, goes to the card before them, because it says where
-    /// that frame's things and figures are. `runs`: its first dispatches (`EARLY` at most), the program and the first of its user data.
-    fn early(&self, _queue: u32, _runs: &[(u64, [u32; 16])]) -> bool {
+    /// that frame's things and figures are. `runs`: its dispatches (of the graphics queue the first `EARLY`).
+    fn early(&self, _queue: u32, _runs: &[Run]) -> bool {
         false
     }
     /// The work before a reserved flip is done: it may be shown.
@@ -727,9 +727,15 @@ struct Due {
 
 /// So many dispatches of a submission tell whether it goes first.
 pub const EARLY: usize = 8;
+/// A dispatch of a submission that wasn't recorded yet (`Host::early`): its program, the first of its user data, its groups along the first axis (0: known to the card alone).
+pub struct Run {
+    pub program: u64,
+    pub user: [u32; 16],
+    pub groups: u32,
+}
 
 /// The first dispatches of a submission's lists: their programs and the first of their user data. (Each list binds its programs itself.)
-fn first_runs(s: &Snapshot) -> Vec<(u64, [u32; 16])> {
+fn first_runs(s: &Snapshot, most: usize) -> Vec<Run> {
     let mut out = Vec::new();
     let mut regs = Box::new(Regs::default());
     for l in &s.lists {
@@ -739,8 +745,8 @@ fn first_runs(s: &Snapshot) -> Vec<(u64, [u32; 16])> {
                 Op::Pairs { space: crate::tape::Space::Sh, n, .. } => regs.pairs(crate::tape::Space::Sh, &w[..(2 * n as usize).min(w.len())]),
                 Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
                     let r = regs.compute();
-                    out.push((r.address, r.user));
-                    if out.len() >= EARLY {
+                    out.push(Run { program: r.address, user: r.user, groups: if let Op::Dispatch { groups, .. } = e.op { groups[0] } else { 0 } });
+                    if out.len() >= most {
                         return out;
                     }
                 }
@@ -941,7 +947,7 @@ impl Walker {
     }
 
     /// The same in front of a draw that was asked for already (`Host::repeats`): it is the next piece's first, and of the kind it is. (Until 2026-12-23 that piece was of none: the
-    /// draw didn't come again with a picture in between, and what the frame had shown of it stayed. Not why the camera stands still in some pictures: as many do since.)
+    /// draw didn't come again with a picture in between, and what the frame had shown of it stayed.)
     fn cut_before(&mut self, k: usize) {
         let kind = self.under[k].kind;
         self.cut(k, false);
@@ -1267,7 +1273,8 @@ impl Walker {
     fn goes_first(&self, i: usize, s: &Snapshot, came: u64) -> bool {
         let q = &self.queues[i];
         if q.early.get().0 != came {
-            q.early.set((came, self.host.early(q.state.id, &first_runs(s))));
+            let most = if q.state.id == crate::tape::GRAPHICS { EARLY } else { usize::MAX };
+            q.early.set((came, self.host.early(q.state.id, &first_runs(s, most))));
         }
         q.early.get().1
     }

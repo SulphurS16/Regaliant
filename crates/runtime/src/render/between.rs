@@ -51,7 +51,7 @@ const FAR: (f32, f32) = (1.5, 20.0);
 /// Asked for; made for the next camera, and without it; given up, by why; the microseconds to make them; shown at their moment, and late.
 /// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
 /// (18, 19: made between two known poses; the microseconds they waited for what they were made from.)
-static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static COUNTS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -308,6 +308,8 @@ struct Programs {
     short: Vec<(Vec<u32>, What)>,
     /// By address, once met.
     seen: Mutex<HashMap<u64, What>>,
+    /// Which of its data names a program's table, if it makes the entries of particles drawn as meshes (`notes::meshes`).
+    meshes: Mutex<HashMap<u64, Option<u32>>>,
 }
 
 static PROGRAMS: OnceLock<Option<Programs>> = OnceLock::new();
@@ -383,7 +385,31 @@ impl Programs {
             return None;
         }
         short.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
-        Some(Programs { by_words, short, seen: Mutex::default() })
+        Some(Programs { by_words, short, seen: Mutex::default(), meshes: Mutex::default() })
+    }
+
+    /// Stones and splinters, particles drawn as solid meshes: where this program puts their entries, and how many there may be. (Told by the list its table names first, and by the program
+    /// itself once.)
+    fn thrown(&self, r: &agc::regs::ComputeRegs) -> Option<(u64, u32)> {
+        use rdna::translate::notes::{MESH, MESHES, TABLES, meshes};
+        let root = pointer(&r.user, 0);
+        let mut w = [0u32; 6];
+        if root < rdna::translate::PT_BASE || root & 3 != 0 || !read(root + TABLES[0] as u64, &mut w) {
+            return None;
+        }
+        TABLES.into_iter().find_map(|t| {
+            let table = pointer(&w, (t - TABLES[0]) as usize / 4);
+            let mut d = [0u32; 4];
+            if table < rdna::translate::PT_BASE || table & 3 != 0 || !read(table + MESHES as u64, &mut d) || d[1] >> 16 & 0x3FFF != MESH || !(1..=1 << 16).contains(&d[2]) {
+                return None;
+            }
+            let own = *self.meshes.lock().entry(r.address).or_insert_with(|| {
+                let words = [8192usize, 4096, 2048, 1024].iter().find_map(|&n| { let mut v = vec![0u32; n]; read(r.address, &mut v).then_some(v) })?;
+                let code = rdna::decode_program(&words).ok()?;
+                meshes(&code, &rdna::analysis::analyze(&code, (r.rsrc2 >> 1 & 0x1F).min(16) as u16, 0))
+            });
+            (own == Some(t)).then(|| (pointer(&d, 0), d[2]))
+        })
     }
 
     fn what(&self, a: u64) -> What {
@@ -422,11 +448,6 @@ struct Seen {
     /// (While the watch is on.) The size the last block says, whosever; what came up in the frame's order, and how often one after another.
     said: (u32, u32),
     judged: Vec<(Judged, u32)>,
-    /// (With `DS_RENDER_BETWEEN_LOOK`.) Where the draws that come again take the view from, and how many of them; its camera there.
-    read: Vec<(u64, u32, Option<Rows>)>,
-    first: u64,
-    draws: Vec<(u64, [u32; 4])>,
-    none: (u32, Vec<(u64, [u32; 8])>),
     /// Those brought there that work that comes again read; the compute queues' own.
     marks: Vec<u64>,
     others: Vec<u64>,
@@ -437,7 +458,11 @@ struct Seen {
     things: HashMap<u64, u64>,
     /// Skinned meshes and cloths: where their corners are, where they were, how many. The tips of fur.
     skins: Vec<(u64, u64, u32)>,
+    /// Which of them are cloths, by where their corners are now.
+    cloths: std::collections::HashSet<u64>,
     fur: Vec<(u64, u64, u32)>,
+    /// Lists of stones and splinters: where, how many there may be.
+    thrown: Vec<(u64, u32)>,
     /// What else the frame brought to the card in threes: where, how many numbers (a cloth's corners among them).
     brought: HashMap<u64, u32>,
     /// What all of these held when the frame's commands were gone through, by where it lies. (The pictures are made after the frame's flip. The engine may have written
@@ -545,6 +570,8 @@ struct Moved {
 
 /// A frame whose pictures are to be made.
 struct Plan {
+    /// The mark its particles' ways bear (`notes`).
+    noted: u32,
     seen: Seen,
     /// The view's number, camera and time, how many pictures, the display buffer, the engine's frame's number in the window.
     view: u64,
@@ -565,10 +592,21 @@ struct State {
     /// The camera a frame before, by number; what moved then: where each skinned mesh's corners were put, where each thing's record said it is.
     last: Option<(u64, Rows)>,
     moved: Moved,
+    /// What each thing's record said last, by where it lies: whose it was until the next frame's came.
+    records: HashMap<u64, [u32; between::THING]>,
+    /// Where each mesh drawn so far lies, and which of its two sets of corners was written last; whether the next frame's figures wait, because one of them lies in another's that this
+    /// frame's pictures still take (`early`).
+    sets: between::Sets,
+    wait: bool,
+    poses: Poses,
     /// Images for what is put aside, by what they are for; the corners of skinned meshes; the program for those.
     aside: Vec<(Step, Image)>,
     corners: Option<Buffer>,
     onward: Option<Pipeline>,
+    /// The program that carries stones on, and where what the frame has of them is kept meanwhile.
+    throws: Option<(Pipeline, Buffer)>,
+    /// How far each figure's corners reach (`spans`).
+    spans: Option<Buffer>,
     /// Particles that belong to the camera: the program for them, and what it finds.
     cards: Option<(Pipeline, Buffer)>,
     room: Room,
@@ -577,6 +615,16 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The interface's layer, which isn't drawn again (`upscale` tells it when the output pass reads it).
 pub static LAYER: AtomicU64 = AtomicU64::new(0);
+
+/// What a skinning step writes: where a mesh's corners are now, where they were, how many. (Its user data points to its tables; one of them names what it writes.)
+fn skinned(user: &[u32; 16], groups: u32) -> Option<(u64, u64, u32)> {
+    let mut u = [0u32; 8];
+    let mut t = [0u32; 0x180 / 4];
+    if !read(pointer(user, 0), &mut u) {
+        return None;
+    }
+    (0..4).map(|k| pointer(&u, 2 * k)).filter(|&a| a & 3 == 0 && a >= rdna::translate::PT_BASE).find_map(|a| read(a, &mut t).then(|| between::skinned(&t, groups)).flatten())
+}
 
 /// `agc::build::Host::repeats`.
 pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
@@ -599,7 +647,13 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
             let groups = if let Op::Dispatch { groups, .. } = op { groups[0] } else { 0 };
             let r = regs.compute();
             match p.what(r.address) {
-                What::Once | What::Particles => false,
+                What::Once => {
+                    if let Some(x) = p.thrown(&r).filter(|x| !s.thrown.contains(x)) {
+                        s.thrown.push(x);
+                    }
+                    false
+                }
+                What::Particles => false,
                 What::Copies => {
                     let (from, to) = (pointer(&r.user, 0), pointer(&r.user, 4));
                     let mut n = [0u32; 2];
@@ -607,7 +661,7 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     let any = read(count, &mut n);
                     if any && n[0] as usize == between::THING && n[1] >= n[0] && to >= super::buffers::FROM {
                         s.things.insert(to, from);
-                        s.keep(from, 24);
+                        s.keep(from, between::THING);
                     }
                     if any && n[0] % 3 == 0 && n[0] >= 9 && to >= super::buffers::FROM {
                         s.brought.insert(to, n[0]);
@@ -633,15 +687,9 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     any && between::copied_again(n[0] as usize) && to >= super::buffers::FROM && next().is_some_and(|a| matches!(p.what(a), What::Again(..) | What::Smaller(_)))
                 }
                 What::Skins => {
-                    // (Its user data points to its tables; one of them names what it writes.)
-                    let mut u = [0u32; 8];
-                    let mut t = [0u32; 0x180 / 4];
-                    if read(pointer(&r.user, 0), &mut u) {
-                        let found = (0..4).map(|k| pointer(&u, 2 * k)).filter(|&a| a & 3 == 0 && a >= rdna::translate::PT_BASE).find_map(|a| read(a, &mut t).then(|| between::skinned(&t, groups)).flatten());
-                        match found {
-                            Some(x) => s.skins.push(x),
-                            None => drop(COUNTS[11].fetch_add(1, Relaxed)),
-                        }
+                    match skinned(&r.user, groups) {
+                        Some(x) => s.skins.push(x),
+                        None => drop(COUNTS[11].fetch_add(1, Relaxed)),
                     }
                     false
                 }
@@ -651,6 +699,7 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                     if read(pointer(&r.user, 0), &mut u) && read(pointer(&u, 0), &mut t) {
                         let brought = &s.brought;
                         if let Some(x) = between::cloth(&t).and_then(|(at, n)| between::cloth_corners(at, n, |a| brought.get(&a).copied())) {
+                            s.cloths.insert(x.0);
                             s.skins.push(x);
                         }
                     }
@@ -703,10 +752,6 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
                             for at in known.hands_on.iter().flat_map(|h| [Some(h.0), h.1]).flatten() {
                                 s.keep(table + at, 8);
                             }
-                            // (What the smoothing reads: the picture so far, how it moved.)
-                            if k == 0 && looking() {
-                                [0x70, 0xb0].iter().for_each(|at| s.keep(table + at, 8));
-                            }
                             if let Some((kind, at)) = known.holds {
                                 s.keep_kind(kind, table + at);
                             }
@@ -740,50 +785,12 @@ pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Op
 
 /// `agc::build::Host::watches`: the programs that draw particles.
 pub fn watches(program: u64) -> bool {
-    looking() || programs().is_some_and(|p| p.what(program) == What::Particles)
-}
-
-/// (With `DS_RENDER_BETWEEN_LOOK`.) From where a draw that comes again takes the view: the second pointer of its table, the first in others.
-fn viewed(v: &agc::draws::Stage) {
-    let mut u = [0u32; 8];
-    if v.user.len() < 2 || !read(pointer(&v.user, 0), &mut u) {
-        return;
-    }
-    let mut g = STATE.lock();
-    let s = &mut g.get_or_insert_default().seen;
-    let l = [pointer(&u, 2), pointer(&u, 0)];
-    if s.first == 0 && l[0] == s.to {
-        s.first = pointer(&v.user, 0);
-    }
-    if l[0] == s.to && s.draws.len() < DRAWS {
-        s.draws.push((pointer(&v.user, 0), u[..4].try_into().unwrap()));
-    }
-    if let Some(r) = s.read.iter_mut().find(|r| l.contains(&r.0)) {
-        r.1 += 1;
-        return;
-    }
-    // (The card's own can't be read here: the block brought there last is what lies in it.)
-    let there = |a: u64| if a == s.to { s.floats(s.from, between::DWORDS) } else if a & 3 == 0 && a >= rdna::translate::PT_BASE { floats(a, between::DWORDS) } else { None };
-    match l.iter().find_map(|&a| Some((a, 1, Some(between::camera(&there(a)?)?.back)))) {
-        Some(x) => s.read.push(x),
-        None => {
-            s.none.0 += 1;
-            if s.none.1.len() < 6 && !s.none.1.iter().any(|x| x.0 == v.address) {
-                s.none.1.push((v.address, u));
-            }
-        }
-    }
+    programs().is_some_and(|p| p.what(program) == What::Particles)
 }
 
 /// `agc::build::Host::watched`: such a draw's pass.
 pub fn watched(regs: &Regs) {
     let v = agc::draws::Stage::both(regs).0;
-    if looking() {
-        viewed(&v);
-        if programs().is_none_or(|p| p.what(v.address) != What::Particles) {
-            return;
-        }
-    }
     let mut u = [0u32; 2];
     if !read(pointer(&v.user, 0), &mut u) {
         return;
@@ -848,6 +855,14 @@ pub fn pictures(tag: u64) -> usize {
     let s = g.get_or_insert_default();
     let seen = std::mem::take(&mut s.seen);
     (s.seen.to, s.seen.from, s.seen.size, s.seen.said) = (seen.to, seen.from, seen.size, seen.said);
+    let noted = NOTED.fetch_add(1, Relaxed);
+    for (&to, from) in &seen.things {
+        if let Some(w) = seen.words.get(from).and_then(|w| w.first_chunk()) {
+            s.records.insert(to, *w);
+        }
+    }
+    s.sets.put(&seen.skins);
+    s.wait = false;
     let room = s.room.frame();
     let n = match MODE.load(Relaxed) {
         AUTO => room,
@@ -867,7 +882,7 @@ pub fn pictures(tag: u64) -> usize {
         return give_up(4);
     }
     COUNTS[0].fetch_add(n as u64, Relaxed);
-    s.plan = Some(Plan { seen, view, cam, time, n, index: s.index, of: s.number });
+    s.plan = Some(Plan { noted, seen, view, cam, time, n, index: s.index, of: s.number });
     n
 }
 
@@ -882,20 +897,35 @@ fn rows(c: &crate::jitter::Cam) -> Rows {
 }
 
 /// `agc::build::Host::early`: the engine hands over a frame's first lists right after its camera is worked out: in the graphics queue the copies of all that moves (`between::THING`, the
-/// figures' bones, cloths), in a compute queue the skinning. `DS_RENDER_BETWEEN_AHEAD=0`: they wait too, and what moves goes on by its last step (diagnosis).
-pub fn early(queue: u32, runs: &[(u64, [u32; 16])]) -> bool {
+/// figures' bones, cloths), in a compute queue the skinning. (That waits if one of its meshes lies in another's corners which this frame still draws from: a figure that changed how finely it is
+/// made, in memory just given back.) `DS_RENDER_BETWEEN_AHEAD=0`: they wait too, and what moves goes on by its last step (diagnosis).
+pub fn early(queue: u32, runs: &[agc::build::Run]) -> bool {
     let Some(p) = programs() else { return false };
     if runs.is_empty() || !ahead() {
         return false;
     }
     if queue != agc::tape::GRAPHICS {
-        return runs.iter().all(|r| p.what(r.0) == What::Skins);
+        if !runs.iter().all(|r| p.what(r.program) == What::Skins) {
+            return false;
+        }
+        let mut g = STATE.lock();
+        let s = g.get_or_insert_default();
+        let taken = runs.iter().filter_map(|r| skinned(&r.user, r.groups)).find_map(|y| Some((y, s.sets.taken(&y)?)));
+        if let Some((y, x)) = taken {
+            s.wait = true;
+            COUNTS[22].fetch_add(1, Relaxed);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if super::watching::on() && SAID.fetch_add(1, Relaxed) < 40 {
+                crate::info!("render: between: the next frame's figures wait: its mesh of {} corners at {:#x} (before {:#x}) lies in one of {} at {:#x}", y.2, y.0, y.1, x.1, x.0);
+            }
+        }
+        return taken.is_none();
     }
     // (The list behind it begins with the view's block.)
-    p.what(runs[0].0) == What::Copies
-        && runs.iter().filter(|r| p.what(r.0) == What::Copies).all(|r| {
+    p.what(runs[0].program) == What::Copies
+        && runs.iter().filter(|r| p.what(r.program) == What::Copies).all(|r| {
             let mut n = [0u32; 2];
-            read(pointer(&r.1, 8), &mut n) && n[0] as usize != between::DWORDS && n[0] < 1 << 18
+            read(pointer(&r.user, 8), &mut n) && n[0] as usize != between::DWORDS && n[0] < 1 << 18
         })
 }
 
@@ -995,8 +1025,6 @@ fn cameras(p: &Plan, a: &Rows) -> String {
         };
         if n > 1 { format!("{n}*{x}") } else { x }
     }).collect();
-    let read: Vec<String> = p.seen.read.iter().map(|r| format!("{} draws from {:#x}{}{}", r.1, r.0, if r.0 == p.seen.to { " (the card's)" } else if p.seen.marks.contains(&r.0) || p.seen.others.contains(&r.0) { " (renewed)" } else { " (NOT RENEWED)" }, r.2.map_or(String::new(), |c| { let d = between::apart(&c, a); format!(", {:.3} m and {:.2} degrees off", d.0, d.1) }))).collect();
-    let t = if read.is_empty() { t } else { let mut t = t; t.push(format!("; {}", read.join(", "))); t };
     format!(" ({own} the frame's, {} others{}; {})", others.len(), if none > 0 { format!(", {none} without a camera") } else { String::new() }, t.join(" "))
 }
 
@@ -1005,245 +1033,6 @@ pub fn put_together(ticket: u64, pieces: usize, views: usize, strange: usize) {
     if ticket & TICKET != 0 && super::watching::on() {
         if let Some(m) = MADE.lock().iter_mut().rev().find(|m| m.0 == ticket & !TICKET) {
             m.1 += &format!(", of {pieces} pieces, the view put {views} times{}", if strange > 0 { format!(", {strange} pieces of another view") } else { String::new() });
-        }
-    }
-}
-
-/// `DS_RENDER_BETWEEN_LOOK=1` (diagnosis): after each recording a picture is put together from, the camera that then stands in the view's block on the card. The first pictures in
-/// which another one than the picture's (or the frame's, where nothing was put yet) stood there are said, with all that was done in them.
-struct Looks {
-    ticket: u64,
-    /// The picture's camera, the frame's; the view's blocks as they were put, by their marks, and as the frame had them; which view the picture follows.
-    there: Rows,
-    from: Rows,
-    put: Vec<(u64, Vec<f32>, Vec<f32>)>,
-    view: u64,
-    /// The whole block after each recording.
-    seen: Buffer,
-    what: Vec<String>,
-    /// Images sampled at the same time, `POINTS` across and down: the depth, the first of the surfaces, how it moved, the picture so far.
-    images: Vec<Arc<Tex>>,
-    points: Buffer,
-    /// What the table of windows says of the block's place, and the first draw's table (by which it comes to the view), as the card has both; where the block lies.
-    ways: Buffer,
-    place: u64,
-    table: u64,
-    /// The block as a vertex program sees it then.
-    vertex: Buffer,
-    /// Every draw's table: what its first four dwords were when its command was gone through, and what the card has there before the scene is drawn.
-    draws: Vec<(u64, [u32; 4])>,
-    tables: Buffer,
-    /// What vertex programs read of the way from the world to the picture since the look before (`WITNESS`).
-    saw: Buffer,
-    /// Draws whose tables name no view where it was looked for: how many, of the first ones the program and what their tables begin with.
-    none: (u32, Vec<(u64, [u32; 8])>),
-}
-/// What vertex programs count (`rdna::translate::mem::WITNESS`).
-static WITNESS: OnceLock<Buffer> = OnceLock::new();
-const WITNESSES: usize = 2 + 2 * (rdna::translate::mem::WITNESS_SLOTS as usize + 1);
-
-/// (With `DS_RENDER_BETWEEN_LOOK`.) Before the first program is translated.
-pub fn witnesses() {
-    if !looking() {
-        return;
-    }
-    if let Some(b) = super::gpu().and_then(|g| g.buffer(4 * WITNESSES as u64).ok()) {
-        rdna::translate::mem::WITNESS.store(b.address, Relaxed);
-        let _ = WITNESS.set(b);
-    }
-}
-const DRAWS: usize = 4096;
-static LOOKS: Mutex<Vec<Looks>> = Mutex::new(Vec::new());
-const LOOKS_MOST: usize = 64;
-const POINTS: [u32; 2] = [12, 7];
-const IMAGES: usize = 4;
-/// Bytes of one image's points in one look.
-const LOOK: u64 = 16 * (POINTS[0] * POINTS[1]) as u64;
-
-fn looking() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RENDER_BETWEEN_LOOK").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// `agc::build::Host::look`.
-pub fn look(ticket: u64, at: usize, what: &dyn Fn() -> String) -> Option<Submission> {
-    if ticket & TICKET == 0 || !looking() || at >= LOOKS_MOST {
-        return None;
-    }
-    let mut g = LOOKS.lock();
-    let l = g.iter_mut().find(|l| l.ticket == ticket)?;
-    let (place, offset) = card(VIEW_AT.load(Relaxed), 4 * between::DWORDS as u64)?;
-    let mut c = super::gpu()?.commands().ok()?;
-    c.buffers(Access::All, Access::CopyFrom);
-    c.barriers();
-    c.copy_buffer(place.import.buffer(), offset, &l.seen, 4 * (between::DWORDS * at) as u64, 4 * between::DWORDS as u64);
-    let at_view = VIEW_AT.load(Relaxed);
-    if let Some(w) = super::space().and_then(|s| s.windows()) {
-        c.copy_buffer(w, (at_view - rdna::translate::PT_BASE) / 65536 * 8, &l.ways, 40 * at as u64, 8);
-    }
-    if let Some((p, o)) = card(l.table, 32) {
-        c.copy_buffer(p.import.buffer(), o, &l.ways, 40 * at as u64 + 8, 32);
-    }
-    if let Some(w) = WITNESS.get() {
-        c.copy_buffer(w, 0, &l.saw, 4 * (WITNESSES * at) as u64, 4 * WITNESSES as u64);
-        c.buffers(Access::CopyFrom, Access::CopyTo);
-        c.barriers();
-        c.fill_buffer(w, 0, 4 * WITNESSES as u64, 0);
-        c.buffers(Access::CopyTo, Access::CopyTo);
-        c.barriers();
-        let a = place.import.buffer().address + offset + rdna::translate::mem::WITNESSED as u64;
-        c.write_buffer(w, 0, &[a as u32, (a >> 32) as u32]);
-    }
-    if at == 3 {
-        for (k, d) in l.draws.iter().enumerate() {
-            if let Some((p, o)) = card(d.0, 16) {
-                c.copy_buffer(p.import.buffer(), o, &l.tables, 16 * k as u64, 16);
-            }
-        }
-    }
-    for (k, t) in l.images.iter().enumerate() {
-        let (w, h) = (t.image.desc.width, t.image.desc.height);
-        for i in 0..POINTS[0] * POINTS[1] {
-            let (x, y) = (i % POINTS[0], i / POINTS[0]);
-            let r = Region { mip: 0, layer: 0, layers: 1, offset: [((2 * x + 1) * w / (2 * POINTS[0])) as i32, ((2 * y + 1) * h / (2 * POINTS[1])) as i32, 0], size: [1, 1, 1] };
-            c.copy_from_image(&t.image, &r, &l.points, LOOK * (at * IMAGES + k) as u64 + 16 * i as u64, false);
-        }
-    }
-    c.buffers(Access::CopyTo, Access::All);
-    c.barriers();
-    if let (Some(p), Some(w)) = (looker(), super::space().and_then(|s| s.windows())) {
-        c.begin(&gpulayer::Pass { colors: [None; 8], depth: None, width: 1, height: 1, layers: 1 });
-        c.pipeline(p);
-        c.viewports(&[gpulayer::Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min: 0.0, max: 1.0 }], &[gpulayer::Rect { x: 0, y: 0, width: 1, height: 1 }]);
-        let face = gpulayer::StencilFace::default();
-        c.raster(&gpulayer::RasterState { cull_front: false, cull_back: false, front_ccw: true, bias: [0.0; 3], depth_test: false, depth_write: false, depth_compare: gpulayer::Compare::Always, stencil: false, stencil_read: 0, stencil_write: 0, front: face, back: face, stencil_ref: 0 });
-        let (from, to) = (at_view - rdna::translate::PT_BASE, l.vertex.address + 4 * (between::DWORDS * at) as u64);
-        c.words(0, &[w.address as u32, (w.address >> 32) as u32, from as u32, (from >> 32) as u32, to as u32, (to >> 32) as u32]);
-        for k in (0..between::DWORDS as u32).step_by(16) {
-            c.words(6, &[k]);
-            c.draw(16.min(between::DWORDS as u32 - k), 1, 0, 0);
-        }
-        c.end();
-        c.buffers(Access::Work, Access::All);
-        c.barriers();
-    }
-    l.what.push(what());
-    Some(c.finish())
-}
-/// Where the view's block lies on the card.
-static VIEW_AT: AtomicU64 = AtomicU64::new(0);
-
-/// (Diagnosis.) The vertex program that writes down what it sees.
-fn looker() -> Option<&'static Pipeline> {
-    static P: OnceLock<Option<Pipeline>> = OnceLock::new();
-    P.get_or_init(|| {
-        let gpu = super::gpu()?;
-        let words: Vec<u32> = between::LOOK.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        let m = gpu.module(&words).ok()?;
-        gpu.graphics(&gpulayer::PipelineDesc { vertex: Some(&m), topology: gpulayer::Topology::Points, undrawn: true, samples: 1, ..Default::default() }).map_err(|e| crate::warn!("render: between: look: {e}")).ok()
-    })
-    .as_ref()
-}
-
-/// What was seen in a picture that is done.
-fn looked(ticket: u64) {
-    static COUNT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    let Some(l) = ({
-        let mut g = LOOKS.lock();
-        g.iter().position(|l| l.ticket == ticket).map(|k| g.remove(k))
-    }) else { return };
-    // SAFETY: mapped, `LOOKS_MOST` blocks, written by the card before.
-    let blocks = unsafe { std::slice::from_raw_parts(l.seen.ptr() as *const [f32; between::DWORDS], l.what.len()) };
-    let seen: Vec<Rows> = blocks.iter().map(|b| place(&b[0x210 / 4..0x240 / 4])).collect();
-    // Which parts (of 64 bytes) of it aren't as they were put, and whether they are the frame's.
-    let mut now: Option<&(u64, Vec<f32>, Vec<f32>)> = None;
-    let off: Vec<String> = blocks.iter().zip(&l.what).map(|(b, what)| {
-        if let Some(m) = what.strip_prefix("the view 0x").and_then(|x| u64::from_str_radix(x, 16).ok()) {
-            now = l.put.iter().find(|p| p.0 == m);
-        }
-        let Some((_, put, old)) = now else { return String::new() };
-        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        let l: Vec<String> = (0..between::DWORDS / 16).filter(|&k| !same(&b[16 * k..16 * k + 16], &put[16 * k..16 * k + 16])).map(|k| format!("{:x}{}", 64 * k, if same(&b[16 * k..16 * k + 16], &old[16 * k..16 * k + 16]) { "=" } else { "?" })).collect();
-        if l.is_empty() { String::new() } else { format!(" NOT AS PUT: {}", l.join(",")) }
-    }).collect();
-    let near = |a: &Rows, b: &Rows| { let d = between::apart(a, b); d.0 < 0.002 && d.1 < 0.01 };
-    let whose = |r: &Rows| if near(r, &l.there) { "the picture's" } else if near(r, &l.from) { "THE FRAME'S" } else { "another" };
-    let (far, turned) = between::apart(&l.from, &l.there);
-    if far < 0.004 && turned < 0.02 {
-        return;
-    }
-    // SAFETY: mapped, `LOOKS_MOST` blocks, written by the card before.
-    let vertex = unsafe { std::slice::from_raw_parts(l.vertex.ptr() as *const [f32; between::DWORDS], l.what.len()) };
-    // SAFETY: mapped, `LOOKS_MOST` times 40 bytes, written by the card before.
-    let ways = unsafe { std::slice::from_raw_parts(l.ways.ptr() as *const [u32; 10], l.what.len()) };
-    let way = |k: usize| {
-        let w = &ways[k];
-        let (window, view) = ((w[0] as u64 | (w[1] as u64) << 32) & 0xFFFF_FFFF_FFFF, w[4] as u64 | ((w[5] & 0xFFFF) as u64) << 32);
-        let mut s = String::new();
-        if window != l.place { s += &format!(" THE TABLE SAYS {window:#x}, IT LIES AT {:#x}", l.place) }
-        let v: Vec<String> = (0..between::DWORDS / 16).filter(|&x| (16 * x..16 * x + 16).any(|i| vertex[k][i].to_bits() != blocks[k][i].to_bits())).map(|x| format!("{:x}", 64 * x)).collect();
-        if vertex[k].iter().all(|x| x.to_bits() == u32::MAX) { s += " NO VERTEX PROGRAM WROTE" } else if !v.is_empty() { s += &format!(" A VERTEX PROGRAM SEES ANOTHER {}", v.join(",")) }
-        if l.table != 0 && view != VIEW_AT.load(Relaxed) { s += &format!(" THE DRAWS' VIEW IS {view:#x}") }
-        s
-    };
-    // (Per look, how many of the points of each image are others than the look before had, and how far on average the picture moved at them.)
-    let n = (POINTS[0] * POINTS[1]) as usize;
-    // SAFETY: mapped, as large, written by the card before.
-    let points = unsafe { std::slice::from_raw_parts(l.points.ptr() as *const [u32; 4], n * IMAGES * LOOKS_MOST) };
-    let of = |look: usize, image: usize| &points[(look * IMAGES + image) * n..][..n];
-    let moved = |look: usize| {
-        let half = |x: u32| { let (s, e, m) = (x >> 15 & 1, x >> 10 & 31, x & 1023); let v = if e == 0 { m as f32 / 1024.0 / 16384.0 } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) }; if s == 1 { -v } else { v } };
-        of(look, 2).iter().map(|p| half(p[0] & 0xFFFF).hypot(half(p[0] >> 16))).filter(|x| x.is_finite()).sum::<f32>() / n as f32
-    };
-    let mut told = String::new();
-    if l.none.0 > 0 {
-        told += &format!(" | {} draws without a view: {:x?}", l.none.0, l.none.1);
-    }
-    // SAFETY: mapped, `LOOKS_MOST` times as large, written by the card before.
-    let saw = unsafe { std::slice::from_raw_parts(l.saw.ptr() as *const [u32; WITNESSES], l.what.len()) };
-    let mut now: Option<&(u64, Vec<f32>, Vec<f32>)> = None;
-    let saw: Vec<String> = saw.iter().zip(&l.what).map(|(s, what)| {
-        if let Some(m) = what.strip_prefix("the view 0x").and_then(|x| u64::from_str_radix(x, 16).ok()) {
-            now = l.put.iter().find(|p| p.0 == m);
-        }
-        let k = rdna::translate::mem::WITNESSED as usize / 4;
-        let is = |v: u32| match now { Some(n) if n.1[k].to_bits() == v => 0, Some(n) if n.2[k].to_bits() == v => 1, _ => 2 };
-        let (mut n, mut others) = ([0u64; 3], Vec::new());
-        for p in s[2..2 + 2 * rdna::translate::mem::WITNESS_SLOTS as usize].chunks_exact(2).filter(|p| p[1] > 0) {
-            n[is(p[0])] += p[1] as u64;
-            if is(p[0]) == 2 && others.len() < 4 { others.push(format!("{:.3} {}x", f32::from_bits(p[0]), p[1])) }
-        }
-        let elsewhere = s[WITNESSES - 1];
-        if n == [0; 3] && elsewhere == 0 { String::new() } else { format!(" SAW NEW {} OLD {} OTHER {} {others:?} ELSEWHERE {elsewhere}", n[0], n[1], n[2]) }
-    }).collect();
-    // SAFETY: mapped, `DRAWS` times 16 bytes, written by the card before.
-    let tables = unsafe { std::slice::from_raw_parts(l.tables.ptr() as *const [u32; 4], l.draws.len()) };
-    let other: Vec<usize> = (0..l.draws.len()).filter(|&k| tables[k] != l.draws[k].1).collect();
-    if let Some(&k) = other.first() {
-        told += &format!(" | {} OF {} DRAWS HAVE ANOTHER TABLE, the first {k} at {:#x}: {:x?}, was {:x?}", other.len(), l.draws.len(), l.draws[k].0, tables[k], l.draws[k].1);
-    }
-    for k in 1..l.what.len() {
-        let c: Vec<usize> = (0..l.images.len()).map(|i| of(k, i).iter().zip(of(k - 1, i)).filter(|x| x.0[0] != x.1[0]).count()).collect();
-        // (And how many are what the frame left there.)
-        let frames: Vec<usize> = (0..l.images.len()).map(|i| of(k, i).iter().zip(of(0, i)).filter(|x| x.0[0] == x.1[0]).count()).collect();
-        told += &format!(" | {k} {c:?} {frames:?} {:.5} {}", if l.images.len() > 2 { moved(k) } else { 0.0 }, l.what[k].split(" commands: ").last().unwrap_or("").chars().take(110).collect::<String>() + &off[k] + &way(k) + &saw[k]);
-    }
-    if let Some(d) = crate::run_dir() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("looks.txt")) {
-            let _ = writeln!(f, "{} view {} {far:.3} m {turned:.2} degrees, moved before {:.5}, images {:?}{told}", l.ticket & !TICKET, l.view, if l.images.len() > 2 { moved(0) } else { 0.0 }, l.images.iter().map(|t| format!("{:#x}", t.t.base)).collect::<Vec<_>>());
-        }
-    }
-    let first = l.what.iter().position(|w| w.starts_with("the view")).unwrap_or(0);
-    let wrong = seen[first..].iter().any(|r| whose(r) == "THE FRAME'S");
-    let n = COUNT[0].fetch_add(1, Relaxed) + 1;
-    let w = COUNT[1].fetch_add(wrong as u64, Relaxed) + wrong as u64;
-    if wrong && w <= 12 || n % 500 == 0 {
-        crate::info!("render: between: looked at {n} pictures, in {w} the frame's own camera came back; picture {} after view {}:", l.ticket & !TICKET, l.view);
-        if wrong {
-            for (k, (r, what)) in seen.iter().zip(&l.what).enumerate() {
-                crate::info!("render: between:   {k} {}: {what}", whose(r));
-            }
         }
     }
 }
@@ -1257,7 +1046,7 @@ pub fn told(number: u64) -> Option<String> {
 }
 
 /// `DS_RENDER_BETWEEN_WITHOUT=<what>+<what>` (diagnosis; `betweenwithout` on the control channel): left as the frame has it in the pictures between, to find
-/// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins`, `cards`, `carried`.
+/// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins` (`cloth`, `fur` of them), `particles`, `thrown`, `cards`, `carried`.
 fn without(what: &str) -> bool {
     let l = LEFT_OUT.lock();
     let all = l.as_deref().map_or_else(|| std::env::var("DS_RENDER_BETWEEN_WITHOUT").unwrap_or_default(), str::to_string);
@@ -1278,8 +1067,49 @@ enum Goes {
     There,
     /// On as it went from the frame before to this one: so many times that step until the next frame.
     On(f32),
+    /// The next frame's lie where this one's did: back from there to where this one had it (`Poses`), if that was kept.
+    Again(bool),
     /// It stays where the frame has it.
     Not,
+}
+
+/// Where meshes were that are written into the same set of corners again and again: the next frame's lie over them before this one's pictures are made, so where that one has them is
+/// kept for the pictures after it. By a mesh's corners and how many: where in the buffer, for the pictures after which view.
+#[derive(Default)]
+struct Poses {
+    buffer: Option<Buffer>,
+    used: u64,
+    of: HashMap<(u64, u32), (u64, u64)>,
+}
+/// Room for 1.4 million corners.
+const POSES: u64 = 16 << 20;
+
+impl Poses {
+    /// The place of a mesh's, and whether what it keeps is for the pictures after `view`. None: there is no room, and from the next time on all begin anew.
+    fn place(&mut self, gpu: &'static gpulayer::Gpu, mesh: (u64, u32), view: u64) -> Option<(u64, bool)> {
+        if self.buffer.is_none() {
+            self.buffer = gpu.buffer(POSES).ok();
+        }
+        let base = self.buffer.as_ref()?.address;
+        if let Some(&(at, of)) = self.of.get(&mesh) {
+            return Some((base + at, of == view));
+        }
+        let bytes = (12 * mesh.1 as u64).next_multiple_of(16);
+        if self.used + bytes > POSES {
+            self.used = u64::MAX / 2;
+            return None;
+        }
+        self.of.insert(mesh, (self.used, 0));
+        self.used += bytes;
+        Some((base + self.used - bytes, false))
+    }
+
+    /// Before a frame's pictures are made.
+    fn begin(&mut self) {
+        if self.used > POSES {
+            (self.used, self.of) = (0, HashMap::new());
+        }
+    }
 }
 
 /// The corners of a figure or a cloth: where they are; where the next frame has them, or the one before had them; where both are kept meanwhile (the card's addresses); how many numbers.
@@ -1289,6 +1119,41 @@ struct Skin {
     aside: u64,
     count: u32,
     goes: Goes,
+    /// (For what is said of them: where they lie in the game's memory, whether it is a cloth.)
+    guest: (u64, u64),
+    cloth: bool,
+}
+/// How many are measured (`State::spans`), and what was, by the pictures' numbers.
+const SPANS: usize = 512;
+type Measured = (u64, Buffer, Vec<((u64, u64), u32, Goes, bool)>);
+static MEASURED: Mutex<Vec<Measured>> = Mutex::new(Vec::new());
+
+/// The picture's work is done: a figure's part that reaches much further than in the pictures before, or than where it goes, is said.
+fn measured(number: u64) {
+    let Some((_, b, of)) = ({
+        let mut g = MEASURED.lock();
+        g.iter().position(|m| m.0 == number).map(|k| g.remove(k))
+    }) else { return };
+    // SAFETY: mapped, as large; the card wrote it before.
+    let v = unsafe { std::slice::from_raw_parts(b.ptr() as *const [u32; 13], of.len()) };
+    let back = |u: u32| f32::from_bits(if u & 0x8000_0000 != 0 { u & 0x7FFF_FFFF } else { !u });
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static LAST: Mutex<Option<HashMap<(u64, u32), f32>>> = Mutex::new(None);
+    let mut last = LAST.lock();
+    let last = last.get_or_insert_default();
+    for (s, (at, n, goes, cloth)) in v.iter().zip(&of) {
+        let span = |o: usize| -> [f32; 3] { std::array::from_fn(|k| back(s[6 + o + k]) - back(s[o + k])) };
+        let most = |x: [f32; 3]| x.iter().fold(0f32, |m, v| m.max(*v));
+        // (A set that was never written holds anything.)
+        let (a, b) = (most(span(0)), if matches!(goes, Goes::Not | Goes::Again(false)) { 0.0 } else { most(span(3)) });
+        // (Nothing yet in one of the two: it comes into sight, or stood still.)
+        let was = if a > 0.0 { last.insert((at.0.min(at.1), *n), a) } else { None };
+        let grown = |x: f32, y: f32| y > 0.0 && x > 1.4 * y + 0.2;
+        if (!(a + b).is_finite() || grown(a, b) || grown(b, a) || was.is_some_and(|w| grown(a, w))) && SAID.fetch_add(1, Relaxed) < 200 {
+            let from = |o: usize| -> [f32; 3] { std::array::from_fn(|k| back(s[o + k])) };
+            crate::info!("render: between: picture {number}: {} of {n} corners at {:#x} reaches {:.2?} m from {:.2?} ({:.2?} before), at {:#x} {:.2?} from {:.2?}; {goes:?}, {} numbers stayed", if *cloth { "a cloth" } else { "a figure's part" }, at.0, span(0), from(0), was, at.1, span(3), from(3), s[12]);
+        }
+    }
 }
 
 /// A thing that moves: its record on the card and what is in it now; where this frame has it, and the next one or the one before (three rows each).
@@ -1299,6 +1164,8 @@ struct Thing {
     now: Rows,
     other: Rows,
     goes: Goes,
+    /// The rest of the record, where the next frame has another thing's there. Else nothing.
+    rest: Vec<f32>,
 }
 
 fn place(v: &[f32]) -> Rows {
@@ -1311,10 +1178,11 @@ impl Thing {
         let there = match self.goes {
             Goes::There => between::midway(&self.now, &self.other, f),
             Goes::On(pace) => between::onward(&self.now, &self.other, f * pace),
-            Goes::Not => None,
+            Goes::Again(_) | Goes::Not => None,
         };
         let mut v = there.as_ref().unwrap_or(&self.now).as_flattened().to_vec();
         v.extend_from_slice(self.now.as_flattened());
+        v.extend_from_slice(&self.rest);
         v
     }
 }
@@ -1497,9 +1365,26 @@ impl State {
         // (What the next frame brings lies there already: right as it is where the thing stands. One it doesn't bring stands too.)
         if pace.is_none() {
             for (&to, &from) in &self.seen.things {
-                let (Some((at, offset)), Some(old)) = (card(to, 96), self.seen.floats(from, 24)) else { continue };
+                let (Some((at, offset)), Some(mut old)) = (card(to, 4 * between::THING as u64), self.seen.floats(from, between::THING)) else { continue };
+                // A record may be another thing's by now (behind the two places stand a thing's flags and its number, then how far it has faded), or the thing be put somewhere else: then
+                // it is as this frame had it, whole.
+                if let Some(l) = self.records.get(&to) {
+                    let same = |a: usize, b: usize, n: usize| (0..n).all(|k| l[a + k] == old[b + k].to_bits());
+                    if !same(24, 24, 4) || !same(0, 12, 12) {
+                        COUNTS[20].fetch_add(1, Relaxed);
+                        let l: Vec<f32> = l.iter().map(|x| f32::from_bits(*x)).collect();
+                        static SAID: AtomicU32 = AtomicU32::new(0);
+                        if SAID.fetch_add(1, Relaxed) < 12 {
+                            crate::info!("render: between: the record at {to:#x} is another's in the next frame: at {:?} with {:?}, then at {:?} with {:?}", [l[3], l[7], l[11]], &l[24..], [old[15], old[19], old[23]], &old[24..]);
+                        }
+                        let now = place(&l);
+                        things.push(Thing { at, offset, now, other: now, old, goes: Goes::Not, rest: l[24..].to_vec() });
+                        continue;
+                    }
+                }
+                old.truncate(24);
                 if old[..12] != old[12..] {
-                    things.push(Thing { at, offset, now: place(&old[12..]), other: place(&old), old, goes: Goes::There });
+                    things.push(Thing { at, offset, now: place(&old[12..]), other: place(&old), old, goes: Goes::There, rest: Vec::new() });
                 }
             }
         }
@@ -1514,15 +1399,24 @@ impl State {
                 Some(pace) if goes_on => Goes::On(pace),
                 _ => Goes::Not,
             };
-            things.push(Thing { at, offset, now: place(&old), other: place(&old[12..]), old, goes });
+            things.push(Thing { at, offset, now: place(&old), other: place(&old[12..]), old, goes, rest: Vec::new() });
         }
         if without("things") {
             things.clear();
         }
         let next = if pace.is_none() { std::mem::take(&mut self.seen.skins) } else { Vec::new() };
-        let skins = if without("skins") { Vec::new() } else { self.skins(gpu, &p.seen, &next, cut, pace, self::pace(p.time.1, step))? };
+        let own = self::pace(p.time.1, step);
+        let skins = if without("skins") { Vec::new() } else { self.skins(gpu, p, &next, cut, if self.wait { Some(own) } else { pace }, own)? };
         self.seen.skins = next;
-        let records = if without("cards") { None } else { self.records(gpu, &p.seen)? };
+        let records = self.records(gpu, &p.seen)?;
+        let cards = records.filter(|_| !without("cards"));
+        let ways = records.filter(|_| !without("particles")).zip(NOTING.get().and_then(|n| n.as_ref()));
+        // (Particles go on by their last step: the card moves them, and the next frame's steps are not known yet.)
+        let on = self::pace(p.time.1, step);
+        let thrown = if without("thrown") { Vec::new() } else { self.thrown(gpu, &p.seen)? };
+        COUNTS[24].fetch_add(thrown.iter().map(|t| t.2 as u64).sum::<u64>(), Relaxed);
+        // (As fast as the fastest of the other particles: `notes`.)
+        let far = (80.0 * p.time.1).max(0.5);
         // (Half the view's width and height a metre ahead.)
         let view = between::camera(&main.1).map_or([0.0; 2], |c| [0, 1].map(|k| 1.0 / c.projection[k][k].abs().max(1e-3)));
         self.moved = moved;
@@ -1530,7 +1424,7 @@ impl State {
         COUNTS[13].fetch_add(skins.iter().filter(|s| s.goes != Goes::Not).map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
         COUNTS[14].fetch_add(skins.iter().filter(|s| s.goes == Goes::Not).count() as u64, Relaxed);
         let carried = if without("carried") { Vec::new() } else { self.carried(p)? };
-        let bytes = 4 * (marks.iter().map(|m| m.1.len()).sum::<usize>() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64;
+        let bytes = 4 * (marks.iter().map(|m| m.1.len()).sum::<usize>() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + things.iter().map(|t| t.old.len()).sum::<usize>()) as u64;
         let mut out = Vec::new();
         for k in 1..=p.n {
             let f = k as f32 / (p.n + 1) as f32;
@@ -1560,14 +1454,26 @@ impl State {
                 c.copy_buffer(&new, o, s.at.import.buffer(), s.offset, 4 * s.old.len() as u64);
             }
             for t in &things {
-                let o = put(&t.on(f));
-                c.copy_buffer(&new, o, t.at.import.buffer(), t.offset, 96);
+                let v = t.on(f);
+                let o = put(&v);
+                c.copy_buffer(&new, o, t.at.import.buffer(), t.offset, 4 * v.len() as u64);
+            }
+            if k == 1 {
+                self.spans(&mut c, &skins, number, false);
             }
             self.onward(&mut c, &skins, f, if k == 1 { 1 } else { 0 });
-            if let Some(r) = records {
-                if k == 1 {
-                    self.cards(&mut c, r, &from, view, 0);
-                }
+            self.throw(&mut c, &thrown, f * on, if k == 1 { 1 } else { 0 }, far);
+            if k == 1 {
+                self.spans(&mut c, &skins, number, true);
+            }
+            // (Those that belong to the camera are looked for where the frame has them, and put where they belong behind the others.)
+            if let Some(r) = cards.filter(|_| k == 1) {
+                self.cards(&mut c, r, &from, view, 0);
+            }
+            if let Some((r, w)) = ways {
+                w.go(&mut c, r, p.noted, f * on, if k == 1 { 1 } else { 2 }, number);
+            }
+            if let Some(r) = cards {
                 self.cards(&mut c, r, &now.to, [now.wider; 2], 1);
             }
             c.buffers(Access::Work, Access::All);
@@ -1578,34 +1484,20 @@ impl State {
                 .iter()
                 .map(|(m, old)| {
                     let v = renewed(Kind::View, old, &now);
+                    // (Left as it was, though its camera is next to the frame's: that is what made whole pictures stand still until 2026-12-24.)
+                    if now.to != from && v == *old && between::camera(old).is_some_and(|c| { let d = between::apart(&c.back, &from); d.0 < 0.5 && d.1 < 2.0 }) {
+                        COUNTS[23].fetch_add(1, Relaxed);
+                    }
                     Ok((*m, block(gpu, &new, put(&v), &to)?))
                 })
                 .collect::<Result<Vec<(u64, Submission)>, String>>()?;
-            if looking() {
-                VIEW_AT.store(p.seen.to, Relaxed);
-                let mut images = Vec::new();
-                if let Some(all) = super::images() {
-                    let named = |w: &[f32]| { let w: Vec<u32> = w.iter().map(|x| x.to_bits()).collect(); all.named(w[..8].try_into().unwrap()) };
-                    let taa = p.seen.tables.iter().find(|t| t.0 == 0).map(|t| t.1);
-                    let step = |at: u64| p.seen.floats(taa? + at, 8).and_then(|w| named(&w));
-                    images.extend([named(&main.1[0x980 / 4..]), named(&main.1[0x9c0 / 4..]), step(0xb0), step(0x70)].into_iter().map_while(|x| x));
-                }
-                LOOKS.lock().push(Looks { ticket: TICKET | number, there: now.to, from, put: Vec::new(), view: p.view, seen: gpu.readback_buffer(4 * (between::DWORDS * LOOKS_MOST) as u64)?, what: Vec::new(), images, points: gpu.readback_buffer(LOOK * (IMAGES * LOOKS_MOST) as u64)?, ways: gpu.readback_buffer(40 * LOOKS_MOST as u64)?, place: to.0.device(p.seen.to), table: p.seen.first, vertex: gpu.readback_buffer(4 * (between::DWORDS * LOOKS_MOST) as u64)?, draws: p.seen.draws.clone(), tables: gpu.readback_buffer(16 * DRAWS as u64)?, saw: gpu.readback_buffer(4 * (WITNESSES * LOOKS_MOST) as u64)?, none: p.seen.none.clone() });
-                if let Some(l) = LOOKS.lock().last() {
-                    // SAFETY: mapped, new, as large. (What the vertex program doesn't write stays all ones.)
-                    unsafe { std::ptr::write_bytes(l.vertex.ptr(), 0xFF, 4 * between::DWORDS * LOOKS_MOST) };
-                }
-            }
-            if looking() && let Some(l) = LOOKS.lock().last_mut() {
-                l.put = marks.iter().map(|(m, old)| (*m, renewed(Kind::View, old, &now), old.clone())).collect();
-            }
             schedule(number, p.of, f);
             out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number, own: super::upscale::between(k, p.n, p.view + 1) });
         }
         // After the last one everything is as the frame left it.
         if let Some(l) = out.last_mut() {
             let left = p.seen.floats(p.seen.from, between::DWORDS).ok_or("the view's last block is gone")?;
-            let old = gpu.staging_buffer(4 * (left.len() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + 24 * things.len()) as u64)?;
+            let old = gpu.staging_buffer(4 * (left.len() + there.iter().map(|t| t.1.old.len()).sum::<usize>() + things.iter().map(|t| t.old.len()).sum::<usize>()) as u64)?;
             let mut c = gpu.commands()?;
             c.label("after the pictures in between");
             c.buffers(Access::All, Access::CopyTo);
@@ -1621,7 +1513,11 @@ impl State {
                 at += 4 * v.len() as u64;
             }
             self.onward(&mut c, &skins, 0.0, 2);
-            if let Some(r) = records {
+            self.throw(&mut c, &thrown, 0.0, 2, far);
+            if let Some((r, w)) = ways {
+                w.go(&mut c, r, p.noted, 0.0, 3, 0);
+            }
+            if let Some(r) = cards {
                 self.cards(&mut c, r, &from, [1.0; 2], 2);
             }
             c.buffers(Access::Work, Access::All);
@@ -1629,15 +1525,46 @@ impl State {
             c.barriers();
             c.label_end();
             l.last = Some(c.finish());
+            for s in skins.iter().filter(|s| matches!(s.goes, Goes::Again(_))) {
+                if let Some(k) = self.poses.of.get_mut(&(s.guest.0, s.count / 3)) {
+                    k.1 = p.view + 1;
+                }
+            }
         }
         Ok(out)
     }
 
     /// (`own`: how long the game's step to the next frame is against the last one, for what goes on by itself.)
     /// The frame's figures, cloths and fur as the program takes them, with room for their corners aside. `next`: those the next frame skinned already: it writes where they are over where
-    /// they were in the frame before this one, and names as the ones before where this one has them.
-    fn skins(&mut self, gpu: &'static gpulayer::Gpu, seen: &Seen, next: &[(u64, u64, u32)], cut: bool, pace: Option<f32>, own: f32) -> Result<Vec<Skin>, String> {
-        let mut l: Vec<((u64, u64, u32), Goes)> = between::once(next).into_iter().map(|(now, before, n)| ((before, now, n), Goes::There)).collect();
+    /// they were in the frame before this one, and names as the ones before where this one has them; or it writes them over those (`between::Sets`).
+    fn skins(&mut self, gpu: &'static gpulayer::Gpu, p: &Plan, next: &[(u64, u64, u32)], cut: bool, pace: Option<f32>, own: f32) -> Result<Vec<Skin>, String> {
+        let seen = &p.seen;
+        self.poses.begin();
+        // (Diagnosis: the frames take turns at a cloth's corners; one that doesn't is said.)
+        if super::watching::on() {
+            let of = |s: &Seen, l: &[(u64, u64, u32)]| l.iter().filter(|x| s.cloths.contains(&x.0)).copied().collect::<Vec<_>>();
+            let (a, b) = (of(seen, &seen.skins), of(&self.seen, next));
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            for x in &a {
+                if pace.is_none() && !b.iter().any(|y| (y.0, y.1, y.2) == (x.1, x.0, x.2)) && SAID.fetch_add(1, Relaxed) < 40 {
+                    crate::info!("render: between: a cloth of {} corners at {:#x} (before {:#x}) comes otherwise in the next frame: {:x?}; brought there: {:?} {:?}, {} cloths then, {} now", x.2, x.0, x.1, b.iter().filter(|y| y.2 == x.2 || y.0 == x.0 || y.1 == x.0).collect::<Vec<_>>(), self.seen.brought.get(&x.0), self.seen.brought.get(&x.1), b.len(), a.len());
+                }
+            }
+            for y in &b {
+                if !a.iter().any(|x| (y.0, y.1, y.2) == (x.1, x.0, x.2)) && SAID.fetch_add(1, Relaxed) < 40 {
+                    crate::info!("render: between: the next frame has a cloth of {} corners at {:#x} (before {:#x}) this one hasn't: brought {:?} {:?} here, skinned here: {:?}", y.2, y.0, y.1, seen.brought.get(&y.0), seen.brought.get(&y.1), seen.skins.iter().filter(|x| x.0 == y.0 || x.0 == y.1 || x.1 == y.0 || x.1 == y.1).collect::<Vec<_>>());
+                }
+            }
+        }
+        let mut l: Vec<((u64, u64, u32), Goes)> = Vec::new();
+        for s in between::once(next) {
+            match self.sets.turn(&s) {
+                between::Turn::Other => l.push(((s.1, s.0, s.2), Goes::There)),
+                between::Turn::Same => l.push((s, Goes::Again(false))),
+                // (This frame draws nothing of it, or not from there.)
+                between::Turn::New => {}
+            }
+        }
         let written: std::collections::HashSet<u64> = next.iter().map(|s| s.0).collect();
         let there: std::collections::HashSet<u64> = l.iter().map(|s| s.0.0).collect();
         for (k, s) in between::once(&seen.skins).into_iter().map(|s| (true, s)).chain(between::once(&seen.fur).into_iter().map(|s| (false, s))) {
@@ -1649,12 +1576,26 @@ impl State {
             let goes_on = !cut && (pace.is_some() || !k) && self.moved.skins.contains(&s.1);
             l.push((s, if goes_on { Goes::On(own) } else { Goes::Not }));
         }
+        // (Diagnosis: one kind of them alone left where the frame has it.)
+        let (cloth, fur) = (without("cloth"), without("fur"));
         let mut out: Vec<Skin> = Vec::new();
         let mut at = 0u64;
         for ((now, other, n), goes) in l {
+            let is = |l: &Seen| l.cloths.contains(&now) || l.cloths.contains(&other);
+            if cloth && (is(seen) || is(&self.seen)) || fur && seen.fur.iter().any(|f| f.0 == now) {
+                continue;
+            }
             let bytes = 12 * n as u64;
-            let (Some(a), Some(b)) = (card(now, bytes), card(other, bytes)) else { continue };
-            out.push(Skin { now: a.0.device(now), other: b.0.device(other), aside: at, count: 3 * n, goes });
+            let Some(a) = card(now, bytes) else { continue };
+            let (other_at, goes) = if let Goes::Again(_) = goes {
+                let Some((k, kept)) = self.poses.place(gpu, (now, n), p.view) else { continue };
+                COUNTS[21].fetch_add(1, Relaxed);
+                (k, Goes::Again(kept && !cut))
+            } else {
+                let Some(b) = card(other, bytes) else { continue };
+                (b.0.device(other), goes)
+            };
+            out.push(Skin { now: a.0.device(now), other: other_at, aside: at, count: 3 * n, goes, guest: (now, other), cloth: is(seen) || is(&self.seen) });
             at += (2 * bytes).next_multiple_of(16);
         }
         if out.is_empty() {
@@ -1670,6 +1611,44 @@ impl State {
         let base = self.corners.as_ref().unwrap().address;
         out.iter_mut().for_each(|s| s.aside += base);
         Ok(out)
+    }
+
+    /// The frame's lists of stones and splinters, by the card's addresses: their entries, where those are kept meanwhile, how many.
+    fn thrown(&mut self, gpu: &'static gpulayer::Gpu, seen: &Seen) -> Result<Vec<(u64, u64, u32)>, String> {
+        let space = super::space().ok_or("no memory")?;
+        let mut at = 0;
+        let mut l: Vec<(u64, u64, u32)> = seen.thrown.iter().filter_map(|&(a, n)| {
+            let bytes = (rdna::translate::notes::MESH * n) as u64;
+            // (Whole in one piece of the card's view of the game's memory.)
+            let p = space.find(a).filter(|p| a + bytes <= p.guest + p.size)?;
+            at += between::THROWN_KEPT * n as u64;
+            Some((p.device(a), at - between::THROWN_KEPT * n as u64, n))
+        }).collect();
+        if l.is_empty() {
+            return Ok(l);
+        }
+        if self.throws.as_ref().is_none_or(|t| t.1.size < at) {
+            let room = gpu.buffer((at * 5 / 4).next_multiple_of(1 << 18))?;
+            let program = match self.throws.take() {
+                Some(t) => t.0,
+                None => {
+                    let words: Vec<u32> = between::THROWN.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                    gpu.compute(&gpu.module(&words)?, 0)?
+                }
+            };
+            self.throws = Some((program, room));
+        }
+        let base = self.throws.as_ref().unwrap().1.address;
+        l.iter_mut().for_each(|x| x.1 += base);
+        Ok(l)
+    }
+
+    /// They go on by a part of their last step; `what`: 1 for the first picture, 0 for another, 2 back. (Behind a barrier; the caller asks for the one after.)
+    fn throw(&self, c: &mut Commands, l: &[(u64, u64, u32)], part: f32, what: u32, far: f32) {
+        let Some((p, _)) = &self.throws else { return };
+        for &(at, aside, n) in l {
+            c.compute(p, &[at as u32, (at >> 32) as u32, aside as u32, (aside >> 32) as u32, n, part.to_bits(), what, far.to_bits()], n.div_ceil(64), 1, 1);
+        }
     }
 
     /// Where the particles' records lie on the card, and how many: named by the tables of their passes, all the same.
@@ -1706,16 +1685,53 @@ impl State {
     /// barrier; the caller asks for the one after.)
     fn onward(&self, c: &mut Commands, l: &[Skin], f: f32, what: u32) {
         let Some(p) = &self.onward else { return };
-        for s in l {
+        let spans = self.spans.as_ref().filter(|_| super::watching::on());
+        for (i, s) in l.iter().enumerate() {
             let a = |x: u64| [x as u32, (x >> 32) as u32];
             let [n, b, k] = [a(s.now), a(s.other), a(s.aside)];
             let (part, far) = match s.goes {
                 Goes::There => (f, between::FAR),
                 // (Further than a stride in one frame, it was put somewhere else.)
                 Goes::On(pace) => (-f * pace, 0.75),
-                Goes::Not => (0.0, 0.0),
+                // (From where the next frame has it, which lies there now, to where this one had it.)
+                Goes::Again(true) => (1.0 - f, between::FAR),
+                Goes::Again(false) | Goes::Not => (0.0, 0.0),
             };
-            c.compute(p, &[n[0], n[1], b[0], b[1], k[0], k[1], s.count, part.to_bits(), what, far.to_bits()], s.count.div_ceil(256), 1, 1);
+            // (What the next frame left there is kept for its own pictures.)
+            let what = if what == 2 && matches!(s.goes, Goes::Again(_)) { 3 } else { what };
+            let d = spans.filter(|_| i < SPANS && what == 1).map_or([0; 2], |b| a(b.address + 52 * i as u64));
+            c.compute(p, &[n[0], n[1], b[0], b[1], k[0], k[1], s.count, part.to_bits(), what, far.to_bits(), d[0], d[1]], s.count.div_ceil(256), 1, 1);
+        }
+    }
+
+    /// (With the watch on.) How far each figure's corners reach is measured on the card: before the first picture's are put there, and behind them on to where it is read.
+    fn spans(&mut self, c: &mut Commands, l: &[Skin], number: u64, after: bool) {
+        let Some(gpu) = super::gpu().filter(|_| super::watching::on()) else { return };
+        if self.spans.is_none() {
+            self.spans = gpu.buffer(52 * SPANS as u64).ok();
+        }
+        let Some(b) = &self.spans else { return };
+        if !after {
+            // (The lowest number first, the highest last; how many stayed.)
+            let mut v = vec![0u32; 13 * SPANS];
+            v.chunks_exact_mut(13).for_each(|s| s[..6].fill(u32::MAX));
+            let Ok(from) = gpu.staging_buffer(4 * v.len() as u64) else { return };
+            // SAFETY: mapped, new, as large.
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), from.ptr() as *mut u32, v.len()) };
+            c.copy_buffer(&from, 0, b, 0, 4 * v.len() as u64);
+            c.buffers(Access::CopyTo, Access::Work);
+            c.barriers();
+            return;
+        }
+        let Ok(to) = gpu.readback_buffer(52 * SPANS as u64) else { return };
+        c.buffers(Access::Work, Access::CopyFrom);
+        c.barriers();
+        c.copy_buffer(b, 0, &to, 0, 52 * SPANS as u64);
+        let of = l.iter().take(SPANS).map(|s| (s.guest, s.count / 3, s.goes, s.cloth)).collect();
+        let mut g = MEASURED.lock();
+        g.push((number, to, of));
+        if g.len() > 16 {
+            g.remove(0);
         }
     }
 
@@ -1774,6 +1790,104 @@ impl State {
             if let Ok(b) = &t.past {
                 c.image(&b.image, if back { Access::CopyFrom } else { Access::CopyTo }, Access::Work);
             }
+        }
+    }
+}
+
+/// What the game's own programs that move particles note (`rdna::translate::notes`), and what moves the records by it.
+struct Noting {
+    /// Where each particle's last record stood, by the particle's address; how far each record's went.
+    stood: Buffer,
+    ways: Buffer,
+    program: Pipeline,
+    kept: Buffer,
+    /// What the program counted, by the pictures' numbers.
+    counted: Buffer,
+}
+static NOTING: OnceLock<Option<Noting>> = OnceLock::new();
+/// The mark of the frame whose commands are taken now.
+static NOTED: AtomicU32 = AtomicU32::new(1);
+/// As many records as the engine's list has room for.
+const RECORDS: u32 = 1 << 17;
+/// Entries for 64 MiB of the memory the particles lie in: all of it is less, so the lower part of an address says which one is meant.
+const PARTICLES: u32 = 1 << (26 - rdna::translate::notes::GRAIN);
+const COUNTED: usize = 64;
+/// Pictures whose particles were counted, those that went, pieces of ribbons, the longest step (millimetres), those that said they stand.
+static WENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// `agc::build::Host::notes`. (Asked for each program that moves particles.)
+pub fn notes() -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
+    if !on() || without("particles") {
+        return None;
+    }
+    let n = NOTING.get_or_init(|| Noting::new().inspect_err(|e| crate::warn!("render: between: particles stand still: {e}")).ok()).as_ref()?;
+    let a = |b: &Buffer| [b.address as u32, (b.address >> 32) as u32];
+    let [s, w] = [a(&n.stood), a(&n.ways)];
+    // (The engine's last step: this frame's, or the next one's, much the same.)
+    let took = crate::jitter::marked(crate::jitter::mark()).map_or(1.0 / 60.0, |j| j.time.1);
+    Some([s[0], s[1], w[0], w[1], RECORDS, PARTICLES - 1, NOTED.load(Relaxed), took.to_bits()])
+}
+
+impl Noting {
+    fn new() -> Result<Noting, String> {
+        let gpu = super::gpu().ok_or("no device")?;
+        let each = rdna::translate::notes::ENTRY as u64;
+        let words: Vec<u32> = between::WAYS.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let n = Noting {
+            stood: gpu.buffer(each * PARTICLES as u64)?,
+            ways: gpu.buffer(each * RECORDS as u64)?,
+            program: gpu.compute(&gpu.module(&words)?, 0)?,
+            kept: gpu.buffer(between::ways_kept(RECORDS).next_multiple_of(256))?,
+            counted: gpu.readback_buffer(16 * COUNTED as u64)?,
+        };
+        // (Nothing is known at first: all of it is 0 before a program of the game's looks.)
+        let mut c = gpu.commands()?;
+        for b in [&n.stood, &n.ways, &n.kept] {
+            c.fill_buffer(b, 0, b.size, 0);
+        }
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+        let s = gpu.submit(vec![c.finish()], &[], None)?;
+        if gpu.wait(s) { Ok(n) } else { Err("the card doesn't answer".into()) }
+    }
+
+    /// The records a part of their way on; `what`: 1 for the first picture, 2 for another, 3 back. (Behind a barrier; the caller asks for the one after.)
+    fn go(&self, c: &mut Commands, (records, n): (u64, u32), mark: u32, part: f32, what: u32, number: u64) {
+        let a = |x: u64| [x as u32, (x >> 32) as u32];
+        let [r, w, k] = [a(records), a(self.ways.address), a(self.kept.address)];
+        let n = n.min(RECORDS);
+        let mut run = |c: &mut Commands, what: u32| {
+            c.compute(&self.program, &[r[0], r[1], w[0], w[1], k[0], k[1], n, mark, part.to_bits(), what], n.div_ceil(64), 1, 1);
+            c.buffers(Access::Work, Access::Work);
+            c.barriers();
+        };
+        if what != 1 {
+            return run(c, what);
+        }
+        c.fill_buffer(&self.kept, 0, 16, 0);
+        c.buffers(Access::CopyTo, Access::Work);
+        c.barriers();
+        // (The pieces ribbons are smoothed with first.)
+        run(c, 0);
+        run(c, 1);
+        c.buffers(Access::Work, Access::CopyFrom);
+        c.barriers();
+        c.copy_buffer(&self.kept, 0, &self.counted, 16 * (number % COUNTED as u64), 16);
+    }
+
+    /// The picture's work is done: what was counted.
+    fn done(&self, number: u64) {
+        // SAFETY: mapped, as large; the card wrote it before.
+        let v = unsafe { (self.counted.ptr() as *const [u32; 4]).add((number % COUNTED as u64) as usize).read_volatile() };
+        WENT[0].fetch_add(1, Relaxed);
+        WENT[1].fetch_add(v[0] as u64, Relaxed);
+        WENT[2].fetch_add(v[2] as u64, Relaxed);
+        WENT[3].fetch_max(v[1] as u64, Relaxed);
+        WENT[4].fetch_add(v[3] as u64, Relaxed);
+        if super::watching::on()
+            && let Some(m) = MADE.lock().iter_mut().rev().find(|m| m.0 == number)
+        {
+            m.1 += &format!(", {} particles go on, {} stand, the longest step {:.2} m", v[0], v[3], v[1] as f64 / 1e3);
         }
     }
 }
@@ -1848,8 +1962,9 @@ fn schedule(number: u64, of: u64, part: f32) {
 
 /// The card is done with a picture.
 pub fn done(ticket: u64) {
-    if looking() {
-        looked(ticket);
+    measured(ticket & !TICKET);
+    if let Some(Some(n)) = NOTING.get() {
+        n.done(ticket & !TICKET);
     }
     let mut g = TIMES.lock();
     if let Some(c) = g.get_or_insert_default().coming.iter_mut().find(|c| c.number == ticket & !TICKET) {
@@ -1919,9 +2034,16 @@ pub fn status() -> String {
     let made = (c(1) + c(2)).max(1) as f64;
     let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
+    let w = |i: usize| WENT[i].load(Relaxed);
+    let went = if w(0) > 0 { format!("; {:.0} particles moved on in each, {:.0} pieces of ribbons with them, {:.0} stand, the longest step {:.2} m", w(1) as f64 / w(0) as f64, w(2) as f64 / w(0) as f64, w(4) as f64 / w(0) as f64, w(3) as f64 / 1e3) } else { String::new() };
+    let went = if c(20) > 0 { format!("{went}, {:.2} records a picture that the next frame has for another thing", c(20) as f64 / made) } else { went };
+    let went = if c(24) > 0 { format!("{went}, room for {:.0} stones a picture", c(24) as f64 / made) } else { went };
+    let went = if c(21) > 0 { format!("{went}, {:.1} figures' parts written over the same corners again", c(21) as f64 / made) } else { went };
+    let went = if c(22) > 0 { format!("{went}; {} times the next frame's figures waited, one lay in corners still taken", c(22)) } else { went };
+    let went = if c(23) > 0 { format!("{went}; {} BLOCKS OF THE VIEW LEFT WITH THE FRAME'S OWN CAMERA", c(23)) } else { went };
     let over = if c(17) > 0 { format!(", {} of the places their steps read written over by the engine before they were made", c(17)) } else { String::new() };
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}{over}\n",
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}{over}{went}\n",
         c(10), c(0), c(1), c(2), c(18), c(19) as f64 / 1e3 / made, c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }
