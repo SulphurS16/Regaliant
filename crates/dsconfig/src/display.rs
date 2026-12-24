@@ -49,6 +49,42 @@ fn from_wide(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..n])
 }
 
+/// Whether a display can show HDR, and whether Windows shows it in HDR now. An ordinary display whose colours Windows manages by itself
+/// (Windows 11's Auto Color Management) has "advanced colour" on as well and is none: the older question can't tell them apart but by
+/// its bit for that, the newer one says it outright.
+#[cfg(windows)]
+unsafe fn hdr_of(p: &DISPLAYCONFIG_PATH_INFO) -> (bool, bool) {
+    /// Windows 11 24H2's answer (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, kind 15).
+    #[repr(C)]
+    struct Newer {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        bits: u32,
+        encoding: i32,
+        per_channel: u32,
+        /// 0 ordinary, 1 wide colours, 2 HDR.
+        mode: i32,
+    }
+    unsafe {
+        let mut n: Newer = std::mem::zeroed();
+        (n.header.r#type, n.header.size) = (15, std::mem::size_of::<Newer>() as u32);
+        (n.header.adapterId, n.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        if DisplayConfigGetDeviceInfo(&mut n.header) == 0 {
+            return (n.bits & 1 << 4 != 0, n.mode == 2);
+        }
+        let mut o: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
+        (o.header.r#type, o.header.size) = (DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32);
+        (o.header.adapterId, o.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        let v = if DisplayConfigGetDeviceInfo(&mut o.header) == 0 { o.Anonymous.value } else { 0 };
+        hdr_by(v)
+    }
+}
+
+/// The older answer's bits: 0 the display takes it, 1 on, 2 wide colours only, 3 switched off by force.
+#[cfg(windows)]
+fn hdr_by(v: u32) -> (bool, bool) {
+    (v & 1 != 0, v & 0b1110 == 0b0010)
+}
+
 #[cfg(windows)]
 /// Per GDI device name: the monitor's own name and its HDR state (DisplayConfig).
 pub fn targets() -> Vec<(String, String, bool, bool, f32)> {
@@ -80,18 +116,7 @@ pub fn targets() -> Vec<(String, String, bool, bool, f32)> {
             tgt.header.adapterId = p.targetInfo.adapterId;
             tgt.header.id = p.targetInfo.id;
             let name = if DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 { from_wide(&tgt.monitorFriendlyDeviceName) } else { String::new() };
-            let mut aci: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
-            aci.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-            aci.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
-            aci.header.adapterId = p.targetInfo.adapterId;
-            aci.header.id = p.targetInfo.id;
-            let (supported, on) = if DisplayConfigGetDeviceInfo(&mut aci.header) == 0 {
-                let v = aci.Anonymous.value;
-                // Bit 0 advanced color supported, bit 1 enabled, bit 3 force-disabled.
-                (v & 1 != 0, v & 2 != 0 && v & 8 == 0)
-            } else {
-                (false, false)
-            };
+            let (supported, on) = hdr_of(p);
             let mut white: DISPLAYCONFIG_SDR_WHITE_LEVEL = std::mem::zeroed();
             white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
             white.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
@@ -298,4 +323,14 @@ pub fn read_choice(path: &Path) -> Choice {
 pub fn write_choice(path: &Path, c: &Choice) -> std::io::Result<()> {
     let res = c.res.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
     std::fs::write(path, format!("# Display choices (the PC tab's Monitor, Resolution and Refresh Rate); written by the port\nmonitor={}\nresolution={res}\nrefresh={}\n", c.monitor, c.hz))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::hdr_by;
+
+    #[test]
+    fn a_display_whose_colours_windows_manages_is_no_hdr_one() {
+        assert_eq!([0b0000, 0b0001, 0b0011, 0b0111, 0b1011].map(hdr_by), [(false, false), (true, false), (true, true), (true, false), (true, false)]);
+    }
 }

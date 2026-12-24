@@ -24,6 +24,7 @@ pub mod ahead;
 pub mod between;
 pub mod book;
 pub mod buffers;
+pub mod generate;
 pub mod makers;
 pub mod memory;
 pub mod particles;
@@ -236,9 +237,8 @@ impl agc::build::Host for GameHost {
         Some(memory_left)
     }
     fn store(&self) -> Option<(std::path::PathBuf, usize)> {
-        // (`DS_RENDER_AHEAD=<threads>`; 0: none made ahead, nothing kept. Half the processor's threads otherwise.)
+        // (`DS_RENDER_AHEAD=<threads>`; 0: none made ahead, what is met is kept all the same. Half the processor's threads otherwise.)
         let threads = match std::env::var("DS_RENDER_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(0) => return None,
             Some(n) => n.min(64),
             None => std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2)),
         };
@@ -561,6 +561,14 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
 }
 
 /// For the status report.
+/// Whether draws use vertex programs made for their buffers' formats (`agc::programs::Programs::fixed`), to compare in one run.
+pub fn formats(yes: bool) {
+    if let Some(b) = BUILDER.get() {
+        b.programs.fixes.store(yes as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("render: vertex programs {}", if yes { "made for their buffers' formats" } else { "that read their buffers' formats when they run" });
+    }
+}
+
 pub fn status() -> String {
     if !on() {
         return String::new();

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Vulkan's format of each DXGI number.
 #[rustfmt::skip]
-pub(crate) fn vk_format(f: Format) -> vk::Format {
+pub fn vk_format(f: Format) -> vk::Format {
     use vk::Format as V;
     match f.0 {
         1 | 2 => V::R32G32B32A32_SFLOAT, 3 => V::R32G32B32A32_UINT, 4 => V::R32G32B32A32_SINT,

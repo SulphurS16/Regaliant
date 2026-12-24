@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+// How much of each point of the finished picture the interface covers: its layer's largest channel (what only adds light has no alpha of its own), the exact mean of what a point
+// covers of the layer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uvec2 size;     // of the picture
+    uvec2 layer;    // of the interface's layer
+    uint from, to;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec2 by = vec2(layer) / vec2(size);
+    vec2 a = vec2(p) * by, b = (vec2(p) + 1.0) * by;
+    ivec2 lo = ivec2(floor(a)), hi = min(ivec2(ceil(b)) - 1, ivec2(layer) - 1);
+    float sum = 0.0, all_ = 0.0;
+    for (int y = lo.y; y <= hi.y; y++) {
+        for (int x = lo.x; x <= hi.x; x++) {
+            vec2 part = min(b, vec2(x, y) + 1.0) - max(a, vec2(x, y));
+            float w = max(part.x, 0.0) * max(part.y, 0.0);
+            vec4 c = texelFetch(images[from], ivec2(x, y), 0);
+            sum += w * clamp(max(max(c.r, c.g), max(c.b, c.a)), 0.0, 1.0);
+            all_ += w;
+        }
+    }
+    imageStore(stores[to], p, vec4(clamp(sum / max(all_, 1e-6), 0.0, 1.0)));
+}

@@ -177,7 +177,7 @@ fn save() {
         let hz = c.map_or(0, |c| c.hz);
         format!("# Display choices (the PC tab's Monitor, Resolution and Refresh Rate); written by the port\nmonitor={monitor}\nresolution={res}\nrefresh={hz}\n")
     };
-    if let Err(e) = std::fs::write(&p, text) {
+    if let Err(e) = files::replace(&p, text.as_bytes()) {
         crate::warn!("display: write {}: {e}", p.display());
     }
 }
@@ -185,7 +185,14 @@ fn save() {
 /// Reads display.txt (`path`) and makes the menu's lists.
 pub fn init(path: PathBuf) {
     let mut c = Choice::default();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    let (text, readable) = files::read_text(&path).map_or_else(
+        |e| {
+            crate::warn!("display: {} can't be read now ({e}): it stays as it is", path.display());
+            (None, false)
+        },
+        |t| (t, true),
+    );
+    if let Some(text) = text {
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -202,7 +209,7 @@ pub fn init(path: PathBuf) {
         }
     }
     *CHOICE.lock() = Some(c);
-    *PATH.lock() = Some(path);
+    *PATH.lock() = readable.then_some(path);
     let mons = monitors();
     let t = target();
     let (mut resolutions, mut rates) = (Vec::new(), Vec::new());

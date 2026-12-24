@@ -32,7 +32,12 @@ pub const CACHE_ENV: &str = "DSPORT_CACHE";
 /// the file, Err(why) when the file names no usable folder (no `folder =` line, a relative path).
 pub fn read_cache_pointer(user: &Path) -> Result<Option<PathBuf>, String> {
     let file = user.join(CACHE_POINTER);
-    let Ok(bytes) = std::fs::read(&file) else { return Ok(None) };
+    let bytes = match files::read(&file) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        // (There, and not to be read now: said, not taken for the usual folder, where everything would be made anew.)
+        Err(e) => return Err(format!("{} can't be read now ({e}).", file.display())),
+    };
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}');
     for line in text.lines() {
@@ -296,7 +301,7 @@ impl Paths {
 
     /// The game folder: the chosen one (`game.txt`), else the checkout's own copy.
     pub fn chosen_game(&self) -> Option<PathBuf> {
-        if let Ok(t) = std::fs::read_to_string(self.game_file()) {
+        if let Ok(Some(t)) = files::read_text(&self.game_file()) {
             let t = t.trim().trim_matches('"');
             if !t.is_empty() {
                 return Some(PathBuf::from(t));
@@ -314,7 +319,7 @@ impl Paths {
 
 /// Reads `key = value` lines (`#` comments, blank lines skipped).
 pub fn read_kv(path: &Path) -> Vec<(String, String)> {
-    let Ok(t) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(Some(t)) = files::read_text(path) else { return Vec::new() };
     t.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('='))

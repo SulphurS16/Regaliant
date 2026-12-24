@@ -41,6 +41,7 @@ mod perfhud;
 mod jobidle;
 mod camhook;
 mod gamestep;
+mod speeds;
 mod game;
 mod dispmode;
 mod display;
@@ -709,6 +710,18 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     h => input::press_now(names, h.and_then(|h| h.parse().ok()).unwrap_or(6)),
                 }
             }
+            // `pretend <n>`: the game is told its frames last 1/n s (0: as measured); `pretend steps [low] [high]`: what goes by the frame (`speeds`).
+            "pretend" => {
+                match parts.next() {
+                    Some("steps") => {
+                        let mut n = |d: u32| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+                        let (low, high) = (n(30), n(240));
+                        speeds::search(low, high);
+                    }
+                    v => speeds::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
+                }
+                Ok(())
+            }
             "gamestep" => {
                 // `gamestep`: the title's frame steps since the last report (game time against
                 // real time); `gamestep log <n>`: the last n, one a line.
@@ -866,6 +879,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 render::between::set(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
                 Ok(())
             }
+            // `generate <n> [dlss|fsr]`: so many generated pictures between every two shown (`render::generate`).
+            "generate" => {
+                render::generate::test(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), parts.next().unwrap_or(""));
+                Ok(())
+            }
             // `interface <n>`: so many frames' interfaces are written down, draw by draw, with their camera (`render::between::apart`).
             "interface" => {
                 render::between::WRITTEN.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120), std::sync::atomic::Ordering::Relaxed);
@@ -902,6 +920,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
             // `betweenwithout <what>+<what>` (nothing: all of it): what the pictures between leave as the frame has it, to find where a fault comes from.
             "betweenwithout" => {
                 render::between::leave_out(parts.next().unwrap_or(""));
+                Ok(())
+            }
+            // `formats 1|0`: the new renderer's vertex programs made for the formats of a draw's buffers, or the general ones.
+            "formats" => {
+                render::formats(parts.next() != Some("0"));
                 Ok(())
             }
             "picturewatch" => {

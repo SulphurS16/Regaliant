@@ -513,8 +513,45 @@ fn plain(d: &[u8], dictionary: &[u8]) -> Option<Vec<u8>> {
     Some(o)
 }
 
-/// The records of a file from `at` on, as far as they are whole and name only what stands before them.
-fn records(r: &mut (impl Read + Seek), len: u64, f: &mut File) {
+/// A file as it is read, and whether the system refused a part of it: that isn't its end.
+struct Sure<'a, R> {
+    r: &'a mut R,
+    refused: Option<std::io::Error>,
+}
+
+impl<R> Sure<'_, R> {
+    fn told<T>(&mut self, x: std::io::Result<T>) -> std::io::Result<T> {
+        x.map_err(|e| {
+            if !matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::UnexpectedEof) {
+                self.refused = Some(e.raw_os_error().map_or_else(|| e.kind().into(), std::io::Error::from_raw_os_error));
+            }
+            e
+        })
+    }
+}
+
+impl<R: Read> Read for Sure<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let x = self.r.read(b);
+        self.told(x)
+    }
+}
+
+impl<R: Seek> Seek for Sure<'_, R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let x = self.r.seek(to);
+        self.told(x)
+    }
+}
+
+/// The records of a file from `at` on, as far as they are whole and name only what stands before them. `Err`: a part of it can't be read now.
+fn records(r: &mut (impl Read + Seek), len: u64, f: &mut File) -> std::io::Result<()> {
+    let mut r = Sure { r, refused: None };
+    all(&mut r, len, f);
+    r.refused.map_or(Ok(()), Err)
+}
+
+fn all(r: &mut (impl Read + Seek), len: u64, f: &mut File) {
     fn word(r: &mut impl Read, at: &mut u64) -> Option<u32> {
         let mut w = [0u8; 4];
         r.read_exact(&mut w).ok()?;
@@ -564,18 +601,35 @@ fn records(r: &mut (impl Read + Seek), len: u64, f: &mut File) {
     }
 }
 
-/// Opens the file of binaries, reading where its records lie; a new one for another driver.
+/// Opens the file of binaries, reading where its records lie; a new one for another driver. One that is there and can't be read now stays as it is,
+/// and this start keeps nothing (`files`).
 fn open(p: &std::path::Path, identity: &[u8]) -> File {
     let mut head = MAGIC.to_vec();
     head.extend_from_slice(&(identity.len() as u32).to_le_bytes());
     head.extend_from_slice(identity);
-    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p) else { return File::default() };
-    let len = file.metadata().map_or(0, |m| m.len());
-    let mut f = File { end: head.len() as u64, ..Default::default() };
     let mut first = vec![0u8; head.len()];
-    if file.read_exact(&mut first).is_ok() && first == head {
-        records(&mut std::io::BufReader::with_capacity(1 << 16, &mut file), len, &mut f);
-    } else if file.set_len(0).is_err() || file.seek(SeekFrom::Start(0)).is_err() || file.write_all(&head).is_err() {
+    let read = files::again(|| {
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
+        let len = file.metadata()?.len();
+        let mut f = File { end: head.len() as u64, ..Default::default() };
+        let known = match file.read_exact(&mut first) {
+            Ok(()) => first == head,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(e),
+        };
+        if known {
+            records(&mut std::io::BufReader::with_capacity(1 << 16, &mut file), len, &mut f)?;
+        }
+        Ok((file, f, known))
+    });
+    let (mut file, mut f, known) = match read {
+        Ok(x) => x,
+        Err(e) => {
+            crate::say(1, &format!("the compiled programs kept at {} can't be read now ({e}): the file stays as it is, and this start does without", p.display()));
+            return File::default();
+        }
+    };
+    if !known && (file.set_len(0).is_err() || file.seek(SeekFrom::Start(0)).is_err() || file.write_all(&head).is_err()) {
         return File::default();
     }
     // (What a run that stopped half way left behind a last record is written over.)
@@ -627,6 +681,39 @@ fn swept(f: &mut File) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file the system refuses to read in the middle isn't one that ends there: written on from there, what stood behind would be gone.
+    #[test]
+    fn a_refused_read_is_no_end() {
+        struct Refuses(std::io::Cursor<Vec<u8>>, u64);
+        impl Read for Refuses {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() >= self.1 { Err(std::io::Error::from_raw_os_error(1450)) } else { self.0.read(b) }
+            }
+        }
+        impl Seek for Refuses {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let mut one = Vec::new();
+        for k in [b"a", b"b"] {
+            one.extend(BINARY.to_le_bytes());
+            one.extend(1u32.to_le_bytes());
+            one.extend(k);
+            one.extend(3u64.to_le_bytes());
+            one.extend(b"xyz");
+        }
+        let n = one.len() as u64;
+        let mut f = File::default();
+        assert!(records(&mut Refuses(std::io::Cursor::new(one.clone()), n / 2), n, &mut f).is_err());
+        let mut f = File::default();
+        assert!(records(&mut Refuses(std::io::Cursor::new(one.clone()), u64::MAX), n, &mut f).is_ok());
+        assert_eq!((f.binaries.len(), f.end), (2, n));
+        let mut f = File::default();
+        assert!(records(&mut std::io::Cursor::new(&one[..one.len() - 1]), n - 1, &mut f).is_ok());
+        assert_eq!((f.binaries.len(), f.end), (1, n / 2));
+    }
 
     /// Two pipelines that share a binary, read back; a record cut short left out and written over; another driver.
     #[test]

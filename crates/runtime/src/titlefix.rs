@@ -726,6 +726,47 @@ const FIXES: &[Fix] = &[
         why: "frame generation and Reflex number each frame by the flip that shows it",
         only_with: None,
     },
+    // What the enemies hear (a list of noises, each with its reach at +0x14 and the time it has left at +0x18; eboot+0x10a7a0 for a list, +0x10a840 for one): the reach lost a
+    // hundredth at every frame. `vmovss xmm1,[0.99]` came before `mov rbx,rdi; mov rax,r14`; the second is a function of its own, whole.
+    Fix {
+        name: "a noise reaches as far at every frame rate",
+        offset: 0x10a7c0,
+        from: (6, 0x8a29c2b053e08b14),
+        change: Change::Insert { at: 0, code: crate::gamestep::noises_code },
+        kind: "PC frame rates",
+        why: "enemies heard less far above 60 frames a second",
+        only_with: Some("!DS_BY_FRAMES"),
+    },
+    Fix {
+        name: "a noise reaches as far at every frame rate (one)",
+        offset: 0x10a840,
+        from: (33, 0x7b7df9f02a2b9ac),
+        change: Change::Insert { at: 0, code: crate::gamestep::noise_code },
+        kind: "PC frame rates",
+        why: "enemies heard less far above 60 frames a second",
+        only_with: Some("!DS_BY_FRAMES"),
+    },
+    // The camera of eboot+0x181b00 in its fourth state goes a tenth of the way to what it follows at every frame, sideways (`vbroadcastss xmm3,[0.1]` before `mov rdi,r13;
+    // vshufps xmm2,xmm1,xmm1,0E8h`).
+    Fix {
+        name: "a camera that lags behind does so by time",
+        offset: 0x182039,
+        from: (8, 0xcc5ca86bf4f1fb59),
+        change: Change::Insert { at: 0, code: crate::gamestep::lag_code },
+        kind: "PC frame rates",
+        why: "it caught up sooner above 60 frames a second",
+        only_with: Some("!DS_BY_FRAMES"),
+    },
+    // Memory the renderer lets go (`RenderDeferredMemoryDeleter::FlushPendingFree`, eboot+0x901c40: `push rbp; mov rbp,rsp; push r15`; rdi the object, sil forced or not).
+    Fix {
+        name: "memory let go waits its time",
+        offset: 0x901c40,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Insert { at: 0, code: crate::gamestep::flush_code },
+        kind: "PC frame rates",
+        why: "it goes three frames after it was let go, sooner than the texture streaming is done with it at high frame rates",
+        only_with: Some("!DS_FREE_BY_FRAMES"),
+    },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application
     // object, its timer at +0x28F0).

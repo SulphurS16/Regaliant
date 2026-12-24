@@ -75,6 +75,9 @@ pub struct Swapchain {
     /// Signalled once the window gave the image `asked` names back.
     given: vk::Fence,
     asked: Option<usize>,
+    /// Images asked for and not handed over yet, and how many the window keeps for itself at least.
+    out: usize,
+    least: usize,
     pub width: u32,
     pub height: u32,
     pub how: Showing,
@@ -118,6 +121,8 @@ impl Gpu {
             ready: vec![],
             given,
             asked: None,
+            out: 0,
+            least: 0,
             width: 0,
             height: 0,
             how: Showing { mode: Present::Wait, hdr: false, alone: None, more: 0 },
@@ -264,6 +269,7 @@ impl Swapchain {
                 g.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
             }
             self.version += 1;
+            (self.out, self.least) = (0, caps.min_image_count as usize);
             self.how = how;
             (self.width, self.height) = (0, 0);
             self.raw = made?;
@@ -313,14 +319,18 @@ impl Swapchain {
         Ok(Some(i))
     }
 
-    /// Asks for the next image, if none is asked for.
+    /// Asks for the next image, if none is asked for. (Never for more than the window can give before one is handed over: Vulkan lets the asking itself wait then, whatever time it is
+    /// given. Until 2026-12-24 it did: with generated pictures and pictures between together a game stood still for half a second at every frame, run 20261224-163154.)
     fn ask(&mut self) -> Result<(), Refusal> {
-        if self.asked.is_some() || !self.there() {
+        if self.asked.is_some() || !self.there() || self.out + self.least > self.images.len() {
             return Ok(());
         }
         // SAFETY: the fence is not in use: no image is asked for.
         match unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) } {
-            Ok((i, _)) => self.asked = Some(i as usize),
+            Ok((i, _)) => {
+                self.asked = Some(i as usize);
+                self.out += 1;
+            }
             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {}
             Err(e) => return Err(refusal(e)),
         }
@@ -338,6 +348,7 @@ impl Swapchain {
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);
         // SAFETY: the queue is held; the image was taken and drawn.
         let r = self.gpu.showing(|q, _| unsafe { self.gpu.swap.queue_present(q, &info) });
+        self.out = self.out.saturating_sub(1);
         // (The next one as soon as the window has it: asked for now, it is there when a frame wants it.)
         let next = if r.is_ok() { self.ask() } else { Ok(()) };
         match r {

@@ -70,7 +70,7 @@ pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
     let option = super::store::value("Setting_PC_SaveFolder").unwrap_or(0);
     let dir = folder(option, &paths.saves());
     let record = paths.save_folder_record();
-    let before = std::fs::read_to_string(&record).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
+    let before = files::read_text(&record).ok().flatten().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
     if let Some(prev) = before.filter(|p| *p != dir) {
         if !has_saves(&dir) && has_saves(&prev) {
             match copy_dir(&prev, &dir) {

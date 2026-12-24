@@ -265,7 +265,7 @@ impl Gpu {
     /// names after. Returns the submission's number.
     ///
     /// They go to the first queue, and whatever is submitted to the others after this comes after them.
-    pub fn submit(&self, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+    pub fn submit(&self, l: Vec<Submission>, wait: &[vk::Semaphore], signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
         let n = self.submitted_to(Queue::Main, l, 0, wait, signal)?;
         self.common[0].fetch_max(n, AcqRel);
         Ok(n)
@@ -274,7 +274,7 @@ impl Gpu {
     /// Submits recordings of `queue` in order as one, once submission `after` and all before it are done, as far as they went to
     /// other queues (of its own a queue begins them in their order: what waits for what there is said by barriers). `signal`: once
     /// they are done (`Swapchain::image`).
-    pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, signal: Option<vk::Semaphore>) -> Result<u64, String> {
+    pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
         self.submitted_to(self.there(queue), l, after, &[], signal)
     }
 
@@ -286,7 +286,7 @@ impl Gpu {
         Ok(n)
     }
 
-    fn submitted_to(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+    fn submitted_to(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
         let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.0.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
@@ -300,7 +300,7 @@ impl Gpu {
             }
         }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[queue as usize]).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        if let Some(s) = signal {
+        for s in signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)];

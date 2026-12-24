@@ -7,6 +7,9 @@
 //! window. The window's images are taken ahead, so a frame finds one ready unless the display is slower than the game: then the
 //! flip waits, and with it the game's next frames.
 //!
+//! **Generated pictures** (`super::generate`) are drawn with the finished one that follows them, each into an image of its own, and are handed over first: the first at the
+//! finished one's time, the others and then that one at their shares of the time to the next picture.
+//!
 //! What the window needs it gets at the next flip: images of its new size, HDR10's or an ordinary display's terms as the game's
 //! own picture has them, the screen for itself (exclusive fullscreen), and new ones where the driver takes no frames any more
 //! (players' issue 1 with 0.1: it said the device was lost for 24 s while the card worked on, until the window let go of the screen).
@@ -30,8 +33,8 @@ static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 struct Window {
     swap: gpulayer::Swapchain,
     screen: screen::Screen,
-    /// An image of the window's taken for the next frame.
-    hand: Option<usize>,
+    /// Images of the window's taken for the next picture: one, and one for each that is generated before it.
+    hand: Vec<usize>,
     /// It has to be made again: the driver says so.
     changed: bool,
     lost: bool,
@@ -49,13 +52,26 @@ static NONE: AtomicBool = AtomicBool::new(false);
 /// Its surface takes HDR10 pictures.
 static OFFERS_HDR: AtomicBool = AtomicBool::new(false);
 
-/// Frames drawn and not handed over yet, oldest first: their number, the window's version, the image.
-static DRAWN: Mutex<VecDeque<(u64, u64, usize)>> = Mutex::new(VecDeque::new());
-static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// A picture drawn and not handed over yet.
+#[derive(Clone, Copy)]
+struct Drawn {
+    number: u64,
+    /// The window's version, its image.
+    version: u64,
+    image: usize,
+    /// So many generated ones come right before it, with the numbers before its own.
+    generated: u64,
+}
 
-/// Frames drawn so far.
+/// Those, the oldest first.
+static DRAWN: Mutex<VecDeque<Drawn>> = Mutex::new(VecDeque::new());
+/// Pictures of every kind so far; the engine's frames among them.
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The engine's frames drawn so far.
 pub fn frames() -> u64 {
-    NUMBER.load(Relaxed)
+    FRAMES.load(Relaxed)
 }
 
 /// Frames handed over, those the window took none of; flips that waited for room; how long handing one over took in all and at
@@ -88,7 +104,7 @@ fn how(hdr: bool, shared: bool) -> Showing {
         "immediate" => gpulayer::Present::Immediate,
         _ => gpulayer::Present::Wait,
     });
-    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared), more: super::between::images() }
+    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) }
 }
 
 /// The window's surface takes HDR10 pictures (false before its first images).
@@ -104,7 +120,7 @@ impl Window {
         // (The table's last sampler: the engine's few dozen are numbered from its beginning.)
         let screen = screen::Screen::new(gpu, gpu.samplers_size() - 1)?;
         crate::perfhud::set_device(gpu.caps.vendor, gpu.caps.uuid);
-        Ok(Some(Window { swap, screen, hand: None, changed: true, lost: false, small: [None, None], seen: Vec::new(), trouble: Trouble::default(), said: (0, 0, 0, 0) }))
+        Ok(Some(Window { swap, screen, hand: Vec::new(), changed: true, lost: false, small: [None, None], seen: Vec::new(), trouble: Trouble::default(), said: (0, 0, 0, 0) }))
     }
 
     /// Images for the window as it is now, where it isn't what they were made for.
@@ -115,7 +131,7 @@ impl Window {
         if !resized && !self.changed && !self.lost && how == self.swap.how {
             return Ok(());
         }
-        self.hand = None;
+        self.hand.clear();
         if self.lost {
             self.swap.again()?;
             self.lost = false;
@@ -138,15 +154,11 @@ impl Window {
                 self.refused("new images", Refusal::Other(e));
                 return true;
             }
-            if self.changed || self.hand.is_some() {
+            if self.changed {
                 return true;
             }
-            match self.swap.take() {
-                Ok(Some(i)) => {
-                    self.hand = Some(i);
-                    return true;
-                }
-                Ok(None) => return false,
+            match self.fill() {
+                Ok(()) => return !self.hand.is_empty(),
                 Err(e) => self.refused("an image", e),
             }
             if !self.changed && !self.lost {
@@ -154,6 +166,17 @@ impl Window {
             }
         }
         true
+    }
+
+    /// Takes images for the next picture and those generated before it, as far as the window has them now.
+    fn fill(&mut self) -> Result<(), Refusal> {
+        while self.hand.len() <= super::generate::wanted() as usize {
+            match self.swap.take()? {
+                Some(i) => self.hand.push(i),
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     fn refused(&mut self, what: &str, e: Refusal) {
@@ -199,10 +222,10 @@ impl Window {
         }
     }
 
-    /// The place in the table of a display buffer's image.
-    fn place(&mut self, tex: &Arc<agc::images::Tex>) -> Result<u32, String> {
-        if let Some(s) = self.seen.iter().find(|s| Arc::ptr_eq(&s.0, tex)) {
-            return Ok(s.2.first);
+    /// Which of `seen` is a display buffer's image.
+    fn place(&mut self, tex: &Arc<agc::images::Tex>) -> Result<usize, String> {
+        if let Some(k) = self.seen.iter().position(|s| Arc::ptr_eq(&s.0, tex)) {
+            return Ok(k);
         }
         let gpu = super::gpu().ok_or("no device")?;
         // (As it is stored: the values are the display's own.)
@@ -219,14 +242,15 @@ impl Window {
         }
         crate::info!("render: the window: a display buffer at {:#x}, {}x{} in format {}", tex.t.base, tex.t.width, tex.t.height, format.0);
         self.seen.push((tex.clone(), view, slots));
-        Ok(self.seen.last().unwrap().2.first)
+        Ok(self.seen.len() - 1)
     }
 
-    /// The commands that draw the display buffer at `addr` into image `i` of the window. `between`: a picture between two of the engine's.
-    fn record(&mut self, i: usize, addr: u64, number: u64, between: bool) -> Result<agc::build::Shown, String> {
+    /// The commands that draw the display buffer at `addr` (`hdr10`: it holds such a picture) into an image of the window's, and what is generated before it into others;
+    /// which images, in the order they are to be shown. `between`: a picture between two of the engine's.
+    fn record(&mut self, addr: u64, hdr10: bool, between: bool) -> Result<(agc::build::Shown, Vec<Drawn>), String> {
         let gpu = super::gpu().ok_or("no device")?;
         let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the display buffer")?;
-        let from = self.place(&tex)?;
+        let seen = self.place(&tex)?;
         let (size, window) = ((tex.t.width, tex.t.height), (self.swap.width, self.swap.height));
         let at = screen::place(size, window);
         let hdr = self.swap.hdr.map(|linear| if linear { screen::Hdr::Linear } else { screen::Hdr::Curve });
@@ -235,6 +259,15 @@ impl Window {
             crate::info!("render: the window: a picture of {}x{} into {}x{} at {}x{}+{}+{}", size.0, size.1, window.0, window.1, at.width, at.height, at.x, at.y);
         }
         let mut c = gpu.commands()?;
+        // (With generated ones before it, it comes as large as it is shown.)
+        let slot = self.seen[seen].2.first;
+        let finished = super::generate::Finished { tex: &tex, slot, format: self.seen[seen].1.desc.format, hdr: hdr10, between, size: (at.width, at.height) };
+        let mut from = super::generate::before(&mut c, &mut self.screen, &finished, self.hand.len().saturating_sub(1));
+        let size = if from.is_empty() { size } else { (at.width, at.height) };
+        if from.is_empty() {
+            from.push(slot);
+        }
+        let generated = from.len() as u64 - 1;
         c.label("the window");
         // (What lies over it: drawn anew and sent only when it changes.)
         let mut over: [Option<(i32, i32)>; 2] = [None; 2];
@@ -245,42 +278,53 @@ impl Window {
             }
             over[k] = Some(b.at);
         }
-        let (image, view, signal) = self.swap.image(i);
-        c.image(image, Access::Nothing, Access::Color);
-        c.barriers();
-        self.screen.draw(&mut c, from, size, view, window, at, crate::gpu::vk::sharpen::amount(), hdr)?;
-        for (s, at) in self.small.iter().zip(over) {
-            if let (Some(s), Some(at)) = (s, at) {
-                self.screen.over(&mut c, s, view, at, hdr)?;
-            }
-        }
-        c.end();
-        let (want, watched) = (wanted(), super::watching::on());
-        if (want.is_some() || watched) && self.swap.readable {
-            c.image(image, Access::Color, Access::CopyFrom);
+        let (mut signals, mut drawn) = (Vec::new(), Vec::new());
+        for (k, from) in from.into_iter().enumerate() {
+            let own = k as u64 == generated;
+            let (number, i) = (NUMBER.fetch_add(1, Relaxed) + 1, self.hand[k]);
+            let (image, view, signal) = self.swap.image(i);
+            c.image(image, Access::Nothing, Access::Color);
             c.barriers();
-            if let Some(w) = want {
-                let bytes = window.0 as u64 * window.1 as u64 * crate::gpu::images::texel_bytes(image.raw().1).max(1) as u64;
-                let back = gpu.readback_buffer(bytes)?;
-                c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
-                crate::info!("render: the window's frame {number} goes into {}", w.path.file_name().unwrap_or_default().to_string_lossy());
-                BACK.lock().push_back(Back { number, buffer: back, format: image.raw().1, size: window, to: w });
+            self.screen.draw(&mut c, from, size, view, window, at, crate::gpu::vk::sharpen::amount(), hdr)?;
+            for (s, at) in self.small.iter().zip(over) {
+                if let (Some(s), Some(at)) = (s, at) {
+                    self.screen.over(&mut c, s, view, at, hdr)?;
+                }
             }
-            if watched {
-                super::watching::take(&mut c, image, self.swap.hdr == Some(true), number, between);
+            c.end();
+            let (want, watched) = (wanted(), super::watching::on());
+            if !own && (want.is_some() || watched) {
+                super::between::tell(number, format!("generated, {} of {generated} before picture {}", k + 1, number + generated - k as u64));
             }
-            c.image(image, Access::CopyFrom, Access::Present);
-        } else {
-            if let Some(w) = want {
-                crate::warn!("render: the window's images can't be read: no {}", w.path.display());
+            if (want.is_some() || watched) && self.swap.readable {
+                c.image(image, Access::Color, Access::CopyFrom);
+                c.barriers();
+                if let Some(w) = want {
+                    let bytes = window.0 as u64 * window.1 as u64 * crate::gpu::images::texel_bytes(image.raw().1).max(1) as u64;
+                    let back = gpu.readback_buffer(bytes)?;
+                    c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
+                    crate::info!("render: the window's frame {number} goes into {}", w.path.file_name().unwrap_or_default().to_string_lossy());
+                    BACK.lock().push_back(Back { number, buffer: back, format: image.raw().1, size: window, to: w });
+                }
+                if watched {
+                    super::watching::take(&mut c, image, self.swap.hdr == Some(true), number, between || !own);
+                }
+                c.image(image, Access::CopyFrom, Access::Present);
+            } else {
+                if let Some(w) = want {
+                    crate::warn!("render: the window's images can't be read: no {}", w.path.display());
+                }
+                c.image(image, Access::Color, Access::Present);
             }
-            c.image(image, Access::Color, Access::Present);
+            signals.push(signal);
+            drawn.push(Drawn { number, version: self.swap.version, image: i, generated: if own { generated } else { 0 } });
         }
         // (The next frame may draw into the display buffer as soon as this has read it.)
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
-        Ok(agc::build::Shown { work: c.finish(), signal })
+        self.hand.drain(..drawn.len());
+        Ok((agc::build::Shown { work: c.finish(), signals }, drawn))
     }
 }
 
@@ -369,26 +413,30 @@ pub fn room(index: i32) -> bool {
 
 /// The work that draws display buffer `index` into the window, and the frame's number; None: it is shown nowhere.
 pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
+    FRAMES.fetch_add(1, Relaxed);
     drawn(index, false)
 }
 
 fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
     let mut g = WINDOW.lock();
     let w = g.as_mut()?;
-    let i = w.hand.take()?;
-    let (b, _) = crate::hle::libs::videoout::display_buffer(index)?;
-    let number = NUMBER.fetch_add(1, Relaxed) + 1;
-    match w.record(i, b.addr, number, between) {
-        Ok(s) => {
-            DRAWN.lock().push_back((number, w.swap.version, i));
+    // (What it is refused is looked into when the next frame asks for room.)
+    let _ = w.fill();
+    if w.hand.is_empty() {
+        return None;
+    }
+    let (b, a) = crate::hle::libs::videoout::display_buffer(index)?;
+    match w.record(b.addr, crate::hle::libs::videoout::is_hdr_format(a.pixel_format), between) {
+        Ok((s, l)) => {
+            let number = l.last()?.number;
+            DRAWN.lock().extend(l);
             Some((s, number))
         }
         Err(e) => {
-            // (The image is as good for the next one.)
-            w.hand = Some(i);
+            // (The images are as good for the next one.)
             static SAID: AtomicU32 = AtomicU32::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
-                crate::warn!("render: the window: frame {number} can't be drawn: {e}");
+                crate::warn!("render: the window: a frame can't be drawn: {e}");
             }
             None
         }
@@ -397,14 +445,6 @@ fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
 
 /// The same for a picture in between, if the window has an image to spare now.
 pub fn more(index: i32) -> Option<(agc::build::Shown, u64)> {
-    {
-        let mut g = WINDOW.lock();
-        let w = g.as_mut()?;
-        if w.hand.is_none() {
-            w.hand = w.swap.take().ok().flatten();
-        }
-        w.hand?;
-    }
     drawn(index, true)
 }
 
@@ -413,26 +453,95 @@ pub fn hdr() -> bool {
     WINDOW.lock().as_ref().is_some_and(|w| w.swap.hdr.is_some())
 }
 
-/// The frame `number` goes to the display (its flip's time has come, its work is done); `on` the display's thread, a picture in between on
-/// one of its own.
+/// Pictures whose moment is still to come, behind generated ones: their numbers, and when.
+static LATER: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new());
+static NEXT: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// The picture `number` goes to the display (its flip's time has come, its work is done), on the display's thread, a picture in between on one of its own. With generated ones
+/// before it the first of those goes now, the others and then it itself follow at their shares of the time to the next picture.
 pub fn show(number: u64) {
     if number == 0 {
         return;
     }
+    let generated = DRAWN.lock().iter().find(|d| d.number == number).map_or(0, |d| d.generated);
+    // (What is still to come before it goes with it.)
+    LATER.lock().clear();
+    hand_over(number - generated);
+    if generated == 0 {
+        return;
+    }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("generated-show".into()).spawn(at_their_moments);
+    });
+    let (now, part) = (Instant::now(), super::between::each_shown() / (generated as u32 + 1));
+    LATER.lock().extend((1..=generated).map(|k| (number - generated + k, now + part * k as u32)));
+    NEXT.notify_all();
+}
+
+fn at_their_moments() {
+    crate::log::set_thread_name("generated-show");
+    let mut g = LATER.lock();
+    loop {
+        let Some(&(number, when)) = g.front() else {
+            NEXT.wait(&mut g);
+            continue;
+        };
+        let now = Instant::now();
+        if when > now + Duration::from_micros(100) {
+            // (The next picture may come before: looked at again after.)
+            drop(g);
+            crate::thread::short_sleep((when - now).min(Duration::from_millis(2)));
+            g = LATER.lock();
+            continue;
+        }
+        g.pop_front();
+        drop(g);
+        hand_over(number);
+        g = LATER.lock();
+    }
+}
+
+/// When the last picture was handed over, and the times from each of the last ones to the next.
+static GAPS: Mutex<(Option<Instant>, VecDeque<Duration>)> = Mutex::new((None, VecDeque::new()));
+
+/// How far apart the last pictures were handed over, in words: the middle one of the times, how many of them were a quarter off it, the longest.
+fn paces() -> String {
+    let mut l: Vec<f64> = GAPS.lock().1.iter().map(|g| g.as_secs_f64() * 1e3).collect();
+    if l.len() < 32 {
+        return String::new();
+    }
+    l.sort_by(f64::total_cmp);
+    let middle = l[l.len() / 2];
+    let off = l.iter().filter(|g| (*g - middle).abs() > 0.25 * middle).count();
+    format!("; the last {} pictures came {middle:.2} ms apart, {:.0} % of them a quarter off that, the longest {:.1}", l.len(), 100.0 * off as f64 / l.len() as f64, l[l.len() - 1])
+}
+
+/// Every picture up to `number` that wasn't yet.
+fn hand_over(number: u64) {
     if let Some(mut g) = Some(WINDOW.lock()).filter(|g| g.is_some()) {
         let w = g.as_mut().unwrap();
         loop {
             let next = {
                 let mut d = DRAWN.lock();
-                if d.front().is_some_and(|f| f.0 <= number) { d.pop_front() } else { None }
+                if d.front().is_some_and(|f| f.number <= number) { d.pop_front() } else { None }
             };
-            let Some((_, version, i)) = next else { break };
+            let Some(d) = next else { break };
             // (Drawn for a window that has changed since: that image is gone.)
-            if w.swap.version != version {
+            if w.swap.version != d.version {
                 continue;
             }
             let t = Instant::now();
-            match w.swap.present(i) {
+            {
+                let mut g = GAPS.lock();
+                if let Some(l) = g.0.replace(t) {
+                    g.1.push_back(t - l);
+                    if g.1.len() > 512 {
+                        g.1.pop_front();
+                    }
+                }
+            }
+            match w.swap.present(d.image) {
                 Ok(()) => {
                     w.well();
                     // (With pictures between the engine's frames the figures say both rates.)
@@ -463,7 +572,7 @@ pub fn notice(c: &crate::textbox::Content) -> bool {
     if !w.room(false) {
         return false;
     }
-    let Some(i) = w.hand.take() else { return false };
+    let Some(i) = w.hand.pop() else { return false };
     let mut drawn = || -> Result<(), String> {
         let gpu = super::gpu().ok_or("no device")?;
         let window = (w.swap.width, w.swap.height);
@@ -695,10 +804,11 @@ fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
 pub fn status() -> String {
     let n = |k: usize| SHOWN[k].load(Relaxed);
     format!(
-        "    render: the window: {} frames handed over ({:.0} us each, {} at most), {} refused, {} looks for room while there was none; shots: {} written, {} unavailable\n",
+        "    render: the window: {} frames handed over ({:.0} us each, {} at most){}, {} refused, {} looks for room while there was none; shots: {} written, {} unavailable\n",
         n(0),
         n(3) as f64 / n(0).max(1) as f64,
         n(4),
+        paces(),
         n(1),
         n(2),
         COUNTS[0].load(Relaxed),

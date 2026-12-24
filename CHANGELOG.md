@@ -6,6 +6,10 @@
 - The backs of cloth, hair, leaves and branches get their own light. Before, some were black or too
   dark.
 - Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
+- Enemies hear just as far at every frame rate. Before, they heard less far above 60 frames a second.
+- At high frame rates the game no longer gives memory back too early while an area loads. That could
+  crash it.
+- Settings, controls and saves are safe when Windows can't open their file for a moment.
 
 ## 0.2.3
 

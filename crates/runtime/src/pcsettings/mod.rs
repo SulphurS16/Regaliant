@@ -305,7 +305,7 @@ pub fn graphics_items() -> Vec<Item> {
     // (DLSS Model only where native offers DLSS.)
     items
         .into_iter()
-        .filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled())
+        .filter(|i| i.id != "FrameGeneration" || if crate::render::on() { crate::render::generate::offers() } else { crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled() })
         .filter(|i| i.id != "InBetweenFrames" || crate::render::on())
         .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)) || (crate::render::on() && crate::render::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
         .collect()
@@ -494,6 +494,7 @@ pub fn apply() {
     // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     crate::render::between::choose(get("InBetweenFrames") != Some(0));
+    crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
     if crate::native_rt::own() {
         crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
         crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));

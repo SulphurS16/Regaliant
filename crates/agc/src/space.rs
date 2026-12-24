@@ -345,13 +345,13 @@ impl Space {
     /// back what the changes before it put there), and all that was submitted before comes before it. What of that failed goes to
     /// `say`.
     pub fn submit(&self, l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
-        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, true, None, say)
+        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, true, Vec::new(), say)
     }
 
     /// The same for a queue of the card's, once submission `after` is done as far as the others go. `follow`: what the processor
     /// wrote into the twins' memory goes over (looked for in all of it: a third of a millisecond). Without it the caller knows that
-    /// nothing `l` reads there is newer than the last time. `signal`: once `l` is done.
-    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: bool, signal: Option<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+    /// nothing `l` reads there is newer than the last time. `signals`: once `l` is done.
+    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: bool, signals: Vec<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
         let _order = self.order.lock();
         if !self.gpu.caps.beside {
             // (One queue: all in one go.)
@@ -367,7 +367,7 @@ impl Space {
                 Ok(None) => {}
                 Err(e) => say(e),
             }
-            return self.gpu.submit(l, &[], signal);
+            return self.gpu.submit(l, &[], signals);
         }
         // (What changes in the table comes after all work so far, in whatever queue, and before all that is submitted from now on.)
         match self.settle() {
@@ -382,7 +382,7 @@ impl Space {
             Ok(None) => {}
             Err(e) => say(e),
         }
-        self.gpu.submit_on(queue, l, after, signal)
+        self.gpu.submit_on(queue, l, after, signals)
     }
 
     /// `Space::hold`.

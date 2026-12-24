@@ -17,7 +17,7 @@ pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
-pub use resources::{Buffer, GLOBALS_BYTES, HIGH_ENTRIES, Image, SHARED_BUFFERS, Slots, View};
+pub use resources::{Buffer, GLOBALS_BYTES, HIGH_ENTRIES, Image, SHARED_BUFFERS, Slots, View, vk_format};
 pub use swapchain::{Present, Refusal, Showing, Surface, Swapchain};
 
 use crate::{Caps, Queue, gpu_log};

@@ -94,6 +94,87 @@ pub fn fixed_step_code(counter: u64) -> Vec<u8> {
     c
 }
 
+/// What went by the frame and goes by the game's time now, as fast as at the console's 60 frames a second (found by tools/perframe.py, which lists every place in the game's
+/// code that adds, keeps or shares by a constant: these two were all there was in things that last).
+/// Of a noise's reach 0.99 stayed at each frame: with the step `t`, which both functions are given in xmm0, 0.99^(60 t) = 1 - 0.603 t to less than a five-thousandth.
+static NOISE: [f32; 2] = [-0.603_020_1, 1.0];
+
+/// xmm1 = what stays of a noise's reach in a step of xmm0 (rax is free there).
+fn noise_stays() -> Vec<u8> {
+    let mut c = vec![0x48, 0xb8]; // mov rax, NOISE
+    c.extend_from_slice(&(NOISE.as_ptr() as u64).to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xfa, 0x59, 0x08]); // vmulss xmm1, xmm0, [rax]
+    c.extend_from_slice(&[0xc5, 0xf2, 0x58, 0x48, 0x04]); // vaddss xmm1, xmm1, [rax+4]
+    c
+}
+
+/// Before the loop over a list of them (eboot+0x10a7c0; the next instructions set rax).
+pub fn noises_code(counter: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb8];
+    c.extend_from_slice(&counter.to_le_bytes());
+    c.extend_from_slice(&[0xf0, 0x48, 0xff, 0x00]); // lock inc qword ptr [rax]
+    c.extend(noise_stays());
+    c
+}
+
+/// In place of the function for one (eboot+0x10a840).
+pub fn noise_code(counter: u64) -> Vec<u8> {
+    let mut c = noises_code(counter);
+    c.extend_from_slice(&[0xc5, 0xf2, 0x59, 0x4f, 0x14]); // vmulss xmm1, xmm1, [rdi+14h]
+    c.extend_from_slice(&[0xc5, 0xfa, 0x10, 0x57, 0x18]); // vmovss xmm2, [rdi+18h]
+    c.extend_from_slice(&[0xc5, 0xea, 0x5c, 0xc0]); // vsubss xmm0, xmm2, xmm0
+    c.extend_from_slice(&[0xc5, 0xfa, 0x11, 0x4f, 0x14]); // vmovss [rdi+14h], xmm1
+    c.extend_from_slice(&[0xc5, 0xfa, 0x11, 0x47, 0x18]); // vmovss [rdi+18h], xmm0
+    c.push(0xc3);
+    c
+}
+
+/// How far a camera that lags behind comes in this frame: a tenth of the way in 1/60 s (f32 bits).
+static LAG: AtomicU32 = AtomicU32::new(0x3DCC_CCCD);
+
+/// Before eboot+0x182039, which sets rdi next: xmm3 = `LAG` four times.
+pub fn lag_code(counter: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xbf]; // mov rdi, counter
+    c.extend_from_slice(&counter.to_le_bytes());
+    c.extend_from_slice(&[0xf0, 0x48, 0xff, 0x07]); // lock inc qword ptr [rdi]
+    c.extend_from_slice(&[0x48, 0xbf]); // mov rdi, LAG
+    c.extend_from_slice(&(LAG.as_ptr() as u64).to_le_bytes());
+    c.extend_from_slice(&[0xc4, 0xe2, 0x79, 0x18, 0x1f]); // vbroadcastss xmm3, [rdi]
+    c
+}
+
+/// When memory let go was last taken back, by the processor's clock, and in such ticks how long until the next time and how long the calls that belong to one time may take
+/// (0 until the clock is known: never held).
+static FREED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The code inserted at the entry of `RenderDeferredMemoryDeleter::FlushPendingFree` (eboot+0x901c40, once a frame for each kind of memory). Memory the renderer lets go is put on
+/// a list; each call moves the lists on by one and has a job delete the oldest, so memory goes three frames after it was let go: 100 ms at 30 frames a second, 50 at 60, 12 at
+/// 240. At the console's rates that covers the texture streaming's copies on other threads (`TextureStreamingChunk::ProcessTextureDataInternal`); at high ones a texture's memory
+/// was taken away under the copy. (Found and mended in another port of the owner's, native 2026-12-22, whose game has the same engine: a crash in `memcpy` while riding without a limit.)
+/// Here an ordinary call goes through at most 30 times a second of real time, those of one frame together; a forced one always. One left out is what the game does itself
+/// while its last job is still at work.
+pub fn flush_code(counter: u64) -> Vec<u8> {
+    let hz = crate::hle::kernel::time::tsc_hz();
+    FREED[1].store(hz / 30, Relaxed);
+    FREED[2].store(hz / 500, Relaxed);
+    let mut c = vec![0x40, 0x84, 0xf6, 0x75, 0]; // test sil, sil; jne through
+    c.extend_from_slice(&[0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0]); // rdtsc; shl rdx, 32; or rax, rdx
+    c.extend_from_slice(&[0x48, 0xb9]); // mov rcx, FREED
+    c.extend_from_slice(&(FREED.as_ptr() as u64).to_le_bytes());
+    c.extend_from_slice(&[0x49, 0x89, 0xc0, 0x4c, 0x2b, 0x01]); // mov r8, rax; sub r8, [rcx]
+    c.extend_from_slice(&[0x4c, 0x3b, 0x41, 0x10, 0x72, 0]); // cmp r8, [rcx+16]; jb through
+    let second = c.len() - 1;
+    c.extend_from_slice(&[0x4c, 0x3b, 0x41, 0x08, 0x73, 0x0f]); // cmp r8, [rcx+8]; jae now
+    c.extend_from_slice(&[0x48, 0xb8]); // mov rax, counter
+    c.extend_from_slice(&counter.to_le_bytes());
+    c.extend_from_slice(&[0xf0, 0x48, 0xff, 0x00, 0xc3]); // lock inc qword ptr [rax]; ret
+    c.extend_from_slice(&[0x48, 0x89, 0x01]); // now: mov [rcx], rax
+    let through = c.len();
+    c[4] = (through - 5) as u8;
+    c[second] = (through - second - 1) as u8;
+    c
+}
+
 /// One frame step.
 #[derive(Clone, Copy)]
 struct Rec {
@@ -443,6 +524,9 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let (fed, exact) = s.clock.step(interval, max, crate::gpu::tune::pace_smooth() as usize, pace);
     let fixed = FIXED_FEED.load(Relaxed);
     let fed = if fixed { TITLE_STEP as f64 } else { fed };
+    // (A test's: every frame as long as it says.)
+    let told = crate::speeds::told();
+    let fed = told.unwrap_or(fed);
     let feed = crate::gpu::tune::pace_step() && !forced && s.total_frames >= 8;
     let (step, phys) = if feed {
         // (Never zero: the title divides by its step. The self-play's speed, `SPEED_X100`.)
@@ -458,6 +542,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
         // limit is one physics step (uncapped, and with `tune pace_phys` 2: the game's step).
         let phys = match crate::gpu::tune::pace_phys() {
             _ if fixed => TITLE_STEP,
+            _ if told.is_some() => step / (step / (PHYS_MAX * 1.01)).ceil().max(1.0),
             0 => TITLE_STEP,
             2 => step.min(PHYS_MAX),
             // The limit's time a frame while the limit is held, and for a limit of 60 frames
@@ -492,6 +577,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
             }
         }
     }
+    LAG.store((1.0 - 0.9f32.powf(60.0 * step)).to_bits(), Relaxed);
     s.frames += 1;
     s.game += step as f64;
     s.total_frames += 1;
@@ -509,6 +595,13 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     while s.recs.len() > 16384 {
         s.recs.pop_front();
     }
+    drop(g);
+    crate::speeds::frame();
+}
+
+/// Where the game's program lies.
+pub fn base() -> u64 {
+    BASE.load(Relaxed)
 }
 
 /// The frame steps since the last report (control `gamestep`), counted afresh: frames, game
@@ -816,6 +909,57 @@ mod tests {
 
     fn run(clock: &mut Clock, intervals: &[f64], pace: f64) -> Vec<(f64, bool)> {
         intervals.iter().map(|&i| clock.step(i, 0.1, 8, pace)).collect()
+    }
+
+    /// A page of our own with that code.
+    fn page(c: &[u8]) -> *const u8 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // SAFETY: as large as what goes there.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), c.len(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+            p
+        }
+    }
+
+    #[test]
+    fn a_noise_goes_by_time() {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: the code takes the step and a noise, and keeps to the System V convention.
+        let f: extern "sysv64" fn(f32, *mut f32) = unsafe { std::mem::transmute(page(&noise_code(RAN.as_ptr() as u64))) };
+        // A second at 30, at 60 and at 240 frames a second: as far as at 60 on the console, and the time it has left.
+        for n in [30, 60, 240] {
+            let mut noise = [0f32; 12];
+            (noise[5], noise[6]) = (20.0, 3.0);
+            (0..n).for_each(|_| f(1.0 / n as f32, noise.as_mut_ptr()));
+            assert!((noise[5] / (20.0 * 0.99f32.powi(60)) - 1.0).abs() < 5e-3 && (noise[6] - 2.0).abs() < 1e-3, "{n}: {noise:?}");
+        }
+        assert_eq!(RAN.load(Relaxed), 330);
+        // The camera's share, and the four of it.
+        LAG.store(0.25f32.to_bits(), Relaxed);
+        let mut c = lag_code(RAN.as_ptr() as u64);
+        c.extend_from_slice(&[0xc5, 0xf8, 0x28, 0xc3, 0xc3]); // vmovaps xmm0, xmm3; ret
+        // SAFETY: as above, nothing taken.
+        let g: extern "sysv64" fn() -> f32 = unsafe { std::mem::transmute(page(&c)) };
+        assert_eq!((g(), RAN.load(Relaxed)), (0.25, 331));
+    }
+
+    #[test]
+    fn memory_let_go_waits() {
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        let mut c = flush_code(HELD.as_ptr() as u64);
+        // (What would follow: the function's own instructions.)
+        c.extend_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]); // mov eax, 1; ret
+        // SAFETY: it takes two arguments and keeps to the System V convention.
+        let f: extern "sysv64" fn(u64, u32) -> u64 = unsafe { std::mem::transmute(page(&c)) };
+        let through = |forced: u32| f(0x1000, forced) == 1;
+        // The first call, and the others of the same frame.
+        assert!(through(0) && through(0) && through(0) && HELD.load(Relaxed) == 0);
+        // The next frames' wait, a forced one doesn't; 30 times a second.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!through(0) && !through(0) && through(1) && HELD.load(Relaxed) == 2);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(through(0) && through(0) && HELD.load(Relaxed) == 2);
     }
 
     #[test]

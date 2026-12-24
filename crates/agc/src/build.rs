@@ -46,8 +46,8 @@ pub struct Flip {
 /// Recorded for the first queue; it begins behind a barrier and ends with one of its own.
 pub struct Shown {
     pub work: gpu::Submission,
-    /// Signalled once it is done.
-    pub signal: gpu::Semaphore,
+    /// Signalled once it is done: one for each of the window's images it draws.
+    pub signals: Vec<gpu::Semaphore>,
 }
 
 /// A picture between two of the engine's frames: what comes again of the first (`Host::repeats`), for a camera on its way to the second's.
@@ -522,7 +522,7 @@ impl Walker {
             programs.memory(f);
         }
         if let Some((path, threads)) = host.store() {
-            programs.warm(&path, threads.max(1));
+            programs.warm(&path, threads);
         }
         // The buffers every program shares (`rdna::translate::NUMBERS_GDS`, `NUMBERS_WATCHDOG`).
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64)?;
@@ -2048,7 +2048,7 @@ impl Stepper {
             l.insert(at, c.finish());
         }
         let mut failed = None;
-        let s = self.w.space.submit_to(Side::Main, 0, l, true, None, &mut |e| failed = Some(e))?;
+        let s = self.w.space.submit_to(Side::Main, 0, l, true, Vec::new(), &mut |e| failed = Some(e))?;
         if !gpu.wait(s) {
             return Err("the card stopped answering in work done again".into());
         }
@@ -2119,6 +2119,11 @@ impl Stepper {
         if let Some(r) = self.here() {
             r.whole = on;
         }
+    }
+
+    /// From here on vertex programs made for their buffers' formats (2, made at once), or the general ones (0): `Programs::fixed`.
+    pub fn formats(&mut self, how: u32) {
+        self.w.shared.programs.fixes.store(how, Relaxed);
     }
 
     /// From now on: how long the card is at work on each submission.

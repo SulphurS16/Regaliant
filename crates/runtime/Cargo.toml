@@ -15,6 +15,7 @@ name = "dsport"
 path = "src/main.rs"
 
 [dependencies]
+files = { path = "../files" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }

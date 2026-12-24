@@ -51,6 +51,7 @@ mod slot {
     pub const SET_I: usize = 3;
     pub const SET_UI: usize = 4;
     pub const SET_F: usize = 6;
+    pub const SET_LONG: usize = 7;
     pub const GET_VOID: usize = 8;
     pub const GET_I: usize = 11;
     pub const GET_UI: usize = 12;
@@ -72,6 +73,10 @@ impl Param {
     fn set_f(&mut self, n: &str, v: f32) {
         let n = CString::new(n).unwrap();
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Param, *const c_char, f32)>(self.f(slot::SET_F))(self, n.as_ptr(), v) }
+    }
+    fn set_long(&mut self, n: &str, v: u64) {
+        let n = CString::new(n).unwrap();
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Param, *const c_char, u64)>(self.f(slot::SET_LONG))(self, n.as_ptr(), v) }
     }
     fn set_ptr(&mut self, n: &str, v: *mut c_void) {
         let n = CString::new(n).unwrap();
@@ -250,18 +255,20 @@ fn init() -> Result<&'static Ngx, String> {
     Ok(n)
 }
 
-/// `nvngx_dlss.dll` copied beside the program from the upscalers folders
-/// when it is not there (NGX loads it from there only).
+/// `nvngx_dlss.dll` (and `nvngx_dlssg.dll`, the generated pictures') copied beside the program
+/// from the upscalers folders when it is not there (NGX loads it from there only).
 fn beside_program() {
     let Some(exe_dir) = crate::exe_dir() else { return };
-    let dst = exe_dir.join("nvngx_dlss.dll");
-    if dst.is_file() {
-        return;
-    }
-    if let Some(src) = crate::folders().iter().map(|d| d.join("nvngx_dlss.dll")).find(|p| p.is_file()) {
-        match std::fs::copy(&src, &dst) {
-            Ok(_) => crate::say!("upscaler: {} copied beside the program", src.display()),
-            Err(e) => crate::complain!("upscaler: {} not copied beside the program ({e}): put it there", src.display()),
+    for name in ["nvngx_dlss.dll", GENERATOR] {
+        let dst = exe_dir.join(name);
+        if dst.is_file() {
+            continue;
+        }
+        if let Some(src) = crate::folders().iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+            match std::fs::copy(&src, &dst) {
+                Ok(_) => crate::say!("upscaler: {} copied beside the program", src.display()),
+                Err(e) => crate::complain!("upscaler: {} not copied beside the program ({e}): put it there", src.display()),
+            }
         }
     }
 }
@@ -427,6 +434,174 @@ impl Backend for Dlss {
 }
 
 impl Drop for Dlss {
+    fn drop(&mut self) {
+        if let Ok(n) = ngx() {
+            let _alone = alone();
+            unsafe {
+                if !self.handle.is_null() {
+                    (n.release_feature)(self.handle);
+                }
+                (n.destroy_parameters)(self.params);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pictures between two (`generate`): DLSS Frame Generation
+
+const GENERATOR: &str = "nvngx_dlssg.dll";
+const FEATURE_FRAME_GENERATION: u32 = 11;
+
+/// Whether DLSS Frame Generation can run here.
+pub(crate) fn generates() -> Result<(), String> {
+    static HERE: OnceLock<Result<u32, String>> = OnceLock::new();
+    crate::available(crate::Method::Dlss)?;
+    let there = |d: &std::path::Path| d.join(GENERATOR).is_file();
+    if !crate::folders().iter().any(|d| there(d)) && !crate::exe_dir().is_some_and(|d| there(&d)) {
+        return Err(format!("NVIDIA's {GENERATOR} is not in the upscalers folder"));
+    }
+    HERE.get_or_init(most).as_ref().map(|_| ()).map_err(|e| e.clone())
+}
+
+/// How many pictures between two this card makes at most.
+fn most() -> Result<u32, String> {
+    let n = init()?;
+    let _alone = alone();
+    let mut cap: *mut Param = std::ptr::null_mut();
+    if !ok(unsafe { (n.capability_parameters)(&mut cap) }) || cap.is_null() {
+        return Err("NGX gave no capabilities".into());
+    }
+    let p = unsafe { &mut *cap };
+    let of = |p: &mut Param, what: &str| p.get_i(&format!("FrameGeneration.{what}"));
+    let (there, driver, result) = (of(p, "Available"), of(p, "NeedsUpdatedDriver"), of(p, "FeatureInitResult"));
+    let most = p.get_ui("DLSSG.MultiFrameCountMax");
+    unsafe { (n.destroy_parameters)(cap) };
+    crate::say!("upscaler: NVIDIA's frame generation: there {there:?}, a newer driver wanted {driver:?}, {:#x}, at most {most:?} pictures between two", result.unwrap_or(0));
+    if driver.is_some_and(|d| d != 0) {
+        return Err("DLSS Frame Generation needs a newer NVIDIA driver".into());
+    }
+    if there != Some(1) {
+        return Err("DLSS Frame Generation needs an RTX 40 card or a newer one".into());
+    }
+    Ok(most.unwrap_or(1).clamp(1, 3))
+}
+
+/// DLSS Frame Generation for one size of pictures.
+pub(crate) struct Between {
+    key: crate::generate::Key,
+    most: u32,
+    params: *mut Param,
+    handle: *mut c_void,
+}
+
+// (Used by one thread at a time.)
+unsafe impl Send for Between {}
+
+impl Between {
+    pub fn new(key: crate::generate::Key) -> Result<Between, String> {
+        let most = most()?;
+        let n = init()?;
+        let _alone = alone();
+        let mut params: *mut Param = std::ptr::null_mut();
+        if !ok(unsafe { (n.allocate_parameters)(&mut params) }) || params.is_null() {
+            return Err("NGX gave no parameter object".into());
+        }
+        Ok(Between { key, most, params, handle: std::ptr::null_mut() })
+    }
+}
+
+impl crate::generate::Generator for Between {
+    fn most(&self) -> u32 {
+        self.most
+    }
+
+    fn generate(&mut self, cb: vk::CommandBuffer, g: &crate::generate::Given, to: &[Img]) -> Result<(), String> {
+        let n = init()?;
+        let _alone = alone();
+        let p = unsafe { &mut *self.params };
+        let k = self.key;
+        if self.handle.is_null() {
+            // (Made in the picture's own commands.)
+            p.set_ui("CreationNodeMask", 1);
+            p.set_ui("VisibilityNodeMask", 1);
+            p.set_ui("Width", k.size.0);
+            p.set_ui("Height", k.size.1);
+            p.set_ui("DLSSG.BackbufferFormat", k.format.as_raw() as u32);
+            // (The interface laid anew over the picture made, where it is told both pictures and what the interface covers.)
+            p.set_ui("DLSSG.UserInterfaceRecompositionEnabled", (g.bare.is_some() && g.covered.is_some()) as u32);
+            let r = unsafe { (n.create_feature)(cb, FEATURE_FRAME_GENERATION, self.params, &mut self.handle) };
+            if !ok(r) || self.handle.is_null() {
+                self.handle = std::ptr::null_mut();
+                return Err(format!("DLSS Frame Generation not made ({r:#x})"));
+            }
+        }
+        let mut images: Vec<(&str, Resource)> = vec![("DLSSG.Backbuffer", resource(g.picture, false)), ("DLSSG.MVecs", resource(g.motion, false)), ("DLSSG.Depth", resource(g.depth, false))];
+        images.extend(g.bare.map(|i| ("DLSSG.HUDLess", resource(i, false))));
+        images.extend(g.covered.map(|i| ("DLSSG.UIAlpha", resource(i, false))));
+        for name in ["DLSSG.HUDLess", "DLSSG.UI", "DLSSG.UIAlpha", "DLSSG.BidirectionalDistortionField", "DLSSG.OutputReal", "DLSSG.OutputDisableInterpolation"] {
+            p.set_ptr(name, std::ptr::null_mut());
+        }
+        images.iter_mut().for_each(|(name, r)| p.set_ptr(name, r as *mut Resource as *mut c_void));
+        let c = &g.camera;
+        let mut w = crate::generate::Ways::of(c, g.before.as_ref());
+        let mut same = crate::generate::IDENTITY;
+        let at = |m: &mut crate::generate::M4| m.as_mut_ptr() as *mut c_void;
+        p.set_ptr("DLSSG.CameraViewToClip", at(&mut w.to_clip));
+        p.set_ptr("DLSSG.ClipToCameraView", at(&mut w.from_clip));
+        p.set_ptr("DLSSG.ClipToLensClip", at(&mut same));
+        p.set_ptr("DLSSG.ClipToPrevClip", at(&mut w.to_before));
+        p.set_ptr("DLSSG.PrevClipToClip", at(&mut w.from_before));
+        p.set_f("DLSSG.JitterOffsetX", g.jitter.0);
+        p.set_f("DLSSG.JitterOffsetY", g.jitter.1);
+        // (Parts of the picture's size.)
+        p.set_f("DLSSG.MvecScaleX", g.scale.0 / g.render.0.max(1) as f32);
+        p.set_f("DLSSG.MvecScaleY", g.scale.1 / g.render.1.max(1) as f32);
+        p.set_f("DLSSG.CameraPinholeOffsetX", 0.0);
+        p.set_f("DLSSG.CameraPinholeOffsetY", 0.0);
+        for (name, v) in [("Pos", c.pos), ("Up", c.up), ("Right", c.right), ("Fwd", c.fwd)] {
+            for (axis, x) in ["X", "Y", "Z"].iter().zip(v) {
+                p.set_f(&format!("DLSSG.Camera{name}{axis}"), x);
+            }
+        }
+        p.set_f("DLSSG.CameraNear", c.near);
+        p.set_f("DLSSG.CameraFar", c.far);
+        p.set_f("DLSSG.CameraFOV", c.fov_y);
+        p.set_f("DLSSG.CameraAspectRatio", g.render.0 as f32 / g.render.1.max(1) as f32);
+        for (name, v) in [("ColorBuffersHDR", k.hdr), ("DepthInverted", true), ("CameraMotionIncluded", true), ("Reset", g.before.is_none()), ("AutomodeOverrideReset", false), ("NotRenderingGameFrames", false), ("OrthoProjection", false), ("MvecDilated", false), ("MvecJittered", false), ("MenuDetectionEnabled", false)] {
+            p.set_ui(&format!("DLSSG.{name}"), v as u32);
+        }
+        // (No place of ours says so.)
+        p.set_f("DLSSG.MvecInvalidValue", f32::MAX);
+        p.set_f("DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0);
+        p.set_long("DLSSG.BackbufferFrameID", g.number);
+        for (name, size) in [("MVecs", g.render), ("Depth", g.render), ("HUDLess", k.size), ("UI", (0, 0)), ("UIAlpha", k.size), ("BidirectionalDistortionField", (0, 0)), ("InputBackbuffer", k.size), ("OutputInterpolated", k.size), ("OutputReal", (0, 0))] {
+            p.set_ui(&format!("DLSSG.{name}SubrectBaseX"), 0);
+            p.set_ui(&format!("DLSSG.{name}SubrectBaseY"), 0);
+            p.set_ui(&format!("DLSSG.{name}SubrectWidth"), size.0);
+            p.set_ui(&format!("DLSSG.{name}SubrectHeight"), size.1);
+        }
+        let mut r = Ok(());
+        for (i, o) in to.iter().enumerate() {
+            let mut out = resource(o, true);
+            p.set_ptr("DLSSG.OutputInterpolated", &mut out as *mut Resource as *mut c_void);
+            p.set_ui("DLSSG.MultiFrameCount", to.len() as u32);
+            p.set_ui("DLSSG.MultiFrameIndex", i as u32 + 1);
+            let x = unsafe { (n.evaluate_feature)(cb, self.handle, self.params, std::ptr::null()) };
+            if !ok(x) {
+                r = Err(format!("DLSS Frame Generation failed ({x:#x})"));
+                break;
+            }
+        }
+        // (The pointers are only good for these calls.)
+        for name in ["Backbuffer", "MVecs", "Depth", "HUDLess", "UIAlpha", "OutputInterpolated", "CameraViewToClip", "ClipToCameraView", "ClipToLensClip", "ClipToPrevClip", "PrevClipToClip"] {
+            p.set_ptr(&format!("DLSSG.{name}"), std::ptr::null_mut());
+        }
+        r
+    }
+}
+
+impl Drop for Between {
     fn drop(&mut self) {
         if let Ok(n) = ngx() {
             let _alone = alone();

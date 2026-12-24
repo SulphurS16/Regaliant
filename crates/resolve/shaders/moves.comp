@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+// What generated pictures are made from besides the finished ones: the depth as a plain picture, and where each point was in the picture before, in points from where it is now
+// (as `inputs.comp` has them for the upscalers).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uvec2 size;
+    uint depth, motion, depth_to, motion_to;
+};
+bool number(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) != 0x7F800000u;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    float d = texelFetch(images[depth], p, 0).r;
+    imageStore(stores[depth_to], p, vec4(number(d) ? d : 0.0));
+    vec2 m = texelFetch(images[motion], p, 0).rg;
+    if (!number(m.x) || abs(m.x) > 1.0) m.x = 0.0;
+    if (!number(m.y) || abs(m.y) > 1.0) m.y = 0.0;
+    imageStore(stores[motion_to], p, vec4(-m * vec2(size), 0.0, 0.0));
+}

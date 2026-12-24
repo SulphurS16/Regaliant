@@ -282,7 +282,8 @@ fn vblank_thread() {
             }
             let cap = crate::gpu::tune::frame_cap();
             let own = base * (flip_rate + 1);
-            if cap > 0 { own.max(Duration::from_secs_f64(share as f64 / cap as f64)) } else { own }
+            // (And so many refreshes as there are pictures to show for each, generated ones with them.)
+            if cap > 0 { own.max(Duration::from_secs_f64(share as f64 / cap as f64)).max(if crate::render::generate::share() > 1 { crate::render::between::least_apart() } else { Duration::ZERO }) } else { own }
         };
         let now = Instant::now();
         if grid {

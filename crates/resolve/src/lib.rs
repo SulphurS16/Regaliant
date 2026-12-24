@@ -235,6 +235,32 @@ struct Larger {
     into: u64,
 }
 
+/// What generated pictures are made from besides the finished ones (`upscale::generate`).
+#[derive(Default)]
+struct ForGenerated {
+    /// Asked for.
+    wanted: bool,
+    /// The output pass was drawn without the interface since it was last asked.
+    drawn: std::sync::atomic::AtomicBool,
+    /// The scene's size; its depth and motion as they are read; nothing in them yet.
+    moved: Option<((u32, u32), Own, Own, bool)>,
+    bare: Option<Bare>,
+}
+
+/// The finished picture without the interface: the output pass drawn once more with an empty layer.
+struct Bare {
+    /// Of the display's picture.
+    size: (u32, u32),
+    format: u16,
+    picture: Arc<Tex>,
+    /// The layer with nothing on it, and its descriptor; whether that is cleared.
+    empty: Arc<Tex>,
+    words: [u32; 8],
+    clear: bool,
+    /// The interface's own layer as this picture has it, and its number.
+    layer: (Arc<Tex>, u32),
+}
+
 /// Memory of the port's own that the game's programs read: tables for so many draws, one after another, and behind them addresses that
 /// stand for the port's images.
 struct Tables {
@@ -277,6 +303,9 @@ pub struct Resolve {
     wrong: Option<(gpu::Buffer, gpu::Buffer, bool)>,
     /// How many pictures were recorded.
     given: u32,
+    generated: ForGenerated,
+    moves: Pipeline,
+    covered: Pipeline,
 }
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -286,7 +315,7 @@ fn words(b: &[u8]) -> Vec<u32> {
 impl Resolve {
     pub fn new(gpu: &'static Gpu) -> Result<Resolve, String> {
         let program = |b: &[u8]| gpu.module(&words(b)).and_then(|m| gpu.compute(&m, 0));
-        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), wrong: None, given: 0 })
+        Ok(Resolve { gpu, larger: None, tables: None, layer: None, small: program(include_bytes!("../shaders/layer.comp.spv"))?, inputs: program(include_bytes!("../shaders/inputs.comp.spv"))?, merge: program(include_bytes!("../shaders/merge.comp.spv"))?, made: None, making: None, old: Vec::new(), wrong: None, given: 0, generated: ForGenerated::default(), moves: program(include_bytes!("../shaders/moves.comp.spv"))?, covered: program(include_bytes!("../shaders/covered.comp.spv"))? })
     }
 
     /// The images of a larger picture go, once no work under way holds them.
@@ -326,6 +355,67 @@ impl Resolve {
         let words = turned(&n.words, up.t.base, output, up.first);
         self.larger = Some(Larger { render: n.size, output, up, composite, tiles: None, words, result: 0, into: 0 });
         Ok(())
+    }
+
+    // --- For generated pictures -------------------------------------------------------------------------------------------------
+
+    /// Whether what they need is made from here on, with every picture; let go otherwise.
+    pub fn for_generated(&mut self, images: &Images, on: bool) {
+        self.generated.wanted = on;
+        if !on {
+            self.generated.moved = None;
+            if self.generated.bare.take().is_some() && let Some(t) = &self.tables {
+                images.forget(t.guest + IMAGES + 4 * 0x1000, 2 * 0x1000);
+            }
+        }
+    }
+
+    /// The scene's depth and motion of the last picture recorded, and its size.
+    pub fn moved(&self) -> Option<(Img, Img, (u32, u32))> {
+        self.generated.moved.as_ref().map(|m| (m.1.img(), m.2.img(), m.0))
+    }
+
+    /// The last picture recorded without its interface.
+    pub fn bare(&self) -> Option<&Arc<Tex>> {
+        self.generated.bare.as_ref().filter(|b| !b.clear).map(|b| &b.picture)
+    }
+
+    /// Whether it was recorded since this was last asked.
+    pub fn bare_drawn(&self) -> bool {
+        self.generated.drawn.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How much of each point of a picture of `size` the interface covers, into the image with number `to`.
+    pub fn cover(&self, c: &mut gpu::Commands, size: (u32, u32), to: u32) {
+        let Some(b) = &self.generated.bare else { return };
+        let l = &b.layer.0.t;
+        c.compute(&self.covered, &[size.0, size.1, l.width, l.height, b.layer.1, to], size.0.div_ceil(8), size.1.div_ceil(8), 1);
+    }
+
+    /// Records the depth and motion of the picture whose step names `n`.
+    fn put_moves(&mut self, c: &mut gpu::Commands, n: &Named) -> Result<(), String> {
+        let g = &mut self.generated;
+        if g.moved.as_ref().is_none_or(|m| m.0 != n.size) {
+            g.moved = Some((n.size, Own::new(self.gpu, Format::R32F, n.size)?, Own::new(self.gpu, Format::RG16F, n.size)?, true));
+        }
+        let m = g.moved.as_mut().unwrap();
+        let from = if std::mem::take(&mut m.3) { Access::Nothing } else { Access::Work };
+        c.image(&m.1.image, from, Access::Compute);
+        c.image(&m.2.image, from, Access::Compute);
+        c.barriers();
+        c.compute(&self.moves, &[n.size.0, n.size.1, n.numbers[1], n.numbers[2], m.1.slots.first, m.2.slots.first], n.size.0.div_ceil(8), n.size.1.div_ceil(8), 1);
+        Ok(())
+    }
+
+    /// The same as work of its own behind the step, where no upscaler has any there.
+    pub fn moves(&mut self, n: Named) -> Result<Behind, String> {
+        let mut c = self.gpu.commands()?;
+        c.label("for generated pictures");
+        self.put_moves(&mut c, &n)?;
+        c.buffers(Access::Work, Access::Work);
+        c.barriers();
+        c.label_end();
+        Ok(Behind { work: c.finish(), held: vec![n.depth, n.motion], comes: Comes::Anew })
     }
 
     /// Points of the pictures that had no number so far, frames whose exposure was none (as the card had counted a few frames ago).
@@ -455,6 +545,11 @@ impl Resolve {
         m.fresh = false;
         c.buffers(Access::All, Access::Compute);
         c.barriers();
+        if self.generated.wanted {
+            // (Behind the upscaler: the same step's depth and motion.)
+            self.put_moves(&mut c, &n)?;
+        }
+        let m = self.made.as_mut().unwrap();
         let g = groups(key.output);
         let scale = (n.size.0 as f32 / key.output.0 as f32, n.size.1 as f32 / key.output.1 as f32);
         c.compute(&self.merge, &[key.output.0, key.output.1, scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to, m.exposure.slots.first], g.0, g.1, 1);
@@ -562,10 +657,53 @@ impl Resolve {
         Some((Behind { work: c.finish(), held: vec![from, to], comes: Comes::Never }, words))
     }
 
+    /// The finished picture's twin without the interface, for the output pass that draws into `g`'s target with the interface's layer `w` (whose number, where the pass
+    /// reads another one than the game's, is `n`): its address, the empty layer's descriptor, what clears that at first.
+    fn without(&mut self, images: &Images, g: &Gfx, template: &[u32; 8], w: &[u32; 8]) -> Option<(u64, [u32; 8], Option<Behind>)> {
+        let into = g.colors[0]?;
+        let shown = images.target_at(into.base, into.width, into.height, Kind::Color)?;
+        let (size, format) = ((into.width, into.height), shown.t.format);
+        let base = self.tables.as_ref()?.guest + IMAGES + 4 * 0x1000;
+        let layer = found(images, w)?;
+        let n = number(w);
+        let layer = (layer.clone(), if n != 0 { n } else { layer.first });
+        if self.generated.bare.as_ref().is_none_or(|b| (b.size, b.format) != (size, format)) {
+            self.generated.bare = None;
+            images.forget(base, 2 * 0x1000);
+            let how = || How { kind: Kind::Color, written: true, stencil: None };
+            let mut t = turned(template, base, size, 0);
+            t[1] = t[1] & !(0x1FF << 20) | (format as u32 & 0x1FF) << 20;
+            let picture = images.make(&t, how(), 0).ok()?;
+            let small = turned(w, base + 0x1000, (8, 8), 0);
+            let empty = images.make(&small, how(), 0).ok()?;
+            let words = turned(w, base + 0x1000, (8, 8), empty.first);
+            self.generated.bare = Some(Bare { size, format, picture, empty, words, clear: true, layer: layer.clone() });
+        }
+        let b = self.generated.bare.as_mut()?;
+        b.layer = layer;
+        let mut first = None;
+        if b.clear {
+            let mut c = self.gpu.commands().ok()?;
+            c.label("an empty interface");
+            c.image(&b.empty.image, Access::Work, Access::CopyTo);
+            c.barriers();
+            c.clear_color(&b.empty.image, 0, 1, [0.0; 4]);
+            c.image(&b.empty.image, Access::CopyTo, Access::Work);
+            c.barriers();
+            c.label_end();
+            first = Some(Behind { work: c.finish(), held: vec![b.empty.clone()], comes: Comes::Never });
+            b.clear = false;
+        }
+        self.generated.drawn.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some((b.picture.t.base, b.words, first))
+    }
+
     /// Around the pass that brings the composite and the interface to the display: pointed at the larger composite, where this frame has
-    /// one, and at the interface drawn at `interface` of its size, where that isn't 1.
-    pub fn output(&mut self, images: &Images, space: &Space, read: Read, r: &Regs, interface: f32) -> Option<Around> {
-        if self.larger.as_ref().is_none_or(|l| l.into == 0) && interface >= 1.0 {
+    /// one, and at the interface drawn at `interface` of its size, where that isn't 1. For generated pictures it is drawn once more without the interface
+    /// (`op` and `words` draw it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn output(&mut self, images: &Images, space: &Space, read: Read, r: &Regs, op: Op, words: &[u32], interface: f32) -> Option<Around> {
+        if self.larger.as_ref().is_none_or(|l| l.into == 0) && interface >= 1.0 && !self.generated.wanted {
             return None;
         }
         self.tables(space).ok()?;
@@ -595,15 +733,41 @@ impl Resolve {
                 (first, any) = (Some(b), true);
             }
         }
-        if !any {
+        // (The picture's own terms, without the interface. Where the layer's work already goes first, the next frame's turn.)
+        let mut bare = None;
+        if self.generated.wanted && first.is_none() | self.generated.bare.as_ref().is_some_and(|b| !b.clear) {
+            let template: [u32; 8] = p[0x40 / 4..0x60 / 4].try_into().unwrap();
+            let w: [u32; 8] = p[0x20 / 4..0x40 / 4].try_into().unwrap();
+            if let Some((base, empty, clears)) = Gfx::of(r).ok().and_then(|g| self.without(images, &g, &template, &w)) {
+                let mut q = p;
+                q[0x20 / 4..0x40 / 4].copy_from_slice(&empty);
+                bare = Some((base, q));
+                first = first.or(clears);
+            }
+        }
+        if !any && bare.is_none() {
             return None;
         }
         let tables = self.tables.as_mut()?;
-        let pass = tables.put(&p);
-        (u[0], u[1]) = (pass as u32, u[1] & 0xFFFF_0000 | (pass >> 32) as u32);
-        let user = tables.put(&u);
-        let set = |w: Vec<u32>| Snapshot::own(&[(Op::Set { space: Regions::Sh, reg: sh::PS_USER_DATA_0, words: Span::default(), filled: false, index: false }, w)]);
-        Some(Around { first, before: Some(set(vec![user as u32, (user >> 32) as u32])), after: Some(set(ps.user[..2].to_vec())) })
+        let mut table = |p: &[u32]| {
+            let pass = tables.put(p);
+            let mut u = u;
+            (u[0], u[1]) = (pass as u32, u[1] & 0xFFFF_0000 | (pass >> 32) as u32);
+            let user = tables.put(&u);
+            vec![user as u32, (user >> 32) as u32]
+        };
+        let set = |space: Regions, reg: u32| Op::Set { space, reg, words: Span::default(), filled: false, index: false };
+        let user = set(Regions::Sh, sh::PS_USER_DATA_0);
+        let before = any.then(|| Snapshot::own(&[(user, table(&p))]));
+        let mut after = Vec::new();
+        if let Some((base, q)) = &bare {
+            let c0 = |i: u32| r.ctx[i as usize];
+            let at = [cx::CB_COLOR0_BASE, cx::CB_COLOR0_BASE_EXT].map(|i| set(Regions::Context, i));
+            after.extend([(at[0], vec![(base >> 8) as u32]), (at[1], vec![(base >> 40) as u32]), (user, table(q)), (op, words.to_vec())]);
+            after.extend([(at[0], vec![c0(cx::CB_COLOR0_BASE)]), (at[1], vec![c0(cx::CB_COLOR0_BASE_EXT)])]);
+        }
+        after.push((user, ps.user[..2].to_vec()));
+        Some(Around { first, before, after: Some(Snapshot::own(&after)) })
     }
 }
 

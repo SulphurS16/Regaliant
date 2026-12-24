@@ -177,6 +177,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         // through one buffer at guest offsets (`Spec::pt_linear`, front end 2).
         pt_linear: gpu_chains && std::env::var_os("RDNA_PT_LINEAR").is_some(),
         smem_unchecked: false,
+        fixed: Vec::new(),
         numbers: false,
         outlier: None,
         dyn_classes: false,

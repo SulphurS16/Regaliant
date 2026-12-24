@@ -12,7 +12,7 @@
 use crate::draws::Gfx;
 use crate::build::{Counts, Host};
 use crate::images::{Images, Kind, Tex};
-use crate::programs::{GfxKey, Program, Programs, Shader, KEY_WORDS};
+use crate::programs::{Formats, GfxKey, Program, Programs, Shader, KEY_WORDS};
 use crate::quick::{Map, Set};
 use crate::regs::Regs;
 use crate::space::Space;
@@ -159,6 +159,9 @@ struct Ready {
     vs: (Arc<Shader>, u64),
     ps: Option<(Arc<Shader>, u64)>,
     pipe: Arc<gpu::Pipeline>,
+    /// The general programs' pipeline's key, and the formats of the last draw's buffers, which `pipe` may be made for (`Recorder::pipe`).
+    key: GfxKey,
+    formats: Formats,
     /// The pass it draws in, and the number of the one that was.
     pass: PassNow,
     pass_no: u64,
@@ -571,7 +574,7 @@ pub(crate) struct Finished {
     span: Option<(u32, u32)>,
     blocks: Vec<Arc<Block>>,
     /// Signalled once it is done (`build::Shown`): the submission ends with it.
-    signal: Option<gpu::Semaphore>,
+    signals: Vec<gpu::Semaphore>,
     /// It was a picture in between.
     again: bool,
     /// Its work, to be done again.
@@ -626,15 +629,15 @@ impl Finished {
 
     /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
     pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
-        Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], signal: Some(s.signal), ..Default::default() }
+        Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], signals: s.signals, ..Default::default() }
     }
 
     /// A picture in between, of `frame`, `last` its last: in the first queue, after piece `after` of the other. None: nothing goes there after all.
     pub fn picture(number: u64, before: u64, after: u64, news: u64, frame: (u64, u64), last: bool, p: Option<crate::build::Picture>) -> Finished {
         let Some(p) = p else { return Finished { number, before, news, ..Default::default() } };
-        let (shown, signal) = p.shown.map(|s| (s.work, s.signal)).unzip();
+        let (shown, signals) = p.shown.map(|s| (s.work, s.signals)).unzip();
         let (own, held_tex) = p.own.map(|b| (b.work, b.held)).unzip();
-        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own, apart: p.apart }), ..Default::default() }
+        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signals: signals.unwrap_or_default(), held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own, apart: p.apart }), ..Default::default() }
     }
 }
 
@@ -953,7 +956,7 @@ impl Shared {
             let (queue, after) = (l[0].queue, l[0].after);
             g.last[queue as usize] = n;
             // (Those that come after nothing the first doesn't: one submission has one wait, and one signal at its end.)
-            while let Some(n) = g.ready.values().find(|f| f.queue == queue && l.last().is_some_and(|x| x.signal.is_none())).filter(|f| g.may_go(f) && (f.after == 0 || g.went(f.after) <= g.went(after))).map(|f| f.number) {
+            while let Some(n) = g.ready.values().find(|f| f.queue == queue && l.last().is_some_and(|x| x.signals.is_empty())).filter(|f| g.may_go(f) && (f.after == 0 || g.went(f.after) <= g.went(after))).map(|f| f.number) {
                 l.extend(g.ready.remove(&n));
                 g.last[queue as usize] = n;
             }
@@ -1055,8 +1058,8 @@ impl Shared {
             }
         }
         let mut failed = None;
-        let signal = l.last().and_then(|f| f.signal);
-        let sent = self.space.submit_to(queue, after, work, follow, signal, &mut |e| failed = Some(e));
+        let signals = l.last().map(|f| f.signals.clone()).unwrap_or_default();
+        let sent = self.space.submit_to(queue, after, work, follow, signals, &mut |e| failed = Some(e));
         if let Some(e) = failed {
             self.once("settle", 2, &format!("render: {e}"));
         }
@@ -1231,6 +1234,9 @@ pub(crate) struct Recorder {
     compute: Map<(u64, u32, [u32; 3]), Known<Arc<Program>>>,
     shaders: Map<(u64, u32, Option<u32>, Option<crate::draws::PixelFacts>), Known<Arc<Shader>>>,
     pipelines: Map<GfxKey, Arc<gpu::Pipeline>>,
+    /// The same with their vertex programs made for formats; the formats behind a table of descriptors, as read in the submission under way.
+    fixed: Map<(GfxKey, Formats), Arc<gpu::Pipeline>>,
+    formats: Map<(u64, u64), (u64, Formats)>,
     starts: Set<u64>,
     /// The last draw's state.
     last: Option<Box<Ready>>,
@@ -1244,6 +1250,8 @@ pub(crate) struct Recorder {
     /// The states of the recording's draws, and the one set in it: (the recording, which).
     states: Vec<DrawState>,
     state_set: (u64, u32),
+    /// The pipeline bound in it (its address: the maps hold it).
+    piped: usize,
     /// Imports the current recording names, held until it is submitted (`space::Import`).
     held: Vec<Arc<crate::space::Import>>,
     /// What the current recording holds.
@@ -1315,6 +1323,8 @@ impl Recorder {
             compute: Map::default(),
             shaders: Map::default(),
             pipelines: Map::default(),
+            fixed: Map::default(),
+            formats: Map::default(),
             starts: Set::default(),
             last: None,
             pass_no: 0,
@@ -1324,6 +1334,7 @@ impl Recorder {
             wider_for: 0,
             states: Vec::new(),
             state_set: (0, 0),
+            piped: 0,
             held: Vec::new(),
             did: Vec::new(),
             span: None,
@@ -2398,10 +2409,57 @@ impl Recorder {
                 None => return,
             },
         };
+        // (The same state, but another mesh, whose buffers may be read in another way.)
+        if !ready.vs.0.typed.is_empty() {
+            let f = self.formats(&ready.vs.0.clone(), &vs.user);
+            if f != ready.formats {
+                ready.formats = f;
+                if let Ok(p) = self.pipe(&ready.key, &ready.vs.0, ready.ps.as_ref().map(|p| &p.0), &f) {
+                    ready.pipe = p;
+                }
+            }
+        }
         if self.only == 0 || ready.targets().any(|t| t.0.t.base == self.only) && ready.colors.iter().flatten().count() > 3 {
             self.issue(&mut ready, (&vs, &ps), indirect, (kind, count, offset, w));
         }
         self.last = Some(ready);
+    }
+
+    /// The formats of the buffers a draw's vertex program reads (`Shader::typed`), by its user SGPRs.
+    fn formats(&mut self, vs: &Shader, user: &[u32; 32]) -> Formats {
+        if self.programs.fixes.load(Relaxed) == 0 {
+            return Formats::default();
+        }
+        let (host, id, turn, seen) = (&self.host, vs.id, self.turn, &mut self.formats);
+        if seen.len() > 1 << 16 {
+            seen.clear();
+        }
+        vs.typed.read(user, &|a, out| host.read(a, out), &mut |table, f| match f {
+            Some(f) => {
+                seen.insert((id, table), (turn, *f));
+                None
+            }
+            None => seen.get(&(id, table)).filter(|x| x.0 == turn).map(|x| x.1),
+        })
+    }
+
+    /// The pipeline of `key` for a draw with such buffers: with the vertex program made for them where that is there, the general one's otherwise.
+    fn pipe(&mut self, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Result<Arc<gpu::Pipeline>, String> {
+        if formats.any() {
+            if let Some(p) = self.fixed.get(&(*key, *formats)) {
+                return Ok(p.clone());
+            }
+            if let Some(p) = self.programs.fixed(key, vs, ps, formats) {
+                self.fixed.insert((*key, *formats), p.clone());
+                return Ok(p);
+            }
+        }
+        if let Some(p) = self.pipelines.get(key) {
+            return Ok(p.clone());
+        }
+        let p = self.programs.pipeline(key, vs, ps.map(|p| &**p))?;
+        self.pipelines.insert(*key, p.clone());
+        Ok(p)
     }
 
     /// Whether draws are looked at one by one (`Host::dump`, `Host::frame`).
@@ -2580,12 +2638,9 @@ impl Recorder {
         if let Some((tex, ..)) = &depth {
             key.depth = tex.image.desc.format.depth().0;
         }
-        let known = self.pipelines.get(&key).cloned();
-        let pipe = match known.map_or_else(|| self.programs.pipeline(&key, &vs, ps.as_ref().map(|p| &*p.0)), Ok) {
-            Ok(p) => {
-                self.pipelines.entry(key).or_insert_with(|| p.clone());
-                p
-            }
+        let read_as = if vs.typed.is_empty() { Formats::default() } else { self.formats(&vs, &g.vs.user) };
+        let pipe = match self.pipe(&key, &vs, ps.as_ref().map(|p| &p.0), &read_as) {
+            Ok(p) => p,
             Err(e) => {
                 self.once(&format!("pipe-{:x}-{:x}", g.vs.address, g.ps.address), 1, &format!("render: the pipeline of the programs at {:#x} and {:#x} refused: {e}", g.vs.address, g.ps.address));
                 return left(self, "draw whose pipeline was refused");
@@ -2617,7 +2672,7 @@ impl Recorder {
         formats[..8].copy_from_slice(&key.colors);
         formats[8] = key.depth;
         let state = DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size: depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m)) };
-        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, pass, pass_no: 0, state, state_at: None })
+        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, pass, pass_no: 0, state, state_at: None })
     }
 
     /// Begins `r`'s pass, unless it is the one under way. `indirect`: the draw reads its arguments from memory.
@@ -2744,6 +2799,7 @@ impl Recorder {
                 _ => gpu::Topology::Triangles,
             };
             c.pipeline(&r.pipe);
+            self.piped = Arc::as_ptr(&r.pipe) as usize;
             c.viewports(&[r.state.viewport], &[r.state.scissor]);
             c.raster(&r.state.raster);
             c.topology(topo);
@@ -2751,6 +2807,10 @@ impl Recorder {
             if self.gpu.caps.dynamic_clamp {
                 c.clamp_depth(r.g.clamp);
             }
+        } else if self.piped != Arc::as_ptr(&r.pipe) as usize {
+            // (Held by the maps above.)
+            c.pipeline(&r.pipe);
+            self.piped = Arc::as_ptr(&r.pipe) as usize;
         }
         c.mark(mark(self.recording, self.did.len()));
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);

@@ -232,9 +232,13 @@ pub const FORMAT_WHOLE: u32 = 1 << 31;
 /// two dwords, {[`FORMAT_SIGNED`] and the others, the factor (a float) or the constant}. What the decoder
 /// doesn't read (block-compressed, sRGB, shared exponents, components across dwords) reads zero.
 pub fn format_table() -> Vec<u32> {
+    (0..128).flat_map(format_row).flatten().collect()
+}
+
+/// One format's part of it.
+pub fn format_row(id: u16) -> [[u32; 2]; 4] {
     use crate::format::Num;
-    let mut t = Vec::with_capacity(1024);
-    for id in 0..128u16 {
+    {
         let f = crate::format::gfx10(id).filter(|f| !f.block && f.components() > 0 && f.num != Num::Srgb);
         let mut e = [[FORMAT_CONSTANT, 0u32]; 4];
         let good = f.is_some_and(|f| {
@@ -271,9 +275,8 @@ pub fn format_table() -> Vec<u32> {
         if !good {
             e = [[FORMAT_CONSTANT, 0]; 4];
         }
-        t.extend(e.iter().flatten());
+        e
     }
-    t
 }
 
 /// Per-resource specialization resolved from descriptors at draw time.
@@ -621,7 +624,15 @@ pub struct Spec {
     /// names when it runs: nothing for images and samplers in the SGPR data. Indices are
     /// decorated non-uniform (a T# may come from memory per wave).
     pub numbers: bool,
+    /// Of typed buffers whose descriptor is known when the program is chosen, by their number: the bits of its fourth word that say how an element
+    /// is read ([`FIXED_BITS`], and [`FIXED`]). The program takes them as they are and looks up nothing. 0, or none: read when it runs. (A
+    /// vertex program's five to eleven streams; most of what it did was finding out how to read them. The idea is another port of the owner's.)
+    pub fixed: Vec<u32>,
 }
+
+/// `Spec::fixed`: the order of the components and the format, of a V#'s fourth word; and the bit that says it is known.
+pub const FIXED_BITS: u32 = 0x7_FFFF;
+pub const FIXED: u32 = 1 << 31;
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -5403,6 +5414,8 @@ impl Spec {
             dyn_sampled,
             smem_unchecked,
             numbers,
+            // (Never of the programs that are kept so: `Spec::numbers`' alone have it.)
+            fixed: _,
         } = self;
         let flags = [
             *wave64,
@@ -5718,6 +5731,7 @@ impl Spec {
             dyn_sampled: f(39),
             smem_unchecked: f(40),
             numbers: f(41),
+            fixed: Vec::new(),
         })
     }
 }
@@ -5900,6 +5914,7 @@ mod tests {
             smem_groups: false,
             dyn_sampled: false,
             smem_unchecked: false,
+            fixed: Vec::new(),
             numbers: false,
         }
     }

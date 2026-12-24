@@ -124,7 +124,8 @@ pub fn init(src: &dsconfig::zar::Source, keep: PathBuf, lang: &str) {
         }
         let mut unlocked = HashMap::new();
         let mut stats_now = HashMap::new();
-        if let Ok(s) = std::fs::read_to_string(&keep) {
+        // (Those that are there and can't be read now are never written over: no achievements this session, all of them at the next.)
+        if let Some(s) = files::read_text(&keep).map_err(|e| format!("{} can't be read now ({e}): it stays as it is", keep.display()))? {
             for l in s.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
                 let w: Vec<&str> = l.split_whitespace().collect();
                 match w.as_slice() {
@@ -244,7 +245,7 @@ pub fn event(name: &str, props: &[(String, Value)]) {
     for (id, v) in st {
         text.push_str(&format!("stat {id} {v}\n"));
     }
-    if let Err(e) = std::fs::write(&s.path, text) {
+    if let Err(e) = files::replace(&s.path, text.as_bytes()) {
         crate::warn!("achievements: write {}: {e}", s.path.display());
     }
 }

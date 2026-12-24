@@ -86,6 +86,147 @@ pub struct Shader {
     /// Its resources as the analysis found them (diagnosis: the descriptors it reads are said at its
     /// draws for a program `dump` names, and in a frame's inventory, `eval_prov`).
     pub res: Vec<rdna::analysis::Resource>,
+    /// A vertex program that finds out how its buffers are read when it runs: where a draw's descriptors say it (`Programs::fixed`).
+    pub typed: Typed,
+}
+
+/// So many of a program's typed buffers are looked at; others are read as before.
+pub const TYPED: usize = 14;
+
+/// How a draw's buffers are read: for each typed buffer of its vertex program, in the order of the program's resources, the bits of its
+/// descriptor's fourth word that say so, with `rdna::translate::FIXED`; 0: not known.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct Formats([u32; TYPED]);
+
+impl Formats {
+    /// Whether anything is known.
+    pub fn any(&self) -> bool {
+        self.0.iter().any(|w| *w != 0)
+    }
+    fn words(&self) -> &[u32] {
+        &self.0[..self.0.iter().rposition(|w| *w != 0).map_or(0, |i| i + 1)]
+    }
+    pub fn of(l: &[u32]) -> Formats {
+        let mut f = Formats::default();
+        f.0.iter_mut().zip(l).for_each(|(a, b)| *a = *b);
+        f
+    }
+    fn put(&mut self, k: usize, word: u32) {
+        // (A descriptor of nothing, or not written yet, says nothing.)
+        if word >> 12 & 0x7F != 0 {
+            self.0[k] = word & rdna::translate::FIXED_BITS | rdna::translate::FIXED;
+        }
+    }
+}
+
+/// Where a vertex program's typed buffers' descriptors lie, seen from its user SGPRs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Typed {
+    /// Those in the SGPRs themselves: which buffer, which SGPR holds the fourth word.
+    here: Vec<(u8, u16)>,
+    tables: Vec<Table>,
+}
+
+/// Descriptors reached the same way.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Table {
+    /// The SGPR pair with the first address, and where in each table the next one's address lies.
+    user: u16,
+    ways: Vec<u32>,
+    /// The stretch of the last table that holds the words, and which buffer's lies where in it (dwords).
+    from: u32,
+    len: u32,
+    words: Vec<(u8, u16)>,
+}
+
+impl Typed {
+    /// The most of a table read at once (dwords).
+    const MOST: u32 = 64;
+
+    pub fn of(res: &[rdna::analysis::Resource]) -> Typed {
+        use rdna::analysis::{Prov, Ptr};
+        fn way(p: &Ptr, l: &mut Vec<u32>) -> Option<u16> {
+            match p {
+                Ptr::User(i) => Some(*i),
+                Ptr::Mem(b, off) => {
+                    let u = way(b, l)?;
+                    l.push(*off);
+                    Some(u)
+                }
+                Ptr::Pc(_) => None,
+            }
+        }
+        let mut t = Typed::default();
+        let mut at: Vec<(u16, Vec<u32>, Vec<(u8, u32)>)> = Vec::new();
+        for (k, r) in typed(res).take(TYPED).enumerate() {
+            match res[r].dwords.get(3) {
+                Some(Prov::User(i)) => t.here.push((k as u8, *i)),
+                Some(Prov::Mem(p, off)) if off % 4 == 0 => {
+                    let mut l = Vec::new();
+                    let Some(u) = way(p, &mut l) else { continue };
+                    match at.iter_mut().find(|x| (x.0, &x.1) == (u, &l)) {
+                        Some(x) => x.2.push((k as u8, *off)),
+                        None => at.push((u, l, vec![(k as u8, *off)])),
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (user, ways, l) in at {
+            let from = l.iter().map(|x| x.1).min().unwrap_or(0);
+            let l: Vec<_> = l.into_iter().filter(|x| (x.1 - from) / 4 < Self::MOST).collect();
+            let len = l.iter().map(|x| (x.1 - from) / 4 + 1).max().unwrap_or(0);
+            t.tables.push(Table { user, ways, from, len, words: l.into_iter().map(|(k, at)| (k, ((at - from) / 4) as u16)).collect() });
+        }
+        t
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.here.is_empty() && self.tables.is_empty()
+    }
+
+    /// A draw's formats, from its user SGPRs and the game's memory. `known` is asked first by the last table's address alone, and told what was found:
+    /// draws of one mesh after another have the same (only where there is one table and nothing else).
+    pub fn read(&self, user: &[u32], read: &dyn Fn(u64, &mut [u32]) -> bool, known: &mut dyn FnMut(u64, Option<&Formats>) -> Option<Formats>) -> Formats {
+        let mut f = Formats::default();
+        for &(k, i) in &self.here {
+            f.put(k as usize, user.get(i as usize).copied().unwrap_or(0));
+        }
+        let alone = self.here.is_empty() && self.tables.len() == 1;
+        for t in &self.tables {
+            let two = |a: u32, b: u32| a as u64 | (b as u64 & 0xFFFF) << 32;
+            let i = t.user as usize;
+            let mut a = match (user.get(i), user.get(i + 1)) {
+                (Some(&lo), Some(&hi)) => two(lo, hi),
+                _ => continue,
+            };
+            let mut w = [0u32; Self::MOST as usize];
+            if !t.ways.iter().all(|&off| {
+                let there = a != 0 && read(a + off as u64, &mut w[..2]);
+                a = two(w[0], w[1]);
+                there
+            }) || a == 0
+            {
+                continue;
+            }
+            if alone && let Some(f) = known(a, None) {
+                return f;
+            }
+            if !read(a + t.from as u64, &mut w[..t.len as usize]) {
+                continue;
+            }
+            t.words.iter().for_each(|&(k, at)| f.put(k as usize, w[at as usize]));
+            if alone {
+                known(a, Some(&f));
+            }
+        }
+        f
+    }
+}
+
+/// Which of a program's resources are typed buffers.
+fn typed(res: &[rdna::analysis::Resource]) -> impl Iterator<Item = usize> + '_ {
+    res.iter().enumerate().filter(|r| r.1.kind == ResKind::Buffer && r.1.formatted).map(|r| r.0)
 }
 
 /// A pointer as a program forms it, evaluated on the processor from its user SGPRs (`user`), the
@@ -238,12 +379,31 @@ pub(crate) fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec
     o.0
 }
 
-pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>) -> Vec<u8> {
+/// A drawing program as the store keeps it: a pixel program with its facts, a vertex program with its start instance's SGPR and, made for them
+/// (`Programs::fixed`), its buffers' formats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drawing {
+    pub code: Vec<u32>,
+    pub rsrc2: u32,
+    pub pixel: Option<crate::draws::PixelFacts>,
+    pub start: Option<u32>,
+    pub formats: Formats,
+}
+
+/// The fourth number of a drawing program's record: what stands between it and the words.
+pub(crate) const PIXEL: u32 = 1;
+pub(crate) const FORMATS: u32 = 2;
+
+pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, formats: &Formats) -> Vec<u8> {
     let mut o = Out::default();
     o.u32(SHADER);
     o.u32(rsrc2);
     o.u32(start.map_or(0, |s| s + 1));
-    o.u32(pixel.is_some() as u32);
+    o.u32(if pixel.is_some() { PIXEL } else if formats.any() { FORMATS } else { 0 });
+    if pixel.is_none() && formats.any() {
+        o.u32(formats.words().len() as u32);
+        formats.words().iter().for_each(|&w| o.u32(w));
+    }
     if let Some(f) = pixel {
         o.u32(f.input_addr);
         o.u32(f.wave64 as u32 | (f.early_tests as u32) << 1 | (f.early_ok as u32) << 2);
@@ -255,9 +415,20 @@ pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draw
     o.0
 }
 
-fn read_shader(i: &mut In) -> Option<(Vec<u32>, u32, Option<crate::draws::PixelFacts>, Option<u32>)> {
+/// The number a drawing program is known by in pipelines: by its record, so the same at every start.
+fn number(record: &[u8]) -> u64 {
+    digest(record) as u64 | 1
+}
+
+fn read_shader(i: &mut In) -> Option<Drawing> {
     let (rsrc2, start) = (i.u32()?, i.u32()?.checked_sub(1));
-    let pixel = if i.u32()? != 0 {
+    let kind = i.u32()?;
+    let mut formats = Formats::default();
+    if kind == FORMATS {
+        let n = i.u32()?.min(TYPED as u32);
+        formats = Formats::of(&(0..n).map(|_| i.u32()).collect::<Option<Vec<_>>>()?);
+    }
+    let pixel = if kind == PIXEL {
         let (input_addr, bits) = (i.u32()?, i.u32()?);
         let mut mrt = [MrtSpec::default(); 8];
         for m in &mut mrt {
@@ -270,7 +441,7 @@ fn read_shader(i: &mut In) -> Option<(Vec<u32>, u32, Option<crate::draws::PixelF
     } else {
         None
     };
-    Some((i.words()?, rsrc2, pixel, start))
+    Some(Drawing { code: i.words()?, rsrc2, pixel, start, formats })
 }
 
 fn pipeline_record(k: &GfxKey) -> Vec<u8> {
@@ -357,6 +528,18 @@ pub(crate) fn dead(r: &[u8]) -> bool {
     r.first() == Some(&(COMPUTE as u8)) && !(at(2) && at(3) && at(4))
 }
 
+/// The pipelines among `pipelines` whose vertex program is a general one of which `programs` has one made for formats in the same pipeline.
+fn covered(programs: &[Vec<u8>], pipelines: &[Vec<u8>]) -> std::collections::HashSet<GfxKey> {
+    let mut general = HashMap::new();
+    for r in programs {
+        let mut i = In(r);
+        if i.u32() == Some(SHADER) && let Some(p) = read_shader(&mut i).filter(|p| p.formats.any()) {
+            general.insert(number(r), number(&shader_record(&p.code, p.rsrc2, None, p.start, &Formats::default())));
+        }
+    }
+    pipelines.iter().filter_map(|r| read_pipeline(&mut In(r.get(4..)?))).filter_map(|k| Some(GfxKey { vs: *general.get(&k.vs)?, ..k })).collect()
+}
+
 fn read_pipeline(i: &mut In) -> Option<GfxKey> {
     let (vs, ps, bits, a, b) = (i.u64()?, i.u64()?, i.u32()?, i.u32()?, i.u32()?);
     let mut k = GfxKey { vs, ps, topology: bits as u8, colors: [0; 8], blend: Default::default(), depth: (bits >> 8) as u8, clamp: bits >> 16 & 1 != 0, rect: (bits >> 17 & 1 != 0).then_some((a, b)) };
@@ -387,7 +570,7 @@ pub fn stored(path: &std::path::Path) -> Vec<(Vec<u32>, [u32; 3], u32)> {
 }
 
 /// The drawing programs a store holds, by the numbers its pipelines name them by, and those pipelines (for tools: `oneprog`).
-pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, (Vec<u32>, u32, Option<crate::draws::PixelFacts>, Option<u32>)>, Vec<GfxKey>) {
+pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, Drawing>, Vec<GfxKey>) {
     let whole = std::fs::read(path).unwrap_or_default();
     let (mut l, mut p) = (HashMap::new(), Vec::new());
     if whole.starts_with(STORE) {
@@ -395,7 +578,7 @@ pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, (Vec<u32>, u32, O
         while let Some(b) = i.bytes() {
             let mut r = In(b);
             match r.u32() {
-                Some(SHADER) => l.extend(read_shader(&mut r).map(|s| (digest(b) as u64 | 1, s))),
+                Some(SHADER) => l.extend(read_shader(&mut r).map(|s| (number(b), s))),
                 Some(PIPELINE) => p.extend(read_pipeline(&mut r)),
                 _ => {}
             }
@@ -406,7 +589,9 @@ pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, (Vec<u32>, u32, O
 
 /// A drawing program in the renderer's form (a pixel program with its facts, a vertex program with its start instance's SGPR): its
 /// module, its decoded words, what they reach.
-pub fn drawing_module(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, windows: bool, barycentric: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+pub fn drawing_module(p: &Drawing, windows: bool, barycentric: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+    let Drawing { code, rsrc2, pixel, start, formats } = p;
+    let (rsrc2, pixel, start) = (*rsrc2, pixel.as_ref(), *start);
     let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
     let user = crate::draws::Stage { address: 0, rsrc2, user: [0; 32] }.user_sgprs();
     let user_base = if pixel.is_some() { 0 } else { 8 };
@@ -418,6 +603,12 @@ pub fn drawing_module(code: &[u32], rsrc2: u32, pixel: Option<&crate::draws::Pix
     spec.wave64 = wave64(&insts);
     spec.resources = resources_for(&insts, &plan);
     spec.barycentric = barycentric;
+    if formats.any() {
+        spec.fixed = vec![0; plan.resources.len()];
+        for (r, w) in typed(&plan.resources).zip(formats.0) {
+            spec.fixed[r] = w;
+        }
+    }
     spec.base_instance_sgpr = start.filter(|_| pixel.is_none()).map(|s| user_base + s as u16);
     if let Some(f) = pixel {
         spec.wave64 = f.wave64;
@@ -501,12 +692,20 @@ fn first_words(r: &[u8]) -> Option<[u32; KEY_WORDS]> {
             i.0 = i.0.get(16..)?;
             i.words()?
         }
-        SHADER => read_shader(&mut i)?.0,
+        SHADER => read_shader(&mut i)?.code,
         _ => return None,
     };
     let mut f = [0; KEY_WORDS];
     f.iter_mut().zip(&code).for_each(|(a, b)| *a = *b);
     Some(f)
+}
+
+/// A pipeline with its vertex program made for a draw's formats, asked for: the general one's key, the programs, the formats.
+struct Asked {
+    key: GfxKey,
+    vs: Arc<Shader>,
+    ps: Option<Arc<Shader>>,
+    formats: Formats,
 }
 
 pub struct Programs {
@@ -524,6 +723,13 @@ pub struct Programs {
     rect_stages: Once<(u32, u32), Result<Arc<Module>, String>>,
     /// Graphics stages' programs by their numbers (`Shader::id`), for the store's pipelines.
     by_id: Mutex<HashMap<u64, Arc<Shader>>>,
+    /// Vertex programs made for a draw's formats, by the general one's number (`fixed`).
+    fixed: Mutex<Map<(u64, Formats), u64>>,
+    /// Pipelines of such asked for, in their order, those asked for before, and whoever makes them waits here.
+    asked: Mutex<(std::collections::VecDeque<Asked>, crate::quick::Set<(GfxKey, Formats)>, bool)>,
+    more_asked: Condvar,
+    /// How `fixed` goes: 0 not at all, 1 on a thread of its own, 2 at once (for tools).
+    pub fixes: std::sync::atomic::AtomicU32,
     /// Programs made, failed; microseconds translating and making pipelines; the longest making; programs and pipelines out of the store whole.
     pub counts: [AtomicU64; 6],
     /// The store's records made ahead so far, and all of them; the same by what each takes to compile (`weight`).
@@ -564,6 +770,10 @@ impl Programs {
             pipelines: Once::new(),
             rect_stages: Once::new(),
             by_id: Mutex::new(HashMap::new()),
+            fixed: Mutex::default(),
+            asked: Mutex::default(),
+            more_asked: Condvar::new(),
+            fixes: std::sync::atomic::AtomicU32::new(std::env::var("AGC_FORMATS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)),
             counts: Default::default(),
             warmed: Default::default(),
             weights: Default::default(),
@@ -586,8 +796,15 @@ impl Programs {
         if self.dumping() {
             return;
         }
+        let whole = match files::read(path) {
+            Ok(w) => w.unwrap_or_default(),
+            Err(e) => {
+                // (There, and not to be read now: a system without memory left. Taken for none it was begun anew, and all it held was gone.)
+                gpu::say(1, &format!("programs: the store at {} can't be read now ({e}): it stays as it is, and this start does without", path.display()));
+                return;
+            }
+        };
         self.made.open(&path.with_extension("made"), &crate::made::mark(&self.gpu.caps, self.windows));
-        let whole = std::fs::read(path).unwrap_or_default();
         let known = whole.starts_with(STORE);
         let (mut records, mut good) = (Vec::new(), STORE.len());
         let mut seen = std::collections::HashSet::new();
@@ -609,7 +826,7 @@ impl Programs {
                 o.0.extend_from_slice(STORE);
                 records.iter().for_each(|b| o.bytes(b));
                 let new = path.with_extension("new");
-                match std::fs::write(&new, &o.0).and_then(|_| std::fs::rename(&new, path)) {
+                match std::fs::write(&new, &o.0).and_then(|_| files::again(|| std::fs::rename(&new, path))) {
                     Ok(()) => good = o.0.len(),
                     Err(e) => gpu::say(1, &format!("programs: the store could not be written anew: {e}")),
                 }
@@ -617,7 +834,7 @@ impl Programs {
         }
         *self.stored.lock() = seen;
         *self.firsts.lock() = records.iter().filter_map(|r| first_words(r)).collect();
-        let opened = std::fs::OpenOptions::new().create(true).truncate(!known).write(true).open(path).and_then(|mut f| {
+        let opened = files::again(|| std::fs::OpenOptions::new().create(true).truncate(!known).write(true).open(path)).and_then(|mut f| {
             if !known {
                 f.write_all(STORE)?;
             }
@@ -629,7 +846,10 @@ impl Programs {
             Ok(f) => *self.store.lock() = Some(f),
             Err(e) => gpu::say(1, &format!("programs: the store at {} can't be written: {e}", path.display())),
         }
-        self.ahead(records, threads, "of the store", || {});
+        // (`threads` 0: nothing is made ahead, and what is met is kept all the same.)
+        if threads > 0 {
+            self.ahead(records, threads, "of the store", || {});
+        }
     }
 
     /// Records from elsewhere (`outline`) that the store at hand doesn't have yet: kept in it, and made on `threads` threads in the
@@ -668,7 +888,14 @@ impl Programs {
         gpu::say(0, &format!("programs: {n} programs and pipelines {whose} made ahead on {threads} threads"));
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
-        let (programs, pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
+        let (programs, mut pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
+        // (What draws were first drawn with until the program for their formats was there isn't needed again: made when it is met.)
+        let before = pipelines.len();
+        let covered = covered(&programs, &pipelines);
+        pipelines.retain(|r| !read_pipeline(&mut In(&r[4..])).is_some_and(|k| covered.contains(&k)));
+        let left_out = before - pipelines.len();
+        self.warmed[0].fetch_add(left_out, Relaxed);
+        self.weights[0].fetch_add(left_out as u64 * weight(&[PIPELINE as u8]), Relaxed);
         // (Those whose compiling needs much memory by themselves: each begins when there is room for it, the others go on meanwhile.)
         let (large, programs): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| need(r) > 0 && self.made.get(digest(r)).is_none());
         let large = (Mutex::new(large.into_iter().peekable()), Room::default());
@@ -753,8 +980,9 @@ impl Programs {
                 self.compute_made.get(d, || self.compute_counted(0, &code, [x, y, z], rsrc2, Some(d)));
             }
             Some(SHADER) => {
-                if let Some((code, rsrc2, pixel, start)) = read_shader(&mut i) {
-                    self.shader_made(r, 0, rsrc2, pixel.as_ref(), start, &code);
+                if let Some(p) = read_shader(&mut i) {
+                    let sh = self.shader_made(r, 0, &p).0;
+                    self.known_for(&p, &sh);
                 }
             }
             Some(PIPELINE) => {
@@ -1000,8 +1228,8 @@ impl Programs {
             return p.clone();
         }
         let code = Self::code(st.address, readable, read);
-        let r = shader_record(&code, st.rsrc2, pixel, start);
-        let (sh, new) = self.shader_made(&r, st.address, st.rsrc2, pixel, start, &code);
+        let r = shader_record(&code, st.rsrc2, pixel, start, &Formats::default());
+        let (sh, new) = self.shader_made(&r, st.address, &Drawing { code, rsrc2: st.rsrc2, pixel: pixel.copied(), start, formats: Formats::default() });
         if new {
             self.met(&r);
         }
@@ -1009,11 +1237,80 @@ impl Programs {
         sh
     }
 
-    fn shader_made(&self, record: &[u8], address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> (Arc<Shader>, bool) {
+    /// A vertex program made for formats is known by the general one's number from here on.
+    fn known_for(&self, p: &Drawing, sh: &Shader) {
+        if p.formats.any() && sh.error.is_none() {
+            let general = number(&shader_record(&p.code, p.rsrc2, None, p.start, &Formats::default()));
+            self.fixed.lock().insert((general, p.formats), sh.id);
+        }
+    }
+
+    /// The pipeline `key` of the general programs `vs` and `ps`, with the vertex program made for a draw's `formats` in its place. None: it isn't there (yet).
+    /// It is asked for then, and made on a thread of its own while the general one draws: the same picture, to the last bit.
+    pub fn fixed(self: &Arc<Self>, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Option<Arc<Pipeline>> {
+        let how = self.fixes.load(Relaxed);
+        if how == 0 || self.dumping() {
+            return None;
+        }
+        let there = |me: &Self| {
+            let id = *me.fixed.lock().get(&(vs.id, *formats))?;
+            me.pipelines.map.lock().get(&GfxKey { vs: id, ..*key }).cloned().flatten()
+        };
+        if let Some(p) = there(self) {
+            return p;
+        }
+        let ask = Asked { key: *key, vs: vs.clone(), ps: ps.cloned(), formats: *formats };
+        if how == 2 {
+            self.make_fixed(&ask);
+            return there(self).flatten();
+        }
+        let mut g = self.asked.lock();
+        if g.1.insert((*key, *formats)) {
+            g.0.push_back(ask);
+            if !std::mem::replace(&mut g.2, true) {
+                for _ in 0..2 {
+                    let me = self.clone();
+                    let _ = std::thread::Builder::new().name("render-formats".into()).spawn(move || loop {
+                        let ask = {
+                            let mut g = me.asked.lock();
+                            loop {
+                                match g.0.pop_front() {
+                                    Some(a) => break a,
+                                    None => me.more_asked.wait(&mut g),
+                                }
+                            }
+                        };
+                        me.make_fixed(&ask);
+                    });
+                }
+            }
+            drop(g);
+            self.more_asked.notify_one();
+        }
+        None
+    }
+
+    fn make_fixed(&self, a: &Asked) {
+        let mut i = In(&a.vs.of);
+        let Some(p) = i.u32().and_then(|_| read_shader(&mut i)) else { return };
+        let p = Drawing { formats: a.formats, ..p };
+        let r = shader_record(&p.code, p.rsrc2, None, p.start, &p.formats);
+        let (sh, new) = self.shader_made(&r, 0, &p);
+        if new {
+            self.met(&r);
+        }
+        self.known_for(&p, &sh);
+        if sh.error.is_none() {
+            let _ = self.pipeline(&GfxKey { vs: sh.id, ..a.key }, &sh, a.ps.as_deref());
+        }
+    }
+
+    fn shader_made(&self, record: &[u8], address: u64, p: &Drawing) -> (Arc<Shader>, bool) {
         let d = digest(record);
+        let (pixel, code) = (p.pixel.as_ref(), &p.code[..]);
         self.shaders_made.get(d, || {
             // (Its number by its content: the same at every start, as the store's pipelines name it.)
-            let sh = Arc::new(self.make_shader(d, record, address, rsrc2, pixel, start, code));
+            let sh = Arc::new(self.make_shader(d, record, address, p));
             self.counted(sh.error.is_none(), sh.times);
             self.took.lock().push((if pixel.is_some() { "pixel" } else { "vertex" }, sh.id, code.len() as u32, sh.times.0, sh.times.1));
             self.failed(if pixel.is_some() { "pixel" } else { "vertex" }, address, code, sh.error.as_deref());
@@ -1022,7 +1319,8 @@ impl Programs {
         })
     }
 
-    fn make_shader(&self, d: u128, record: &[u8], address: u64, rsrc2: u32, pixel: Option<&crate::draws::PixelFacts>, start: Option<u32>, code: &[u32]) -> Shader {
+    fn make_shader(&self, d: u128, record: &[u8], address: u64, p: &Drawing) -> Shader {
+        let (pixel, code) = (p.pixel.as_ref(), &p.code[..]);
         let t0 = std::time::Instant::now();
         let id = d as u64 | 1;
         // (What a pipeline that isn't in the store needs of it is made then.)
@@ -1035,6 +1333,7 @@ impl Programs {
             mrt_mask: f.mrt_mask,
             in_mask: f.in_mask,
             writes: f.writes,
+            typed: if pixel.is_none() && !p.formats.any() { Typed::of(&f.res) } else { Typed::default() },
             res: f.res,
             times,
             id,
@@ -1045,7 +1344,7 @@ impl Programs {
             return with(f, (0, 0));
         }
         let failed = |e: String| Shader { error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), id, ..Default::default() };
-        let (out, insts, plan) = match self.translated(address, code, || drawing_module(code, rsrc2, pixel, start, self.windows, self.gpu.caps.barycentric)) {
+        let (out, insts, plan) = match self.translated(address, code, || drawing_module(p, self.windows, self.gpu.caps.barycentric)) {
             Ok(x) => x,
             Err(e) => return failed(e),
         };
@@ -1082,8 +1381,8 @@ impl Programs {
         let made = || {
             let mut i = In(&sh.of);
             i.u32()?;
-            let (code, rsrc2, pixel, start) = read_shader(&mut i)?;
-            let (out, ..) = drawing_module(&code, rsrc2, pixel.as_ref(), start, self.windows, self.gpu.caps.barycentric).ok()?;
+            let p = read_shader(&mut i)?;
+            let (out, ..) = drawing_module(&p, self.windows, self.gpu.caps.barycentric).ok()?;
             self.gpu.module(&self.declared(out.spirv)).ok()
         };
         sh.module.get_or_init(made).as_ref()
@@ -1176,10 +1475,14 @@ impl Programs {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (has, all) = LOADED.lock().as_ref().map_or((0, 0), |l| (self.firsts.lock().iter().filter(|f| l.contains(*f)).count(), l.len()));
         let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
+        let (asked, waiting) = { let g = self.asked.lock(); (g.1.len(), g.0.len()) };
         format!(
-            "{} programs made, {} failed ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
+            "{} programs made, {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{})",
             c(0),
             c(1),
+            self.fixed.lock().len(),
+            asked,
+            waiting,
             c(5),
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
@@ -1304,6 +1607,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         dyn_classes: false,
         dyn_sampled: false,
         smem_unchecked: false,
+        fixed: Vec::new(),
         numbers: false,
     };
     s.numbers_form();
@@ -1341,17 +1645,67 @@ mod tests {
             early_tests: false,
             early_ok: true,
         };
-        let r = shader_record(&[1, 2, 3], 0x55, Some(&facts), None);
+        let general = Formats::default();
+        let r = shader_record(&[1, 2, 3], 0x55, Some(&facts), None, &general);
         let mut i = In(&r[4..]);
-        assert_eq!(read_shader(&mut i), Some((vec![1, 2, 3], 0x55, Some(facts), None)));
-        let v = shader_record(&[1, 2, 3], 0x55, None, Some(0));
-        assert_eq!(read_shader(&mut In(&v[4..])), Some((vec![1, 2, 3], 0x55, None, Some(0))));
+        let p = Drawing { code: vec![1, 2, 3], rsrc2: 0x55, pixel: Some(facts), start: None, formats: general };
+        assert_eq!(read_shader(&mut i), Some(p.clone()));
+        let v = shader_record(&[1, 2, 3], 0x55, None, Some(0), &general);
+        assert_eq!(read_shader(&mut In(&v[4..])), Some(Drawing { pixel: None, start: Some(0), ..p.clone() }));
         assert_ne!(digest(&r), digest(&v));
+        // Made for formats: another program, which the general one's pipelines are covered by.
+        let mut f = Formats::default();
+        f.put(1, 77 << 12 | 0xFAC);
+        f.put(2, 0xFAC);
+        let w = shader_record(&[1, 2, 3], 0x55, None, Some(0), &f);
+        assert_eq!(read_shader(&mut In(&w[4..])), Some(Drawing { pixel: None, start: Some(0), formats: f, ..p }));
+        let key = |vs: &[u8], ps: u64| GfxKey { vs: number(vs), ps, topology: 4, colors: [0; 8], blend: Default::default(), depth: 20, clamp: false, rect: None };
+        let pipes = [key(&v, 5), key(&w, 5), key(&v, 7)].map(|k| pipeline_record(&k)).to_vec();
+        assert_eq!(covered(&[r, v.clone(), w], &pipes).into_iter().collect::<Vec<_>>(), [key(&v, 5)]);
         let mut k = GfxKey { vs: 7, ps: 9, topology: 4, colors: [10, 0, 24, 0, 0, 0, 0, 0], blend: Default::default(), depth: 20, clamp: true, rect: Some((3, 0xFFFF)) };
         k.blend[2] = crate::draws::Blend { enable: true, color: [2, 6, 1], alpha: [2, 1, 5], mask: 7 };
         assert_eq!(read_pipeline(&mut In(&pipeline_record(&k)[4..])), Some(k));
         k.rect = None;
         assert_eq!(read_pipeline(&mut In(&pipeline_record(&k)[4..])), Some(k));
+    }
+
+    /// A draw's formats behind its SGPRs: two of them in a table a table names, one in the SGPRs, one that isn't written yet.
+    #[test]
+    fn a_draws_formats() {
+        use rdna::analysis::{Prov, Ptr, Resource};
+        let of = |p: Prov, formatted: bool| Resource { kind: ResKind::Buffer, dwords: vec![Prov::Unknown, Prov::Unknown, Prov::Unknown, p], written: false, read: true, formatted, atomic: false, table: None, extent: None };
+        let far = |at: u32| Prov::Mem(Ptr::Mem(Box::new(Ptr::User(2)), 0x20), at);
+        let res = [of(far(0x1C), true), of(far(0), false), of(far(0x4C), true), of(Prov::User(6), true), of(Prov::Unknown, true), of(far(0x5C), true)];
+        let t = Typed::of(&res);
+        assert_eq!((t.here.clone(), t.tables.len(), t.tables[0].from, t.tables[0].len), (vec![(2, 6)], 1, 0x1C, 17));
+        let read = |a: u64, out: &mut [u32]| {
+            for (k, w) in out.iter_mut().enumerate() {
+                *w = match a + 4 * k as u64 {
+                    0x1_0000_0020 => 0x500,
+                    0x1_0000_0024 => 0xABCD_0002,
+                    0x2_0000_051C => 0xFFF8_0000 | 13 << 12 | 0x3AC,
+                    0x2_0000_054C => 77 << 12 | 0xFAC,
+                    _ => 0,
+                };
+            }
+            true
+        };
+        let user = [9, 9, 0, 0xFFFF_0001, 9, 9, 56 << 12 | 0xFAC];
+        let f = t.read(&user, &read, &mut |_, _| None);
+        let k = rdna::translate::FIXED;
+        assert_eq!(f.0[..5], [k | 13 << 12 | 0x3AC, k | 77 << 12 | 0xFAC, k | 56 << 12 | 0xFAC, 0, 0]);
+        assert_eq!(f.words().len(), 3);
+        // (By the table's address alone the second time.)
+        let t = Typed::of(&res[..3]);
+        let mut memo = None;
+        let mut known = |a: u64, f: Option<&Formats>| match f {
+            Some(f) => { memo = Some((a, *f)); None }
+            None => memo.filter(|m| m.0 == a).map(|m| m.1),
+        };
+        let first = t.read(&user, &read, &mut known);
+        let nothing_there = |a: u64, out: &mut [u32]| a == 0x1_0000_0020 && read(a, out);
+        assert_eq!(t.read(&user, &nothing_there, &mut known), first);
+        assert!(first.any() && !t.read(&user, &|_, _| false, &mut |_, _| None).any());
     }
 
     /// The variants of samplers (`rdna::translate::native::SAMPLER_VARIANTS`) a module reads: what is added to a sampler's number times four.

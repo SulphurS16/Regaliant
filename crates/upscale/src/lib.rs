@@ -24,6 +24,7 @@ macro_rules! complain {
 
 pub mod dlss;
 pub mod fsr;
+pub mod generate;
 #[cfg(windows)]
 mod queues;
 pub mod xess;

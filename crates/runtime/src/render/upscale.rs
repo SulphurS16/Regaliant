@@ -52,6 +52,7 @@ fn note(m: Method, what: &str) -> PathBuf {
 
 /// An orderly end: a step under way was not what ended the game.
 pub fn leaving() {
+    super::generate::leaving();
     for (_, m, ..) in ALL {
         let _ = std::fs::remove_file(note(m, "trial"));
     }
@@ -142,6 +143,7 @@ pub fn opened(g: &'static gpulayer::Gpu) {
     }
     KNOWN.store(true, Relaxed);
     crate::info!("render: upscalers here: {}", l.join("; "));
+    super::generate::opened();
 }
 
 /// No device could be made with what they ask for.
@@ -265,11 +267,14 @@ struct State {
     /// What it was told of the last frame, by the frame's mark; the pictures it made since, between that frame and the next.
     now: Option<(u64, resolve::Named, resolve::Ask)>,
     between: usize,
+    /// Generated pictures are wanted (`Resolve::for_generated`); what the last frame without an upscaler named for them, with its mark.
+    generated: bool,
+    seen: Option<(u64, resolve::Named)>,
 }
 
 impl State {
     fn new(gpu: &'static gpulayer::Gpu) -> Result<State, String> {
-        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, targets: 0, wrong: [0; 2], lost: 0, trial: None, pictures: 0, now: None, between: 0 })
+        Ok(State { with: resolve::Resolve::new(gpu)?, last: None, flip: 0, cam: None, exposure: 0.0, method: Method::Off, size: (0, 0), made: 0, resets: 0, targets: 0, wrong: [0; 2], lost: 0, trial: None, pictures: 0, now: None, between: 0, generated: false, seen: None })
     }
 }
 
@@ -288,13 +293,13 @@ pub(super) fn step(program: u64) -> Option<resolve::Step> {
 
 /// Whether work of ours follows the dispatches of `program` (`agc::build::Host::follows`).
 pub fn follows(program: u64) -> bool {
-    active() && step(program) == Some(resolve::Step::Resolve)
+    (active() || super::generate::on()) && step(program) == Some(resolve::Step::Resolve)
 }
 
 /// Whether draws with this pixel program get commands of ours around them (`agc::build::Host::wraps`): the last passes, while the
 /// picture is larger than the scene is drawn.
 pub fn wraps(pixel: u64) -> bool {
-    (LARGER.load(Relaxed) || crate::pcsettings::ui_size() < 1.0) && step(pixel).is_some()
+    (LARGER.load(Relaxed) || crate::pcsettings::ui_size() < 1.0 || super::generate::on()) && step(pixel).is_some()
 }
 
 /// The last picture was made larger than its scene was drawn; an upscaler holds something.
@@ -313,7 +318,7 @@ pub fn around(regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32]) -> Optio
     let with = &mut g.as_mut()?.with;
     let r = match which {
         resolve::Step::Composite => with.composite(images, &read, regs, op, words),
-        resolve::Step::Output => with.output(images, space, &read, regs, crate::pcsettings::ui_size()),
+        resolve::Step::Output => with.output(images, space, &read, regs, op, words, crate::pcsettings::ui_size()),
         resolve::Step::Resolve => None,
     };
     COUNTS[if r.is_some() { 2 } else { 3 }].fetch_add(1, Relaxed);
@@ -357,11 +362,54 @@ fn cut(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
     }
 }
 
-/// The upscaler's work behind the game's anti-aliasing step (`agc::build::Host::behind`).
+/// Work behind the game's anti-aliasing step (`agc::build::Host::behind`): the upscaler's, and what generated pictures are made from.
 pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<agc::build::Behind> {
-    let k = crate::gpu::upscale::choice();
     let mut g = STATE.lock();
-    match picture(&mut g, k, regs, tag, drawn) {
+    let on = super::generate::on();
+    if let (true, None, Some(gpu)) = (on, g.as_ref(), super::gpu()) {
+        *g = State::new(gpu).inspect_err(|e| crate::error!("render: no generated pictures: {e}")).ok();
+    }
+    if let (Some(s), Some(images)) = (g.as_mut(), super::images())
+        && s.generated != on
+    {
+        s.generated = on;
+        s.with.for_generated(images, on);
+    }
+    let made = if active() { upscaled(&mut g, regs, tag, drawn) } else { None };
+    if !on {
+        return made;
+    }
+    let s = g.as_mut()?;
+    let flip = super::present::frames();
+    // (The upscaler's own commands have them already; without it the step's motion and depth by themselves.)
+    let (made, size) = match made {
+        Some(b) => (Some(b), s.size),
+        None => {
+            s.seen = None;
+            let images = super::images()?;
+            let user = regs.compute().user;
+            let n = resolve::Named::read(images, &read, [user[0], user[1]], drawn).ok().filter(|n| crate::gpu::upscale::main_view(n.size.0, n.size.1, flip))?;
+            let size = n.size;
+            s.seen = Some((tag, n.clone()));
+            (s.with.moves(n).inspect_err(|e| crate::warn!("render: no generated pictures for a frame: {e}")).ok(), size)
+        }
+    };
+    if let (true, Some(j)) = (made.is_some(), crate::jitter::marked(tag))
+        && let Some(cam) = j.cam
+    {
+        super::generate::frame(cam, pixels(&j, size));
+    }
+    made
+}
+
+/// What generated pictures are made from, as the frame's last steps left it.
+pub(super) fn for_generated<R>(f: impl FnOnce(&resolve::Resolve) -> Result<R, String>) -> Result<R, String> {
+    f(&STATE.lock().as_ref().ok_or("no step of the frame's was seen")?.with)
+}
+
+fn upscaled(g: &mut Option<State>, regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<agc::build::Behind> {
+    let k = crate::gpu::upscale::choice();
+    match picture(g, k, regs, tag, drawn) {
         Ok(Some(b)) => {
             COUNTS[0].fetch_add(1, Relaxed);
             Some(b)
@@ -395,7 +443,13 @@ pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<
 pub fn between(k: usize, n: usize, tag: u64) -> Option<agc::build::Behind> {
     let (images, space) = (super::images()?, super::space()?);
     let mut g = STATE.lock();
-    let s = g.as_mut().filter(|_| active())?;
+    let s = g.as_mut()?;
+    if let Some((_, n)) = s.seen.clone().filter(|x| x.0 == tag && super::generate::on()) {
+        return s.with.moves(n).ok();
+    }
+    if !active() {
+        return None;
+    }
     let (_, named, mut ask) = s.now.clone().filter(|x| x.0 == tag)?;
     // (All that moves is said to have gone from the frame's place to this picture's: the last picture between was on that way.)
     (ask.went, ask.reset, ask.again) = (1.0 / k as f32, false, true);
@@ -515,6 +569,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         crate::info!("render: frame {} is moved by {:.4} {:.4} points (mark {tag})", flip + 1, jitter.0, jitter.1);
     }
     let size = n.size;
+    s.seen = None;
     HELD.store(true, Relaxed);
     // (For the pictures between this frame and the next, once it has one of the upscaler's itself.)
     s.now = None;

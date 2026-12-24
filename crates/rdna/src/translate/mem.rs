@@ -565,6 +565,85 @@ fn place_load_format(tr: &mut T, p: super::Place, sr: u32, addr: Word, n: usize)
     Ok(out)
 }
 
+/// The same through a V# whose fourth word's bits are known (`Spec::fixed`): the element read in one go, each component taken from where it lies,
+/// by the same arithmetic as above to the last bit (a later pass draws where the depth is equal, whichever way its program reads). None: a
+/// format that isn't read here.
+fn place_load_fixed(tr: &mut T, p: super::Place, w3: u32, addr: Word, n: usize) -> R<Option<[Word; 4]>> {
+    let id = (w3 >> 12 & 0x7F) as u16;
+    let Some(bytes) = format::gfx10(id).filter(|f| !f.block && f.components() > 0).map(|f| f.bytes() as u32) else { return Ok(None) };
+    let row = super::format_row(id);
+    let whole = row.iter().any(|e| e[0] & super::FORMAT_WHOLE != 0);
+    // (4-7 name X-W, 0 zero, 1 one; other values this component.)
+    let from: Vec<Result<[u32; 2], u32>> = (0..n)
+        .map(|k| match w3 >> (3 * k) & 7 {
+            0 => Err(0),
+            1 => Err(if whole { 1 } else { 1f32.to_bits() }),
+            s => {
+                let e = row[if s >= 4 { s as usize & 3 } else { k }];
+                if e[0] & super::FORMAT_CONSTANT != 0 { Err(e[1]) } else { Ok(e) }
+            }
+        })
+        .collect();
+    let (u, f) = (tr.t.u32, tr.t.f32);
+    let z = tr.u(0);
+    let mut out = [z; 4];
+    let end = from.iter().flatten().map(|e| (e[0] & 0x7F) + (e[0] >> 8 & 0x3F)).max().unwrap_or(0);
+    // (An element of a dword or more lies on a dword. A smaller one may begin within it.)
+    let (dwords, low) = if end == 0 {
+        (Vec::new(), None)
+    } else if bytes >= 4 {
+        (place_load(tr, p, addr, end.div_ceil(32))?, None)
+    } else {
+        let k3 = tr.u(3);
+        let low = e(tr.b.bitwise_and(u, None, addr, k3))?;
+        let low = e(tr.b.shift_left_logical(u, None, low, k3))?;
+        (place_load(tr, p, addr, 1)?, Some(low))
+    };
+    for (slot, x) in out.iter_mut().zip(from) {
+        let [what, with] = match x {
+            Ok(x) => x,
+            Err(c) => {
+                *slot = tr.u(c);
+                continue;
+            }
+        };
+        let (at, width) = (what & 0x7F, what >> 8 & 0x3F);
+        let (dw, signed) = (dwords[(at / 32) as usize], what & super::FORMAT_SIGNED != 0);
+        let raw = if width == 32 {
+            dw
+        } else {
+            let a = tr.u(at % 32);
+            let a = match low {
+                Some(l) => e(tr.b.i_add(u, None, l, a))?,
+                None => a,
+            };
+            let w = tr.u(width);
+            if signed { e(tr.b.bit_field_s_extract(u, None, dw, a, w))? } else { e(tr.b.bit_field_u_extract(u, None, dw, a, w))? }
+        };
+        *slot = if what & super::FORMAT_HALF != 0 {
+            let s = tr.u(what >> 24 & 15);
+            let h = e(tr.b.shift_left_logical(u, None, raw, s))?;
+            let h = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
+            let h = e(tr.b.composite_extract(f, None, h, [0]))?;
+            tr.to_u(h)?
+        } else if what & super::FORMAT_SCALED != 0 {
+            let x = if signed { e(tr.b.convert_s_to_f(f, None, raw))? } else { e(tr.b.convert_u_to_f(f, None, raw))? };
+            let by = tr.f(f32::from_bits(with));
+            let x = e(tr.b.f_mul(f, None, x, by))?;
+            let x = if what & super::FORMAT_CLAMPED != 0 {
+                let m1 = tr.f(-1.0);
+                tr.glsl2(f, GLOp::FMax, x, m1)?
+            } else {
+                x
+            };
+            tr.to_u(x)?
+        } else {
+            raw
+        };
+    }
+    Ok(Some(out))
+}
+
 /// A test (`frame --needs`): the address of a buffer of [`MARK_SLOTS`] dwords in which programs note how far from each place they
 /// looked up they really come, in steps of 64 KiB of the card's addresses (dword (place >> 16) % `MARK_SLOTS`; 0: nowhere).
 pub static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3069,7 +3148,15 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
         }
         let n = comps.len();
         let v = if let Some(p) = place_of(tr, var).filter(|_| fmt == super::FORMAT_RT as u16) {
-            place_load_format(tr, p, ins.buf_srsrc() as u32, addr, n)?
+            let known = tr.spec.fixed.get(r).copied().filter(|w| w & super::FIXED != 0);
+            let v = match known {
+                Some(w) => place_load_fixed(tr, p, w, addr, n)?,
+                None => None,
+            };
+            match v {
+                Some(v) => v,
+                None => place_load_format(tr, p, ins.buf_srsrc() as u32, addr, n)?,
+            }
         } else if fmt == super::FORMAT_RT as u16 {
             load_formatted_rt(tr, var, addr, n)?
         } else {

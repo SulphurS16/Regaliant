@@ -63,6 +63,9 @@ static COUNTS: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
+    if n == 0 {
+        SHARE.store(1, Relaxed);
+    }
     if MODE.swap(n, Relaxed) != n {
         crate::info!("render: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
@@ -161,10 +164,11 @@ fn own_time(own: f64, busy: f64, each: f64) -> f64 {
 }
 
 /// The most pictures a second: the limit that is set, and the display's own rate (every picture is on it for a refresh at least: `present::how`).
+/// (Generated pictures are on the display as well, but the limit that is set is the game's own.)
 fn limit() -> f64 {
     use crate::gpu::tune;
     let set = if tune::uncapped() { f64::MAX } else { Some(tune::frame_cap()).filter(|&f| f > 0).map_or(59.94, |f| f as f64) };
-    set.min(display().unwrap_or(f64::MAX))
+    set.min(display().map_or(f64::MAX, |d| d / super::generate::share() as f64))
 }
 
 fn display() -> Option<f64> {
@@ -179,7 +183,7 @@ pub fn share() -> u32 {
 }
 /// The least time from one of the engine's frames to the next where no limit is set: so long that the display can show what comes between.
 pub fn least_apart() -> Duration {
-    match (share(), display()) {
+    match (share() * super::generate::share(), display()) {
         (n @ 2.., Some(hz)) => Duration::from_secs_f64(n as f64 / hz),
         _ => Duration::ZERO,
     }
@@ -202,7 +206,7 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
         let (more, longer, least) = if n > now { (1.3, 1.12, 16.9) } else { (1.12, 1.3, 17.6) };
         with(n) <= (own * longer).max(least) && shown(n) >= shown(n - 1) * more
     };
-    (1..=MOST as usize).take_while(|n| right(*n)).last().unwrap_or(0)
+    (1..=super::generate::most_between()).take_while(|n| right(*n)).last().unwrap_or(0)
 }
 
 // --- The view's edges ---------------------------------------------------------------------------------------------------------
@@ -1132,6 +1136,14 @@ fn rows(c: &crate::jitter::Cam) -> Rows {
     std::array::from_fn(|r| [c.right[r], c.up[r], c.fwd[r], c.pos[r]])
 }
 
+/// The camera `c` standing as `at` says, and seeing `wider` as far to every side.
+fn standing(c: &crate::jitter::Cam, at: &Rows, wider: f32) -> crate::jitter::Cam {
+    let column = |k: usize| std::array::from_fn(|r| at[r][k]);
+    let mut n = crate::jitter::Cam { right: column(0), up: column(1), fwd: column(2), pos: column(3), fov_y: 2.0 * ((c.fov_y / 2.0).tan() * wider).atan(), ..*c };
+    (n.proj[0][0], n.proj[1][1]) = (c.proj[0][0] / wider, c.proj[1][1] / wider);
+    n
+}
+
 /// `agc::build::Host::early`: the engine hands over a frame's first lists right after its camera is worked out: in the graphics queue the copies of all that moves (`between::THING`, the
 /// figures' bones, cloths), in a compute queue the skinning. What they write over that this frame's pictures may be drawn from is kept before that (`Kept`); without room for it they wait.
 /// `DS_RENDER_BETWEEN_AHEAD=0`: they wait always, and what moves goes on by its last step (diagnosis; `ahead` of `without`).
@@ -1416,6 +1428,15 @@ pub fn put_together(ticket: u64, pieces: usize, views: usize, strange: usize) {
 
 /// How the last pictures were made, by their numbers (`watching`: what a fault in one goes with).
 static MADE: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// So was picture `number` made.
+pub fn tell(number: u64, how: String) {
+    let mut m = MADE.lock();
+    m.push_back((number, how));
+    if m.len() > 128 {
+        m.pop_front();
+    }
+}
 
 /// How picture `number` was made; None: not one between two frames, or long ago.
 pub fn told(number: u64) -> Option<String> {
@@ -1844,6 +1865,7 @@ impl State {
         for k in 1..=p.n {
             let f = part(k);
             let now = there_at(f);
+            super::generate::between(f, standing(&p.cam, &now.to, now.wider));
             let Some((shown, number)) = super::present::more(p.index) else {
                 COUNTS[16].fetch_add((p.n + 1 - k) as u64, Relaxed);
                 break;
@@ -2418,31 +2440,6 @@ struct Times {
     /// The engine's frame shown last, when, and the time from one to the next.
     shown: Option<(u64, Instant)>,
     each: Duration,
-    /// When the last picture was handed over, and the times from each of the last ones to the next.
-    last: Option<Instant>,
-    gaps: VecDeque<Duration>,
-}
-
-impl Times {
-    fn handed_over(&mut self, now: Instant) {
-        if let Some(l) = self.last.replace(now) {
-            self.gaps.push_back(now - l);
-            if self.gaps.len() > 512 {
-                self.gaps.pop_front();
-            }
-        }
-    }
-    /// In words: how far apart the last pictures were handed over: the middle one of the times, how many of them were a quarter off it, the longest.
-    fn said(&self) -> String {
-        let mut l: Vec<f64> = self.gaps.iter().map(|g| g.as_secs_f64() * 1e3).collect();
-        if l.len() < 32 {
-            return String::new();
-        }
-        l.sort_by(f64::total_cmp);
-        let middle = l[l.len() / 2];
-        let off = l.iter().filter(|g| (*g - middle).abs() > 0.25 * middle).count();
-        format!("; the last {} pictures came {middle:.2} ms apart, {:.0} % of them a quarter off that, the longest {:.1}", l.len(), 100.0 * off as f64 / l.len() as f64, l[l.len() - 1])
-    }
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
@@ -2470,13 +2467,18 @@ pub fn done(ticket: u64) {
     WAKE.notify_all();
 }
 
+/// The time from one picture shown to the next, those the engine's frames and the pictures between them alike.
+pub fn each_shown() -> Duration {
+    let each = TIMES.lock().as_ref().map_or(Duration::ZERO, |t| t.each);
+    each / match MODE.load(Relaxed) { 0 => 1, AUTO => share(), n => n + 1 }
+}
+
 /// The engine's frame `number` was handed over: its pictures follow at their moments. (What was still to come before it went with it.)
 pub fn shown(number: u64) {
     let now = Instant::now();
     let mut g = TIMES.lock();
     let t = g.get_or_insert_default();
-    t.handed_over(now);
-    if MODE.load(Relaxed) == 0 {
+    if MODE.load(Relaxed) == 0 && super::generate::share() == 1 {
         return;
     }
     let late = t.coming.iter().filter(|c| c.number < number).count();
@@ -2514,7 +2516,6 @@ fn show() {
             continue;
         }
         t.coming.pop_front();
-        t.handed_over(now);
         COUNTS[8].fetch_add(1, Relaxed);
         drop(g);
         super::present::show(number);
@@ -2528,7 +2529,7 @@ pub fn status() -> String {
         return String::new();
     }
     let made = (c(1) + c(2)).max(1) as f64;
-    let (each, gaps) = TIMES.lock().as_ref().map_or((0.0, String::new()), |t| (t.each.as_secs_f64() * 1e3, t.said()));
+    let each = TIMES.lock().as_ref().map_or(0.0, |t| t.each.as_secs_f64() * 1e3);
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     let w = |i: usize| WENT[i].load(Relaxed);
     let went = if w(0) > 0 { format!("; {:.0} particles moved on in each, {:.0} pieces of ribbons with them, {:.0} stand, the longest step {:.2} m, {:.0} seen from so much nearer or further that they are dimmed otherwise", w(1) as f64 / w(0) as f64, w(2) as f64 / w(0) as f64, w(4) as f64 / w(0) as f64, w(3) as f64 / 1e3, w(5) as f64 / w(0) as f64) } else { String::new() };
@@ -2542,7 +2543,7 @@ pub fn status() -> String {
     let went = if c(23) > 0 { format!("{went}; {} BLOCKS OF THE VIEW LEFT WITH THE FRAME'S OWN CAMERA", c(23)) } else { went };
     let over = if c(17) > 0 { format!(", {} of the places their steps read written over by the engine before they were made", c(17)) } else { String::new() };
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{gaps}{over}{went}\n",
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{over}{went}\n",
         c(10), c(0), c(1), c(2), c(18), c(19) as f64 / 1e3 / made, c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
     )
 }

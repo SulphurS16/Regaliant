@@ -73,7 +73,8 @@ fn setting(app: &App, id: &str) -> Option<u32> {
 /// Sets PC settings in pcsettings.txt (its other lines kept as they are).
 fn set_settings(app: &App, values: &[(&str, u32)]) -> std::io::Result<()> {
     let path = app.paths.settings_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".into());
+    // (`Err`: it is there and can't be read now. Then nothing is written, and the player's settings stay.)
+    let text = files::read_text(&path)?.unwrap_or_else(|| "# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".into());
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     for (id, v) in values {
         let key = format!("Setting_PC_{id}");
@@ -86,7 +87,7 @@ fn set_settings(app: &App, values: &[(&str, u32)]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, lines.join("\n") + "\n")
+    files::replace(&path, (lines.join("\n") + "\n").as_bytes())
 }
 
 pub fn build(app: &mut App) {

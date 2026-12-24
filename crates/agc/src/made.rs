@@ -53,7 +53,11 @@ pub struct Made {
 impl Made {
     /// What the file at `path` knows, if it is this translator's; what is made from here on goes into it.
     pub fn open(&self, path: &std::path::Path, mark: &[u8; 16]) {
-        let whole = std::fs::read(path).unwrap_or_default();
+        let whole = match files::read(path) {
+            Ok(w) => w.unwrap_or_default(),
+            // (There, and not to be read now: left as it is, not begun anew.)
+            Err(e) => return gpu::say(1, &format!("programs: what was made can't be read now at {}: {e}", path.display())),
+        };
         let head = [&MAGIC[..], mark].concat();
         let (mut known, mut good) = (HashMap::new(), 0);
         if let Some(b) = whole.strip_prefix(&head[..]) {
@@ -65,7 +69,7 @@ impl Made {
                 good = whole.len() - i.0.len();
             }
         }
-        let opened = std::fs::OpenOptions::new().create(true).truncate(good == 0).write(true).open(path).and_then(|mut f| {
+        let opened = files::again(|| std::fs::OpenOptions::new().create(true).truncate(good == 0).write(true).open(path)).and_then(|mut f| {
             if good == 0 {
                 f.write_all(&head)?;
             } else {
@@ -234,6 +238,21 @@ mod tests {
         let m = Made::default();
         m.open(&path, &[1; 16]);
         assert_eq!((m.len(), m.get(b).as_deref()), (2, Some(&pipeline)));
+        drop(m);
+        // There and not to be read (here: a folder in its place): nothing is known, nothing begun anew, and it is whole once it can be read.
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let m = Made::default();
+        m.open(&path, &[1; 16]);
+        m.put(a, pipeline.clone());
+        assert!(m.is_empty() && path.is_dir());
+        drop(m);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        let m = Made::default();
+        m.open(&path, &[1; 16]);
+        assert_eq!(m.len(), 2);
         drop(m);
         // Another translator's.
         let m = Made::default();

@@ -979,7 +979,7 @@ pub fn init(path: &std::path::Path) {
             crate::warn!("input: {} not written ({e})", path.display());
         }
     }
-    let mut l = match std::fs::read_to_string(path) {
+    let mut l = match files::read_text(path).map(Option::unwrap_or_default) {
         Ok(text) => match parse_layout(&text) {
             Ok(l) => {
                 crate::info!("input: keyboard and mouse layout from {} ({} bindings; mouse look {}{}, sensitivity {}{}, invert y {})", path.display(), l.binds.len(), l.mouse_look, if l.mouse_raw { " (raw)" } else { "" }, l.sensitivity, l.sensitivity_y.map(|v| format!(" (vertical {v})")).unwrap_or_default(), l.invert_y);
@@ -990,7 +990,10 @@ pub fn init(path: &std::path::Path) {
                 parse_layout(DEFAULT_LAYOUT).expect("default layout")
             }
         },
-        Err(_) => parse_layout(DEFAULT_LAYOUT).expect("default layout"),
+        Err(e) => {
+            crate::warn!("input: {} can't be read now ({e}): the default layout for this session", path.display());
+            parse_layout(DEFAULT_LAYOUT).expect("default layout")
+        }
     };
     if let Ok(v) = std::env::var("DS_MOUSE_RAW") {
         l.mouse_raw = v != "0";
@@ -1106,8 +1109,8 @@ fn key_name(k: u8) -> String {
 /// The layout file written again (`render`).
 fn save(l: &Layout) -> Result<(), String> {
     let Some(path) = LAYOUT_PATH.lock().clone() else { return Ok(()) };
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_LAYOUT.to_string());
-    std::fs::write(&path, render(l, &text)).map_err(|e| format!("{}: {e}", path.display()))
+    let text = files::read_text(&path).map_err(|e| format!("{} can't be read now ({e}): nothing written", path.display()))?.unwrap_or_else(|| DEFAULT_LAYOUT.to_string());
+    files::replace(&path, render(l, &text).as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The layout file's text for `l`: the lines of `text` before its first binding kept (the

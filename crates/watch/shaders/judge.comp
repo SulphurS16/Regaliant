@@ -6,7 +6,7 @@
 #include "look.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Ways { ivec2 v[]; };
-const uint EACH = 26u, SUMS = 22u, WAY = 22u, OLD = 23u;
+const uint EACH = 27u, SUMS = 23u, WAY = 23u, OLD = 24u;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Cells { uint n[]; };
 layout(push_constant, scalar) uniform Constants {
     Ways late;      // from the one after to `mid`
@@ -151,8 +151,12 @@ void main() {
                 }
             }
         }
-        // Of the one after: how much detail it has, how far each point is from the one before it at the same place.
+        // How bright the place itself is in all three.
         float l = bright(b);
+        atomicAdd(sums[7], uint(255.0 * bright(look(before, p)) + 0.5));
+        atomicAdd(sums[8], uint(255.0 * bright(m) + 0.5));
+        atomicAdd(sums[22], uint(255.0 * l + 0.5));
+        // Of the one after: how much detail it has, how far each point is from the one before it at the same place.
         atomicAdd(sums[9], uint(255.0 * (abs(l - bright(look(after, p + ivec2(1, 0)))) + abs(l - bright(look(after, p + ivec2(0, 1))))) + 0.5));
         atomicAdd(sums[10], uint(255.0 * most(abs(b - m)) + 0.5));
     }

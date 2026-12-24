@@ -35,6 +35,25 @@ pub fn set(yes: bool) {
     crate::info!("render: watch: {}", if yes { "on" } else { "off" });
 }
 
+/// How much stronger something has to be to count while the camera goes so far between the picture before and the one after: things right before it pass within a
+/// picture. (From another port of the owner's.)
+fn ease(metres: f32, degrees: f32) -> f32 {
+    1.0 + ((metres - 0.03).max(0.0) / 0.03).powi(2) + ((degrees - 1.5).max(0.0) / 1.5).powi(2)
+}
+
+impl Eye {
+    /// The same for picture `number` and those `span` away.
+    fn ease(&self, number: u64, span: u64) -> f32 {
+        let of = |n: u64| self.cams.iter().find(|c| c.0 == n).map(|c| c.1);
+        let (Some(a), Some(b)) = (of(number.saturating_sub(span)), of(number + span)) else { return 1.0 };
+        let way = (0..3).map(|k| (b.pos[k] - a.pos[k]).powi(2)).sum::<f32>().sqrt();
+        let turn = (0..3).map(|k| a.fwd[k] * b.fwd[k]).sum::<f32>().clamp(-1.0, 1.0).acos().to_degrees();
+        // (Four pictures further off everything has gone further: by what it goes in two.)
+        let by = 1.0 / span as f32;
+        ease(way * by, turn * by)
+    }
+}
+
 /// Events of each kind whose pictures are kept, the strongest. (By kinds: a flame that dances, a `Flicker`, is in many places and would leave no room for the rest.)
 const MOST: usize = 8;
 
@@ -50,6 +69,8 @@ struct Eye {
     /// The card's words on their way, with the picture they come with; which of the last pictures were drawn between two frames.
     looks: VecDeque<(u64, watch::Look)>,
     between: VecDeque<(u64, bool)>,
+    /// Where the engine's camera was as each of the last pictures was handed over: how quick it is (`ease`).
+    cams: VecDeque<(u64, crate::jitter::Cam)>,
     wants: Vec<Want>,
     copies: VecDeque<(u64, Want, Vec<watch::Copy>)>,
 }
@@ -59,7 +80,7 @@ static EYE: Mutex<Option<Eye>> = Mutex::new(None);
 enum Job {
     /// Pictures of another size from now on.
     Anew((u32, u32), (u32, u32)),
-    Look(watch::Look, bool),
+    Look(watch::Look, bool, f32),
     End(mpsc::Sender<()>),
 }
 
@@ -89,7 +110,7 @@ pub fn take(c: &mut Commands, image: &Image, linear: bool, number: u64, between:
             Ok(w) => {
                 crate::info!("render: watch: pictures of {}x{} from frame {number} on, {} MiB of the card's memory", size.0, size.1, w.bytes() >> 20);
                 send(Job::Anew(size, w.grid()));
-                *g = Some(Eye { watch: w, looks: VecDeque::new(), between: VecDeque::new(), wants: Vec::new(), copies: VecDeque::new() });
+                *g = Some(Eye { watch: w, looks: VecDeque::new(), between: VecDeque::new(), cams: VecDeque::new(), wants: Vec::new(), copies: VecDeque::new() });
             }
             Err(e) => {
                 COUNTS[2].fetch_add(1, Relaxed);
@@ -114,6 +135,12 @@ pub fn take(c: &mut Commands, image: &Image, linear: bool, number: u64, between:
     if e.between.len() > 64 {
         e.between.pop_front();
     }
+    if let Some(c) = crate::jitter::marked(crate::jitter::mark()).and_then(|j| j.cam) {
+        e.cams.push_back((number, c));
+        if e.cams.len() > 64 {
+            e.cams.pop_front();
+        }
+    }
     match e.watch.take(c, image, number) {
         Ok(l) => {
             COUNTS[0].fetch_add(1, Relaxed);
@@ -136,7 +163,8 @@ pub fn shown(number: u64) {
     while e.looks.front().is_some_and(|l| l.0 <= number) {
         let (_, l) = e.looks.pop_front().unwrap();
         let between = e.between.iter().any(|b| *b == (l.number, true));
-        send(Job::Look(l, between));
+        let ease = e.ease(l.number, l.span);
+        send(Job::Look(l, between, ease));
     }
     while e.copies.front().is_some_and(|l| l.0 <= number) {
         let (_, w, l) = e.copies.pop_front().unwrap();
@@ -245,6 +273,7 @@ fn worth(f: &Found) -> f32 {
         // (Ghosting is a fault however little of the picture it takes: the owner, 2026-12-23.)
         Kind::Double => 10.0,
         Kind::Flicker => 2.0,
+        Kind::Unlike => 3.0,
     }
 }
 
@@ -252,6 +281,8 @@ fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
     let how = if f.kind == Kind::Flicker {
         format!(", restless in {:.0} % of them", 100.0 * f.often)
+    } else if f.kind == Kind::Unlike {
+        format!(", in the pictures between always {} by {:.1} of 255", if f.often > 0.0 { "brighter" } else { "darker" }, f.often.abs())
     } else if f.span > 1 {
         ", against those four before and after".into()
     } else {
@@ -325,11 +356,11 @@ fn judging(from: mpsc::Receiver<Job>) {
                 judge = Some(Judge::new(size, grid));
                 set = settings();
             }
-            Job::Look(l, between) => {
+            Job::Look(l, between, ease) => {
                 let Some(j) = &mut judge else { continue };
                 let (number, span) = (l.number, l.span);
                 let was = j.seen;
-                let found = j.look(number, span, &l.cells(), between);
+                let found = j.look(number, span, &l.cells(), between, ease);
                 // (Of every picture in between while things move, a line: how far on its way it was, how many of its parts showed the picture before as well.)
                 let (parts, double) = (j.seen.parts[0] - was.parts[0], j.seen.double[0] - was.double[0]);
                 if span == 1 && between && (parts >= 20 || j.seen.between > was.between) && let Some(d) = &dir {
@@ -361,7 +392,7 @@ fn judging(from: mpsc::Receiver<Job>) {
                     let (e, keep) = j.put(f);
                     if e.times == 1 && !told.contains_key(&e.id) {
                         COUNTS[3].fetch_add(1, Relaxed);
-                        told.insert(e.id, format!("{:.1} s, {}; {}; picture {}", crate::log::elapsed_ms() / 1e3, place(), settings(), made(f.number)));
+                        told.insert(e.id, format!("{:.1} s, {}; ease {ease:.1}; {}; picture {}", crate::log::elapsed_ms() / 1e3, place(), settings(), made(f.number)));
                         if COUNTS[3].load(Relaxed) <= 200 {
                             crate::info!("render: watch: #{} {} of {:.0} in frame {} at {:?}", before + e.id, f.kind.name(), f.by, f.number, f.at);
                         }
@@ -372,7 +403,7 @@ fn judging(from: mpsc::Receiver<Job>) {
                     if e.times > 1 && let Some(t) = told.get_mut(&e.id) {
                         *t += &format!("; worse in {}", made(f.number));
                     }
-                    let (id, w) = (before + e.id, worth(&f));
+                    let (id, w) = (before + e.id, worth(&f) / ease.max(1.0));
                     let Some(d) = &dir else { continue };
                     // (The first of an event, and in another file its worst: what it looks like as a rule may be another thing.)
                     let file = d.join(format!("{id:03}-{}{}.png", f.kind.name(), if e.times > 1 { "-worst" } else { "" }));

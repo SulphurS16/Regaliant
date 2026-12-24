@@ -6,7 +6,7 @@
 //! player's own copy of the game gives the words again (`filled`): the records are then the same bytes as the runs' were.
 
 use crate::keep::{In, Out};
-use crate::programs::{dead, digest_of, COMPUTE, PIPELINE, SHADER, STORE};
+use crate::programs::{dead, digest_of, COMPUTE, FORMATS, PIPELINE, SHADER, STORE};
 use std::collections::HashMap;
 
 /// An outline's first bytes (its form's number last); after them its records, compressed.
@@ -18,13 +18,15 @@ fn digest(w: &[u32]) -> u64 {
     (digest_of(w) >> 64) as u64
 }
 
-/// Where a program's record keeps its words: the bytes before their number. (`programs`' records: the words come last.)
+/// Where a program's record keeps its words: the bytes before their number. (`programs`' records: the words come last. A vertex program made for a
+/// draw's formats has those before them, a pixel program its facts.)
 fn split(record: &[u8]) -> Option<(&[u8], Vec<u32>)> {
     // (A compute program's head is five numbers long; a drawing program's ends where the number after it says what is left.)
     let at = |i: usize| record.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let head = match at(0)? {
         COMPUTE => 5,
         SHADER if at(3)? == 0 => 4,
+        SHADER if at(3)? == FORMATS => 5 + at(4)? as usize,
         SHADER => 15 + at(14)? as usize,
         _ => return None,
     };
@@ -140,7 +142,15 @@ impl Outline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::programs::{compute_record, shader_record};
+    use crate::programs::{compute_record, shader_record, Formats};
+
+    /// Two buffers' formats.
+    fn made_for() -> Formats {
+        let res = [6u16, 7].map(|i| rdna::analysis::Resource { kind: rdna::analysis::ResKind::Buffer, dwords: vec![rdna::analysis::Prov::Unknown, rdna::analysis::Prov::Unknown, rdna::analysis::Prov::Unknown, rdna::analysis::Prov::User(i)], written: false, read: true, formatted: true, atomic: false, table: None, extent: None });
+        let f = crate::programs::Typed::of(&res).read(&[0, 0, 0, 0, 0, 0, 13 << 12 | 0x3AC, 77 << 12 | 0xFAC], &|_, _| false, &mut |_, _| None);
+        assert!(f.any());
+        f
+    }
 
     #[test]
     fn records_come_back_with_the_games_words() {
@@ -153,7 +163,7 @@ mod tests {
             early_tests: true,
             early_ok: false,
         };
-        let records = [compute_record(&long, [8, 8, 1], 5), shader_record(&long[..20], 9, Some(&facts), None), shader_record(&[7, 8, 9], 1, None, Some(2)), {
+        let records = [compute_record(&long, [8, 8, 1], 5), shader_record(&long[..20], 9, Some(&facts), None, &Formats::default()), shader_record(&[7, 8, 9], 1, None, Some(2), &made_for()), {
             let mut o = Out::default();
             o.u32(PIPELINE);
             o.u64(11);

@@ -103,7 +103,14 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
     let by_name: HashMap<String, (u32, Kind)> = defs.iter().map(|d| (d.name.clone(), (super::setting_hash(&d.name), d.kind))).collect();
     // Renamed settings: their values carried over unless the new name is set too.
     let mut carried: Vec<(u32, u32)> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    let (text, readable) = match files::read_text(&path) {
+        Ok(t) => (t, true),
+        Err(e) => {
+            crate::warn!("pc settings: {} can't be read now ({e}): the defaults for this session, and the file stays as it is", path.display());
+            (None, false)
+        }
+    };
+    if let Some(text) = text {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let Some((k, v)) = line.split_once('=') else { continue };
             // Sharpening (until 2026-11-14 an amount 0..1): the Sharpness option nearest to it.
@@ -132,7 +139,7 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
     let n = values.len();
     let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
     crate::info!("pc settings: {} settings, {n} set in {}", defs.len(), path.display());
-    *STORE.lock() = Some(Store { path: Some(path), defs, values });
+    *STORE.lock() = Some(Store { path: readable.then_some(path), defs, values });
 }
 
 /// Safe mode's store (the launcher's, for one start): every setting at its default but those in
@@ -276,7 +283,7 @@ fn set(hash: u32, bits: u32) -> bool {
         let text: String = std::iter::once("# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".to_string())
             .chain(names.iter().map(|(n, k, v)| format!("{n} = {}\n", fmt(*k, *v))))
             .collect();
-        if let Err(e) = std::fs::write(p, text) {
+        if let Err(e) = files::replace(p, text.as_bytes()) {
             crate::warn!("pc settings: write {}: {e}", p.display());
         }
     }

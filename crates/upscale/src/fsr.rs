@@ -21,6 +21,7 @@ struct Api {
     create: CreateFn,
     destroy: DestroyFn,
     dispatch: DispatchFn,
+    configure: DispatchFn,
 }
 
 // (Function pointers into a library loaded for the session.)
@@ -41,6 +42,7 @@ fn api() -> Result<&'static Api, String> {
             create: std::mem::transmute::<*const c_void, CreateFn>(crate::symbol(lib, "ffxCreateContext")?),
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(crate::symbol(lib, "ffxDestroyContext")?),
             dispatch: std::mem::transmute::<*const c_void, DispatchFn>(crate::symbol(lib, "ffxDispatch")?),
+            configure: std::mem::transmute::<*const c_void, DispatchFn>(crate::symbol(lib, "ffxConfigure")?),
         })
     })
     .as_ref()
@@ -265,5 +267,239 @@ impl Drop for Fsr {
         if let Ok(a) = api() {
             unsafe { (a.destroy)(&mut self.ctx, std::ptr::null()) };
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pictures between two (`generate`): FSR Frame Generation, without its swapchain (`NO_SWAPCHAIN`): the picture alone
+
+const GENERATOR: &str = "amd_fidelityfx_framegeneration_vk.dll";
+const TYPE_CREATE_GENERATION: u64 = 0x0002_0001;
+const TYPE_CONFIGURE_GENERATION: u64 = 0x0002_0002;
+const TYPE_DISPATCH_GENERATION: u64 = 0x0002_0003;
+const TYPE_PREPARE_GENERATION: u64 = 0x0002_000C;
+const TYPE_GENERATION_VERSION: u64 = 0x0002_000E;
+/// The headers' version these structures are from (4.0.2).
+const GENERATION_VERSION: u32 = 4 << 22 | 2;
+const GENERATION_DEPTH_INVERTED: u32 = 1 << 3;
+const GENERATION_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+/// The library makes the picture and leaves the window alone.
+const NO_SWAPCHAIN: u32 = 1 << 3;
+
+#[repr(C)]
+struct CreateGeneration {
+    header: Header,
+    flags: u32,
+    display: Dim,
+    max_render: Dim,
+    format: u32,
+}
+
+#[repr(C)]
+struct Version {
+    header: Header,
+    version: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+#[repr(C)]
+struct ConfigureGeneration {
+    header: Header,
+    swapchain: *mut c_void,
+    present_callback: *const c_void,
+    present_context: *mut c_void,
+    generation_callback: *const c_void,
+    generation_context: *mut c_void,
+    enabled: bool,
+    allow_async: bool,
+    bare: Resource,
+    flags: u32,
+    only_generated: bool,
+    rect: Rect,
+    frame: u64,
+}
+
+#[repr(C)]
+struct PrepareGeneration {
+    header: Header,
+    frame: u64,
+    flags: u32,
+    command_list: *mut c_void,
+    render: Dim,
+    jitter: [f32; 2],
+    mv_scale: [f32; 2],
+    dt_ms: f32,
+    reset: bool,
+    near: f32,
+    far: f32,
+    fov_y: f32,
+    meters: f32,
+    depth: Resource,
+    motion: Resource,
+    pos: [f32; 3],
+    up: [f32; 3],
+    right: [f32; 3],
+    fwd: [f32; 3],
+}
+
+#[repr(C)]
+struct DispatchGeneration {
+    header: Header,
+    command_list: *mut c_void,
+    picture: Resource,
+    outputs: [Resource; 4],
+    generated: u32,
+    reset: bool,
+    /// 0 an ordinary display's, 1 HDR10's.
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: Rect,
+    frame: u64,
+}
+
+/// Whether FSR's frame generation can run here.
+pub(crate) fn generates() -> Result<(), String> {
+    if !crate::folders().iter().any(|d| d.join(GENERATOR).is_file()) {
+        return Err(format!("AMD's {GENERATOR} is not in the upscalers folder"));
+    }
+    crate::available(crate::Method::Fsr)
+}
+
+/// FSR Frame Generation for one size of pictures.
+pub(crate) struct Between {
+    ctx: Context,
+    key: crate::generate::Key,
+}
+
+// (Used by one thread at a time.)
+unsafe impl Send for Between {}
+
+impl Between {
+    pub fn new(key: crate::generate::Key) -> Result<Between, String> {
+        let a = api()?;
+        // (By its path, before the loader looks for it by its name.)
+        static LOADED: OnceLock<Result<isize, String>> = OnceLock::new();
+        LOADED.get_or_init(|| crate::load_library(GENERATOR)).as_ref().map_err(|e| e.clone())?;
+        let c = ctx();
+        let format = surface_format(key.format);
+        if format == 0 {
+            return Err(format!("FSR knows no pictures in {:?}", key.format));
+        }
+        let mut backend = CreateBackendVk {
+            header: Header { ty: TYPE_BACKEND_VK, next: std::ptr::null_mut() },
+            device: VkDeviceContext { device: c.device.handle(), pdev: c.pdev, get_device_proc_addr: c.instance.fp_v1_0().get_device_proc_addr },
+        };
+        let mut version = Version { header: Header { ty: TYPE_GENERATION_VERSION, next: &mut backend.header }, version: GENERATION_VERSION };
+        let mut desc = CreateGeneration {
+            header: Header { ty: TYPE_CREATE_GENERATION, next: &mut version.header },
+            flags: GENERATION_DEPTH_INVERTED | if key.hdr { GENERATION_HIGH_DYNAMIC_RANGE } else { 0 },
+            display: Dim { w: key.size.0, h: key.size.1 },
+            max_render: Dim { w: key.render.0, h: key.render.1 },
+            format,
+        };
+        let mut ctx: Context = std::ptr::null_mut();
+        let r = unsafe { (a.create)(&mut ctx, &mut desc.header, std::ptr::null()) };
+        if r != 0 || ctx.is_null() {
+            return Err(format!("FSR Frame Generation not made ({r})"));
+        }
+        Ok(Between { ctx, key })
+    }
+}
+
+impl crate::generate::Generator for Between {
+    fn most(&self) -> u32 {
+        1
+    }
+
+    fn generate(&mut self, cb: vk::CommandBuffer, g: &crate::generate::Given, to: &[Img]) -> Result<(), String> {
+        let a = api()?;
+        let list = ash::vk::Handle::as_raw(cb) as *mut c_void;
+        let whole = Rect { left: 0, top: 0, width: self.key.size.0 as i32, height: self.key.size.1 as i32 };
+        let said = |what: &str, r: u32| if r == 0 { Ok(()) } else { Err(format!("FSR Frame Generation: {what} returned {r}")) };
+        let c = ConfigureGeneration {
+            header: Header { ty: TYPE_CONFIGURE_GENERATION, next: std::ptr::null_mut() },
+            swapchain: std::ptr::null_mut(),
+            present_callback: std::ptr::null(),
+            present_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_context: std::ptr::null_mut(),
+            enabled: true,
+            allow_async: false,
+            bare: g.bare.map_or(NO_RESOURCE, |i| resource(i, USAGE_READ_ONLY)),
+            flags: NO_SWAPCHAIN,
+            only_generated: false,
+            rect: whole,
+            frame: g.number,
+        };
+        // SAFETY: the descriptions live through the calls; the context is this thread's for now; the images are in the general layout.
+        said("its setting", unsafe { (a.configure)(&mut self.ctx, &c.header) })?;
+        let v = &g.camera;
+        let p = PrepareGeneration {
+            header: Header { ty: TYPE_PREPARE_GENERATION, next: std::ptr::null_mut() },
+            frame: g.number,
+            flags: 0,
+            command_list: list,
+            render: Dim { w: g.render.0, h: g.render.1 },
+            jitter: [g.jitter.0, g.jitter.1],
+            mv_scale: [g.scale.0, g.scale.1],
+            dt_ms: g.dt_ms.clamp(1.0, 100.0),
+            reset: g.before.is_none(),
+            near: v.near,
+            far: v.far,
+            fov_y: v.fov_y,
+            meters: 1.0,
+            depth: resource(g.depth, USAGE_READ_ONLY),
+            motion: resource(g.motion, USAGE_READ_ONLY),
+            pos: v.pos,
+            up: v.up,
+            right: v.right,
+            fwd: v.fwd,
+        };
+        said("its preparation", unsafe { (a.dispatch)(&mut self.ctx, &p.header) })?;
+        let Some(o) = to.first() else { return Ok(()) };
+        let d = DispatchGeneration {
+            header: Header { ty: TYPE_DISPATCH_GENERATION, next: std::ptr::null_mut() },
+            command_list: list,
+            picture: resource(g.picture, USAGE_READ_ONLY),
+            outputs: [resource(o, USAGE_UAV), NO_RESOURCE, NO_RESOURCE, NO_RESOURCE],
+            generated: 1,
+            reset: g.before.is_none(),
+            transfer: self.key.hdr as u32,
+            luminance: if self.key.hdr { [0.0, 1000.0] } else { [0.0, 0.0] },
+            rect: whole,
+            frame: g.number,
+        };
+        said("the picture", unsafe { (a.dispatch)(&mut self.ctx, &d.header) })
+    }
+}
+
+impl Drop for Between {
+    fn drop(&mut self) {
+        if let Ok(a) = api() {
+            unsafe { (a.destroy)(&mut self.ctx, std::ptr::null()) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// The structures' sizes and fields' places as the headers' C layout has them (64 bits).
+    #[test]
+    fn as_the_headers_lay_them_out() {
+        assert_eq!((size_of::<Resource>(), size_of::<CreateGeneration>(), size_of::<Version>()), (48, 40, 24));
+        assert_eq!([offset_of!(ConfigureGeneration, enabled), offset_of!(ConfigureGeneration, bare), offset_of!(ConfigureGeneration, flags), offset_of!(ConfigureGeneration, rect), offset_of!(ConfigureGeneration, frame), size_of::<ConfigureGeneration>()], [56, 64, 112, 120, 136, 144]);
+        assert_eq!([offset_of!(PrepareGeneration, command_list), offset_of!(PrepareGeneration, dt_ms), offset_of!(PrepareGeneration, depth), offset_of!(PrepareGeneration, pos), size_of::<PrepareGeneration>()], [32, 64, 88, 184, 232]);
+        assert_eq!([offset_of!(DispatchGeneration, picture), offset_of!(DispatchGeneration, outputs), offset_of!(DispatchGeneration, generated), offset_of!(DispatchGeneration, transfer), offset_of!(DispatchGeneration, rect), offset_of!(DispatchGeneration, frame), size_of::<DispatchGeneration>()], [24, 72, 264, 272, 284, 304, 312]);
     }
 }
