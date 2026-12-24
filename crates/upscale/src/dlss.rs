@@ -193,6 +193,13 @@ pub fn extensions() -> (Vec<CString>, Vec<CString>) {
     .clone()
 }
 
+/// Held while NGX is at work on something of ours: it isn't made for several threads at once, and here sizes are asked for on
+/// a thread of their own while the frames go on.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// NGX initialized for the port's device (once).
 fn init() -> Result<&'static Ngx, String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -289,6 +296,7 @@ fn resource(i: &Img, rw: bool) -> Resource {
 /// (NGX_DLSS_GET_OPTIMAL_SETTINGS of the SDK's helpers).
 pub fn range(render: (u32, u32), output: (u32, u32)) -> Result<((u32, u32), (u32, u32)), String> {
     let n = init()?;
+    let _alone = alone();
     let mut cap: *mut Param = std::ptr::null_mut();
     if !ok(unsafe { (n.capability_parameters)(&mut cap) }) || cap.is_null() {
         return Err("NGX gave no capabilities".into());
@@ -345,6 +353,7 @@ fn perf_quality(k: Key) -> i32 {
 impl Dlss {
     pub fn new(k: Key) -> Result<Dlss, String> {
         let n = init()?;
+        let _alone = alone();
         let mut params: *mut Param = std::ptr::null_mut();
         if !ok(unsafe { (n.allocate_parameters)(&mut params) }) || params.is_null() {
             return Err("NGX gave no parameter object".into());
@@ -356,6 +365,7 @@ impl Dlss {
 impl Backend for Dlss {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String> {
         let n = init()?;
+        let _alone = alone();
         let p = unsafe { &mut *self.params };
         if self.handle.is_null() {
             // (The feature is made in the frame's command buffer. The scene
@@ -419,6 +429,7 @@ impl Backend for Dlss {
 impl Drop for Dlss {
     fn drop(&mut self) {
         if let Ok(n) = ngx() {
+            let _alone = alone();
             unsafe {
                 if !self.handle.is_null() {
                     (n.release_feature)(self.handle);

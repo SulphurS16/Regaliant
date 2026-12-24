@@ -24,6 +24,8 @@ macro_rules! complain {
 
 pub mod dlss;
 pub mod fsr;
+#[cfg(windows)]
+mod queues;
 pub mod xess;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,8 +101,15 @@ static DEVICE: OnceLock<Device> = OnceLock::new();
 pub(crate) fn device() -> &'static Device {
     DEVICE.get().expect("a device for the upscalers")
 }
+static GPU: OnceLock<&'static gpu::Gpu> = OnceLock::new();
+/// The renderer's side of it (`queues.rs`).
+#[cfg(windows)]
+pub(crate) fn gpu() -> Option<&'static gpu::Gpu> {
+    GPU.get().copied()
+}
 /// Takes the device the port has opened.
-pub fn attach(g: &gpu::Gpu) {
+pub fn attach(g: &'static gpu::Gpu) {
+    let _ = GPU.set(g);
     let r = g.raw();
     let _ = DEVICE.set(Device { instance: r.instance.clone(), pdev: r.physical, device: r.device.clone() });
 }

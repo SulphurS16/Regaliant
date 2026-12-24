@@ -6,10 +6,14 @@
 //! device extensions and features (`extensions`, `device_features`), and
 //! takes its inputs in SHADER_READ_ONLY_OPTIMAL (transitioned around its
 //! call: the port keeps images in GENERAL).
+//!
+//! It isn't made for several threads at once (its developer guide, "Thread safety"), and
+//! contexts are made on a thread of their own here, sizes asked for on another: `ALONE`
+//! lets one in at a time. What it submits itself goes through `queues`.
 
 use ash::vk;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::{Backend, Frame, Img, Key};
 use crate::device as ctx;
@@ -25,6 +29,14 @@ const FLAG_LDR_INPUT_COLOR: u32 = 1 << 6;
 const FLAG_ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
 
 type Context = *mut c_void;
+
+/// Held while the library is at work on a context (but for the calls before the device is made).
+/// Until 2026-12-23 two quick changes could start it twice at once: what is still being made
+/// for the setting before is let go only once it is there.
+static ALONE: Mutex<()> = Mutex::new(());
+fn alone() -> MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct Api {
     instance_extensions: unsafe extern "C" fn(*mut u32, *mut *const *const c_char, *mut u32) -> i32,
@@ -49,6 +61,9 @@ fn api() -> Result<&'static Api, String> {
     }
     API.get_or_init(|| unsafe {
         let lib = crate::load_library("libxess.dll")?;
+        // (Before it takes any function of Vulkan's: it uses the renderer's queue.)
+        #[cfg(windows)]
+        crate::queues::guard(lib).map_err(|e| format!("Intel XeSS can't run beside the renderer: {e}"))?;
         let s = |n: &str| crate::symbol(lib, n);
         Ok(Api {
             instance_extensions: std::mem::transmute(s("xessVKGetRequiredInstanceExtensions")?),
@@ -172,6 +187,7 @@ pub fn range(render: (u32, u32), output: (u32, u32)) -> Result<Option<((u32, u32
     }
     let a = api()?;
     let c = ctx();
+    let _alone = alone();
     let mut x: Context = std::ptr::null_mut();
     let r = unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), &mut x) };
     if r != 0 || x.is_null() {
@@ -203,6 +219,7 @@ impl Xess {
     pub fn new(k: Key) -> Result<Xess, String> {
         let a = api()?;
         let c = ctx();
+        let _alone = alone();
         let mut x: Context = std::ptr::null_mut();
         let r = unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), &mut x) };
         if r != 0 || x.is_null() {
@@ -289,7 +306,6 @@ fn transition(cb: vk::CommandBuffer, images: &[vk::Image], to_read: bool) {
 impl Backend for Xess {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String> {
         let a = api()?;
-        unsafe { (a.set_velocity_scale)(self.ctx, f.mv_scale.0, f.mv_scale.1) };
         let p = ExecParams {
             color: info(f.color),
             velocity: info(f.mv),
@@ -314,7 +330,11 @@ impl Backend for Xess {
         inputs.extend(f.mask.map(|m| m.image));
         inputs.extend(f.exposure.map(|m| m.image));
         transition(cb, &inputs, true);
-        let r = unsafe { (a.execute)(self.ctx, cb, &p) };
+        let r = {
+            let _alone = alone();
+            unsafe { (a.set_velocity_scale)(self.ctx, f.mv_scale.0, f.mv_scale.1) };
+            unsafe { (a.execute)(self.ctx, cb, &p) }
+        };
         transition(cb, &inputs, false);
         if r != 0 {
             return Err(format!("xessVKExecute returned {r}"));
@@ -325,8 +345,21 @@ impl Backend for Xess {
 
 impl Drop for Xess {
     fn drop(&mut self) {
-        if let Ok(a) = api() {
+        let Ok(a) = api() else { return };
+        // (Never waited for here: whoever drops it makes the frames, and another one being made takes seconds.)
+        let free = match ALONE.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if free.is_some() {
             unsafe { (a.destroy)(self.ctx) };
+            return;
         }
+        let x = self.ctx as usize;
+        std::thread::spawn(move || {
+            let _alone = alone();
+            unsafe { (a.destroy)(x as Context) };
+        });
     }
 }

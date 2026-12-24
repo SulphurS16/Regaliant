@@ -321,6 +321,17 @@ impl Gpu {
         Ok(n)
     }
 
+    /// `f` while nobody else uses `q`: for a library that submits work of its own to the device's queues. None of ours, or none: nobody uses any of them.
+    pub fn alone<T>(&self, q: vk::Queue, f: impl FnOnce() -> T) -> T {
+        let held = self.queue.lock();
+        let shows = self.shows.as_ref();
+        if held.contains(&q) && q != vk::Queue::null() {
+            return f();
+        }
+        let _shows = shows.map(|s| s.lock());
+        f()
+    }
+
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
         f(q[0])
