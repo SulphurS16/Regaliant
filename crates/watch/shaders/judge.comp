@@ -132,12 +132,15 @@ void main() {
             uvec3 x[3] = uvec3[3](uvec3(1023.0 * look(before, o) + 0.5), uvec3(1023.0 * m + 0.5), uvec3(1023.0 * look(after, n) + 0.5));
             for (int k = 0; k < 9; k++) atomicAdd(sums[13 + k], x[k / 3][k % 3]);
         }
-        // Where things move: what should stand here comes from half way back and half way on, whatever way the picture itself went. What of the one before at this very
+        // Where things move: what should stand here comes from half way back and half way on, whatever way the picture itself went. (Or from where the picture is by its own ways, unless that is
+        // next to one of the two: the game's steps aren't all as long and don't follow a line. Until 2026-12-24 a fifth of all that moves counted as double in the engine's pictures.) What of the one before at this very
         // place is in it all the same? (Only where both ends of the way show the same, and something else than the old one here. What stands here in the one after too is a sign on the
         // picture, not in the scene.)
-        ivec2 whole = w + way(early, (p + w) / CELL);
+        ivec2 back = way(early, (p + w) / CELL), whole = w + back;
         if (dot(vec2(whole), vec2(whole)) >= 36.0) {
-            ivec2 from = p + whole / 2, to = p - (whole - whole / 2);
+            float at = dot(vec2(back), vec2(whole)) / dot(vec2(whole), vec2(whole));
+            bool own = at > 0.15 && at < 0.85;
+            ivec2 from = p + (own ? back : whole / 2), to = own ? p - w : from - whole;
             if (there(from) && there(to)) {
                 float x = bright(look(before, from)), y = bright(look(after, to)), was = bright(look(before, p)), r = 0.5 * (x + y);
                 if (abs(x - y) <= 2.0 * near && abs(was - r) >= 3.0 * near && abs(bright(b) - was) >= 3.0 * near) {

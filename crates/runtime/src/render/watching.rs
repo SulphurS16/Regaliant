@@ -5,8 +5,8 @@
 //! `DS_PICTURE_WATCH=1`, or `picturewatch 1|0` on the control channel; off otherwise, a player's game has none of it. It takes about 1 ms of an RTX 4090 a
 //! picture at 2560x1440: not for measuring speed.
 //!
-//! Into the run's folder under `watch`: `found.txt`, a line an event, and for each of the `MOST` strongest a picture: before, itself and after, whole with the place
-//! framed, and close up.
+//! Into the run's folder under `watch`: `found.txt`, a line an event, and for each of the `MOST` strongest of every kind a picture: before, itself and after, whole
+//! with the place framed, and close up.
 
 use gpulayer::{Commands, Image};
 use parking_lot::Mutex;
@@ -35,8 +35,8 @@ pub fn set(yes: bool) {
     crate::info!("render: watch: {}", if yes { "on" } else { "off" });
 }
 
-/// Events whose pictures are kept, the strongest.
-const MOST: usize = 24;
+/// Events of each kind whose pictures are kept, the strongest. (By kinds: a flame that dances, a `Flicker`, is in many places and would leave no room for the rest.)
+const MOST: usize = 8;
 
 /// Pictures of an event that are wanted: the one it was found in, and those it was put between.
 struct Want {
@@ -244,14 +244,22 @@ fn worth(f: &Found) -> f32 {
         Kind::Pop => 45.0,
         // (Ghosting is a fault however little of the picture it takes: the owner, 2026-12-23.)
         Kind::Double => 10.0,
+        Kind::Flicker => 2.0,
     }
 }
 
 fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
+    let how = if f.kind == Kind::Flicker {
+        format!(", restless in {:.0} % of them", 100.0 * f.often)
+    } else if f.span > 1 {
+        ", against those four before and after".into()
+    } else {
+        String::new()
+    };
     format!(
-        "#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{}; {told}",
-        e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3], if f.span > 1 { ", against those four before and after" } else { "" }
+        "#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{how}; {told}",
+        e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3]
     )
 }
 
@@ -292,8 +300,8 @@ fn judging(from: mpsc::Receiver<Job>) {
     let mut judge: Option<Judge> = None;
     let mut each: Option<std::io::BufWriter<std::fs::File>> = None;
     let mut told: HashMap<u32, String> = HashMap::new();
-    // The files kept, by their events: how much each is worth.
-    let mut kept: Vec<(u32, f32, PathBuf)> = Vec::new();
+    // The files kept, by their events: how much each is worth, of what kind it is.
+    let mut kept: Vec<(u32, f32, PathBuf, Kind)> = Vec::new();
     // (Events are counted through the whole run, a window's change included.)
     let mut before = 0;
     let (mut set, mut looked) = (String::new(), 0u64);
@@ -370,15 +378,15 @@ fn judging(from: mpsc::Receiver<Job>) {
                     let file = d.join(format!("{id:03}-{}{}.png", f.kind.name(), if e.times > 1 { "-worst" } else { "" }));
                     if let Some(k) = kept.iter_mut().find(|k| k.0 == id && k.2 == file) {
                         k.1 = w;
-                    } else if kept.len() < MOST {
-                        kept.push((id, w, file.clone()));
+                    } else if kept.iter().filter(|k| k.3 == f.kind).count() < MOST {
+                        kept.push((id, w, file.clone(), f.kind));
                     } else {
-                        let i = (0..kept.len()).min_by(|&a, &b| kept[a].1.total_cmp(&kept[b].1)).unwrap();
+                        let i = (0..kept.len()).filter(|&k| kept[k].3 == f.kind).min_by(|&a, &b| kept[a].1.total_cmp(&kept[b].1)).unwrap();
                         if kept[i].1 >= w {
                             continue;
                         }
                         let _ = std::fs::remove_file(&kept[i].2);
-                        kept[i] = (id, w, file.clone());
+                        kept[i] = (id, w, file.clone(), f.kind);
                     }
                     let _ = std::fs::create_dir_all(d);
                     if let Some(e) = EYE.lock().as_mut() {
