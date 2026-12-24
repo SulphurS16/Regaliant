@@ -20,12 +20,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, KillTimer, MB_ICONERROR,
 
 /// DLSS's file's name in the upscalers folder.
 pub const FILE: &str = "nvngx_dlss.dll";
-/// Whether frame generation's files are offered: since 0.2.0, whose native renderer has DLSS's
-/// frame generation (0.1.10 left it out: the user's word of 2026-12-02).
-const FG_OFFERED: bool = true;
 /// Frame generation's.
 pub const FG_FILE: &str = "nvngx_dlssg.dll";
-/// Reflex's Vulkan library, which frame generation needs (Streamline's sl.reflex loads it).
+/// Reflex's Vulkan library, which frame generation needs.
 pub const REFLEX_FILE: &str = "NvLowLatencyVk.dll";
 
 /// One of NVIDIA's files: its name, its place in NVIDIA's repository on GitHub, its size, SHA-256
@@ -106,9 +103,9 @@ pub fn build(app: &mut App, page: usize) {
     refresh(app);
 }
 
-/// NVIDIA's files not in the upscalers folder (of those offered).
+/// NVIDIA's files not in the upscalers folder.
 fn missing(dir: &Path) -> Vec<&'static NvFile> {
-    FILES.iter().filter(|f| (FG_OFFERED || f.name == FILE) && !dir.join(f.name).is_file()).collect()
+    FILES.iter().filter(|f| !dir.join(f.name).is_file()).collect()
 }
 
 /// "a", "a and b", "a, b and c".
@@ -128,9 +125,9 @@ pub fn refresh(app: &App) {
     let miss = missing(&app.paths.upscalers());
     let names = joined(&miss.iter().map(|f| f.name).collect::<Vec<_>>());
     let text = if app.dlss.job.is_some() {
-        if FG_OFFERED { "Downloading NVIDIA's DLSS files.".to_string() } else { "Downloading NVIDIA's DLSS file.".to_string() }
+        "Downloading NVIDIA's DLSS files.".to_string()
     } else if miss.is_empty() {
-        if FG_OFFERED { "NVIDIA's files for DLSS and frame generation are in place.".to_string() } else { "NVIDIA's file for DLSS is in place.".to_string() }
+        "NVIDIA's files for DLSS and frame generation are in place.".to_string()
     } else if miss.iter().all(|f| f.name != FILE) {
         format!("Frame generation needs NVIDIA's {names}.")
     } else if miss.len() == 1 {
@@ -262,19 +259,17 @@ pub fn tick(app: &mut App) {
         Ok(()) => {
             crate::log(app, &format!("DLSS {noun}: downloaded and checked"));
             app.set_status(&format!("NVIDIA's DLSS {noun} {is} ready."));
-            let text = match (app.running.is_some(), FG_OFFERED) {
-                (true, true) => "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display.",
-                (false, true) => "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing, and Frame Generation under Graphics & Display.",
-                (true, false) => "DLSS is ready from the game's next start. Then choose it in SETTINGS > PC, Anti-Aliasing.",
-                (false, false) => "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing.",
+            let text = if app.running.is_some() {
+                "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display."
+            } else {
+                "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing, and Frame Generation under Graphics & Display."
             };
             unsafe { ui::message(app.hwnd, text, crate::TITLE, MB_ICONINFORMATION | MB_OK) };
         }
         Err(e) => {
             crate::log(app, &format!("DLSS {noun}: not downloaded: {e}"));
             app.set_status(&format!("NVIDIA's DLSS {noun} {were} not downloaded."));
-            let own = if FG_OFFERED { "nvngx_dlss.dll, nvngx_dlssg.dll and NvLowLatencyVk.dll" } else { "nvngx_dlss.dll" };
-            let text = format!("NVIDIA's DLSS {noun} could not be downloaded ({e}).\n\nYou can copy your own {own} into the upscalers folder instead.");
+            let text = format!("NVIDIA's DLSS {noun} could not be downloaded ({e}).\n\nYou can copy your own nvngx_dlss.dll, nvngx_dlssg.dll and NvLowLatencyVk.dll into the upscalers folder instead.");
             unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONERROR | MB_OK) };
         }
     }

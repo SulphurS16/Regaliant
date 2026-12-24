@@ -59,7 +59,7 @@ fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[..8].try_into().unwrap())
 }
 fn bad(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("not a usable .zar archive: {why}"))
+    io::Error::new(io::ErrorKind::InvalidData, format!("not a usable .zar archive, {why}"))
 }
 
 /// A tree entry: a file (its offset in the data and its size) or a directory (its first child's
@@ -668,7 +668,7 @@ impl Source {
             Source::Dir(_) => Ok(std::fs::metadata(self.host(rel))?.len()),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => Ok(a.file_size(n)),
-                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel}: not in the archive"))),
+                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
             },
         }
     }
@@ -679,7 +679,7 @@ impl Source {
             Source::Dir(_) => std::fs::read(self.host(rel)),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => a.read_all(n),
-                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel}: not in the archive"))),
+                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
             },
         }
     }
@@ -690,7 +690,7 @@ impl Source {
             Source::Dir(_) => Ok(SourceFile::Host(File::open(self.host(rel))?)),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => Ok(SourceFile::Zar { archive: a.clone(), node: n }),
-                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel}: not in the archive"))),
+                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
             },
         }
     }
@@ -714,7 +714,7 @@ impl Source {
                     l.sort_by(|x, y| x.name.bytes().map(|c| c.to_ascii_uppercase()).cmp(y.name.bytes().map(|c| c.to_ascii_uppercase())));
                     Ok(l)
                 }
-                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel}: not in the archive"))),
+                _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
             },
         }
     }
@@ -809,13 +809,13 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
         for e in std::fs::read_dir(&dir)? {
             let e = e?;
             let md = e.metadata()?;
-            let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: a name that is not Unicode", e.path().display())))?;
+            let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{} has a name that is not Unicode", e.path().display())))?;
             ents.push((name, e.path(), md.is_dir(), md.len()));
         }
         ents.sort_by(|a, b| name_order(&a.0, &b.0));
         for w in ents.windows(2) {
             if w[0].0.eq_ignore_ascii_case(&w[1].0) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: two names that differ only in case", w[1].1.display())));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} holds two names that differ only in case", w[1].1.display())));
             }
         }
         for (name, path, is_dir, len) in ents {
@@ -976,7 +976,7 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
             }
             let b = n.name.as_bytes();
             if b.len() > 0x7FFF {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: a name too long for the format", n.name)));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} has a name too long for the format", n.name)));
             }
             name_off.insert(&n.name, names_len);
             let head: Vec<u8> = if b.len() >= 0x80 { vec![(b.len() & 0x7F) as u8 | 0x80, (b.len() >> 7) as u8] } else { vec![b.len() as u8] };

@@ -728,7 +728,7 @@ fn trophy_rows() -> Vec<(String, String, String, String)> {
             let shown = !t.hidden || at.is_some();
             let name = if shown { t.name.clone() } else { "Hidden Trophy".into() };
             let heading = format!("{} - {}", grade_name(t.grade), if at.is_some() { "Unlocked" } else { "Locked" });
-            let detail = if shown { t.detail.replace(['\n', '\r'], " ") } else { "A hidden trophy: its name shows once it is unlocked.".into() };
+            let detail = if shown { t.detail.replace(['\n', '\r'], " ") } else { "This trophy is hidden until it is unlocked.".into() };
             (format!("PC_TROPHY_{:02}", t.id), name, heading, detail)
         })
         .collect()

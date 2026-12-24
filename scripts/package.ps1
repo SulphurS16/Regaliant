@@ -15,7 +15,7 @@
 #   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
 # -Pgo: dsport.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
 # the launcher without it).
-# The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
+# The "upscalers" folder: XeSS and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
 # signature. -NoUpscalers leaves it out.
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
@@ -88,13 +88,9 @@ foreach ($f in $programs.Keys) {
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
 # nvngx_dlss.dll, its frame generation, nvngx_dlssg.dll, and Reflex's Vulkan library,
 # NvLowLatencyVk.dll, are not among them: they are under NVIDIA's own licenses, so players add
-# their own (the launcher downloads them on consent). Streamline's frame generation plugins
-# (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) and FSR's frame generation are in since 0.2.0, whose
-# native renderer has both frame generations (0.1.10 left them out).
+# their own (the launcher downloads them on consent).
 $upNames = @(
   'libxess.dll', 'libxess.license.txt', 'libxess.third-party-programs.txt',
-  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
-  'streamline.license.txt', 'streamline.3rd-party-licenses.md',
   'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll', 'fidelityfx.license.md'
 )
 if (-not $NoUpscalers) {

@@ -1426,7 +1426,9 @@ impl Recorder {
                         if t.len() >= 160 {
                             t.pop_front();
                         }
-                        t.push_back(format!("{list}:{:#x} {:?} {:x?}", e.at, e.op, &w[..w.len().min(16)]));
+                        // (A list of registers whole: which targets it binds is what one looks for.)
+                        let most = if matches!(e.op, Op::Pairs { .. }) { 512 } else { 16 };
+                        t.push_back(format!("{list}:{:#x} {:?} {:x?}", e.at, e.op, &w[..w.len().min(most)]));
                     }
                     self.command(e.op, w);
                 }

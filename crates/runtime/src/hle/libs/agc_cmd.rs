@@ -204,12 +204,10 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
             // (The buffer grew into another piece of memory: a packet of its own there.)
             let (p, dw): (u64, &[u32]) = if q == up { (p, &[MANY, first, 0, 0, 0, 2, DS_MAGIC, op::DRAW_INDEX_INDIRECT, 20, init]) } else { (q, &[ONE, offset, 0, 0, init]) };
             unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
-            if tape::on() {
-                let kind = if q == up { op::DRAW_INDEX_INDIRECT_MULTI } else { op::DRAW_INDEX_INDIRECT };
-                let draw = Op::DrawIndirect { kind, words: Span::default() };
-                if q != up || !tape::replace(p, dw.len() as u32, draw, &dw[1..]) {
-                    tape::put(cb, p, dw.len() as u32, draw, &dw[1..]);
-                }
+            let kind = if q == up { op::DRAW_INDEX_INDIRECT_MULTI } else { op::DRAW_INDEX_INDIRECT };
+            let draw = Op::DrawIndirect { kind, words: Span::default() };
+            if q != up || !tape::replace(p, dw.len() as u32, draw, &dw[1..]) {
+                tape::put(cb, p, dw.len() as u32, draw, &dw[1..]);
             }
             if q == up {
                 count_run(1);
@@ -241,17 +239,16 @@ fn private(cb: u64, compute: bool, operation: u32, args: &[u32]) -> u64 {
     emit_op(cb, &v, Op::Private { op: operation, words: Span::default() }, args)
 }
 
-/// `emit`, and the command it is put on the engine's list of commands (`agc::tape`, the new half's
-/// direct path) as its writer knows it: `op` and its words.
+/// `emit`, and the command it is put on the engine's list of commands (`agc::tape`) as its writer knows it: `op` and its words.
 fn emit_op(cb: u64, dw: &[u32], op: Op, words: &[u32]) -> u64 {
     let p = emit(cb, dw);
-    if p != 0 && tape::on() {
+    if p != 0 {
         tape::put(cb, p, dw.len() as u32, op, words);
     }
     p
 }
 
-/// `emit_op` of synchronization or memory work (`opcode` the packet's): the executor takes it as the
+/// `emit_op` of synchronization or memory work (`opcode` the packet's): the renderer takes it as the
 /// words after the header.
 fn emit_effect(cb: u64, opcode: u32, dw: &[u32]) -> u64 {
     emit_op(cb, dw, Op::Effect { op: opcode, words: Span::default() }, &dw[1..])
@@ -269,20 +266,16 @@ fn tape_space(opcode: u32) -> tape::Space {
 
 /// A patch function's change to the kept command's words (`agc::tape::patch`).
 fn tape_words(cmd: u64, f: impl FnOnce(&mut [u32])) {
-    if tape::on() {
-        tape::patch(cmd, |_, w| f(w));
-    }
+    tape::patch(cmd, |_, w| f(w));
 }
 
 /// An indirect register writer's patch to the kept command: its pairs' address and count.
 fn tape_pairs(cmd: u64, f: impl FnOnce(&mut u64, &mut u32)) {
-    if tape::on() {
-        tape::patch(cmd, |e, _| {
-            if let Op::Pairs { addr, n, .. } = &mut e.op {
-                f(addr, n);
-            }
-        });
-    }
+    tape::patch(cmd, |e, _| {
+        if let Op::Pairs { addr, n, .. } = &mut e.op {
+            f(addr, n);
+        }
+    });
 }
 
 fn lo(v: u64) -> u32 {
@@ -593,7 +586,7 @@ unsafe fn set_regs_direct(cb: u64, compute: bool, opcode: u32, regs: *const u32,
         w.copy_from_slice(&[hdr(opcode, 2, compute), off & 0xFFFF, val]);
     }
     let p = emit(cb, v);
-    if p != 0 && tape::on() {
+    if p != 0 {
         for (i, c) in v.chunks(3).enumerate() {
             tape::put(cb, p + 12 * i as u64, 3, Op::Set { space: tape_space(opcode), reg: c[1], words: Span::default(), filled: false, index: false }, &c[2..]);
         }

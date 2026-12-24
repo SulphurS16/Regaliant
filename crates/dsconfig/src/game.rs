@@ -155,9 +155,9 @@ fn exe_state(src: &Source, rel: &str) -> Exe {
 
 /// A module's ELF: the file itself, or the ELF its decrypted SELF container holds (issue #8).
 pub fn executable_bytes(src: &Source, rel: &str) -> Result<Vec<u8>, String> {
-    let bytes = src.read(rel).map_err(|e| format!("{rel}: {e}"))?;
+    let bytes = src.read(rel).map_err(|e| format!("{rel}, {e}"))?;
     if crate::self_file::is_self(&bytes) {
-        return crate::self_file::decrypted_elf(&bytes).map_err(|e| format!("{rel}: {e}"));
+        return crate::self_file::decrypted_elf(&bytes).map_err(|e| format!("{rel}, {e}"));
     }
     Ok(bytes)
 }

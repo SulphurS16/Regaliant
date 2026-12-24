@@ -36,7 +36,7 @@ pub fn is_self(head: &[u8]) -> bool {
 
 /// `decrypted_elf`'s answer for a container whose segments are still encrypted (the game check
 /// tells it apart from containers it cannot read).
-pub const ENCRYPTED: &str = "SELF container: its segments are encrypted";
+pub const ENCRYPTED: &str = "a SELF container with encrypted segments";
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
@@ -84,7 +84,7 @@ fn phdrs(elf_head: &[u8], phoff: usize, phnum: usize) -> Option<Vec<Ph>> {
 /// `plaintext` tells). Err: not a container this reads (compressed entries, sizes that do not
 /// fit, a broken header).
 pub fn to_elf(s: &[u8]) -> Result<Vec<u8>, String> {
-    let bad = |what: &str| format!("SELF container: {what}");
+    let bad = |what: &str| format!("SELF container, {what}");
     if !is_self(s) {
         return Err(bad("no SELF signature"));
     }

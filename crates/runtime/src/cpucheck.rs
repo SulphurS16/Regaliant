@@ -36,7 +36,7 @@ pub fn check() {
     }
     crate::error!("CPU: lacks {} that the game's code uses", m.join(", "));
     crate::player_error(&format!(
-        "This processor lacks instructions the game's code uses: {}.\n\nThe game cannot run on it. Intel processors from the Haswell generation (2013) on and AMD processors from Zen (2017) on have them.",
+        "The game cannot run on this processor. It lacks instructions the game uses ({}).\n\nIntel processors from 2013 on (Haswell) and AMD processors from 2017 on (Ryzen) have them.",
         m.join(", ")
     ));
     crate::log::flush();

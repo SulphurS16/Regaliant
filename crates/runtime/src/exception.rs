@@ -4,7 +4,7 @@
 //! their own SEH handlers.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -1242,6 +1242,46 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
 }
 
+/// Faults that were over when they were looked at (`over_already`).
+pub static OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the page at `addr` allows by now what was refused there (`kind`: 0 a read, 1 a write, 8 code run): a view of the game's
+/// memory is split by taking it away and putting two in its place (`sections::split_begin`), and a thread that reads it in between
+/// faults, on a busy PC microseconds after the two are there. The access is tried again then; not without end, as the same one
+/// refused over and over is something else.
+fn over_already(kind: u64, addr: u64, rip: u64) -> bool {
+    use windows_sys::Win32::System::Memory::*;
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, std::time::Instant, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY: asks the system what lies there, whatever it is.
+    let m = unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(addr as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+            return false;
+        }
+        m
+    };
+    const WRITE: u32 = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let allowed = match kind {
+        0 => WRITE | PAGE_READONLY | PAGE_EXECUTE_READ,
+        1 => WRITE,
+        8 => PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY,
+        _ => 0,
+    };
+    if m.State != MEM_COMMIT || m.Protect & PAGE_GUARD != 0 || m.Protect & allowed == 0 {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let n = match LAST.get() {
+        Some((a, r, t, n)) if (a, r) == (addr, rip) && now.duration_since(t).as_millis() < 5 => n + 1,
+        _ => 1,
+    };
+    LAST.set(Some((addr, rip, now, n)));
+    OVER.fetch_add(1, Ordering::Relaxed);
+    n < 200
+}
+
 unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
@@ -1259,6 +1299,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         // Memory that is only there once something touches it (`sections::map_loose`).
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::loose_touch(rec.ExceptionInformation[1] as u64) {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        // A change of the mapping that was over by the time its fault is looked at (`wait_split` finds nothing to wait for then).
+        if code == 0xC0000005 && rec.NumberParameters >= 2 && over_already(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, (*(*info).ContextRecord).Rip) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
@@ -1601,6 +1645,25 @@ mod tests {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
         0
+    }
+
+    /// A page that allows by now what was refused, and one that doesn't.
+    #[test]
+    fn a_fault_that_is_over() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, VirtualAlloc};
+        // SAFETY: a page of the test's own.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) };
+        let at = p as u64 + 8;
+        assert!(over_already(0, at, 1) && !over_already(1, at, 1) && !over_already(8, at, 1));
+        let mut old = 0;
+        // SAFETY: as above.
+        unsafe { VirtualProtect(p, 4096, PAGE_READWRITE, &mut old) };
+        assert!(over_already(0, at, 2) && over_already(1, at, 3) && !over_already(8, at, 3));
+        // (Again and again, at once.)
+        assert!((0..1000).any(|_| !over_already(1, at, 3)));
+        // SAFETY: as above.
+        unsafe { VirtualProtect(p, 4096, PAGE_NOACCESS, &mut old) };
+        assert!(!over_already(0, at, 4) && !over_already(0, 8, 4));
     }
 
     /// A handled fault keeps the AVX registers' full width (the title's

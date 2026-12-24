@@ -4,11 +4,11 @@
 
 ## Tested
 
-One PC: Ryzen 9 5900X (12 cores), 32 GB of memory, NVIDIA RTX 4090, Windows 11. Smaller PCs and cards were simulated on it, as below. That shows how much memory the game needs, but not how fast a smaller card is.
+One PC with a Ryzen 9 5900X (12 cores), 32 GB of memory, NVIDIA RTX 4090, Windows 11. Smaller PCs and cards were simulated on it, as below. That shows how much memory the game needs, but not how fast a smaller card is.
 
 ## Memory
 
-Measured on that PC: the game reserves about 24 to 32 GB of memory and page file. 32 GB is recommended. In a simulation of a 16 GB PC with Chrome and Discord open, the game kept its frame rate in the tested walks with fighting and reloads. A real 16 GB PC has not been tested. With 16 GB, keep Windows' page file on automatic and about 30 GB free on the system drive.
+On that PC the game reserves about 24 to 32 GB of memory and page file. 32 GB is recommended. In a simulation of a 16 GB PC with Chrome and Discord open, the game kept its frame rate in the tested walks with fighting and reloads. A real 16 GB PC has not been tested. With 16 GB, keep Windows' page file on automatic and about 30 GB free on the system drive.
 
 ## Graphics card
 
@@ -19,11 +19,11 @@ The card needs Vulkan 1.3. Only an RTX 4090 was tested. Smaller cards were simul
 - **6 GB:** Texture Detail on Automatic picks Reduced, smaller textures that fit. In the simulation the walks played at about the 8 GB card's rate.
 - **4 GB or less:** not tested with the native renderer.
 
-Graphics features, from the cards' published Vulkan support (not tested):
+Graphics features, from the cards' published Vulkan support (not tested).
 
 - NVIDIA GTX 900 series and newer have what the game needs.
 - AMD and Intel graphics cards have not been tested with the native renderer. It uses only standard Vulkan features on them.
-- Frame generation: DLSS Frame Generation needs an RTX 40 or RTX 50 card, and 3x and 4x need an RTX 50 (not tested). Other cards get FSR Frame Generation.
+- DLSS Frame Generation needs an RTX 40 or RTX 50 card, and 3x and 4x need an RTX 50 (not tested). Other cards get FSR Frame Generation.
 
 ## Processor
 

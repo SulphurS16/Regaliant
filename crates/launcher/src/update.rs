@@ -1198,13 +1198,13 @@ mod http {
             ..Default::default()
         };
         if unsafe { WinHttpCrackUrl(w.as_ptr(), 0, 0, &mut uc) } == 0 {
-            return Err(format!("not an address: {url}"));
+            return Err(format!("{url} is not an address"));
         }
         let host_s = String::from_utf16_lossy(&host[..uc.dwHostNameLength as usize]);
         let secure = uc.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
         let local = matches!(host_s.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
         if !secure && !(uc.nScheme == WINHTTP_INTERNET_SCHEME_HTTP && local) {
-            return Err(format!("not a secure address: {url}"));
+            return Err(format!("{url} is not a secure address"));
         }
         let mut object: Vec<u16> = path[..uc.dwUrlPathLength as usize].to_vec();
         object.extend_from_slice(&extra[..uc.dwExtraInfoLength as usize]);

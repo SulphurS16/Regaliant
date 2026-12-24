@@ -136,7 +136,7 @@ pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
         // (A name found twice, as SAVEDATA... and sdimg_SAVEDATA... or in two folders: the first
         // in name order.)
         if !names.insert(name.clone()) {
-            r.notes.push(format!("{} left out: {name} was imported already", src.display()));
+            r.notes.push(format!("{} left out, {name} was imported already", src.display()));
             continue;
         }
         let dst = base.join(&name);
@@ -153,7 +153,7 @@ pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
                 k += 1;
             }
             if let Err(e) = copy_tree(&dst, &keep) {
-                r.notes.push(format!("keeping {} failed ({e}): {name} not imported", dst.display()));
+                r.notes.push(format!("{name} not imported, its save {} could not be kept ({e})", dst.display()));
                 continue;
             }
             r.kept.push(keep);

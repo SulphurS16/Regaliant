@@ -1,9 +1,8 @@
 # Fetches the upscalers' libraries for the player package into local-data\upscalers
-# (git-ignored): Intel XeSS (libxess.dll), NVIDIA Streamline with DLSS and its frame
-# generation (sl.interposer.dll, sl.common.dll, sl.dlss.dll, sl.dlss_g.dll,
-# sl.reflex.dll, sl.pcl.dll; nvngx_dlss.dll, nvngx_dlssg.dll and Reflex's
-# NvLowLatencyVk.dll for development runs only - the package leaves them out, players
-# add their own) and AMD FSR with its frame generation
+# (git-ignored): Intel XeSS (libxess.dll), NVIDIA DLSS and its frame generation
+# (nvngx_dlss.dll, nvngx_dlssg.dll and Reflex's NvLowLatencyVk.dll, out of the Streamline SDK,
+# for development runs only - the package leaves them out, players add their own) and AMD FSR
+# with its frame generation
 # (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll,
 # amd_fidelityfx_framegeneration_vk.dll), each with
 # its license texts, from the vendors' release archives on GitHub - pinned
@@ -12,7 +11,7 @@
 # fidelityfx-sdk-2.4.0), else from local-data\downloads\<name>\, where they are
 # downloaded when missing; every DLL must carry a
 # valid Authenticode signature. The package script ships the folder as
-# `upscalers` beside dsport.exe (gpu::upscale loads them from there).
+# `upscalers` beside dsport.exe (render::upscale loads them from there).
 #   .\scripts\upscalers.ps1 [-Offline]
 param([switch]$Offline)
 $root = Split-Path -Parent $PSScriptRoot
@@ -36,19 +35,11 @@ $sdks = @(
     url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
     sha = '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b'
     files = [ordered]@{
-      'bin/x64/sl.interposer.dll' = 'sl.interposer.dll'
-      'bin/x64/sl.common.dll' = 'sl.common.dll'
-      'bin/x64/sl.dlss.dll' = 'sl.dlss.dll'
-      'bin/x64/sl.dlss_g.dll' = 'sl.dlss_g.dll'
-      'bin/x64/sl.reflex.dll' = 'sl.reflex.dll'
-      'bin/x64/sl.pcl.dll' = 'sl.pcl.dll'
       'bin/x64/nvngx_dlss.dll' = 'nvngx_dlss.dll'
       'bin/x64/nvngx_dlssg.dll' = 'nvngx_dlssg.dll'
       'bin/x64/nvngx_dlss.license.txt' = 'nvngx_dlss.license.txt'
       'bin/x64/NvLowLatencyVk.dll' = 'NvLowLatencyVk.dll'
       'bin/x64/reflex.license.txt' = 'reflex.license.txt'
-      'license.txt' = 'streamline.license.txt'
-      '3rd-party-licenses.md' = 'streamline.3rd-party-licenses.md'
     }
   },
   @{

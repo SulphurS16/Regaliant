@@ -264,7 +264,7 @@ pub fn test_move(picked: &Path) -> Result<String, String> {
             return Err(format!("{} holds other files", to.display()));
         }
         record(&p.user, &chosen, &to)?;
-        return Ok(format!("used as it is: {}", to.display()));
+        return Ok(format!("{} used as it is", to.display()));
     }
     let renamed = rename(&p.cache, &to);
     if !renamed {
@@ -281,7 +281,7 @@ pub fn test_move(picked: &Path) -> Result<String, String> {
         return Err(e);
     }
     let left = if renamed { Vec::new() } else { remove_old(&p.cache) };
-    Ok(format!("{} to {}{}", if renamed { "renamed" } else { "copied" }, to.display(), if left.is_empty() { String::new() } else { format!(", left: {}", left.join("; ")) }))
+    Ok(format!("{} to {}{}", if renamed { "renamed" } else { "copied" }, to.display(), if left.is_empty() { String::new() } else { format!(", not removed {}", left.join(", ")) }))
 }
 
 /// Within one drive: the folder renamed to `to` (an empty `to` taken out first). False when

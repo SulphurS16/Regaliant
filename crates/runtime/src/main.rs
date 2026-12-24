@@ -566,7 +566,7 @@ fn thread_summary_ex(with_stacks: bool) -> String {
             }
         }
     }
-    s.push_str(&host::tune::line());
+    s.push_str(&format!("    values: {}\n    memory: {}; {} faults that were over when they were looked at\n", host::tune::line(), sections::split_line(), exception::OVER.load(std::sync::atomic::Ordering::Relaxed)));
     s.push_str(&render::status());
     s.push_str(&render::generate::status());
     s.push_str(&titlefix::status());

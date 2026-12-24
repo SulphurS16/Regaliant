@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Register spaces, as the command processor knows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,17 +143,6 @@ impl Entry {
     pub fn end(&self) -> u64 {
         self.at + 4 * self.dwords as u64
     }
-}
-
-/// 0 off, 1 recording (the runtime's choice at start: `DS_TAPE`).
-static ON: AtomicU8 = AtomicU8::new(0);
-
-pub fn on() -> bool {
-    ON.load(Ordering::Relaxed) != 0
-}
-
-pub fn set_on(v: bool) {
-    ON.store(v as u8, Ordering::Relaxed);
 }
 
 /// Counters for the status report: entries put, segments begun, puts that went the slow way,

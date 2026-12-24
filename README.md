@@ -18,13 +18,13 @@ This is an early version. Since 0.2.0 the native renderer draws the game. It wor
 
 ## Features
 
-- No CPU emulation: the game's own x86-64 code runs directly on your processor.
+- No CPU emulation. The game's own x86-64 code runs directly on your processor.
 - A PC tab in the game's own SETTINGS screen. Most settings take effect at once.
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
 - 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
 - HDR output through the game's own HDR mode.
-- NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
-- Frame generation: DLSS Frame Generation on RTX 40 and RTX 50 cards (3x and 4x on RTX 50), and FSR Frame Generation on other cards.
+- NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter. They upscale to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or smooth edges at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
+- DLSS Frame Generation on RTX 40 and RTX 50 cards (3x and 4x on RTX 50), and FSR Frame Generation on other cards.
 - Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, quality presets, geometry detail, texture detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
@@ -34,14 +34,14 @@ This is an early version. Since 0.2.0 the native renderer draws the game. It wor
 - Xbox and PlayStation controllers with their own button prompts. A DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound, also through Windows Sonic or Dolby Atmos for Headphones.
 - Trophies as achievements with a pop-up and a list.
-- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead from the game's files (once, about 20 minutes on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and updates Regaliant when you choose.
+- A launcher that checks your game files, sets the display before the game starts, makes the shaders ahead from the game's files, backs up, restores and imports saves, offers a safe mode, and updates Regaliant when you choose.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
 
 ## Performance
 
 On the main test PC (Ryzen 9 5900X, RTX 4090) at 1440p with the default settings, the game runs at 45 to 60 fps in most places and 35 to 45 in the busiest ones. Frame generation nearly doubles the frames shown. The processor's single-core speed matters most.
 
-Shader preparation happens once. The first time you press Play, the launcher compiles the game's shaders from its files: about 20 minutes on a fast PC, longer on others. After that the game starts right away. After a graphics driver update the launcher compiles them again.
+The first start makes the game's shaders from your files, which takes a few minutes. After that the game starts right away. After a graphics driver update they are made again.
 
 ## Known issues
 
@@ -61,8 +61,8 @@ Goals, roughly in order. They are aims, not promises or dates.
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
 - A native Linux build, once the Windows version runs stable. Until then, Linux, Proton and the Steam Deck are not supported.
-- Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
-- Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
+- Mod support with a mods folder whose files the game loads in place of its own, so mods never change your game files.
+- Online play with messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 
 ## More
 
