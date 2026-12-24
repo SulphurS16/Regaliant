@@ -248,6 +248,22 @@ impl Inst {
         }
     }
 
+    /// The VGPRs an instruction of the vector unit takes its values from (a field that says nothing holds scalar 0: none).
+    pub fn vgprs(&self) -> impl Iterator<Item = usize> + use<> {
+        let l = match (self.enc, self.ext) {
+            (Enc::Vop3 | Enc::Vop3p, _) => [self.src(0), self.src(1), self.src(2)],
+            (e, Ext::Sdwa(d)) => [
+                if bits(d, 23, 1) != 0 { 0 } else { OP_VGPR0 + bits(d, 0, 8) as u16 },
+                if e == Enc::Vop1 || bits(d, 31, 1) != 0 { 0 } else { OP_VGPR0 + bits(self.w0, 9, 8) as u16 },
+                0,
+            ],
+            (e, Ext::Dpp16(d) | Ext::Dpp8(d, _)) => [OP_VGPR0 + bits(d, 0, 8) as u16, if e == Enc::Vop1 { 0 } else { self.src(1) }, 0],
+            (Enc::Vop1, Ext::None) => [self.src(0), 0, 0],
+            (_, Ext::None) => [self.src(0), self.src(1), 0],
+        };
+        l.into_iter().filter(|&x| x >= OP_VGPR0).map(|x| (x - OP_VGPR0) as usize)
+    }
+
     /// SDWA compare (VOPC) with an explicit SGPR destination (SD bit).
     pub fn sdwa_sdst(&self) -> Option<u16> {
         match (self.enc, self.ext) {

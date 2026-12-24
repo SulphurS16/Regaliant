@@ -1,15 +1,31 @@
 #version 460
 // Particles for a picture between two frames: the middle of each record goes a part of its own last step further (`rdna::translate::notes`: the game's programs that move particles note it beside
-// the record). The pieces a ribbon is smoothed with are made of its own ones by another program, which notes nothing: they go as their neighbours do.
+// the record). The pieces a ribbon is smoothed with are made of its own ones by another program, which notes nothing: they go as their neighbours do. So does what was just born, whose step nobody
+// knows yet, if most of those around it agree: the mist that falls with the player, new wisps of it in every frame, stayed behind in every picture between and lay over the view.
+// What is close to the camera is dimmed by how close it is, which the game's program works out for the frame's own camera: here it is worked out again for the picture's.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 64) in;
-// 30 numbers a record: its middle at 0, the number of the next piece of its ribbon at 11 (its own: none; -1: it is no ribbon's).
+// 30 numbers a record: its middle at 0, its colour at 4 and how much it covers at 7, its width at 8, the number of the next piece of its ribbon at 11 (its own: none; -1: it is no ribbon's), its
+// brightness at 15.
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Records { uint v[]; };
-// How far each went, and the mark of the frame that says so.
-layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Ways { uvec4 w[]; };
-// What was found: how many records go, the longest step (in millimetres), how many pieces of ribbons got their neighbours' ways, how many records say that they stand; then where each stood.
-layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Stood { uint go, longest, pieces, stand; vec3 p[]; };
+struct Way {
+    // How far it went (no number: nobody knows), and the mark of the frame that says so; another of its marks where that was taken from its neighbours (`around`).
+    uvec4 w;
+    // How much of it is seen where the frame has it (above 1: all of it, y), so much more a metre further ahead of the camera (x; 0: it isn't dimmed); 1: its colour is dimmed too (z).
+    float x, y;
+    uint z, none;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Ways { Way l[]; };
+struct Stands {
+    vec3 at;
+    uint covers;
+    uvec3 colour;
+    uint bright;
+};
+// What was found: how many records go, the longest step (in millimetres), how many pieces of ribbons got their neighbours' ways, how many records say that they stand, how many are dimmed otherwise
+// than in the frame (by a twentieth and more); then how the frame has each.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Stood { uint go, longest, pieces, stand, dimmed, none[3]; Stands l[]; };
 layout(push_constant, scalar) uniform Constants {
     Records records;
     Ways ways;
@@ -17,16 +33,28 @@ layout(push_constant, scalar) uniform Constants {
     // How many records there may be; the frame's mark; how far on.
     uint count, mark;
     float part;
-    // 0: the smoothed pieces get their neighbours' ways. 1: where all stand is kept, and they go on. 2: they go on from there. 3: back.
+    // 4, first: what was just born gets its neighbours' way. 0: the smoothed pieces get theirs. 1: where all stand is kept, and they go on. 2: they go on from there. 3: back.
     uint what;
+    // How far ahead of the frame's camera a place is, and of the picture's: times it and 1.
+    vec4 was, now;
 };
-const uint EACH = 30u, NEXT = 11u, MOST = 64u;
+const uint EACH = 30u, COLOUR = 4u, COVERS = 7u, WIDTH = 8u, NEXT = 11u, BRIGHT = 15u, MOST = 64u, NEAR = 32u, ASKED = 8u;
 
+// By the game's program, and by that or its neighbours.
+bool said(uint i) {
+    return ways.l[i].w.w == mark;
+}
 bool noted(uint i) {
-    return ways.w[i].w == mark;
+    return said(i) || ways.l[i].w.w == (mark ^ 0x40000000u);
+}
+bool known(uint i) {
+    return (ways.l[i].w.x & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+vec3 three(uint o) {
+    return uintBitsToFloat(uvec3(records.v[o], records.v[o + 1u], records.v[o + 2u]));
 }
 vec3 way(uint i) {
-    return uintBitsToFloat(ways.w[i].xyz);
+    return uintBitsToFloat(ways.l[i].w.xyz);
 }
 // The piece behind this one that says itself how far it went, and how many lie between; `count` where there is none.
 uvec2 behind(uint i) {
@@ -40,9 +68,35 @@ uvec2 behind(uint i) {
     return uvec2(count, 0u);
 }
 
+// The way most of those go that stand around this one: one system's records follow one another in the list.
+vec3 around(uint i) {
+    vec3 here = three(i * EACH), l[ASKED];
+    float reach = 2.0 + 4.0 * length(three(i * EACH + WIDTH));
+    uint n = 0u;
+    for (uint k = 2u; k < 2u * NEAR + 2u && n < ASKED; k++) {
+        uint j = (k & 1u) == 0u ? i - k / 2u : i + k / 2u;
+        if (j < count && said(j) && known(j) && distance(three(j * EACH), here) <= reach) l[n++] = uintBitsToFloat(ways.l[j].w.xyz);
+    }
+    uint best = 0u;
+    vec3 most = vec3(0.0);
+    for (uint a = 0u; a < n; a++) {
+        uint like = 0u;
+        for (uint b = 0u; b < n; b++) if (distance(l[a], l[b]) <= 0.35 * length(l[a]) + 0.01) like++;
+        if (like > best) {
+            best = like;
+            most = l[a];
+        }
+    }
+    return best >= 2u && 2u * best > n ? most : vec3(0.0);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= count) return;
+    if (what == 4u) {
+        if (said(i) && !known(i)) ways.l[i].w = uvec4(floatBitsToUint(around(i)), mark ^ 0x40000000u);
+        return;
+    }
     if (what == 0u) {
         if (!noted(i)) return;
         uvec2 b = behind(i);
@@ -51,17 +105,19 @@ void main() {
         for (uint k = 1u; k <= b.y; k++) {
             at = records.v[at * EACH + NEXT];
             // (Another mark, of this frame's too: that the piece got its way here.)
-            ways.w[at] = uvec4(floatBitsToUint(mix(from, to, float(k) / float(b.y + 1u))), ~mark);
+            float f = float(k) / float(b.y + 1u);
+            Way w = ways.l[i];
+            w.w = uvec4(floatBitsToUint(mix(from, to, f)), ~mark);
+            if (b.x < count) w.y = mix(w.y, ways.l[b.x].y, f);
+            ways.l[at] = w;
         }
         if (b.y > 0u) atomicAdd(stood.pieces, b.y);
         return;
     }
-    if (!noted(i) && ways.w[i].w != ~mark) return;
+    if (!noted(i) && ways.l[i].w.w != ~mark) return;
     uint o = i * EACH;
-    vec3 at;
     if (what == 1u) {
-        at = uintBitsToFloat(uvec3(records.v[o], records.v[o + 1u], records.v[o + 2u]));
-        stood.p[i] = at;
+        stood.l[i] = Stands(three(o), records.v[o + COVERS], uvec3(records.v[o + COLOUR], records.v[o + COLOUR + 1u], records.v[o + COLOUR + 2u]), records.v[o + BRIGHT]);
         float far = length(way(i));
         if (far > 0.0) {
             atomicAdd(stood.go, 1u);
@@ -69,11 +125,27 @@ void main() {
         } else {
             atomicAdd(stood.stand, 1u);
         }
-    } else {
-        at = stood.p[i];
     }
-    uvec3 to = floatBitsToUint(what == 3u ? at : at + part * way(i));
-    records.v[o] = to.x;
-    records.v[o + 1u] = to.y;
-    records.v[o + 2u] = to.z;
+    Stands s = stood.l[i];
+    vec3 to = what == 3u ? s.at : s.at + part * way(i);
+    uvec3 there = floatBitsToUint(to);
+    records.v[o] = there.x;
+    records.v[o + 1u] = there.y;
+    records.v[o + 2u] = there.z;
+    Way w = ways.l[i];
+    if (w.x == 0.0) return;
+    // (The frame has no record of what is dimmed to nothing: there is something to divide by.)
+    float k = 1.0;
+    if (what != 3u) {
+        float had = min(w.y, 1.0), has = clamp(w.y + w.x * (dot(now, vec4(to, 1.0)) - dot(was, vec4(s.at, 1.0))), 0.0, 1.0);
+        if (had > 0.0) k = has / had;
+        if (what == 1u && abs(k - 1.0) >= 0.05) atomicAdd(stood.dimmed, 1u);
+    }
+    records.v[o + COVERS] = what == 3u ? s.covers : floatBitsToUint(k * uintBitsToFloat(s.covers));
+    if (w.z == 0u) return;
+    uvec3 colour = what == 3u ? s.colour : floatBitsToUint(k * uintBitsToFloat(s.colour));
+    records.v[o + COLOUR] = colour.x;
+    records.v[o + COLOUR + 1u] = colour.y;
+    records.v[o + COLOUR + 2u] = colour.z;
+    records.v[o + BRIGHT] = what == 3u ? s.bright : floatBitsToUint(k * uintBitsToFloat(s.bright));
 }

@@ -5314,7 +5314,10 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
 fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
-        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            notes::dims(tr, ins)?;
+            alu::vector(tr, ins)
+        }
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),

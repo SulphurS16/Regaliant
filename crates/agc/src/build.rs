@@ -64,6 +64,18 @@ pub struct Picture {
     pub ticket: u64,
     /// The port's own work among the frame's, made for this picture (`Comes::Anew`), and what it holds.
     pub own: Option<Behind>,
+    /// Whether what comes again apart (`Again::Apart`) is among it: without, the picture keeps what the frame left of it.
+    pub apart: bool,
+}
+
+/// Whether work of the game's comes again with a picture in between (`Host::repeats`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Again {
+    #[default]
+    No,
+    Yes,
+    /// It does where it is wanted (`Picture::apart`), in pieces of its own; the host sees each draw of it (`Host::apart`).
+    Apart,
 }
 
 /// Work of the port's own between the game's (`Host::behind`), with the textures of the game's it uses.
@@ -147,9 +159,11 @@ pub trait Host: Send + Sync {
     /// Whether this work comes again with a picture in between: what depends on where the camera stands, and nothing that goes on with the
     /// game's time. A draw or dispatch with its registers (asked once for draws into the same targets), a clear, a copy, a report. `next`: the
     /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it).
-    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> bool {
-        false
+    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> Again {
+        Again::No
     }
+    /// A draw of `Again::Apart`, before it is recorded.
+    fn apart(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32]) {}
     /// Where the programs that move particles note how far each goes, for the pictures after the frame (`rdna::translate::notes`: its words). None: they don't.
     fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
         None
@@ -627,7 +641,7 @@ struct Queue {
     first: bool,
     /// The targets its last draw went into, and whether such draws come again (`Host::repeats`).
     into: [u32; 3],
-    repeats: bool,
+    repeats: Again,
     /// Its last vertex program, and whether the host watches that one's draws.
     watched: (u64, bool),
 }
@@ -652,7 +666,7 @@ struct Under {
     /// Its flips.
     tickets: Vec<u64>,
     /// `Piece::again`, `Piece::came`, `Piece::mark`; None: nothing in it was asked for yet (`Host::repeats`).
-    kind: Option<(bool, u64, u64)>,
+    kind: Option<(Again, u64, u64)>,
 }
 
 struct Walker {
@@ -932,7 +946,7 @@ impl Walker {
             self.once("kind", 1, "render: work that nobody asked about: if it belongs to the picture, pictures in between go without it");
         }
         let (again, came, mark) = u.kind.unwrap_or_default();
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again, came, mark };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark };
         if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open && !d.numbers.is_empty()) {
             // (What came after something behind the pictures can't be waited for by them.)
             d.open = p.after < d.numbers[0];
@@ -1496,13 +1510,13 @@ impl Walker {
                 {
                     let came = self.queues[i].came;
                     let u = &self.under[k];
-                    if u.kind.is_none_or(|x| x.0 != again || again && x.1 != came) && (u.work > 0 || u.writes || !u.tickets.is_empty()) {
+                    if u.kind.is_none_or(|x| x.0 != again || again != Again::No && x.1 != came) && (u.work > 0 || u.writes || !u.tickets.is_empty()) {
                         self.run_of(k, list, from, at);
                         self.cut(k, false);
                         self.part(i, &snap);
                         from = at;
                     }
-                    let mark = if again { self.host.mark(self.queues[i].state.id) } else { 0 };
+                    let mark = if again != Again::No { self.host.mark(self.queues[i].state.id) } else { 0 };
                     self.under(k).kind = Some((again, came, mark));
                 }
                 match self.command(i, &snap, e.op, words) {
@@ -1678,7 +1692,7 @@ impl Walker {
 
     /// Whether a command of queue `i` comes again with a picture in between (`Host::repeats`); None: it does no work, and stays with what is
     /// before it.
-    fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Option<bool> {
+    fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Option<Again> {
         let q = &mut self.queues[i];
         match op {
             Op::Draw { .. } | Op::DrawIndirect { .. } => {
@@ -1687,7 +1701,9 @@ impl Walker {
                 if std::mem::replace(&mut q.into, now) != now {
                     q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None);
                 }
-                if q.repeats {
+                if q.repeats == Again::Apart {
+                    self.host.apart(q.state.id, &q.state.regs, op, w);
+                } else if q.repeats == Again::Yes {
                     let program = crate::draws::Stage::both(&q.state.regs).0.address;
                     if q.watched.0 != program {
                         q.watched = (program, self.host.watches(program));
@@ -2023,7 +2039,7 @@ impl Stepper {
     /// before and after: how many recordings, and the milliseconds the card worked on them. `last`: not wanted any more.
     pub fn again(&mut self, last: bool) -> Result<(usize, f64), String> {
         let gpu = self.w.gpu;
-        let (mut l, _held) = self.w.shared.repeat(0, self.w.frame, last, None, &[], None)?;
+        let (mut l, _held) = self.w.shared.repeat(0, self.w.frame, last, None, &[], None, true)?;
         let n = l.len();
         let clock = [gpu.query(gpu::Query::Time), gpu.query(gpu::Query::Time)];
         for (at, q) in [0, n + 1].into_iter().zip(clock) {

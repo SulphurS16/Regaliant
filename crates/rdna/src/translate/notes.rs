@@ -8,8 +8,8 @@
 //! Two pieces of memory of the port's, named by the words behind the program's other data (`WORDS`):
 //! - 16 bytes for every 32 of the memory the particles lie in, told by their own address (two particles never share them: the smallest has 36 bytes): the place of the particle's last record, and 1 more
 //!   than its speed then. 0: it had none, or nobody knows.
-//! - 16 bytes for each record: how far it went (three numbers), and the frame's mark: what an earlier frame left there says nothing of the record that stands there now, which another program may
-//!   have made (the pieces a ribbon is smoothed with).
+//! - 32 bytes for each record: how far it went (three numbers; `NOBODY` where that isn't known: it was just born, or put somewhere else), and the frame's mark: what an earlier frame left there says
+//!   nothing of the record that stands there now, which another program may have made (the pieces a ribbon is smoothed with). Then how its nearness to the camera dims it (`Fade`).
 //!
 //! All of the game's programs that write records do it at one place each, before they write the particle (`cargo run -p native --example particles`; how many: `-p agc --example notes`).
 //!
@@ -18,7 +18,7 @@
 use super::mem::{aligned, u64_of};
 use super::{R, T, e, ok};
 use crate::analysis::{Plan, Prov, Ptr};
-use crate::{Enc, Inst};
+use crate::{Enc, Inst, OP_VGPR0};
 use rspirv::spirv::{GlslStd450Op as GLOp, StorageClass, Word};
 
 /// Where a program's data name its system's table (a list of pointers; its place in it: the second where particles bounce off what is in the scene, 842 programs), and in that table: the
@@ -37,12 +37,29 @@ pub const WORDS: u32 = 8;
 /// Bytes of a particle's memory that share one entry of the first piece, as a power of two; an entry's bytes.
 pub const GRAIN: u32 = 5;
 pub const ENTRY: u32 = 16;
+/// Bytes beside each record.
+pub const NOTE: u32 = 2 * ENTRY;
 
 /// How fast a particle may be to count as moving (metres a second): three times as fast as it was and so much more, but never faster than the last. Faster, and it was put somewhere else. The
 /// first: what counts as its speed where nobody knows it.
 const FIRST: f32 = 12.0;
 const MORE: f32 = 5.0;
 const MOST: f32 = 80.0;
+/// Said instead of how far it went where nobody knows that: no number. (Whoever reads the notes asks its neighbours. Until 2026-12-24 it said 0, as what stands does.)
+pub const NOBODY: u32 = 0x7FC0_0000;
+
+/// Where the view's constants name the list of all systems (80 bytes each), and where in an entry stand the two numbers a system's particles are dimmed by.
+const SYSTEMS: u32 = 0x1fd0;
+const DIMS: i32 = 0x40;
+/// The multiply-add that works out how much of a particle is seen from how far ahead of the camera it is (1,663 programs, all in this one way): the first of those two numbers a metre and the
+/// second. Above 1 it counts as 1; the record's strength is multiplied by it, and where nothing is left there is no record. For a picture between two frames that is worked out again for its own
+/// camera (crates/between/shaders/ways.comp): until 2026-12-24 a wisp of mist kept what it had when the camera was still metres away, and lay over the whole view when it had come close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fade {
+    pub at: u32,
+    /// The colour was multiplied by it too, not only how much it covers (58 programs: what is added to the picture).
+    pub colour: bool,
+}
 
 /// The instructions that matter, by their place in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +70,8 @@ pub struct Found {
     pub record: u32,
     /// Writes the particle's.
     pub particle: u32,
+    /// Dims it by how near it is.
+    pub fade: Option<Fade>,
 }
 
 /// The instructions that take plain words of an element by its number from a list that a system's table names: which, where the table is named, where in it the list, what it does.
@@ -70,6 +89,40 @@ pub fn meshes(code: &[Inst], plan: &Plan) -> Option<u32> {
     (l.len() == 7 && l.iter().enumerate().all(|(k, x)| *x == (l[0].0, 16 * k as u32))).then(|| l[0].0)
 }
 
+/// Where the program dims its particle by how near it is to the camera, and what of the record that goes into.
+fn fade(code: &[Inst], plan: &Plan, table: u32) -> Option<Fade> {
+    let from = |i: &Inst| match plan.inst_res.get(&i.pc).map(|r| &plan.resources[r.0].dwords[0]) {
+        Some(Prov::Mem(Ptr::Mem(p, t), at)) if **p == Ptr::User(0) => Some((*t, *at)),
+        _ => None,
+    };
+    let load = code.iter().position(|i| i.enc == Enc::Smem && i.name() == Some("s_buffer_load_dwordx2") && i.smem_offset() == DIMS && from(i).is_some_and(|x| x.1 == SYSTEMS))?;
+    let a = code[load].sdst();
+    let plain = |i: &Inst| i.vop3_abs() == 0 && i.vop3_neg() == 0 && i.vop3_omod() == 0 && !i.vop3_clamp();
+    let at = load + code[load..].iter().position(|i| i.enc == Enc::Vop3 && i.name() == Some("v_mad_f32") && i.src(0) == a && i.src(1) >= OP_VGPR0 && i.src(2) == a + 1 && plain(i))?;
+    // What comes of it, by the registers it goes through.
+    let mut of = [false; 260];
+    of[code[at].vdst() as usize] = true;
+    let (mut strength, mut colour) = (false, false);
+    for i in &code[at + 1..] {
+        let (name, d) = (i.name().unwrap_or(""), i.vdst() as usize);
+        match i.enc {
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 if !name.starts_with("v_cmp") && !name.contains("lane_b32") => of[d] = i.vgprs().any(|r| of[r]) || name.contains("mac_") && of[d],
+            Enc::Mubuf if name.starts_with("buffer_store") => {
+                if name == "buffer_store_dwordx4" && i.buf_offset() == 16 && from(i) == Some((table, RECORDS)) {
+                    colour |= of[d];
+                    strength |= of[d + 3];
+                }
+            }
+            Enc::Mubuf | Enc::Mtbuf | Enc::Global => {
+                let n = [("x4", 4), ("x3", 3), ("x2", 2)].iter().find(|x| name.ends_with(x.0)).map_or(1, |x| x.1);
+                of[d..d + n].fill(false);
+            }
+            _ => {}
+        }
+    }
+    strength.then_some(Fade { at: code[at].pc, colour })
+}
+
 /// None: it isn't such a program.
 pub fn find(code: &[Inst], plan: &Plan) -> Option<Found> {
     let (mut from, mut record, mut particle) = (None, None, None);
@@ -85,7 +138,7 @@ pub fn find(code: &[Inst], plan: &Plan) -> Option<Found> {
         }
     }
     let (record, particle) = (record?, particle?);
-    (record < particle).then_some(Found { from, record, particle })
+    (record < particle).then(|| Found { from, record, particle, fade: fade(code, plan, first).filter(|f| f.at < record) })
 }
 
 /// What a lane keeps.
@@ -95,6 +148,8 @@ struct Lane {
     from: Word,
     /// Its record's place, and what its new entry says besides (0: it made no record).
     place: [Word; 4],
+    /// How it is dimmed: so much more a metre further from the camera; what it comes to where it is.
+    fade: [Word; 2],
 }
 
 pub(crate) struct Notes {
@@ -108,8 +163,9 @@ pub(crate) struct Notes {
 /// The variables, at the beginning of the program.
 pub(crate) fn declare(tr: &mut T, found: Found, at: u32) {
     let (ty, zero) = (tr.t.fn_u32, tr.u(0));
-    let mut var = || tr.b.variable(ty, None, StorageClass::Function, Some(zero));
-    let mut lane = || Lane { from: var(), place: std::array::from_fn(|_| var()) };
+    let whole = tr.u(1.0f32.to_bits());
+    let mut var = |x| tr.b.variable(ty, None, StorageClass::Function, Some(x));
+    let mut lane = || Lane { from: var(zero), place: std::array::from_fn(|_| var(zero)), fade: [var(zero), var(whole)] };
     let lanes = [lane(), lane()];
     tr.notes = Some(Notes { found, at, lanes });
 }
@@ -140,6 +196,24 @@ fn pointer(tr: &mut T, at: u32, k: Word, ty: Word) -> R<Word> {
     let a = e(tr.b.i_add(u64t, None, base, o))?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     e(tr.b.convert_u_to_ptr(pt, None, a))
+}
+
+/// `ins`, of the vector unit, is about to be carried out: if it is the one that dims the particle, its numbers and what comes of them.
+pub(crate) fn dims(tr: &mut T, ins: &Inst) -> R<()> {
+    let Some(n) = tr.notes.as_ref().filter(|n| n.found.fade.is_some_and(|f| f.at == ins.pc)) else { return Ok(()) };
+    let (lane, u, f32t) = (n.lanes[tr.half as usize], tr.t.u32, tr.t.f32);
+    let act = tr.active()?;
+    let l = [tr.operand(ins, ins.src(0))?, tr.operand(ins, ins.src(1))?, tr.operand(ins, ins.src(2))?];
+    let [a, x, b] = [e(tr.b.bitcast(f32t, None, l[0]))?, e(tr.b.bitcast(f32t, None, l[1]))?, e(tr.b.bitcast(f32t, None, l[2]))?];
+    let v = e(tr.b.f_mul(f32t, None, a, x))?;
+    let v = e(tr.b.f_add(f32t, None, v, b))?;
+    let v = e(tr.b.bitcast(u, None, v))?;
+    for (var, new) in lane.fade.into_iter().zip([l[0], v]) {
+        let old = e(tr.b.load(u, None, var, None, []))?;
+        let x = e(tr.b.select(u, None, act, new, old))?;
+        ok(tr.b.store(var, x, None, []))?;
+    }
+    Ok(())
 }
 
 /// `ins` is about to be carried out (its registers are as it finds them): where it is one of those that matter, what there is to note.
@@ -184,7 +258,7 @@ pub(crate) fn take(tr: &mut T, ins: &Inst) -> R<()> {
             let long = e(tr.b.ext_inst(f32t, None, glsl, GLOp::Length as u32, [rspirv::dr::Operand::IdRef(v)]))?;
             // What the last one said: one more than its speed; it is known from one on.
             let last = e(tr.b.composite_extract(f32t, None, was, [3]))?;
-            let (f1, f3, z) = (tr.f(1.0), tr.f(3.0), tr.f(0.0));
+            let (f1, f3) = (tr.f(1.0), tr.f(3.0));
             let known = e(tr.b.f_ord_greater_than_equal(b, None, last, f1))?;
             let known = e(tr.b.logical_and(b, None, known, had))?;
             let was = e(tr.b.f_sub(f32t, None, last, f1))?;
@@ -204,16 +278,26 @@ pub(crate) fn take(tr: &mut T, ins: &Inst) -> R<()> {
             let goes = e(tr.b.f_ord_less_than_equal(b, None, speed, most))?;
             let goes = e(tr.b.logical_and(b, None, goes, known))?;
             let goes = e(tr.b.logical_and(b, None, goes, time))?;
+            let nobody = tr.u(NOBODY);
+            let other = e(tr.b.select(u, None, time, nobody, zero))?;
             let mut way = Vec::new();
             for x in d {
-                let x = e(tr.b.select(f32t, None, goes, x, z))?;
-                way.push(e(tr.b.bitcast(u, None, x))?);
+                let x = e(tr.b.bitcast(u, None, x))?;
+                way.push(e(tr.b.select(u, None, goes, x, other))?);
             }
             way.push(tr.sgpr_data(at + 6)?);
             let v4u = tr.t.v4u;
             let way = e(tr.b.composite_construct(v4u, None, way))?;
-            let p = pointer(tr, at + 2, r, v4u)?;
+            // (Two entries for each record.)
+            let k = e(tr.b.shift_left_logical(u, None, r, one))?;
+            let p = pointer(tr, at + 2, k, v4u)?;
             ok(tr.b.store(p, way, ma, ops.clone()))?;
+            let [a, v] = [e(tr.b.load(u, None, lane.fade[0], None, []))?, e(tr.b.load(u, None, lane.fade[1], None, []))?];
+            let colour = tr.u(f.fade.is_some_and(|x| x.colour) as u32);
+            let dims = e(tr.b.composite_construct(v4u, None, [a, v, colour, zero]))?;
+            let k = e(tr.b.bitwise_or(u, None, k, one))?;
+            let p = pointer(tr, at + 2, k, v4u)?;
+            ok(tr.b.store(p, dims, ma, ops.clone()))?;
             // For the next frame.
             let first = tr.f(FIRST);
             let speed = e(tr.b.select(f32t, None, goes, speed, first))?;

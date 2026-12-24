@@ -28,6 +28,8 @@
 //! Three more tables hold something in the view's terms: the lights (`light`), the volumes of fog (`fog`, named by the step `FOG`) and the
 //! reflections' places (`probe`, by the step `PROBES`).
 
+pub mod marks;
+
 /// The view's block, in dwords.
 pub const DWORDS: usize = 796;
 /// The times in it: now, and in the frame before (what sways by the time is worked out for both).
@@ -262,9 +264,21 @@ pub const FAR: f32 = 2.5;
 /// Whether what goes so far in a step (metres along each axis) after one of `last` was put somewhere else: what flies goes on about as it went, by its way and not by its length alone (put to
 /// one place and to another in the frame after, it went as far as before; until 2026-12-24 that passed for flying).
 pub fn elsewhere(step: [f32; 3], last: [f32; 3]) -> bool {
-    let long = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
     // (What is no number is put somewhere else too.)
-    !(long(step) <= FAR || long(std::array::from_fn(|k| step[k] - last[k])) <= long(last).max(FAR))
+    !(long(step) <= FAR || long(less(step, last)) <= long(last).max(FAR))
+}
+
+fn long(v: [f32; 3]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+
+/// Whether what goes so far in a step goes along with a camera that flies or falls itself, and `camera` metres in that step: then its step before is as good as the camera's (`elsewhere`). (The
+/// fall into the Nexus, 8 metres a frame: until 2026-12-24 the mist around the player stayed where it was in every picture between, and lay as a veil over the view.)
+pub fn along(step: [f32; 3], camera: [f32; 3]) -> bool {
+    long(camera) > FAR && long(less(step, camera)) <= 0.5 * long(camera)
 }
 
 /// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (A thing that
@@ -286,7 +300,8 @@ pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
 /// to measure how far they reach (0: nowhere), the mesh's step (`LEAP`; 0: none), how far on the way it stands if it was put somewhere else.
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
 /// The program that finds whether a figure's mesh was put somewhere else between two frames, one group a mesh (`shaders/leap.comp`, made as `ONWARD`): its constants are three addresses (now,
-/// the next frame's, the mesh's step: `LEAP_STEP` bytes, its last way and whether it leapt), how many corners, 1 where its last step isn't known, `FAR`. It judges as `elsewhere`.
+/// the next frame's, the mesh's step: `LEAP_STEP` bytes, its last way and whether it leapt), how many corners, 1 where its last step isn't known, `FAR`, which way the others lie, the camera's
+/// step. It judges as `elsewhere` and `along`.
 pub const LEAP: &[u8] = include_bytes!("../shaders/leap.comp.spv");
 pub const LEAP_STEP: u64 = 16;
 
@@ -296,11 +311,18 @@ pub const CARDS: &[u8] = include_bytes!("../shaders/cards.comp.spv");
 /// Bytes of what it finds: how many, and 63 of them.
 pub const CARDS_FOUND: u64 = 4 + 63 * 76;
 /// The program that moves the other particles on (`shaders/ways.comp`, made as `ONWARD`): its constants are three addresses (the records, the ways the game's own programs noted beside them
-/// (`rdna::translate::notes`), what it keeps meanwhile), how many records, the frame's mark, how far on, what to do.
+/// (`rdna::translate::notes`), what it keeps meanwhile), how many records, the frame's mark, how far on, what to do, how far ahead of the frame's camera and of the picture's a place is (`ahead`).
 pub const WAYS: &[u8] = include_bytes!("../shaders/ways.comp.spv");
-/// Bytes of what it keeps for so many records: how many went, the longest step in millimetres, how many pieces of ribbons, one that says nothing; then where each stood.
+/// Bytes of what it keeps for so many records: `WAYS_FOUND` of what it counted (how many went, the longest step in millimetres, how many pieces of ribbons, how many stand, how many are dimmed
+/// otherwise than in the frame); then how the frame has each.
 pub const fn ways_kept(records: u32) -> u64 {
-    16 + 12 * records as u64
+    WAYS_FOUND + 32 * records as u64
+}
+pub const WAYS_FOUND: u64 = 32;
+/// How far ahead of a camera a place is, as four numbers: times the place, and one more.
+pub fn ahead(eye: &Rows) -> [f32; 4] {
+    let a = [0, 1, 2].map(|k| eye[k][2]);
+    [a[0], a[1], a[2], -(0..3).map(|k| a[k] as f64 * eye[k][3] as f64).sum::<f64>() as f32]
 }
 /// The program that carries stones and splinters on, particles drawn as solid meshes (`shaders/thrown.comp`, made as `ONWARD`): its constants are two addresses (their entries, `THROWN_KEPT`
 /// bytes for each aside), how many, how far on, what to do, how far one goes at most from one frame to the next.
@@ -508,6 +530,17 @@ pub const STEP: (f32, f32) = (1.5, 20.0);
 pub fn cut(step: (f32, f32), before: Option<(f32, f32)>) -> bool {
     let b = before.unwrap_or_default();
     step.0 > STEP.0.max(2.5 * b.0) || step.1 > STEP.1.max(2.5 * b.1)
+}
+
+/// A camera's step: how far along each axis, how many degrees it turned.
+pub fn way(from: &Rows, to: &Rows) -> ([f32; 3], f32) {
+    (std::array::from_fn(|r| to[r][3] - from[r][3]), apart(from, to).1)
+}
+
+/// Whether a camera's step goes on as the last one went: then it is no `cut`, however far. (A shot may begin in flight. Until 2026-12-24 each of its steps was one, behind a cut, and it had no
+/// pictures between.)
+pub fn goes_on(step: ([f32; 3], f32), last: ([f32; 3], f32)) -> bool {
+    long(less(step.0, last.0)) <= 0.5 * long(last.0) + 0.5 && step.1 <= 2.5 * last.1 + 5.0
 }
 
 /// How far one camera stands from another, and how many degrees apart they look.
@@ -761,6 +794,17 @@ mod tests {
         assert_eq!(s.drawn(&(b, a, n)), vec![a, b]);
         (0..DRAWN).for_each(|_| s.put(&[]));
         assert!(s.drawn(&(b, a, n)).is_empty());
+    }
+
+    /// What falls with the camera isn't put somewhere else, however far; what goes another way, or far while the camera hardly moves, is. A shot that begins in flight goes on.
+    #[test]
+    fn a_fall_with_the_camera() {
+        let down = [0.1, -7.8, 0.0];
+        assert!(along([0.0, -7.9, 0.2], down) && along([0.0, -5.0, 0.0], down) && !along([0.0, 7.8, 0.0], down) && !along([0.0; 3], down));
+        assert!(!along([0.0, -2.0, 0.0], [0.0, -1.0, 0.0]) && !along([f32::NAN, 0.0, 0.0], down));
+        assert!(goes_on((down, 1.0), ([0.0, -7.2, 0.1], 0.5)) && !goes_on((down, 1.0), ([31.0, 4.0, -12.0], 40.0)) && !goes_on((down, 60.0), (down, 1.0)));
+        // (A cut behind a cut, and the first quiet step behind one: `cut` alone judges that.)
+        assert!(!goes_on(([-20.0, 1.0, 9.0], 80.0), ([25.0, 0.0, 3.0], 90.0)) && !goes_on(([0.01, 0.0, 0.0], 0.1), ([25.0, 0.0, 3.0], 90.0)));
     }
 
     /// A camera that flies or turns fast isn't cut; one that is suddenly somewhere else is.

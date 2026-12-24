@@ -122,8 +122,11 @@ impl agc::build::Host for GameHost {
     fn between(&self) -> bool {
         between::on()
     }
-    fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
+    fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> agc::build::Again {
         between::repeats(queue, regs, op, words, next)
+    }
+    fn apart(&self, _queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, _words: &[u32]) {
+        between::apart(regs, op)
     }
     fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
         between::notes()

@@ -1,6 +1,7 @@
 #version 460
 // Whether a figure's mesh was put somewhere else between two frames (an actor on his mark for the next shot): on the whole its corners go far, and not as in the step before
-// (`between::elsewhere`). A wing or a sword goes as far as it will, and a dragon flies on as it did. One group a mesh: 256 of its corners, spread over all of it.
+// (`between::elsewhere`), nor along with a camera that flies or falls itself (`between::along`). A wing or a sword goes as far as it will, and a dragon flies on as it did. One group a mesh:
+// 256 of its corners, spread over all of it.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 256) in;
@@ -16,6 +17,8 @@ layout(push_constant, scalar) uniform Constants {
     float far;
     // 1: from `now` to `other` is the way it goes; -1: the other way round (`now` holds where the next frame has it).
     float to;
+    // How far the camera goes in that step.
+    vec3 camera;
 };
 // (In 256ths of a metre, none more than 4,000 metres along an axis.)
 shared int total[3];
@@ -46,6 +49,7 @@ void main() {
     barrier();
     if (i != 0u) return;
     vec3 mean = counted > 0u ? vec3(total[0], total[1], total[2]) / 256.0 / float(counted) : vec3(0.0), last = unknown != 0u ? vec3(0.0) : mesh.last;
+    if (length(camera) > far && distance(mean, camera) <= 0.5 * length(camera)) last = camera;
     mesh.leapt = length(mean) > far && distance(mean, last) > max(far, length(last)) ? 1u : 0u;
     mesh.last = mean;
 }

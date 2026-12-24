@@ -547,8 +547,9 @@ pub(crate) struct Piece {
     /// Which lanes measure what textures need where it begins (`rdna::translate::native::LOD_PHASES`).
     pub round: u32,
     /// All its work comes again with a picture in between (`build::Host::repeats`), and the game's submission it is of, counted as they came;
-    /// `build::Host::mark` for it.
+    /// `build::Host::mark` for it. `apart`: only where such work is wanted (`build::Again::Apart`).
     pub again: bool,
+    pub apart: bool,
     pub came: u64,
     pub mark: u64,
 }
@@ -586,6 +587,7 @@ struct Between {
     first: gpu::Submission,
     views: Vec<(u64, gpu::Submission)>,
     own: Option<gpu::Submission>,
+    apart: bool,
 }
 
 impl Finished {
@@ -632,7 +634,7 @@ impl Finished {
         let Some(p) = p else { return Finished { number, before, news, ..Default::default() } };
         let (shown, signal) = p.shown.map(|s| (s.work, s.signal)).unzip();
         let (own, held_tex) = p.own.map(|b| (b.work, b.held)).unzip();
-        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own }), ..Default::default() }
+        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signal, held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own, apart: p.apart }), ..Default::default() }
     }
 }
 
@@ -648,6 +650,7 @@ pub(crate) struct Kept {
     closes: bool,
     /// Something of the port's own that can't be done twice: another comes in its place (`build::Comes::Anew`).
     anew: bool,
+    apart: bool,
     work: gpu::Submission,
     held: Vec<Arc<crate::space::Import>>,
     held_tex: Vec<Arc<Tex>>,
@@ -658,7 +661,7 @@ pub(crate) struct Kept {
 
 impl Kept {
     fn of(work: gpu::Submission) -> Kept {
-        Kept { number: 0, before: 0, came: 0, mark: 0, clean: false, closes: false, anew: false, work, held: Vec::new(), held_tex: Vec::new(), blocks: Vec::new(), did: Vec::new() }
+        Kept { number: 0, before: 0, came: 0, mark: 0, clean: false, closes: false, anew: false, apart: false, work, held: Vec::new(), held_tex: Vec::new(), blocks: Vec::new(), did: Vec::new() }
     }
 
     /// In words: its number, the one before it, the game's submission, its first commands and how many.
@@ -1017,7 +1020,7 @@ impl Shared {
         for f in &mut l {
             if let Some(b) = f.between.take() {
                 let from = work.len();
-                match self.repeat(f.tickets.first().copied().unwrap_or(0), b.frame, b.last, Some(b.first), &b.views, b.own) {
+                match self.repeat(f.tickets.first().copied().unwrap_or(0), b.frame, b.last, Some(b.first), &b.views, b.own, b.apart) {
                     Ok((w, k)) => {
                         // (As many recordings as the last had, some more, some fewer: a picture made of much less lacks something.)
                         let (n, was) = (w.len() as u64, self.recordings.swap(w.len() as u64, Relaxed));
@@ -1101,11 +1104,12 @@ impl Shared {
     /// the card: recordings for its first queue, to be submitted after all of it. `last`: it isn't wanted any more after this. What it
     /// needs is in the second list: held until these are submitted, and its blocks until they are done. `first` goes before all of it, and
     /// of `views` the one whose number a piece has (`Piece::mark`) before that piece, wherever another was in force: each behind a barrier
-    /// and with one of its own at its end.
-    pub fn repeat(&self, ticket: u64, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)], mut own: Option<gpu::Submission>) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
+    /// and with one of its own at its end. `apart`: with the work of `build::Again::Apart`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repeat(&self, ticket: u64, frame: (u64, u64), last: bool, first: Option<gpu::Submission>, views: &[(u64, gpu::Submission)], mut own: Option<gpu::Submission>, apart: bool) -> Result<(Vec<gpu::Submission>, Vec<Kept>), String> {
         let l: Vec<Kept> = {
             let mut g = self.kept.lock();
-            let l = g.iter().filter(|k| k.came > frame.0 && k.came <= frame.1).cloned().collect();
+            let l = g.iter().filter(|k| k.came > frame.0 && k.came <= frame.1 && (apart || !k.apart)).cloned().collect();
             g.retain(|k| k.came > if last { frame.1 } else { frame.0 });
             l
         };
@@ -1399,7 +1403,7 @@ impl Recorder {
         }
         let mut f = Finished { queue: p.queue, before: p.before, after: p.after, ..self.finish(p.number, p.closes, p.news, p.tickets) };
         if let Some(k) = &mut f.kept {
-            (k.before, k.came, k.mark, k.clean) = (p.before, p.came, p.mark, p.clean);
+            (k.before, k.came, k.mark, k.clean, k.apart) = (p.before, p.came, p.mark, p.clean, p.apart);
         }
         // (Nothing here keeps what others let go: whoever records next may be another.)
         self.last = None;

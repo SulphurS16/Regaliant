@@ -866,6 +866,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 render::between::set(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
                 Ok(())
             }
+            // `interface <n>`: so many frames' interfaces are written down, draw by draw, with their camera (`render::between::apart`).
+            "interface" => {
+                render::between::WRITTEN.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // `tables [<draws>]`: where the next draws' tables lie, and whose memory that is (`render::memory::tables`).
             "tables" => {
                 render::memory::tables(parts.next().and_then(|v| v.parse().ok()).unwrap_or(30_000));
