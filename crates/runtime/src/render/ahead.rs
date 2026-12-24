@@ -84,6 +84,57 @@ fn note_done(whom: &str) {
     }
 }
 
+/// What the renderers before this one kept in the player's folders, up to 4 GB that nothing reads any more, by their own names: in the
+/// folder for shaders, and beside it.
+const OLD: [&str; 16] = [
+    "native-store",
+    "native-translations",
+    "native-prep",
+    "pipelines",
+    "translations",
+    "native-pipelines.bin",
+    "shader-specs.txt",
+    "shader-specs.code",
+    "prepared.txt",
+    "prepare-progress.txt",
+    "prepare-progress.stop",
+    "prepare-progress.health",
+    "store-identity.txt",
+    "crashed.txt",
+    "crash-suspect.txt",
+    "programs.txt",
+];
+const OLD_BESIDE: [&str; 6] = ["native-prep", "prepare", "dlss-check.txt", "streamline-ok.txt", "streamline-deaths.txt", "streamline-crashed.txt"];
+
+/// Lets that go, on a thread of its own, once everything is made for this renderer and a session before this one has ended as it should
+/// (`ended_well`): whoever goes back to the version before after a first look still has it.
+pub fn old_stores(paths: &dsconfig::paths::Paths, ended_well: bool) {
+    // (A checkout's folders are its own business.)
+    if paths.layout == dsconfig::paths::Layout::Dev || !ended_well || have().0 != name() {
+        return;
+    }
+    let (shaders, cache) = (paths.shaders(), paths.cache.clone());
+    let _ = std::thread::Builder::new().name("old-stores".into()).spawn(move || {
+        let n = let_go(&shaders, &OLD) + let_go(&cache, &OLD_BESIDE);
+        if n > 0 {
+            crate::info!("render: what the renderers before this one kept is gone: {n} files and folders");
+        }
+    });
+}
+
+fn let_go(dir: &std::path::Path, names: &[&str]) -> usize {
+    let gone = |n: &&str| {
+        let p = dir.join(n);
+        // (A link's own entry, never what it leads to.)
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p).is_ok(),
+            Ok(_) => std::fs::remove_file(&p).is_ok(),
+            Err(_) => false,
+        }
+    };
+    names.iter().filter(|n| gone(n)).count()
+}
+
 /// What the launcher asks (`--check`): the card, its driver, and whether the game's programs are made for them. It opens a device and
 /// reads a note, nothing more, and changes nothing.
 pub fn check() -> Result<Vec<String>, String> {
@@ -245,5 +296,22 @@ pub fn start(code_dir: String) {
     };
     if std::thread::Builder::new().name("render-list".into()).spawn(run).is_err() {
         READING.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_what_the_old_ones_kept_goes() {
+        let d = std::env::temp_dir().join(format!("dsport-old-{}", std::process::id()));
+        for f in ["native-store/pack.dat", "pipelines/a/b.bin", "prepared.txt", "made/programs.bin", "mine.txt"] {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        assert_eq!(super::let_go(&d, &super::OLD), 3);
+        assert!(d.join("made/programs.bin").is_file() && d.join("mine.txt").is_file() && !d.join("pipelines").exists());
+        assert_eq!(super::let_go(&d, &super::OLD), 0);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -568,7 +568,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     }
     let Some(b) = BUILDER.get() else { return };
     let host = GameHost;
-    let mut snap = agc::tape::snapshot(buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
+    let mut snap = agc::tape::submitted(queue, buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
     // (The camera's view it was drawn for: an upscaler wants to know how that was moved.)
     snap.tag = crate::jitter::mark();
     b.submit(queue, snap);

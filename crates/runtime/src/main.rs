@@ -1186,6 +1186,7 @@ fn main() {
     // of no game write none (the launcher's check left its marker behind, then read as a session
     // that did not end normally, or replaced a running game's).
     if !cfg.check && !cfg.prepare {
+        render::ahead::old_stores(&cfg.paths, !cfg.paths.running_marker().exists());
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (`DS_ZAR_THREADS=<n>`: threads that decompress one large read of a `.zar` game.)

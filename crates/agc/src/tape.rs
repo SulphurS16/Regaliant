@@ -147,13 +147,17 @@ impl Entry {
 
 /// Counters for the status report: entries put, segments begun, puts that went the slow way,
 /// patches, patches that found no entry, patches that went the slow way, patches of commands a
-/// submission had taken already (the run copied first where one still holds it), segments let go (`frame_over`).
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// submission had taken already (the run copied first where one still holds it), segments let go (`frame_over`), registers that came late (`late`).
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Segments a submission asked for again, by how many frames after the time before: up to 2, 8, 30, 120, 600, more.
 static AGAIN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn count(i: usize) {
-    COUNTS[i].fetch_add(1, Ordering::Relaxed);
+    count_by(i, 1);
+}
+
+fn count_by(i: usize, n: u64) {
+    COUNTS[i].fetch_add(n, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -477,7 +481,7 @@ pub fn patch(at: u64, f: impl FnOnce(&mut Entry, &mut [u32])) -> bool {
             return false;
         }
         let Some((p, k)) = s.find(at) else { return false };
-        apply_patch(s.run(p), k, f.take().unwrap());
+        change(&mut s, p, k, f.take().unwrap());
         true
     });
     if done {
@@ -487,12 +491,75 @@ pub fn patch(at: u64, f: impl FnOnce(&mut Entry, &mut [u32])) -> bool {
     if let Some(seg) = seg_at(at) {
         let mut s = seg.lock();
         if let Some((p, k)) = s.find(at) {
-            apply_patch(s.run(p), k, f.take().unwrap());
+            change(&mut s, p, k, f.take().unwrap());
             return true;
         }
     }
     count(4);
     false
+}
+
+/// `patch` for an entry that was found.
+fn change(s: &mut Seg, p: usize, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
+    if p < s.taken.len() {
+        return late(s, p, k, f);
+    }
+    apply_patch(&mut s.open, k, f);
+}
+
+/// The same for a command a submission has taken already.
+///
+/// The engine keeps a list of registers open and adds to it until it draws or dispatches; what comes in between stands behind the list's
+/// command. So a list can grow after the submission it stands in, even once that is through (a few times in a run). The console's
+/// graphics processor is a frame behind and sees the registers all the same. Here they go to the next submission of that queue, before
+/// all else in it (`submitted`): nothing in the first one can have needed them, or the list would have been closed. (Until 2026-12-24
+/// they were lost: a target bound so stayed the one before, and the particles' small map of heat haze was drawn into the picture's
+/// corner, red.)
+#[cold]
+fn late(s: &mut Seg, p: usize, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
+    let was = s.taken[p].0.entries[k];
+    apply_patch(s.run(p), k, f);
+    let now = s.taken[p].0.entries[k];
+    if let (Op::Pairs { space, n, addr }, Op::Pairs { n: more, addr: same, .. }) = (was.op, now.op)
+        && addr == same
+        && more > n
+    {
+        let of = SUBMITTED.lock().iter().rev().find(|(_, l)| l.iter().any(|&(a, n)| (a..a + 4 * n as u64).contains(&was.at))).map(|x| x.0);
+        if let Some(queue) = of {
+            LATE.lock().push((queue, Entry { at: was.at, dwords: 0, op: Op::Pairs { space, n: more - n, addr: addr + 8 * n as u64 } }));
+            return;
+        }
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 24 {
+        gpu::say(1, &format!("commands: one changed after its submission: {:#x} {:x?} is {:x?}", was.at, was.op, now.op));
+    }
+}
+
+/// The last submissions: queue, its ranges (address, dwords).
+type Ranges = Vec<(u64, u32)>;
+static SUBMITTED: Mutex<std::collections::VecDeque<(u32, Ranges)>> = Mutex::new(std::collections::VecDeque::new());
+const SUBMITTED_KEPT: usize = 256;
+/// Registers added to lists of submissions already taken, for the next submission of that queue.
+static LATE: Mutex<Vec<(u32, Entry)>> = Mutex::new(Vec::new());
+
+/// `snapshot` of a submission to `queue`, with what came late for one before it (`late`) at its beginning.
+pub fn submitted(queue: u32, ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Snapshot {
+    {
+        let mut g = SUBMITTED.lock();
+        while g.len() >= SUBMITTED_KEPT {
+            g.pop_front();
+        }
+        g.push_back((queue, ranges.to_vec()));
+    }
+    let mut first = Vec::new();
+    LATE.lock().retain(|(q, e)| {
+        let theirs = *q == queue;
+        first.extend(theirs.then_some(*e));
+        !theirs
+    });
+    count_by(8, first.len() as u64);
+    valued(commands_after(first, ranges), read)
 }
 
 /// The segment that begins last at or before `at`.
@@ -566,7 +633,7 @@ pub fn status() -> String {
     let whose: Vec<String> = by.iter().take(8).map(|(a, (k, n, old, age))| format!("{:#x} {k} with {:.0} MiB, {:.0} of it not asked for in 120 frames, the oldest {age}", a << 26, mb(*n), mb(*old))).collect();
     let again: Vec<String> = AGAIN.iter().map(|a| a.load(Ordering::Relaxed).to_string()).collect();
     format!(
-        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before), {} segments let go after their frame, {} now with {:.1} MiB, {:.1} of them outside the memory that passes ({}); asked for again up to 2, 8, 30, 120, 600 and more frames later: {}",
+        "{} commands kept, {} segments begun, {} puts the slow way, {} patches ({} the slow way, {} found none, {} of commands submitted before, {} times registers that go to the next submission), {} segments let go after their frame, {} now with {:.1} MiB, {:.1} of them outside the memory that passes ({}); asked for again up to 2, 8, 30, 120, 600 and more frames later: {}",
         c(0),
         c(1),
         c(2),
@@ -574,6 +641,7 @@ pub fn status() -> String {
         c(5),
         c(4),
         c(6),
+        c(8),
         c(7),
         segs.len(),
         mb(bytes),
@@ -824,7 +892,10 @@ const DEPTH: u32 = 8;
 /// The submitted ranges' commands; `read` reads the title's memory for the values some commands keep
 /// there (`Op::titles`), false where it can't.
 pub fn snapshot(ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Snapshot {
-    let mut s = commands(ranges);
+    valued(commands(ranges), read)
+}
+
+fn valued(mut s: Snapshot, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Snapshot {
     s.valued = true;
     let Snapshot { lists, unread, .. } = &mut s;
     for l in lists {
@@ -847,10 +918,21 @@ pub fn snapshot(ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &mut [u32]) -> 
 /// The submitted ranges' commands, without the values the title keeps in its own memory: whoever goes
 /// through them reads those itself, before the submission is done with.
 pub fn commands(ranges: &[(u64, u32)]) -> Snapshot {
+    commands_after(Vec::new(), ranges)
+}
+
+/// The same with some before them.
+fn commands_after(first: Vec<Entry>, ranges: &[(u64, u32)]) -> Snapshot {
     let mut s = Snapshot::default();
     for &(a, n) in ranges {
         let i = collect(&mut s, a, n, 0);
         s.top.push(i);
+    }
+    if let (Some(&i), false) = (s.top.first(), first.is_empty()) {
+        let mut r = Run::default();
+        r.entries = first;
+        let n = r.entries.len();
+        s.lists[i].parts.insert(0, Part { run: Arc::new(r), from: 0, to: n });
     }
     s
 }
@@ -1060,6 +1142,34 @@ mod tests {
     }
 
     /// What a submission took stays as it was: the engine goes on behind it, patches it, writes it again.
+    /// A list of registers that grows after its submission: what came late stands before all else in the next one of that queue.
+    #[test]
+    fn registers_that_come_late() {
+        let base = 0x6100_0000_0000u64;
+        let list = 0x6200_0000_0000u64;
+        // (What the list's memory holds: each word its own place in it.)
+        let mut read = |a: u64, out: &mut [u32]| {
+            out.iter_mut().enumerate().for_each(|(k, w)| *w = ((a - list) / 4) as u32 + k as u32);
+            true
+        };
+        let set = |at: u64, v: u32| put(1, at, 3, Op::Set { space: Space::Sh, reg: 1, words: Span::default(), filled: false, index: false }, &[v]);
+        set(base, 7);
+        put(1, base + 12, 4, Op::Pairs { space: Space::Context, addr: list, n: 2 }, &[]);
+        let first = submitted(77, &[(base, 7)], &mut read);
+        assert_eq!(words(&first.lists[0]), [vec![7], vec![0, 1, 2, 3]]);
+        let more = |k: u32| patch(base + 12, |e, _| if let Op::Pairs { n, .. } = &mut e.op { *n += k });
+        assert!(more(3) && more(1));
+        set(base + 28, 8);
+        // Another queue's submission meanwhile has nothing of it.
+        set(base + 0x1000, 9);
+        assert_eq!(words(&submitted(78, &[(base + 0x1000, 3)], &mut read).lists[0]), [[9]]);
+        let next = submitted(77, &[(base + 28, 3)], &mut read);
+        assert_eq!(words(&next.lists[0]), [vec![4, 5, 6, 7, 8, 9], vec![10, 11], vec![8]]);
+        assert_eq!(next.lists[0].gaps, 0);
+        assert_eq!(words(&submitted(77, &[(base + 28, 3)], &mut read).lists[0]), [[8]], "once only");
+        assert_eq!(words(&first.lists[0]), [vec![7], vec![0, 1, 2, 3]]);
+    }
+
     #[test]
     fn a_submission_keeps_what_it_took() {
         let base = 0x7005_0000_0000u64;

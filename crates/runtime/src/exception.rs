@@ -1650,6 +1650,7 @@ mod tests {
     /// A page that allows by now what was refused, and one that doesn't.
     #[test]
     fn a_fault_that_is_over() {
+        use super::over_already;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, VirtualAlloc};
         // SAFETY: a page of the test's own.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) };
