@@ -106,12 +106,16 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             let w = e(tr.b.f_div(tr.t.f32, None, one, c))?;
                             tr.to_u(w)?
                         }
+                        // The side of the surface: every bit set for the front, 0 for the back. All of the
+                        // game's 8,987 pixel programs ask for that form (SPI_BARYC_CNTL's FRONT_FACE_ALL_BITS),
+                        // and the 649 that read it compare it with 0 as a whole number
+                        // (`cargo run -p native --example inputs`). As 1.0 and -1.0, which it was until
+                        // 2026-12-23, no program ever saw a back: cloth, hair and leaves were lit there with
+                        // the front's normal. (Found by another port of the owner's in its own translator.)
                         12 => {
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            let (front, back) = (tr.u(u32::MAX), tr.u(0));
+                            e(tr.b.select(tr.t.u32, None, f, front, back))?
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),
@@ -248,7 +252,7 @@ fn addressed(tr: &T, var: Word) -> Option<usize> {
 }
 
 /// The u64 of two dwords (low, high).
-fn u64_of(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+pub(super) fn u64_of(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
     e(tr.b.bitcast(tr.t.u64, None, v))
 }
@@ -597,50 +601,6 @@ fn mark(tr: &mut T, dev: Word, off: Word, inside: Word, bytes: u32) -> R<()> {
     e(tr.b.atomic_u_max(u, None, p, scope, z, n)).map(drop)
 }
 
-/// A test (`DS_RENDER_BETWEEN_LOOK`): the address of a buffer in which vertex programs count what they read of the view's way from the world to the picture (`WITNESSED`). It begins with the
-/// card's address of the dword that is meant; then `WITNESS_SLOTS` times {what was read, how often}, by a hash of it, and one more for all that was read elsewhere.
-pub static WITNESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub const WITNESS_SLOTS: u32 = 1024;
-/// Where in its block that dword lies.
-pub const WITNESSED: i32 = 0xCC;
-
-/// `seen` was read at `at` (`WITNESS`).
-fn witness(tr: &mut T, at: Word, seen: Word) -> R<()> {
-    let m = WITNESS.load(std::sync::atomic::Ordering::Relaxed);
-    if m == 0 || tr.spec.stage != super::Stage::Vertex {
-        return Ok(());
-    }
-    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-    let dword = |tr: &mut T, o: u64| -> R<Word> {
-        let a = tr.u64c(m + o);
-        let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
-        let (ma, ops) = aligned(4);
-        e(tr.b.load(u, None, p, ma, ops))
-    };
-    let (lo, hi) = (dword(tr, 0)?, dword(tr, 4)?);
-    let place = u64_of(tr, lo, hi)?;
-    let here = e(tr.b.i_equal(b, None, at, place))?;
-    let (k, s) = (tr.u(0x9E37_79B1), tr.u(22));
-    let h = e(tr.b.i_mul(u, None, seen, k))?;
-    let h = e(tr.b.shift_right_logical(u, None, h, s))?;
-    let last = tr.u(WITNESS_SLOTS);
-    let slot = e(tr.b.select(u, None, here, h, last))?;
-    let slot = e(tr.b.u_convert(u64t, None, slot))?;
-    let three = tr.u(3);
-    let o = e(tr.b.shift_left_logical(u64t, None, slot, three))?;
-    let first = tr.u64c(m + 8);
-    let a = e(tr.b.i_add(u64t, None, first, o))?;
-    let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
-    let (ma, ops) = aligned(4);
-    ok(tr.b.store(p, seen, ma, ops))?;
-    let four = tr.u64c(4);
-    let a = e(tr.b.i_add(u64t, None, a, four))?;
-    let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
-    let (scope, z, one) = (tr.u(spirv::Scope::Device as u32), tr.u(0), tr.u(1));
-    e(tr.b.atomic_i_add(u, None, p, scope, z, one)).map(drop)
-}
-
 /// An experiment (`agc::space::Space::flat`): where the table's span begins for the card.
 pub static FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -868,13 +828,6 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
             for k in 0..m {
                 words.push(e(tr.b.composite_extract(u, None, x, [k]))?);
             }
-        }
-        let k = (WITNESSED - imm.max(0)) / 4 - j as i32;
-        if ins.smem_soffset() == crate::OP_NULL && imm >= 0 && (0..m as i32).contains(&k) {
-            let o = tr.u64c(4 * k as u64);
-            let a = e(tr.b.i_add(u64t, None, a, o))?;
-            let w = words[j as usize + k as usize];
-            witness(tr, a, w)?;
         }
     }
     for (j, w) in words.into_iter().enumerate() {
@@ -1192,7 +1145,7 @@ fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
 }
 
 /// The Aligned memory operand of a device-pointer access of `n` bytes.
-fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
+pub(super) fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
     (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(n)])
 }
 
@@ -2562,6 +2515,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     }
     if name.starts_with("buffer_gl") {
         return Ok(()); // cache invalidations
+    }
+    if tr.notes.is_some() {
+        super::notes::take(tr, ins)?;
     }
     let var = tr.buffers[&r];
     if gpu_resolved(tr, r) {

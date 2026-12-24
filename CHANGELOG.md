@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Up to 2 percent more frames in places with much scenery.
+- The backs of cloth, hair, leaves and branches get their own light. Before, some were black or too
+  dark.
 - Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
 
 ## 0.2.3
