@@ -1,0 +1,51 @@
+#version 460
+// Whether a figure's mesh was put somewhere else between two frames (an actor on his mark for the next shot): on the whole its corners go far, and not as in the step before
+// (`between::elsewhere`). A wing or a sword goes as far as it will, and a dragon flies on as it did. One group a mesh: 256 of its corners, spread over all of it.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Corners { vec3 at[]; };
+// The way it went in the last step, on the mean, in metres; whether it leapt in this one.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Step { vec3 last; uint leapt; };
+layout(push_constant, scalar) uniform Constants {
+    // Where this frame has them, and the next one (or the other way round).
+    Corners now, other;
+    Step mesh;
+    // How many; 1: nothing is known of its last step; so far a step may go in any case.
+    uint count, unknown;
+    float far;
+    // 1: from `now` to `other` is the way it goes; -1: the other way round (`now` holds where the next frame has it).
+    float to;
+};
+// (In 256ths of a metre, none more than 4,000 metres along an axis.)
+shared int total[3];
+shared uint counted;
+bool number(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) != 0x7F800000u;
+}
+void main() {
+    uint i = gl_LocalInvocationIndex, n = min(count, 256u);
+    if (i == 0u) {
+        total[0] = total[1] = total[2] = 0;
+        counted = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (i < n) {
+        uint c = i * count / n;
+        vec3 way = to < 0.0 ? now.at[c] - other.at[c] : other.at[c] - now.at[c];
+        if (number(way.x) && number(way.y) && number(way.z)) {
+            ivec3 w = ivec3(round(clamp(way, -4000.0, 4000.0) * 256.0));
+            atomicAdd(total[0], w.x);
+            atomicAdd(total[1], w.y);
+            atomicAdd(total[2], w.z);
+            atomicAdd(counted, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    if (i != 0u) return;
+    vec3 mean = counted > 0u ? vec3(total[0], total[1], total[2]) / 256.0 / float(counted) : vec3(0.0), last = unknown != 0u ? vec3(0.0) : mesh.last;
+    mesh.leapt = length(mean) > far && distance(mean, last) > max(far, length(last)) ? 1u : 0u;
+    mesh.last = mean;
+}

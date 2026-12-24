@@ -242,10 +242,13 @@ pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
     })
 }
 
-/// A thing a part `f` of its way from where it is (`now`) to where the next frame has it (`next`), which went so far (`last`, metres) in the step before. None: it stands still, or is
-/// put somewhere else.
-pub fn midway(now: &Rows, next: &Rows, last: f32, f: f32) -> Option<Rows> {
-    Some(match went(now, next, (3.0 * last + 0.1).max(FAR) as f64)? {
+/// A thing a part `f` of its way from where it is (`now`) to where the next frame has it (`next`); `last`: its step before (metres along each axis). None: it stands still, or is put
+/// somewhere else.
+pub fn midway(now: &Rows, next: &Rows, last: [f32; 3], f: f32) -> Option<Rows> {
+    if elsewhere(std::array::from_fn(|r| next[r][3] - now[r][3]), last) {
+        return None;
+    }
+    Some(match went(now, next, f64::INFINITY)? {
         (way, Some((axis, angle))) => gone_on(now, &way, &axis, angle, f),
         // (It grows: so far grown.)
         _ => std::array::from_fn(|r| std::array::from_fn(|c| now[r][c] + f * (next[r][c] - now[r][c]))),
@@ -255,6 +258,14 @@ pub fn midway(now: &Rows, next: &Rows, last: f32, f: f32) -> Option<Rows> {
 /// Further than this from one frame to the next (metres), a thing was put somewhere else, unless it went as fast in the step before. (Until 2026-12-24 it was this alone: the dragon that
 /// flies through 1-1's cutscene goes further in one step, and hung in the air in every picture between while its wings went on.)
 pub const FAR: f32 = 2.5;
+
+/// Whether what goes so far in a step (metres along each axis) after one of `last` was put somewhere else: what flies goes on about as it went, by its way and not by its length alone (put to
+/// one place and to another in the frame after, it went as far as before; until 2026-12-24 that passed for flying).
+pub fn elsewhere(step: [f32; 3], last: [f32; 3]) -> bool {
+    let long = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    // (What is no number is put somewhere else too.)
+    !(long(step) <= FAR || long(std::array::from_fn(|k| step[k] - last[k])) <= long(last).max(FAR))
+}
 
 /// Whether a thing that went from `before` to `now` was put there: it went much further than from `earlier` to `before`, or turned much further. (A thing that
 /// only starts to move is where the frame has it for one picture more.)
@@ -272,8 +283,12 @@ pub fn jumped(now: &Rows, before: &Rows, earlier: &Rows) -> bool {
 
 /// The program that puts a figure's corners between two frames, or moves them on (`shaders/onward.comp`; glslang, `--target-env vulkan1.3 -Os -g0`): its constants are three
 /// addresses (now, the next frame's or those before, aside: twice as many), how many numbers, how far on the way to the others, what to do, from how far on they were put there, where
-/// to measure how far they reach (0: nowhere).
+/// to measure how far they reach (0: nowhere), the mesh's step (`LEAP`; 0: none), how far on the way it stands if it was put somewhere else.
 pub const ONWARD: &[u8] = include_bytes!("../shaders/onward.comp.spv");
+/// The program that finds whether a figure's mesh was put somewhere else between two frames, one group a mesh (`shaders/leap.comp`, made as `ONWARD`): its constants are three addresses (now,
+/// the next frame's, the mesh's step: `LEAP_STEP` bytes, its last way and whether it leapt), how many corners, 1 where its last step isn't known, `FAR`. It judges as `elsewhere`.
+pub const LEAP: &[u8] = include_bytes!("../shaders/leap.comp.spv");
+pub const LEAP_STEP: u64 = 16;
 
 /// The program that takes along the particles which belong to the camera (`shaders/cards.comp`, made as `ONWARD`): its constants are two addresses (the
 /// records, what it found), a camera (`Rows`), two numbers, how many records, what to do.
@@ -306,36 +321,30 @@ pub const THING: usize = 40;
 /// The engine's step that skins a mesh, by its name's beginning.
 pub const SKINS: &str = "deformers/";
 
-/// What that step writes with so many `groups` of 64 corners, of the tables of its own it is given: where the corners are now, where they were a
-/// frame before, how many. A mesh has one stretch of memory: corners (12 bytes each), their directions (4 each, one or two streams of
-/// them), corners again, each from a multiple of 16 bytes on; the frames take turns at the corners. (A mesh of several parts names them
-/// all in one of its tables: the step's own is the one as large as its groups. Checked against the 327 steps of three kept frames,
-/// 2026-12-23.)
+/// What that step writes with so many `groups` of 64 corners, by its part's own `table` (the third its user data names: all six of its programs take where they write from there): where the
+/// corners are now (+0x50), where they were a frame before, how many. A mesh has one stretch of memory: corners (12 bytes each), their directions (4 each, one or two streams of them: +0x70, and
+/// +0x60, where other tables name something else), corners again, each from a multiple of 16 bytes on; the frames take turns at the corners. (Until 2026-12-24 looked for in all of its tables, by
+/// what fits. The first of them is what the mesh is made from, and a resting shape now and then lies in memory just so. It was taken for the corners, and the true ones stood still in every picture
+/// between: two parts of the player's head, an arm of every soldier's. Of the 2,180 steps in seven kept frames all are understood so, and 72 had been taken for something else.)
 pub fn skinned(table: &[u32], groups: u32) -> Option<(u64, u64, u32)> {
-    let mut l: Vec<(u64, u32, u32)> = Vec::new();
-    for k in 0..table.len().saturating_sub(3) {
-        if let Some(b) = buffer(&table[k..]).filter(|b| matches!(b.1, 4 | 12) && b.2 > 0 && b.2 < 1 << 22) {
-            l.push(b);
-        }
-    }
+    let named = |o: usize| buffer(table.get(o / 4..)?);
+    let (at, _, n) = named(0x50).filter(|b| b.1 == 12 && b.2 > 0 && b.2.div_ceil(64) == groups)?;
     let up = |n: u64| n.next_multiple_of(16);
-    l.iter().filter(|c| c.1 == 12 && c.2.div_ceil(64) == groups).find_map(|&(at, _, n)| {
-        let (corners, ways) = (up(12 * n as u64), up(4 * n as u64));
-        let near = |a: u64| l.iter().any(|d| *d == (a, 4, n));
-        // (Behind it its directions and then the other's; or before it.)
-        let mut a = at + corners;
-        while near(a) {
-            a += ways;
-        }
-        if a != at + corners {
-            return Some((at, a, n));
-        }
-        a = at;
-        while a > ways && near(a - ways) {
-            a -= ways;
-        }
-        (a != at && a > corners).then(|| (at, a - corners, n))
-    })
+    let (corners, ways) = (up(12 * n as u64), up(4 * n as u64));
+    let near = |a: u64| [0x60, 0x70].iter().any(|&o| named(o) == Some((a, 4, n)));
+    // (Behind it its directions and then the other's; or before it.)
+    let mut a = at + corners;
+    while near(a) {
+        a += ways;
+    }
+    if a != at + corners {
+        return Some((at, a, n));
+    }
+    a = at;
+    while a > ways && near(a - ways) {
+        a -= ways;
+    }
+    (a != at && a > corners).then(|| (at, a - corners, n))
 }
 
 /// The engine's step that works out the directions of a cloth's corners, by its name's beginning. The processor works out where the corners are and has them brought to the card right
@@ -349,16 +358,14 @@ pub fn cloth(table: &[u32]) -> Option<(u64, u32)> {
 }
 
 /// Where a cloth's corners are and were in the frame before, as `skinned` says it of a mesh: they lie in front of its directions and behind them, and the frames take turns.
-/// `brought(a)`: how many numbers this frame brought to `a`. (Kept frame `cart`: five of them, capes and skirts.)
-pub fn cloth_corners(directions: u64, n: u32, brought: impl Fn(u64) -> Option<u32>) -> Option<(u64, u64, u32)> {
+/// `brought(a)`: how many numbers this frame brought to `a`. (Kept frame `cart`: five of them, capes and skirts.) One that comes into sight is brought twice, as a mesh is skinned twice
+/// then (`twice`): both ways. (Until 2026-12-24 such a one was taken for no cloth at all.)
+pub fn cloth_corners(directions: u64, n: u32, brought: impl Fn(u64) -> Option<u32>) -> Vec<(u64, u64, u32)> {
     let up = |n: u64| n.next_multiple_of(16);
-    let (front, behind) = (directions.checked_sub(up(12 * n as u64))?, directions + up(4 * n as u64));
+    let Some(front) = directions.checked_sub(up(12 * n as u64)) else { return Vec::new() };
+    let behind = directions + up(4 * n as u64);
     let here = |a: u64| brought(a) == Some(3 * n);
-    match (here(front), here(behind)) {
-        (true, false) => Some((front, behind, n)),
-        (false, true) => Some((behind, front, n)),
-        _ => None,
-    }
+    [(front, behind), (behind, front)].into_iter().filter(|x| here(x.0)).map(|x| (x.0, x.1, n)).collect()
 }
 
 /// The engine's step that places a figure's fur on its skin, by its name's beginning. It comes again (`REPEATS`): it reads the skin's corners as they are then.
@@ -379,6 +386,13 @@ pub fn once(l: &[(u64, u64, u32)]) -> Vec<(u64, u64, u32)> {
     l.iter().filter(|s| !now.contains(&s.1) && seen.insert(s.0)).copied().collect()
 }
 
+/// And those that are skinned twice in it, each mesh once.
+pub fn twice(l: &[(u64, u64, u32)]) -> Vec<(u64, u64, u32)> {
+    let now: std::collections::HashSet<u64> = l.iter().map(|s| s.0).collect();
+    let mut seen = std::collections::HashSet::new();
+    l.iter().filter(|s| now.contains(&s.1) && seen.insert((s.0.min(s.1), s.2))).copied().collect()
+}
+
 /// How the next frame writes a mesh's corners (`Sets::turn`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
@@ -386,7 +400,7 @@ pub enum Turn {
     Other,
     /// Into the same again: over those this frame draws. Its other set may never have been written.
     Same,
-    /// This frame can't have drawn it: it wasn't there yet.
+    /// Into memory that was something else's when this frame was drawn, or nobody's (or this mesh's, long ago).
     New,
 }
 
@@ -398,6 +412,8 @@ pub enum Turn {
 pub struct Sets {
     l: std::collections::BTreeMap<u64, Set>,
     frame: u32,
+    /// What else the frames bring to places of its own: where, how many numbers.
+    brought: std::collections::HashMap<u64, u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +430,7 @@ struct Set {
 const DRAWN: u32 = 30;
 
 impl Sets {
+    /// All of a mesh's memory: from where, to where.
     fn stretch(s: &(u64, u64, u32)) -> (u64, u64) {
         (s.0.min(s.1), s.0.max(s.1) + 12 * s.2 as u64)
     }
@@ -432,26 +449,54 @@ impl Sets {
                 while let Some((&k, _)) = self.l.range(..end).next_back().filter(|x| x.1.end > at) {
                     self.l.remove(&k);
                 }
+                self.brought.retain(|a, _| !(at..end).contains(a));
             }
             self.l.insert(at, Set { end, corners: s.2, last, frame: self.frame });
         }
     }
 
+    /// What a frame brought to the card besides: where, how many numbers.
+    pub fn bring(&mut self, l: impl Iterator<Item = (u64, u32)>) {
+        if self.brought.len() > 1 << 16 {
+            self.brought.clear();
+        }
+        self.brought.extend(l);
+    }
+
+    /// Whether as much was brought to `at` before: the same thing's, then.
+    pub fn known(&self, at: u64, n: u32) -> bool {
+        self.brought.get(&at) == Some(&n)
+    }
+
     /// How a mesh is written that a later frame skins.
     pub fn turn(&self, s: &(u64, u64, u32)) -> Turn {
         let (at, end) = Self::stretch(s);
-        match self.l.get(&at).filter(|x| (x.end, x.corners) == (end, s.2)) {
+        match self.l.get(&at).filter(|x| (x.end, x.corners) == (end, s.2) && self.frame - x.frame < DRAWN) {
             None => Turn::New,
             Some(x) if x.last == s.0 => Turn::Same,
             Some(_) => Turn::Other,
         }
     }
 
-    /// The other mesh whose corners it lies in, if that may still be drawn: where, how many.
-    pub fn taken(&self, s: &(u64, u64, u32)) -> Option<(u64, u32)> {
+    /// From which of a mesh's sets the last frame may be drawn: the one written last, both where it came into sight in that frame. None: it wasn't skinned of late.
+    fn drawn(&self, s: &(u64, u64, u32)) -> Vec<u64> {
         let (at, end) = Self::stretch(s);
-        let other = self.l.range(..end).next_back().filter(|x| x.1.end > at && (*x.0, x.1.end, x.1.corners) != (at, end, s.2));
-        other.filter(|x| self.frame - x.1.frame < DRAWN).map(|x| (*x.0, x.1.corners))
+        match self.l.get(&at).filter(|x| (x.end, x.corners) == (end, s.2) && self.frame - x.frame < DRAWN) {
+            None => Vec::new(),
+            Some(x) if x.last != 0 => vec![x.last],
+            Some(_) => vec![s.0.min(s.1), s.0.max(s.1)],
+        }
+    }
+
+    /// Where a later frame's meshes `l` are written over what the last one's pictures may still be drawn from. The corners of the same meshes: where, how many. And memory that changes hands,
+    /// a mesh's whole stretch: from where, how many bytes. (A figure is drawn a frame before it is skinned for the first time, from whatever lies there, which shows as nothing; and a thing
+    /// that is gone in the later frame is still drawn in the last one. Until 2026-12-24 a new mesh was taken for one that can't matter to it: its proper corners lay there in the pictures between.)
+    pub fn over(&self, l: &[(u64, u64, u32)]) -> (Vec<(u64, u32)>, Vec<(u64, u64)>) {
+        let same = once(l).into_iter().filter(|y| self.turn(y) == Turn::Same).map(|y| (y.0, y.2));
+        let both = twice(l).into_iter().flat_map(|y| self.drawn(&y).into_iter().map(move |a| (a, y.2)));
+        let mut seen = std::collections::HashSet::new();
+        let new = l.iter().filter(|y| self.turn(y) == Turn::New).map(Self::stretch).filter(|x| seen.insert(*x)).map(|(at, end)| (at, end - at));
+        (same.chain(both).collect(), new.collect())
     }
 }
 
@@ -703,6 +748,21 @@ pub fn of_the_picture(target: (u32, u32), picture: (u32, u32)) -> bool {
 mod tests {
     use super::*;
 
+    /// A mesh that is skinned twice in the next frame, and which of its sets this one draws.
+    #[test]
+    fn a_mesh_that_comes_into_sight() {
+        let (a, b, n) = (0x1000u64, 0x9000u64, 100u32);
+        assert_eq!((once(&[(a, b, n), (b, a, n)]), twice(&[(a, b, n), (b, a, n), (0x20000, 0x30000, 5)])), (vec![], vec![(a, b, n)]));
+        let mut s = Sets::default();
+        assert!(s.drawn(&(a, b, n)).is_empty());
+        s.put(&[(b, a, n)]);
+        assert_eq!((s.drawn(&(a, b, n)), s.drawn(&(b, a, n)), s.drawn(&(b, a, n + 1))), (vec![b], vec![b], vec![]));
+        s.put(&[(a, b, n), (b, a, n)]);
+        assert_eq!(s.drawn(&(b, a, n)), vec![a, b]);
+        (0..DRAWN).for_each(|_| s.put(&[]));
+        assert!(s.drawn(&(b, a, n)).is_empty());
+    }
+
     /// A camera that flies or turns fast isn't cut; one that is suddenly somewhere else is.
     #[test]
     fn a_fast_camera_is_no_cut() {
@@ -715,10 +775,16 @@ mod tests {
     #[test]
     fn a_thing_that_flies_fast() {
         let at = |x: f32| -> Rows { [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, -300.0]] };
-        assert!(midway(&at(0.0), &at(4.2), 0.0, 0.5).is_none());
-        assert!((midway(&at(0.0), &at(4.2), 4.0, 0.5).unwrap()[0][3] - 2.1).abs() < 1e-5);
-        assert!(midway(&at(0.0), &at(90.0), 4.0, 0.5).is_none());
-        assert!((midway(&at(0.0), &at(2.0), 0.0, 0.25).unwrap()[0][3] - 0.5).abs() < 1e-6);
+        let along = |x: f32| [x, 0.0, 0.0];
+        assert!(midway(&at(0.0), &at(4.2), along(0.0), 0.5).is_none());
+        assert!((midway(&at(0.0), &at(4.2), along(4.0), 0.5).unwrap()[0][3] - 2.1).abs() < 1e-5);
+        assert!(midway(&at(0.0), &at(90.0), along(4.0), 0.5).is_none());
+        assert!((midway(&at(0.0), &at(2.0), along(0.0), 0.25).unwrap()[0][3] - 0.5).abs() < 1e-6);
+        // (An actor put on one mark and on another in the frame after; a dragon that turns by forty degrees.)
+        assert!(midway(&at(0.0), &at(-20.0), along(20.0), 0.5).is_none() && elsewhere([0.0, 0.0, 20.0], along(20.0)));
+        assert!(!elsewhere([3.2, 0.0, 2.7], along(4.2)) && elsewhere([f32::NAN, 0.0, 0.0], along(4.2)));
+        // (There now, he stands or walks.)
+        assert!(!elsewhere(along(-0.02), along(20.0)));
     }
 
     /// A thing that only moves doesn't turn between two frames, however its numbers are rounded: its far end lies where the way says.
@@ -733,7 +799,7 @@ mod tests {
                 b[r][..3].iter_mut().for_each(|x| *x *= 1.0 + 2e-7);
                 b[r][3] += 0.02;
             }
-            let m = midway(&a, &b, 0.0, 0.5).unwrap();
+            let m = midway(&a, &b, [0.0; 3], 0.5).unwrap();
             // (Forty metres along each of its axes.)
             let end = |t: &Rows, c: usize, r: usize| t[r][c] as f64 * 40.0 + t[r][3] as f64;
             assert!((0..3).all(|c| (0..3).all(|r| (end(&m, c, r) - end(&a, c, r) - 0.01).abs() < 2e-4)), "{k}");
@@ -754,20 +820,43 @@ mod tests {
         assert_eq!((l.turn(&(a, b, n)), l.turn(&(b, a, n))), (Turn::Other, Turn::Same));
         l.put(&[(a, b, n), (b, a, n)]);
         assert_eq!((l.turn(&(a, b, n)), l.turn(&(b, a, n))), (Turn::Other, Turn::Other));
-        // Its own memory isn't another's; that of a larger one there is, and of one that ends in it, but not what lies right behind.
-        assert_eq!((l.taken(&(a, b, n)), l.taken(&(b, a, n)), l.taken(&(0x34b0, 0x4000, 10))), (None, None, None));
-        assert_eq!((l.taken(&(a, 0x5000, 200)), l.taken(&(0x800, 0xc00, 200)), l.taken(&(0x34a0, 0x4000, 10))), (Some((a, n)), Some((a, n)), Some((a, n))));
         // (What is written there takes it over.)
         l.put(&[(a, 0x5000, 200)]);
-        assert_eq!((l.turn(&(b, a, n)), l.turn(&(0x5000, a, 200)), l.taken(&(a, b, n))), (Turn::New, Turn::Other, Some((a, 200))));
+        assert_eq!((l.turn(&(b, a, n)), l.turn(&(0x5000, a, 200))), (Turn::New, Turn::Other));
         l.put(&[(0x800, 0xc00, 200), (0x8000, 0x8400, 30)]);
         assert_eq!((l.turn(&(0x5000, a, 200)), l.turn(&(0x8000, 0x9000, 50))), (Turn::New, Turn::New));
-        // (Long not skinned any more: nobody draws it.)
-        assert!(l.taken(&(0x8000, 0x9000, 50)).is_some());
+        // (Long not skinned: as good as another's.)
         (1..DRAWN).for_each(|_| l.put(&[]));
-        assert!(l.taken(&(0x8000, 0x9000, 50)).is_some());
+        assert_eq!(l.turn(&(0x8000, 0x8400, 30)), Turn::Same);
         l.put(&[]);
-        assert_eq!((l.taken(&(0x8000, 0x9000, 50)), l.turn(&(0x8000, 0x8400, 30))), (None, Turn::Same));
+        assert_eq!(l.turn(&(0x8000, 0x8400, 30)), Turn::New);
+    }
+
+    /// What the next frame writes over that this one's pictures are drawn from: a mesh's own corners, or a whole stretch that wasn't its own.
+    #[test]
+    fn memory_that_changes_hands() {
+        let mut l = Sets::default();
+        let (a, b, n) = (0x1000, 0x3000, 100);
+        let whole = |from: u64, to: u64, n: u64| (from, to + 12 * n - from);
+        // Not there before: all of it, once, even if it is skinned twice.
+        assert_eq!(l.over(&[(a, b, n)]), (vec![], vec![whole(a, b, 100)]));
+        assert_eq!(l.over(&[(a, b, n), (b, a, n)]), (vec![], vec![whole(a, b, 100)]));
+        l.put(&[(a, b, n)]);
+        // It takes its turn: nothing of this frame's. Into the same again, or into both: the corners this frame has.
+        assert_eq!(l.over(&[(b, a, n)]), (vec![], vec![]));
+        assert_eq!(l.over(&[(a, b, n)]), (vec![(a, n)], vec![]));
+        assert_eq!(l.over(&[(a, b, n), (b, a, n)]), (vec![(a, n)], vec![]));
+        // Another mesh in its memory, larger, or one that ends in it.
+        assert_eq!(l.over(&[(a, 0x5000, 200)]), (vec![], vec![whole(a, 0x5000, 200)]));
+        assert_eq!(l.over(&[(0xc00, 0x800, 200)]), (vec![], vec![whole(0x800, 0xc00, 200)]));
+        // It stood for long.
+        (0..DRAWN).for_each(|_| l.put(&[]));
+        assert_eq!(l.over(&[(b, a, n)]), (vec![], vec![whole(a, b, 100)]));
+        // What is brought there: known by where and how much, until a mesh lies there.
+        l.bring([(0x1100, 40), (0x7000, 40)].into_iter());
+        assert!(l.known(0x1100, 40) && !l.known(0x1100, 24) && !l.known(0x1140, 40));
+        l.put(&[(b, a, n + 1)]);
+        assert!(!l.known(0x1100, 40) && l.known(0x7000, 40));
     }
 
     /// A camera whose axes are a few parts in 10 million short of one, as the engine's come out of its own rounding, isn't turned against itself; a real turn is told as large as it is.
@@ -800,9 +889,10 @@ mod tests {
         t[0] = 43;
         t[0x50 / 4..0x60 / 4].copy_from_slice(&[directions as u32, 0x4_0017, 43, 0x32fac]);
         assert_eq!(cloth(&t), Some((directions, 43)));
-        assert_eq!(cloth_corners(directions, 43, |a| (a == behind).then_some(129)), Some((behind, front, 43)));
-        assert_eq!(cloth_corners(directions, 43, |a| (a == front).then_some(129)), Some((front, behind, 43)));
-        assert_eq!(cloth_corners(directions, 43, |_| None), None);
+        assert_eq!(cloth_corners(directions, 43, |a| (a == behind).then_some(129)), vec![(behind, front, 43)]);
+        assert_eq!(cloth_corners(directions, 43, |a| (a == front).then_some(129)), vec![(front, behind, 43)]);
+        assert_eq!(cloth_corners(directions, 43, |_| None), vec![]);
+        assert_eq!(cloth_corners(directions, 43, |_| Some(129)), vec![(front, behind, 43), (behind, front, 43)]);
         t[0] = 44;
         assert_eq!(cloth(&t), None);
     }
@@ -820,10 +910,10 @@ mod tests {
         let at = |x: f32, turn: f32, size: f32| -> Rows { let (s, c) = turn.sin_cos(); [[size * c, -size * s, 0.0, x], [size * s, size * c, 0.0, 1.0], [0.0, 0.0, size, 5.0]] };
         let near = |a: &Rows, b: &Rows| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-5);
         let (a, b) = (at(0.0, 0.2, 2.0), at(2.0, 1.8, 2.0));
-        assert!(near(&midway(&a, &b, 0.0, 0.0).unwrap(), &a) && near(&midway(&a, &b, 0.0, 1.0).unwrap(), &b));
-        assert!(near(&midway(&a, &b, 0.0, 0.5).unwrap(), &at(1.0, 1.0, 2.0)));
-        assert!(near(&midway(&at(0.0, 0.0, 1.0), &at(0.0, 0.0, 3.0), 0.0, 0.5).unwrap(), &at(0.0, 0.0, 2.0)));
-        assert!(midway(&a, &a, 0.0, 0.5).is_none() && midway(&a, &at(2.6, 0.2, 2.0), 0.0, 0.5).is_none());
+        assert!(near(&midway(&a, &b, [0.0; 3], 0.0).unwrap(), &a) && near(&midway(&a, &b, [0.0; 3], 1.0).unwrap(), &b));
+        assert!(near(&midway(&a, &b, [0.0; 3], 0.5).unwrap(), &at(1.0, 1.0, 2.0)));
+        assert!(near(&midway(&at(0.0, 0.0, 1.0), &at(0.0, 0.0, 3.0), [0.0; 3], 0.5).unwrap(), &at(0.0, 0.0, 2.0)));
+        assert!(midway(&a, &a, [0.0; 3], 0.5).is_none() && midway(&a, &at(2.6, 0.2, 2.0), [0.0; 3], 0.5).is_none());
         // (On as it went: the same step once more.)
         assert!(near(&onward(&at(0.5, 0.4, 2.0), &at(0.0, 0.2, 2.0), 1.0).unwrap(), &at(1.0, 0.6, 2.0)));
     }
@@ -903,22 +993,25 @@ mod tests {
 
     #[test]
     fn a_skinned_mesh_names_both_its_corners() {
-        // 818 corners: 9,816 bytes, up to 9,824; their directions 3,272, up to 3,280. (Four dwords each: address, size of one, how many.)
+        // A part's own table: what it is made from first, then where it writes. (Four dwords each: address, size of one, how many.)
         let v = |a: u64, each: u32, n: u32| [a as u32, (a >> 32) as u32 | each << 16, n, 0x5204];
+        let table = |now: u64, n: u32, first: u64, second: u64| {
+            let none = [0u32; 4];
+            [[n, 0, 0, 0], v(0x17_2300_0000, 4, n), v(0x17_2310_0000, 4, n), none, none, v(now, 12, n), if first == 0 { none } else { v(first, 4, n) }, v(second, 4, n)].concat()
+        };
+        // 818 corners: 9,816 bytes, up to 9,824; their directions 3,272, up to 3,280.
         let (a, d, b) = (0x17_1e2d_2ea0u64, 0x17_1e2d_5500u64, 0x17_1e2d_61d0u64);
         for (now, before) in [(a, b), (b, a)] {
-            let table = [v(0x17_2300_0000, 12, 818), v(0x17_2310_0000, 4, 818), v(now, 12, 818), v(d, 4, 818)].concat();
-            assert_eq!(skinned(&table, 13), Some((now, before, 818)));
-            assert_eq!(skinned(&table, 12), None);
+            assert_eq!(skinned(&table(now, 818, 0, d), 13), Some((now, before, 818)));
+            assert_eq!(skinned(&table(now, 818, 0, d), 12), None);
+            // (Something else named where a second stream would be.)
+            assert_eq!(skinned(&table(now, 818, 0x17_5804_da00, d), 13), Some((now, before, 818)));
         }
-        assert_eq!(skinned(&[v(a, 12, 818), v(d + 16, 4, 818)].concat(), 13), None);
-        // The player's head (the courtyard, 2026-12-23): two streams of directions between the corners, the eyes' part in the same table.
-        let head = |at: u64, eyes: u64| [v(at, 12, 5164), v(0x173dc3f210, 4, 5164), v(0x173dc442c0, 4, 5164), v(eyes, 12, 917), v(0x173dc6e240, 4, 917), v(0x173dc6f0a0, 4, 917)].concat();
-        let (one, two) = (head(0x173dc30000, 0x173dc6ff00), head(0x173dc49370, 0x173dc6b740));
+        assert_eq!(skinned(&table(a, 818, 0, d + 16), 13), None);
+        // The player's head (the courtyard, 2026-12-23): two streams of directions between the corners.
+        let (one, two) = (table(0x173dc30000, 5164, 0x173dc3f210, 0x173dc442c0), table(0x173dc49370, 5164, 0x173dc3f210, 0x173dc442c0));
         assert_eq!(skinned(&one, 81), Some((0x173dc30000, 0x173dc49370, 5164)));
         assert_eq!(skinned(&two, 81), Some((0x173dc49370, 0x173dc30000, 5164)));
-        assert_eq!(skinned(&one, 15), Some((0x173dc6ff00, 0x173dc6b740, 917)));
-        assert_eq!(skinned(&two, 15), Some((0x173dc6b740, 0x173dc6ff00, 917)));
     }
 
     #[test]

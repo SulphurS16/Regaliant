@@ -172,9 +172,9 @@ pub trait Host: Send + Sync {
         0
     }
     /// Those pictures, as soon as it is known where the camera goes on to (None: not yet, `waited` since they were asked for; at
-    /// `Duration::MAX` it is now or never). `next`: what the next frame begins with went to the card (`early`); nothing else of it does before
-    /// them. Fewer than asked for, or none, will do.
-    fn made(&self, _waited: std::time::Duration, _next: bool) -> Option<Vec<Picture>> {
+    /// `Duration::MAX` it is now or never). `next`: which of the lists the next frame begins with went to the card (`early`), the graphics queue's, a compute queue's; nothing else of it does
+    /// before them. Fewer than asked for, or none, will do.
+    fn made(&self, _waited: std::time::Duration, _next: [bool; 2]) -> Option<Vec<Picture>> {
         Some(Vec::new())
     }
     /// So long pictures wait for what the next frame begins with (`early`).
@@ -182,9 +182,17 @@ pub trait Host: Send + Sync {
         std::time::Duration::from_millis(4)
     }
     /// With pictures asked for: whether the submission that comes next in `queue`, the first there of the frame after them, goes to the card before them, because it says where
-    /// that frame's things and figures are. `runs`: its dispatches (of the graphics queue the first `EARLY`).
+    /// that frame's things and figures are. `runs`: its dispatches.
     fn early(&self, _queue: u32, _runs: &[Run]) -> bool {
         false
+    }
+    /// Whether a compute queue's is to be expected: the frame before had one itself.
+    fn second(&self) -> bool {
+        false
+    }
+    /// Work of the port's own in front of such a submission of `queue`, in the same of the card's queues (`on`), behind a barrier and with one at its end.
+    fn before(&self, _queue: u32, _on: Side) -> Option<Behind> {
+        None
     }
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
@@ -725,8 +733,6 @@ struct Due {
     end: Option<(u64, u64, Words)>,
 }
 
-/// So many dispatches of a submission tell whether it goes first.
-pub const EARLY: usize = 8;
 /// A dispatch of a submission that wasn't recorded yet (`Host::early`): its program, the first of its user data, its groups along the first axis (0: known to the card alone).
 pub struct Run {
     pub program: u64,
@@ -734,8 +740,8 @@ pub struct Run {
     pub groups: u32,
 }
 
-/// The first dispatches of a submission's lists: their programs and the first of their user data. (Each list binds its programs itself.)
-fn first_runs(s: &Snapshot, most: usize) -> Vec<Run> {
+/// The dispatches of a submission's lists: their programs and the first of their user data. (Each list binds its programs itself.)
+fn runs(s: &Snapshot) -> Vec<Run> {
     let mut out = Vec::new();
     let mut regs = Box::new(Regs::default());
     for l in &s.lists {
@@ -746,9 +752,6 @@ fn first_runs(s: &Snapshot, most: usize) -> Vec<Run> {
                 Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
                     let r = regs.compute();
                     out.push(Run { program: r.address, user: r.user, groups: if let Op::Dispatch { groups, .. } = e.op { groups[0] } else { 0 } });
-                    if out.len() >= most {
-                        return out;
-                    }
                 }
                 _ => {}
             }
@@ -1273,13 +1276,13 @@ impl Walker {
     fn goes_first(&self, i: usize, s: &Snapshot, came: u64) -> bool {
         let q = &self.queues[i];
         if q.early.get().0 != came {
-            let most = if q.state.id == crate::tape::GRAPHICS { EARLY } else { usize::MAX };
-            q.early.set((came, self.host.early(q.state.id, &first_runs(s, most))));
+            q.early.set((came, self.host.early(q.state.id, &runs(s))));
         }
         q.early.get().1
     }
 
-    /// Whether all that goes before the pictures went: the graphics queue's submission, and a compute queue's behind it. (There is none of that kind if something else came since.)
+    /// Whether all that goes before the pictures went: the graphics queue's submission, and a compute queue's. (That one may come behind other work of its frame. Until 2026-12-24 it was given up
+    /// then: on a busy PC all figures stood still in one picture between of eight, while the camera went on.)
     fn next_went(&self, d: &Due) -> bool {
         if d.next.contains(&0) && self.queues.iter().any(|q| q.walk.is_some() && q.first) {
             return false;
@@ -1292,7 +1295,7 @@ impl Walker {
             }
             later |= *came > d.next[0];
         }
-        d.next[0] != 0 && (d.next[1] != 0 || later)
+        d.next[0] != 0 && (d.next[1] != 0 || later && !self.host.second())
     }
 
     /// A frame whose flip waits for work that came after it would stand still for ever: none was seen, but if nothing goes on for a tenth of a second what is held goes.
@@ -1414,6 +1417,13 @@ impl Walker {
                 (self.queues[i].turn, self.queues[i].came) = (self.turn, came);
                 self.queues[i].walk = Some(Walk { snap: s, stack: Vec::new(), top: 0 });
                 self.queues[i].first = self.due.as_ref().is_some_and(|d| d.numbers.is_empty() && came > d.frame.1);
+                let k = self.side(i);
+                if self.queues[i].first
+                    && let Some(b) = self.host.before(self.queues[i].state.id, if k == 0 { Side::Main } else { Side::Beside })
+                {
+                    self.cut(k, true);
+                    self.own(i, k, b);
+                }
                 moved = true;
             }
             match self.step(i) {
@@ -1739,7 +1749,7 @@ impl Walker {
             // (Not in the middle of what goes first.)
             self.place();
         }
-        let next = self.due.as_ref().is_some_and(|d| d.next[0] != 0);
+        let next = self.due.as_ref().map_or([false; 2], |d| d.next.map(|n| n != 0));
         let Some(l) = self.host.made(if last { std::time::Duration::MAX } else { since.elapsed() }, next) else {
             if last {
                 self.give_pictures(Vec::new());

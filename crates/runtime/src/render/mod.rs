@@ -140,14 +140,20 @@ impl agc::build::Host for GameHost {
     fn pictures(&self, tag: u64) -> usize {
         between::pictures(tag)
     }
-    fn made(&self, waited: std::time::Duration, next: bool) -> Option<Vec<agc::build::Picture>> {
+    fn made(&self, waited: std::time::Duration, next: [bool; 2]) -> Option<Vec<agc::build::Picture>> {
         between::made(waited, next)
+    }
+    fn second(&self) -> bool {
+        between::figures()
     }
     fn patience(&self) -> std::time::Duration {
         between::patience()
     }
     fn early(&self, queue: u32, runs: &[agc::build::Run]) -> bool {
         between::early(queue, runs)
+    }
+    fn before(&self, queue: u32, on: gpulayer::Queue) -> Option<agc::build::Behind> {
+        between::before(queue, on)
     }
     fn follows(&self, program: u64) -> bool {
         upscale::follows(program)

@@ -372,10 +372,11 @@ impl Judge {
             self.seen.still += 1;
             self.seen.restless += cells.iter().map(|c| c.apart as f64).sum::<f64>() / (POINTS as f64 * cells.len() as f64);
         }
-        // What shows through of the one before.
-        let v: Vec<f32> = cells.iter().map(|c| if c.double() >= DOUBLE { c.double().min(1.0) } else { 0.0 }).collect();
+        // What shows through of the one before. (Not where all only begins to move behind this one: it is as the one before, as it should be.)
+        let begins = self.past.back().is_some_and(|p| p.number + 1 == number && long(p.usual) < 0.25 * long(on));
+        let v: Vec<f32> = cells.iter().map(|c| if c.double() >= DOUBLE && !begins { c.double().min(1.0) } else { 0.0 }).collect();
         let k = !between as usize;
-        self.seen.parts[k] += cells.iter().filter(|c| c.old_points >= 48 && c.detail as f32 >= 2.0 * PLAIN * POINTS).count() as u64;
+        self.seen.parts[k] += cells.iter().filter(|c| !begins && c.old_points >= 48 && c.detail as f32 >= 2.0 * PLAIN * POINTS).count() as u64;
         self.seen.double[k] += v.iter().filter(|x| **x > 0.0).count() as u64;
         if let Some(p) = patches(&v, grid).first().filter(|p| p.cells as f32 * scale >= DOUBLES) {
             // (Strong as a flash of as many cells is.)
@@ -725,6 +726,16 @@ mod tests {
         }
         assert_eq!(found.iter().map(|f| (f.kind, f.number, f.cells, f.at, f.by.round())).collect::<Vec<_>>(), [(Kind::Double, 9, 20, [128, 128, 288, 256], 120.0)]);
         assert_eq!((j.seen.double, j.seen.parts[1]), ([20, 0], 9 * 920));
+        // The camera stands, and turns from picture 30 on: that one is as the one before, and no fault.
+        let turns = || {
+            let mut l = plain([8, 0]);
+            l.iter_mut().for_each(|c| (c.old, c.old_by, c.old_points) = (60_000, 60_000, 400));
+            l
+        };
+        assert_eq!(j.look(29, 1, &plain([0, 0]), false), []);
+        assert_eq!(j.look(30, 1, &turns(), false), []);
+        // (It did move before the next one, so there it is one.)
+        assert_eq!(j.look(31, 1, &turns(), true)[0].kind, Kind::Double);
     }
 
     #[test]

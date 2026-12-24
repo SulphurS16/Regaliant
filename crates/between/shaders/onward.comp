@@ -8,16 +8,19 @@
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Span { uint low[6], high[6], stay; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Step { vec3 last; uint leapt; };
 layout(push_constant, scalar) uniform Constants {
     Floats now, other, aside;
-    // How many numbers, how far; 1: the first picture, 0: another, 2: back to how it was; 3: back too, and `other` keeps where this frame leaves `now`. Further than `far` along an axis from
-    // one to the other, it was put somewhere else.
+    // How many numbers, how far; 1: the first picture, 0: another, 2: back to how it was. Further than `far` along an axis from one to the other, it was put somewhere else.
     uint count;
     float part;
     uint what;
     float far;
     // (Diagnosis; 0: nowhere.) From where to where the corners reach along each axis, here and there; how many numbers stayed.
     Span span;
+    // Whether the mesh was put somewhere else (`leap.comp`; 0: nobody asks): then it stands in all these pictures, so far on the way.
+    Step mesh;
+    float stands;
 };
 // Numbers in the order of their bits.
 uint ordered(float x) {
@@ -27,9 +30,9 @@ uint ordered(float x) {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= count) return;
-    if (what >= 2u) {
+    if (what == 2u) {
         now.v[i] = aside.v[2u * i];
-        other.v[i] = aside.v[2u * i + (what == 2u ? 1u : 0u)];
+        other.v[i] = aside.v[2u * i + 1u];
         return;
     }
     if (what == 1u) {
@@ -40,7 +43,8 @@ void main() {
     float at = aside.v[2u * i], step = aside.v[2u * i + 1u] - at;
     // (By the bits: what is no number is further than any.)
     bool put = (floatBitsToUint(step) & 0x7FFFFFFFu) > floatBitsToUint(far);
-    now.v[i] = put ? at : at + part * step;
+    float go = uvec2(mesh) != uvec2(0u) && mesh.leapt != 0u ? stands : part;
+    now.v[i] = put ? at : go == 1.0 ? aside.v[2u * i + 1u] : at + go * step;
     if (uvec2(span) != uvec2(0u)) {
         uint a = i % 3u, x = ordered(at), y = ordered(aside.v[2u * i + 1u]);
         atomicMin(span.low[a], x);
