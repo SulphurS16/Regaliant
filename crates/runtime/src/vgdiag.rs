@@ -61,7 +61,7 @@ fn diag_limit() -> u64 {
 }
 
 fn flip() -> u64 {
-    crate::gpu::FRAMES.load(Ordering::Relaxed)
+    crate::host::FRAMES.load(Ordering::Relaxed)
 }
 
 /// The per-frame update before the active entity list is hashed (every frame VG is active):

@@ -219,7 +219,7 @@ fn run() {
     // fullscreen has no vblanks to wait for: tried again every two seconds, said once).
     let mut wait_failures = 0u32;
     loop {
-        let want = crate::gpu::vk::window::current_monitor().map(|(_, d)| d);
+        let want = crate::host::window::current_monitor().map(|(_, d)| d);
         let Some(device) = want else {
             std::thread::sleep(Duration::from_millis(500));
             continue;
@@ -366,11 +366,6 @@ fn note(device: &str, now: Instant) {
 /// shown that many refreshes: even pacing is one bucket (2 at 120 Hz), a 60 Hz timer against a
 /// 165 Hz screen splits 2 and 3. Counted while the clock runs, the window seen or not.
 static CADENCE: Mutex<([u64; 9], Option<u64>)> = Mutex::new(([0; 9], None));
-
-/// The cadence counted afresh (`profile reset`).
-pub fn reset_cadence() {
-    *CADENCE.lock() = ([0; 9], None);
-}
 
 /// A frame presented now (the vblank thread).
 pub fn note_present() {

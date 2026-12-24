@@ -492,7 +492,7 @@ pub fn settled(lo: u64, hi: u64) -> bool {
 
 fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::on() && !std::env::var("DS_RENDER_MASKS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| !std::env::var("DS_RENDER_MASKS").is_ok_and(|v| v.trim() == "0"))
 }
 
 fn only_compared() -> bool {

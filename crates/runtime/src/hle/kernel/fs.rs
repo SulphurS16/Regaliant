@@ -17,8 +17,6 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const O_WRONLY: i32 = 0x1;
-pub const O_RDWR: i32 = 0x2;
 pub const O_ACCMODE: i32 = 0x3;
 pub const O_APPEND: i32 = 0x8;
 pub const O_CREAT: i32 = 0x200;
@@ -504,14 +502,12 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 }
 
 /// Reads an archive file into guest memory (`buf`), as the kernel would a host file: the
-/// decompression writes the title's pages, made writable first (`memhooks::host_write`).
+/// decompression writes the game's pages.
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
-    let _w = crate::memhooks::host_write(base, len);
-    crate::gpu::exec::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
-    let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
+    let r = crate::mem::kernel_io(&what, base, len, || a.read_at(node, off, &mut *buf));
     if let Err(e) = &r {
         crate::warn!("read of '{path}' [{off:#x}+{len:#x}] from the archive failed: {e}");
     }
@@ -533,21 +529,15 @@ fn console_write(fd: i32, data: &[u8]) {
     let s = String::from_utf8_lossy(data);
     for line in s.trim_end_matches('\n').split('\n') {
         crate::info!("[guest fd{fd}] {line}");
-        // The title loads a world (its own line at every level load): `maskwait subload`'s window.
+        // The game loads a world (its own line at every level load): its name, "1-1", for whoever says where something was seen.
         if let Some(rest) = line.split("Loading world ").nth(1) {
-            crate::cullread::note_level_load();
-            // (The new renderer's frame builder, `DS_HALF_DRAW_CONTINUOUS=1`: every frame from here.)
-            crate::native_rt::frame::level_load();
-            // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
-            crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
+            crate::render::watching::note_world(rest.split([' ', '(']).next().unwrap_or(""));
         }
         // Developer automation (tools/tour.py) asks for a screenshot by
         // printing `dsport-shot: <name>` (taken at the next flip).
         if let Some(rest) = line.split("dsport-shot:").nth(1) {
             let name: String = rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
             if !name.is_empty() {
-                // (The new renderer's frame builder takes that frame too, `DS_HALF_DRAW=1`.)
-                crate::native_rt::frame::shot(&name);
                 *crate::hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
             }
         }
@@ -556,8 +546,7 @@ fn console_write(fd: i32, data: &[u8]) {
         // rate at the developer camera).
         if let Some(rest) = line.split("dsport-frames:").nth(1) {
             let rest = rest.trim();
-            let report = crate::gpu::pacing::report_and_reset();
-            crate::native_rt::exec::window_mark(rest);
+            let report = crate::host::pacing::report_and_reset();
             if rest != "reset" {
                 crate::info!("frames at {rest}: {report}");
             }
@@ -573,7 +562,7 @@ fn console_write(fd: i32, data: &[u8]) {
         if let Some(rest) = line.split("dsport-control:").nth(1) {
             let rest = rest.trim();
             if !rest.is_empty() && !crate::input::control_now(rest) {
-                crate::INJECTED.lock().push(rest.to_string());
+                crate::control::INJECTED.lock().push(rest.to_string());
             }
         }
     }
@@ -584,14 +573,11 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
     match &f.kind {
         Kind::File { file, .. } => {
             let t0 = std::time::Instant::now();
-            // The kernel writes the buffer: write-tracked pages cannot fault.
-            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, buf.len() as u64);
-            crate::gpu::exec::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
             let mut done = 0;
             let base = buf.as_ptr() as u64;
             while done < buf.len() {
                 let what = || format!("read of '{}' [{:#x}] into {:#x}", f.path, off + done as u64, base + done as u64);
-                match crate::mem::kernel_io(&what, base + done as u64, (buf.len() - done) as u64, true, || file.seek_read(&mut buf[done..], off + done as u64)) {
+                match crate::mem::kernel_io(&what, base + done as u64, (buf.len() - done) as u64, || file.seek_read(&mut buf[done..], off + done as u64)) {
                     Ok(0) => break,
                     Ok(n) => done += n,
                     Err(e) => return Err(io_errno(&e)),
@@ -600,15 +586,14 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             if crate::hle::iostat::note("kernel", &f.path, crate::hle::iostat::What::Read, done as u64) {
                 crate::info!("read '{}' [{off:#x}+{:#x}] -> {done:#x} bytes", f.path, buf.len());
             }
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("read '{}' {} KiB", f.path, done >> 10));
+            crate::host::hitch::note_since(crate::host::hitch::Kind::File, t0, || format!("read '{}' {} KiB", f.path, done >> 10));
             Ok(done)
         }
         Kind::Mem(d) => {
             let start = (off as usize).min(d.len());
             let n = buf.len().min(d.len() - start);
             let what = || format!("read of '{}' [{off:#x}] (memory)", f.path);
-            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, n as u64);
-            crate::mem::kernel_io(&what, buf.as_ptr() as u64, n as u64, true, || {
+            crate::mem::kernel_io(&what, buf.as_ptr() as u64, n as u64, || {
                 buf[..n].copy_from_slice(&d[start..start + n]);
                 Ok(n)
             })
@@ -621,7 +606,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             if crate::hle::iostat::note("kernel", &f.path, crate::hle::iostat::What::Read, done as u64) {
                 crate::info!("read '{}' [{off:#x}+{want:#x}] -> {done:#x} bytes (archive)", f.path);
             }
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("read '{}' {} KiB (archive)", f.path, done >> 10));
+            crate::host::hitch::note_since(crate::host::hitch::Kind::File, t0, || format!("read '{}' {} KiB (archive)", f.path, done >> 10));
             Ok(done)
         }
         Kind::Dir { .. } => Err(EISDIR),
@@ -656,7 +641,7 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             let mut done = 0;
             while done < data.len() {
                 let what = || format!("write of '{}' [{:#x}] from {:#x}", f.path, at + done as u64, data.as_ptr() as u64 + done as u64);
-                match crate::mem::kernel_io(&what, data.as_ptr() as u64 + done as u64, (data.len() - done) as u64, false, || file.seek_write(&data[done..], at + done as u64)) {
+                match crate::mem::kernel_io(&what, data.as_ptr() as u64 + done as u64, (data.len() - done) as u64, || file.seek_write(&data[done..], at + done as u64)) {
                     Ok(n) => done += n,
                     Err(e) => return Err(io_errno(&e)),
                 }
@@ -664,7 +649,7 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             if off.is_none() {
                 *pos = at + done as u64;
             }
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("write '{}' {} KiB", f.path, done >> 10));
+            crate::host::hitch::note_since(crate::host::hitch::Kind::File, t0, || format!("write '{}' {} KiB", f.path, done >> 10));
             Ok(done)
         }
         Kind::Mem(_) | Kind::Zar { .. } => Err(EBADF),

@@ -223,7 +223,7 @@ static LIVE: parking_lot::Mutex<Vec<Step>> = parking_lot::Mutex::new(Vec::new())
 /// at the next flip.
 pub fn press_now(names: &str, hold: u64) -> Result<(), String> {
     note_device(DEVICE_PAD);
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    let flip = crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
     let mut steps = parse_script(&format!("{flip}:{names}:{}", hold.max(1)))?;
     let mut live = LIVE.lock();
     live.retain(|s| s.flip + s.hold > flip);
@@ -279,7 +279,7 @@ pub fn control_now(line: &str) -> bool {
         _ => return false,
     };
     match r {
-        Ok(()) => crate::info!("control: '{line}' at flip {} (at once)", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed)),
+        Ok(()) => crate::info!("control: '{line}' at flip {} (at once)", crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed)),
         Err(e) => crate::warn!("control: '{line}': {e}"),
     }
     true
@@ -306,24 +306,10 @@ pub fn press_for(names: &str, dur: std::time::Duration) -> Result<(), String> {
     note_device(DEVICE_PAD);
     let now = std::time::Instant::now();
     let mut live = LIVE_TIMED.lock();
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let flip = crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     live.retain(|x| x.0 > now || x.2 == u64::MAX || flip < x.2 + x.3);
     let (until, flips) = if FLIP_TIMED.load(std::sync::atomic::Ordering::Relaxed) { (now, flips_for(dur).max(MIN_FLIPS)) } else { (now + dur, MIN_FLIPS) };
     live.extend(steps.into_iter().map(|s| (until, s, u64::MAX, flips)));
-    Ok(())
-}
-
-/// A press held for `flips` of the game's frames from the first it reads it at, whatever their
-/// time (the self-play's menu moves: a hold that spans a long frame lets a menu repeat the
-/// direction, 2026-11-21).
-pub fn press_flips(names: &str, flips: u64) -> Result<(), String> {
-    let steps = parse_script(&format!("0:{names}:1"))?;
-    note_device(DEVICE_PAD);
-    let now = std::time::Instant::now();
-    let mut live = LIVE_TIMED.lock();
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    live.retain(|x| x.0 > now || x.2 == u64::MAX || flip < x.2 + x.3);
-    live.extend(steps.into_iter().map(|s| (now, s, u64::MAX, flips.max(1))));
     Ok(())
 }
 
@@ -340,7 +326,7 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
         note_device(DEVICE_PAD);
     }
     let now = std::time::Instant::now();
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let flip = crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     let mut g = STICKS.lock();
     g.retain(|s| s.0 > now || (s.5 > 0 && (s.4 == u64::MAX || flip < s.4 + s.5)));
     let flips = if FLIP_TIMED.load(std::sync::atomic::Ordering::Relaxed) { flips_for(dur) } else { 0 };
@@ -1214,7 +1200,7 @@ pub fn inject_hold(name: &str, dur: Duration) -> Result<(), String> {
 /// Diagnosis (control channel `mouse`, `wheel`): mouse motion in counts and
 /// wheel notches (up positive), as if reported by the window.
 pub fn inject_motion(dx: i64, dy: i64, wheel: i32) {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
+    use crate::host::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
     note_device(DEVICE_KBM);
     MOUSE_DX.fetch_add(dx, Relaxed);
     MOUSE_DY.fetch_add(dy, Relaxed);
@@ -1233,7 +1219,7 @@ pub fn inject_motion_for(dx_per_s: f64, dy_per_s: f64, dur: Duration) {
 
 /// The vblank thread's tick: the steady motion's counts since the last tick.
 pub fn motion_tick() {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::host::window::{MOUSE_DX, MOUSE_DY};
     let mut g = MOTION.lock();
     let Some((vx, vy, until, last, fx, fy)) = *g else { return };
     let now = Instant::now().min(until);
@@ -1251,7 +1237,7 @@ pub fn motion_tick() {
 /// Whether `src` is held: in the window or by the control channel (a sided
 /// modifier held there also holds the common one).
 fn held(src: Src) -> bool {
-    use crate::gpu::vk::window::{MOUSE_BUTTONS, MOUSE_SWALLOW, key_down};
+    use crate::host::window::{MOUSE_BUTTONS, MOUSE_SWALLOW, key_down};
     let window = match src {
         Src::Key(k) => key_down(k),
         // (A click the save list took is not the game's until released.)
@@ -1371,7 +1357,7 @@ pub fn bindable_keys() -> Vec<u8> {
 static TAPS: Mutex<(VecDeque<u32>, Option<(u32, bool, u32, u64)>)> = Mutex::new((VecDeque::new(), None));
 
 fn wheel_taps(st: &mut PadState, l: &Layout, held: u8) {
-    use crate::gpu::vk::window::MOUSE_WHEEL;
+    use crate::host::window::MOUSE_WHEEL;
     let mut g = TAPS.lock();
     let w = MOUSE_WHEEL.load(Relaxed);
     let notches = w / 120;
@@ -1385,7 +1371,7 @@ fn wheel_taps(st: &mut PadState, l: &Layout, held: u8) {
             }
         }
     }
-    let flip = crate::gpu::FRAMES.load(Relaxed);
+    let flip = crate::host::FRAMES.load(Relaxed);
     let (queue, cur) = &mut *g;
     loop {
         match cur {
@@ -1436,20 +1422,20 @@ pub fn layout_gen() -> u32 {
 
 /// Raw mouse look with the mouse captured.
 fn raw_active() -> bool {
-    use crate::gpu::vk::window::{CAPTURED, CAPTURE_TEST};
+    use crate::host::window::{CAPTURED, CAPTURE_TEST};
     raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed))
 }
 
 /// Mouse motion waits for the gameplay camera (`camhook`).
 pub fn camera_motion_pending() -> bool {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::host::window::{MOUSE_DX, MOUSE_DY};
     raw_active() && (MOUSE_DX.load(Relaxed) != 0 || MOUSE_DY.load(Relaxed) != 0)
 }
 
 /// Mouse motion for the gameplay camera (`camhook`), taken: None when raw
 /// mouse look is off or the mouse is not captured (then nothing is taken).
 pub fn take_camera_motion() -> Option<(i64, i64)> {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::host::window::{MOUSE_DX, MOUSE_DY};
     if !raw_active() {
         return None;
     }
@@ -1495,7 +1481,7 @@ const RAW_YAW_SIGN: f32 = 1.0;
 const RAW_PITCH_SIGN: f32 = 1.0;
 
 fn mouse_look(st: &mut PadState, l: &Layout) {
-    use crate::gpu::vk::window::{CAPTURED, CAPTURE_TEST, MOUSE_DX, MOUSE_DY};
+    use crate::host::window::{CAPTURED, CAPTURE_TEST, MOUSE_DX, MOUSE_DY};
     let mut g = LOOK.lock();
     // Raw mouse look while the gameplay camera runs: the hook takes the
     // motion (`take_camera_motion`), the stick stays.
@@ -1599,7 +1585,7 @@ pub fn pad_state() -> PadState {
     // the control channel's presses (tests) as the pad's; while it is open the game sees no
     // input (as on the console while its keyboard shows) and the window's keys are the box's.
     let mut sc = PadState::default();
-    scripted(&mut sc, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), false);
+    scripted(&mut sc, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed), false);
     let mut script_bits = 0u32;
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if sc.buttons & t != 0 {
@@ -1622,7 +1608,7 @@ pub fn pad_state() -> PadState {
     let kept = SCRIPT_KEPT.load(Relaxed) & script_bits;
     SCRIPT_KEPT.store(kept, Relaxed);
     keyboard_mouse(&mut st);
-    scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), true);
+    scripted(&mut st, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed), true);
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if kept & (1 << i) != 0 {
             st.buttons &= !t;

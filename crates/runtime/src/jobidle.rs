@@ -168,27 +168,23 @@ fn ticks_per_us() -> u64 {
 /// This worker found nothing to run: starts its streak, or once the streak
 /// is `job_idle` us old sleeps (or watches).
 fn nothing_found() {
-    crate::engine::free_later();
-    let budget = crate::gpu::tune::job_idle();
+    let budget = crate::host::tune::job_idle();
     if budget == 0 || !READY.load(Ordering::Relaxed) {
         return;
     }
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     let mut st = STREAK.with(Cell::get);
     if st.since == 0 {
-        if crate::native_rt::solo::chaining() {
-            crate::native_rt::solo::mark("no job", 0, (unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64) << 32);
-        }
         st.since = now;
         LOOKING.fetch_add(1, Ordering::Relaxed);
-        if crate::gpu::threadcpu::idle_census() {
-            st.cycles = crate::gpu::threadcpu::own_cycles();
+        if crate::host::threadcpu::idle_census() {
+            st.cycles = crate::host::threadcpu::own_cycles();
         }
         STREAK.with(|c| c.set(st));
         return;
     }
     let tpu = ticks_per_us();
-    let watch = crate::gpu::tune::job_watch();
+    let watch = crate::host::tune::job_watch();
     if st.watching != 0 {
         if now.wrapping_sub(st.watching) < watch * tpu {
             return;
@@ -210,7 +206,7 @@ fn nothing_found() {
         LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
-    let d = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
+    let d = std::time::Duration::from_micros(crate::host::tune::job_sleep().max(1));
     match my_slot().filter(|_| wake_mode() > 0) {
         Some(s) => {
             ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
@@ -233,73 +229,14 @@ fn nothing_found() {
 /// The end of a take's pass over one queue (r15: the queue, [rbp-0A0h]: the
 /// end of the queues): after the last one the take failed.
 pub extern "sysv64" fn take_hook(regs: *const u64, _: u32) {
-    if crate::gpu::tune::job_idle() == 0 {
+    if crate::host::tune::job_idle() == 0 {
         return;
     }
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     let end = unsafe { ((r[5] - 0xA0) as *const u64).read() };
     if r[15].wrapping_add(0x9220) == end {
         STATS[3].fetch_add(1, Ordering::Relaxed);
-        if crate::native_rt::solo::chaining() {
-            mark_held(r[3]);
-        }
         nothing_found();
-    }
-}
-
-/// A word of the game's memory, where it can be read.
-fn rd(a: u64) -> Option<u64> {
-    // SAFETY: readable just now.
-    (a & 7 == 0 && crate::mem::readable(a, 8)).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
-}
-
-/// The function job `j` runs: a method and its object (+8, +10h, +18h) or (+48h, +50h, +58h), a virtual
-/// one by its table's offset plus one.
-fn function(j: u64) -> Option<u64> {
-    let of = |o: u64| Some((rd(j + o)?, rd(j + o + 8)?, rd(j + o + 16)?));
-    let (a, f, d) = of(8).filter(|x| x.0 | x.1 != 0).or_else(|| of(0x48))?;
-    if f & 1 == 0 {
-        return Some(f);
-    }
-    rd(rd(a.wrapping_add(d))?.wrapping_add(f - 1))
-}
-
-/// For the chain (`solo::mark`): the jobs no worker can take yet, each with the address it waits on, its
-/// word there now and the one it wants (low halves), at most twice a millisecond. A queue holds fifteen
-/// rings (mask, +10h the end, +18h the start, +20h the jobs) and two tables of 256 jobs.
-fn mark_held(system: u64) {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (now, next) = (::native::exec::clock_ns(), NEXT.load(Ordering::Relaxed));
-    if now < next || NEXT.compare_exchange(next, now + 500_000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        return;
-    }
-    let (Some(n), Some(base)) = (rd(system + 0xF08), rd(system + 0xF10)) else { return };
-    let held = |j: u64| {
-        for o in [0xA8, 0xC0] {
-            let Some(at) = rd(j + o).filter(|&a| a != 0) else { continue };
-            let (Some(is), Some(want), Some(how)) = (rd(at), rd(j + o + 8), rd(j + o + 16)) else { continue };
-            let (x, y) = (is as i64, want as i64);
-            if !match how as u32 { 0 => x == y, 1 => x <= y, 2 => x < y, 3 => x >= y, _ => x > y } {
-                crate::native_rt::solo::mark("held job", function(j).unwrap_or(0), j);
-                crate::native_rt::solo::mark("held by", at, (want & 0xFFFF_FFFF) << 32 | is & 0xFFFF_FFFF);
-            }
-        }
-    };
-    crate::native_rt::solo::mark("held", n & 0xFFFF_FFFF, 0);
-    for q in (0..(n & 0xFFFF_FFFF).min(16)).map(|k| base + 0x9220 * k) {
-        for r in (0..15).map(|k| q + 0x820 * k) {
-            let (Some(mask), Some(end), Some(start)) = (rd(r), rd(r + 0x10), rd(r + 0x18)) else { continue };
-            for k in start..end.min(start + 256) {
-                if let Some(j) = rd(r + 0x20 + 8 * (k & mask & 0xFFFF_FFFF)).filter(|&j| j != 0) {
-                    held(j);
-                }
-            }
-        }
-        for t in [0x79E0, 0x85E0] {
-            for j in (0..256).filter_map(|k| rd(q + t + 8 * k)).filter(|&j| j != 0) {
-                held(j);
-            }
-        }
     }
 }
 
@@ -309,15 +246,8 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
 }
 
 /// The worker runs a job: its streak ends (a watcher stops watching).
-pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
-    if crate::native_rt::solo::chaining() {
-        // SAFETY: the hook's registers (r15: the job).
-        let j = unsafe { *regs.add(15) };
-        let t = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
-        crate::native_rt::solo::mark("job", function(j).unwrap_or(0), t << 32 | (rd(j + 0x158).unwrap_or(0) != 0) as u64);
-    }
-    crate::placement::note(&|| crate::log::thread_name());
-    if crate::gpu::tune::job_idle() != 0 {
+pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+    if crate::host::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {
             wake_one(7);
@@ -336,8 +266,8 @@ pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
     if st.slept {
         STATS[4].fetch_add(1, Ordering::Relaxed);
     }
-    if st.since != 0 && crate::gpu::threadcpu::idle_census() {
-        STATS[6].fetch_add(crate::gpu::threadcpu::own_cycles().wrapping_sub(st.cycles), Ordering::Relaxed);
+    if st.since != 0 && crate::host::threadcpu::idle_census() {
+        STATS[6].fetch_add(crate::host::threadcpu::own_cycles().wrapping_sub(st.cycles), Ordering::Relaxed);
     }
     STREAK.with(|c| c.set(Streak::default()));
 }
@@ -348,12 +278,12 @@ pub fn status() -> String {
         return String::new();
     }
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
+    let census = if crate::host::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::host::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     format!(
         "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label, {} left out while a worker looked{census}\n",
-        crate::gpu::tune::job_idle(),
-        crate::gpu::tune::job_sleep(),
-        crate::gpu::tune::job_watch(),
+        crate::host::tune::job_idle(),
+        crate::host::tune::job_sleep(),
+        crate::host::tune::job_watch(),
         wake_mode(),
         v[3],
         v[0],

@@ -30,31 +30,11 @@ static START: OnceLock<Instant> = OnceLock::new();
 /// nothing handled (`hosted`).
 static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
-pub fn path() -> Option<&'static Path> {
-    PATH.get().map(|p| p.as_path())
-}
-
 /// A tap of the lines written (`prepplay`'s self-play reads the log as the development drivers
 /// do): while on, each line is kept, the last `TAP_KEEP`, with a running count.
 static TAP_ON: AtomicBool = AtomicBool::new(false);
 static TAP: Mutex<(u64, std::collections::VecDeque<String>)> = Mutex::new((0, std::collections::VecDeque::new()));
 const TAP_KEEP: usize = 16_384;
-
-/// Starts keeping the lines written from now on (`tap_read`).
-pub fn tap_on() {
-    TAP_ON.store(true, Ordering::Release);
-}
-
-/// The lines written since line `cursor` (a count of lines since the tap began; lines older
-/// than the last `TAP_KEEP` are gone) and the cursor after them.
-pub fn tap_read(cursor: u64) -> (Vec<String>, u64) {
-    let g = TAP.lock();
-    let (total, lines) = (&g.0, &g.1);
-    let first = total - lines.len() as u64;
-    let from = cursor.max(first);
-    let out = lines.iter().skip((from - first) as usize).cloned().collect();
-    (out, *total)
-}
 
 thread_local! {
     static THREAD_NAME: RefCell<String> = RefCell::new(String::new());
@@ -161,8 +141,6 @@ pub fn redact(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn write(level: Level, args: fmt::Arguments) {
-    // (A line's text may be kept (the tap): never in a slab, `recslab`.)
-    let _p = crate::recslab::Pause::new();
     let tag = match level {
         Level::Error => "E",
         Level::Warn => "W",

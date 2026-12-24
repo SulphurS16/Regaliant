@@ -104,7 +104,7 @@ extern "sysv64" fn reader(a: u64, job: u64) {
 
 /// The calls answered here. `DS_RENDER_RAYS=0`: none, to compare.
 pub fn calls() -> Vec<crate::own::Call> {
-    if !super::on() || std::env::var("DS_RENDER_RAYS").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("DS_RENDER_RAYS").is_ok_and(|v| v.trim() == "0") {
         return Vec::new();
     }
     let call = |(of, at): (u32, u32), name, ours: extern "sysv64" fn(u64, u64)| crate::own::Call { at, of, name, ours: ours as usize };

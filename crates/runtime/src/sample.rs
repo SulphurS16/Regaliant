@@ -1,4 +1,4 @@
-//! `DS_SAMPLE_THREADS=native-list+native-exec` (diagnosis): where the named native threads spend
+//! `DS_SAMPLE_THREADS=render-build+render-crew` (diagnosis): where the named threads of the port's spend
 //! their time. About every `DS_SAMPLE_US` microseconds (default 1000) each is suspended, its
 //! instruction pointer read and it is resumed; the counts go to the run folder every
 //! `DS_SAMPLE_EVERY` seconds (default 30) as `samples-<thread>.txt`, one line a place: the count
@@ -6,8 +6,7 @@
 //! profile (no call stacks): enough to see which work a stage's time goes to. A sample outside the
 //! program (a system call, a copy) is counted by its callers too, `callers-<thread>.txt`: the first
 //! four return addresses of the program's on its stack, and of a thread of the game's the game's own
-//! (`callers`). While the chain of a few frames is recorded (`half chain <frames>`, `solo::mark`) each
-//! sample is kept with its time and thread as well, `half-samples.csv` on the chain's clock.
+//! (`callers`).
 //!
 //! The suspension lasts a few microseconds; a thread suspended while it holds a lock holds the
 //! others up that long. Never on in a measurement of frame times.
@@ -45,20 +44,12 @@ fn run(names: Vec<String>, us: u64, every: u64) {
     let mut game: Vec<(u64, u64, String)> = Vec::new();
     // (The game's code pages found readable, or not.)
     let mut pages: HashMap<u64, bool> = HashMap::new();
-    type Line = (u64, u32, (u64, u64), [u64; 6]);
-    let mut line: Vec<Line> = Vec::new();
     let mut stack = vec![0u64; 1024];
     let mut modules: HashMap<u64, String> = HashMap::new();
     let (mut refreshed, mut written) = (Instant::now() - Duration::from_secs(10), Instant::now());
     let mut taken = 0u64;
     loop {
-        let timed = crate::native_rt::solo::chaining();
-        if !timed {
-            std::thread::sleep(Duration::from_micros(us));
-            if !line.is_empty() {
-                timeline(&std::mem::take(&mut line), &modules, &game, exe, &targets);
-            }
-        }
+        std::thread::sleep(Duration::from_micros(us));
         if refreshed.elapsed() >= Duration::from_secs(2) {
             refreshed = Instant::now();
             if let Some(m) = crate::loader::MODULES.try_read() {
@@ -66,7 +57,7 @@ fn run(names: Vec<String>, us: u64, every: u64) {
             }
             // (The port's own native threads by name; the title's threads by a prefix of theirs,
             // pooled under the prefix: `BPE JobWorkerThread` samples all thirteen workers as one.)
-            let mut found = crate::thread::native_threads().into_iter().filter(|(_, n)| names.contains(n)).collect::<Vec<_>>();
+            let mut found = crate::thread::own_threads().into_iter().filter(|(_, n)| names.contains(n)).collect::<Vec<_>>();
             if let Some(list) = crate::thread::THREADS.try_lock() {
                 for t in list.iter() {
                     let (tid, gn) = (t.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, t.name.lock().clone());
@@ -88,7 +79,7 @@ fn run(names: Vec<String>, us: u64, every: u64) {
                 }
             }
         }
-        for (tid, name, h) in &targets {
+        for (_, name, h) in &targets {
             let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
             ctx.ContextFlags = CONTEXT_CONTROL;
             let mut held = 0usize;
@@ -140,9 +131,6 @@ fn run(names: Vec<String>, us: u64, every: u64) {
                 }
                 *outside.entry(name.clone()).or_default().entry(((base, rip.wrapping_sub(base)), c)).or_insert(0) += 1;
             }
-            if timed {
-                line.push((::native::exec::clock_ns(), *tid, (base, rip.wrapping_sub(base)), c));
-            }
             taken += 1;
         }
         if written.elapsed() >= Duration::from_secs(every) {
@@ -174,24 +162,6 @@ fn run(names: Vec<String>, us: u64, every: u64) {
         }
         let _ = CloseHandle;
     }
-}
-
-/// The samples taken while the chain was recorded: microseconds on its clock, the thread and its name,
-/// the place, the callers.
-#[cfg(windows)]
-fn timeline(line: &[(u64, u32, (u64, u64), [u64; 6])], modules: &HashMap<u64, String>, game: &[(u64, u64, String)], exe: u64, targets: &[(u32, String, windows_sys::Win32::Foundation::HANDLE)]) {
-    let t0 = crate::native_rt::solo::chain_start();
-    let name = |x: u64| game.iter().find(|g| x >= g.0 && x < g.1).map_or_else(|| format!("dsport+0x{:x}", x.wrapping_sub(exe)), |g| format!("{}+0x{:x}", g.2, x - g.0));
-    let mut t = String::from("us,thread,name,place,callers\n");
-    for (at, tid, (base, off), c) in line {
-        let place = if *base == 0 { name(*off) } else { format!("{}+0x{off:x}", modules.get(base).map(String::as_str).unwrap_or("?")) };
-        let who = targets.iter().find(|x| x.0 == *tid).map_or("?", |x| x.1.as_str());
-        t.push_str(&format!("{:.1},{tid},{who},{place},{}\n", (*at as f64 - t0 as f64) / 1e3, c.iter().filter(|&&x| x != 0).map(|&x| name(x)).collect::<Vec<_>>().join(" <- ")));
-    }
-    if let Some(d) = crate::run_dir() {
-        let _ = std::fs::write(d.join("half-samples.csv"), t);
-    }
-    crate::info!("sample: {} samples while the chain was recorded written", line.len());
 }
 
 /// The program's code, from and to, by its sections (`.text`).

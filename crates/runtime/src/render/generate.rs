@@ -38,7 +38,7 @@ pub fn choose(n: u32) {
         OFF.store(false, Relaxed);
         crate::info!("render: generated pictures: {} between two from now on", if n == 0 { "none".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
-        crate::gpu::vk::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::host::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         if n == 0 {
             LATELY.store(0, Relaxed);
         }
@@ -48,9 +48,6 @@ pub fn choose(n: u32) {
 /// The player's setting (Off, 2x, 3x, 4x). (`DS_RENDER_GENERATE=<n>` holds over it for the whole run.)
 pub fn setting(v: u32) {
     static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
-    if !super::on() {
-        return;
-    }
     let last = LAST.swap(v, Relaxed);
     if last == v {
         return;
@@ -110,7 +107,7 @@ pub fn share() -> u32 {
 
 /// Whether the menu offers it: a maker's file is there, and its maker doesn't refuse this device where that is known.
 pub fn offers() -> bool {
-    let dir = crate::native_rt::upscale::lib_dir();
+    let dir = crate::render::chosen::folder();
     FILES.iter().any(|f| dir.join(f.2).is_file()) && !NEITHER.load(Relaxed)
 }
 /// Known of the device: neither runs.
@@ -122,14 +119,14 @@ pub fn opened() {
 }
 
 fn look() {
-    let dir = crate::native_rt::upscale::lib_dir();
+    let dir = crate::render::chosen::folder();
     let l: Vec<Result<Maker, String>> = FILES
         .iter()
         .map(|&(m, maker, file)| {
             if !dir.join(file).is_file() {
                 return Err(format!("no {file}"));
             }
-            crate::gpu::upscale::check_signature(&dir.join(file), maker)?;
+            crate::render::chosen::check_signature(&dir.join(file), maker)?;
             if note(m, "ended").is_file() {
                 return Err("a start ended inside it: chosen anew it is tried once more".into());
             }
@@ -143,7 +140,7 @@ fn look() {
 static THERE: Mutex<Vec<Maker>> = Mutex::new(Vec::new());
 
 fn note(m: Maker, what: &str) -> PathBuf {
-    crate::native_rt::native_cache().join(format!("upscaler-{what}-generate-{m:?}.txt").to_lowercase())
+    crate::render::cache().join(format!("upscaler-{what}-generate-{m:?}.txt").to_lowercase())
 }
 
 /// A picture on its way, as far as the scene goes: noted where its anti-aliasing is recorded.

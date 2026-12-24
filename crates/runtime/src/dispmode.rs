@@ -71,20 +71,13 @@ pub static UPSCALE_FACTOR: AtomicU32 = AtomicU32::new(150);
 /// ratios differ from the shared table's (`upscale_factor`).
 pub static UPSCALE_MODE: AtomicU32 = AtomicU32::new(1);
 
-/// The Upscaling mode's factor for the upscaler that runs: while native runs XeSS its library's
-/// own ratio for the mode (`native_rt::upscale::own_factor`: Quality 1.7x in XeSS 1.3 and
-/// later), else the shared table's (`UPSCALE_FACTOR`).
+/// The Upscaling mode's factor.
 pub fn upscale_factor() -> u32 {
-    let shared = UPSCALE_FACTOR.load(Ordering::Relaxed);
-    if crate::native_rt::own() {
-        return crate::native_rt::upscale::own_factor(UPSCALE_MODE.load(Ordering::Relaxed)).unwrap_or(shared);
-    }
-    shared
+    UPSCALE_FACTOR.load(Ordering::Relaxed)
 }
 /// The upscaler's output size while an upscaler runs (width << 32 | height; 0: none): the screen's
 /// size at the output's shape, at most the title's output. Above the render size the title's
-/// composite is drawn again at that size from it (`gpu::upcomp`); at the render size (Native AA)
-/// its colour goes into the TAA's output (`gpu::upmerge`).
+/// composite is drawn again at that size from it; at the render size (Native AA) its colour goes into the TAA's output (`render::upscale`).
 static UPSCALE_OUT: AtomicU64 = AtomicU64::new(0);
 /// `DS_RENDER_SIZE` set the render size (the setting then leaves it alone).
 static RENDER_FROM_ENV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -146,16 +139,14 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
     let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
     // (Inside DLSS's or XeSS's range for the mode, which may be one size of an odd width or
     // start past the rounding: Ultra Performance's 853x480 for DLSS and 854x480 for XeSS at
-    // 2560x1440, `native_rt::upscale::upscaler_fit`.)
-    let (rw, rh) = if crate::render::on() {
-        crate::render::upscale::fit((rw, rh), (uw.min(ow), uh.min(oh)))
-    } else if crate::native_rt::own() { crate::native_rt::upscale::upscaler_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
+    // 2560x1440, `render::upscale::fit`.)
+    let (rw, rh) = crate::render::upscale::fit((rw, rh), (uw.min(ow), uh.min(oh)));
     ((rw, rh), (uw, uh))
 }
 
 /// `rsize <w>x<h>` (0x0: the title's own size again; no window only).
 pub fn set_headless_size(w: u32, h: u32) -> Result<(), String> {
-    if crate::gpu::vk::present::area().is_some() {
+    if crate::host::window::area().is_some() {
         return Err("rsize: a window's size follows the Render Scale".into());
     }
     if (w, h) != (0, 0) && !((320..=3840).contains(&w) && (180..=2160).contains(&h)) {
@@ -220,12 +211,6 @@ pub fn render_size() -> (u32, u32) {
     if r == 0 { sizes(TITLE_MODE.load(Ordering::Relaxed)).0 } else { ((r >> 32) as u32, r as u32) }
 }
 
-/// The title's own render size for its Visual Mode (2560x1440 in Performance), whatever size the
-/// port holds.
-pub fn title_render_size() -> (u32, u32) {
-    sizes(TITLE_MODE.load(Ordering::Relaxed)).0
-}
-
 /// The output size (the title's 3840x2160 unless an aspect or `DS_OUTPUT_SIZE` changed it).
 pub fn output_size() -> (u32, u32) {
     let o = OUTPUT.load(Ordering::Relaxed);
@@ -271,7 +256,7 @@ fn start_aspect() {
                 Some("0") => false,
                 _ => crate::pcsettings::window_mode().is_some_and(|m| m != 0),
             };
-            if !crate::gpu::vk::present::active() || !fullscreen {
+            if !crate::host::window::active() || !fullscreen {
                 return;
             }
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -289,7 +274,7 @@ fn start_aspect() {
     let ow = (2160.0 * a / 8.0).round() as u32 * 8;
     OUTPUT.store((ow as u64) << 32 | 2160, Ordering::Relaxed);
     ASPECT.store((ow as f32 / 2160.0).to_bits(), Ordering::Relaxed);
-    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::gpu::vk::present::active() {
+    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::host::window::active() {
         RENDER.store(headless_render(), Ordering::Relaxed);
     }
     crate::info!("aspect ratio {a:.3} (Aspect Ratio option {choice}): output {ow}x2160, the cameras' view widened, the UI centred where it is 16:9");
@@ -407,52 +392,23 @@ fn scaled_for(w: u32, h: u32, pct: u32, ow: u32, oh: u32) -> (u32, u32) {
     (fw, fh)
 }
 
-/// Each vblank: the render size the setting and the window ask for; a settled change is applied
-/// by a mode pulse (in the 4K-output modes; none in headless runs, which keep the title's size).
-/// The render size in effect at the last tick (`tick`): the port's (`RENDER`) or, when it holds
-/// none, the title's own for its Visual Mode; 0 before the title chose a mode.
-static EFFECTIVE: AtomicU64 = AtomicU64::new(0);
-
-fn effective_size() -> u64 {
-    let r = RENDER.load(Ordering::Relaxed);
-    if r != 0 {
-        return r;
-    }
-    let title = TITLE_MODE.load(Ordering::Relaxed);
-    if !(3..=5).contains(&title) {
-        return 0;
-    }
-    let (w, h) = sizes(title).0;
-    (w as u64) << 32 | h as u64
-}
-
 /// The upscaler's output size asked for and the ticks it has held (`tick`).
 static OUT_PENDING: AtomicU64 = AtomicU64::new(0);
 static OUT_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn tick() {
     apply_aspect();
-    // (The textures' bias for the upscaler's ratio, from the sizes in effect.)
-    crate::gpu::upscale::note_sizes(render_size(), upscale_output().unwrap_or_else(output_size));
     if RENDER_FROM_ENV.load(Ordering::Relaxed) || PULSE_LEFT.load(Ordering::Relaxed) > 0 {
         return;
-    }
-    // (A size change the port did not make: the game's own Visual Mode changed in its menu while
-    // the port holds no size (Render Scale Automatic). That size's targets are left as a pulse's
-    // are, `images::note_left_size`; until 2026-11-26 only the port's own changes were noted.)
-    let eff = effective_size();
-    let last = EFFECTIVE.swap(eff, Ordering::Relaxed);
-    if last != 0 && eff != 0 && last != eff && RENDER.load(Ordering::Relaxed) == 0 {
-        crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
     // (`DS_UPSCALE_SCREEN` before the window's area: the upscalers' sizes as at that screen in a
     // test's small window.)
-    let area = test_screen().or_else(crate::gpu::vk::present::area);
+    let area = test_screen().or_else(crate::host::window::area);
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).
-    let upscaling = crate::gpu::upscale::active() && !(crate::gpu::vk::present::area().is_none() && headless_want != 0);
+    let upscaling = crate::render::upscale::active() && !(crate::host::window::area().is_none() && headless_want != 0);
     let want = if upscaling {
         let ((rw, rh), (uw, uh)) = upscaling_sizes(area);
         let (ow, oh) = output_size();
@@ -481,7 +437,7 @@ pub fn tick() {
     } else {
         UPSCALE_OUT.store(0, Ordering::Relaxed);
         match area {
-            Some((w, h)) if pct != 0 && crate::gpu::vk::present::area().is_some() => {
+            Some((w, h)) if pct != 0 && crate::host::window::area().is_some() => {
                 let (rw, rh) = scaled_size(w, h, pct);
                 (rw as u64) << 32 | rh as u64
             }
@@ -513,16 +469,7 @@ pub fn tick() {
     if !(3..=5).contains(&title) || MODE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    let old = RENDER.swap(want, Ordering::Relaxed);
-    // (The size left: its render targets are freed once the change settled, `images::note_left_size`.)
-    let size_of = |r: u64| if r == 0 { sizes(title).0 } else { ((r >> 32) as u32, r as u32) };
-    if size_of(old) != size_of(want) {
-        let (w, h) = size_of(old);
-        crate::gpu::images::note_left_size(w, h);
-    }
-    // (The size in effect is the new one: the check above must not note the old one again.)
-    let (nw, nh) = size_of(want);
-    EFFECTIVE.store((nw as u64) << 32 | nh as u64, Ordering::Relaxed);
+    RENDER.store(want, Ordering::Relaxed);
     PULSE_MODE.store(if title == 4 { 3 } else { 4 }, Ordering::Relaxed);
     PULSE_LEFT.store(2, Ordering::Relaxed);
     let n = PULSES.fetch_add(1, Ordering::Relaxed);
@@ -530,7 +477,7 @@ pub fn tick() {
         if want == 0 {
             crate::info!("render size: the title's own again (mode {title})");
         } else {
-            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, crate::gpu::vk::present::area(), PULSE_MODE.load(Ordering::Relaxed));
+            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, crate::host::window::area(), PULSE_MODE.load(Ordering::Relaxed));
         }
     }
 }

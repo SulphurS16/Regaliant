@@ -4,15 +4,16 @@
 //! The port carries a list of what its test runs needed and in what order (`programs.list`, `agc::outline`): fingerprints and the
 //! draws' states, nothing of the game. The programs themselves come from the player's own files, are translated and compiled here
 //! and kept in the renderer's store, from which every later start has them at once. `programs.have` beside the store says which list
-//! has been worked through: another list (a newer port's) only adds what is new in it.
+//! has been worked through (another list, a newer port's, only adds what is new in it), and for which card, driver and translator
+//! everything in the store was made last: with another one it is made again.
 
-use ::native::shaderlib;
+use agc::bundles;
 
 /// Written by `crates/agc/examples/outline.rs` out of the stores of test runs.
 static LIST: &[u8] = include_bytes!("programs.list");
 
 fn have_file() -> std::path::PathBuf {
-    crate::native_rt::native_cache().join("programs.have")
+    crate::render::cache().join("programs.have")
 }
 
 /// This list's name.
@@ -20,9 +21,23 @@ fn name() -> String {
     format!("{:032x}", agc::programs::digest_of(&LIST.chunks(4).map(|c| c.iter().rev().fold(0u32, |a, &b| a << 8 | b as u32)).collect::<Vec<_>>()))
 }
 
+/// `programs.have`: the list worked through into the store, and what all of it was made for last (`made_for`).
+fn have() -> (String, String) {
+    let s = std::fs::read_to_string(have_file()).unwrap_or_default();
+    let mut l = s.lines().map(|l| l.trim().to_string());
+    (l.next().unwrap_or_default(), l.next().unwrap_or_default())
+}
+
+/// The card, its driver and the translator, in one name.
+fn made_for(g: &gpulayer::Gpu, windows: bool) -> String {
+    let c = &g.caps;
+    let mark = u128::from_le_bytes(agc::made::mark(c, windows));
+    format!("{mark:032x} {} {}", c.name, c.driver).replace(['\r', '\n'], " ")
+}
+
 /// Whether this list has been worked through into the store at hand.
 fn done(programs: &agc::programs::Programs) -> bool {
-    programs.known() != 0 && std::fs::read_to_string(have_file()).is_ok_and(|s| s.trim() == name())
+    programs.known() != 0 && have().0 == name()
 }
 
 /// The list's records with the programs out of the game's files; None: said why.
@@ -36,18 +51,18 @@ fn records(code_dir: &str) -> Option<Vec<Vec<u8>>> {
     let list = |d: &str| src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default();
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
     let mut n = 0;
-    let mut offer = |programs: &[shaderlib::Program]| {
+    let mut offer = |programs: &[bundles::Program]| {
         for p in programs {
-            let from = shaderlib::Object::parse(&p.object).and_then(|x| x.program_offset()).unwrap_or(0) as usize / 4;
+            let from = bundles::Object::parse(&p.object).and_then(|x| x.program_offset()).unwrap_or(0) as usize / 4;
             o.offer(p.code.get(from..).unwrap_or(&[]));
             n += 1;
         }
     };
-    let (bundles, bad) = shaderlib::read_game_with(&list, &read);
+    let (bundles, bad) = bundles::read_game_with(&list, &read);
     bundles.iter().for_each(|b| offer(&b.programs));
     // (The executable's own programs, a handful: from the plain executable the port runs.)
     let exe = crate::game::join(code_dir, "eboot.bin");
-    let own = read(&exe).and_then(|b| if b.starts_with(b"\x7fELF") { shaderlib::executable_bundle(&exe, &b) } else { Err("not a plain executable".into()) });
+    let own = read(&exe).and_then(|b| if b.starts_with(b"\x7fELF") { bundles::executable_bundle(&exe, &b) } else { Err("not a plain executable".into()) });
     match &own {
         Ok(b) => offer(&b.programs),
         Err(e) => crate::info!("render: the executable's own programs are made when they are needed: {e}"),
@@ -57,21 +72,42 @@ fn records(code_dir: &str) -> Option<Vec<Vec<u8>>> {
     (n > 0).then(|| o.filled())
 }
 
-fn note_done() {
-    if let Err(e) = std::fs::write(have_file(), name()) {
+/// Everything on the list and in the store is made for `whom`: noted, for the next start and the launcher.
+fn note_done(whom: &str) {
+    let text = format!("{}\n{whom}\n", name());
+    if std::fs::read_to_string(have_file()).is_ok_and(|s| s == text) {
+        return;
+    }
+    let new = have_file().with_extension("new");
+    if let Err(e) = std::fs::write(&new, text).and_then(|_| files::again(|| std::fs::rename(&new, have_file()))) {
         crate::warn!("render: which programs were made ahead could not be noted: {e}");
     }
 }
 
-/// The preparation as a run of its own, without the game (`--native-prepare` with `DS_RENDERER=new`): everything in the store and on the
-/// list compiled for this card and driver, on all of the processor but two threads. Its progress goes into `progress` as the launcher
-/// reads it (thousandths, twice), and a file beside it ending in `.stop` ends it; what was made stays. Exit status: 0 done, 2 no game,
-/// 3 no device, 4 stopped.
-pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
+/// What the launcher asks (`--check`): the card, its driver, and whether the game's programs are made for them. It opens a device and
+/// reads a note, nothing more, and changes nothing.
+pub fn check() -> Result<Vec<String>, String> {
+    super::log_here();
+    let g = gpulayer::Gpu::new(&[], false, None)?;
+    // (Every card the renderer runs on has the windows, `agc::space`: only a test run is without.)
+    let (list, whom) = have();
+    let kept = |f: &str| std::fs::metadata(crate::render::cache().join(f)).is_ok_and(|m| m.len() > 1 << 20);
+    // (Where the device hands no compiled pipelines out they are in the driver's own form, `compiled_file`.)
+    let made = list == name() && whom == made_for(g, true) && kept("programs.bin") && (kept("pipelines.kept") || kept("pipelines.bin"));
+    Ok(vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made { "yes" } else { "no" })])
+}
+
+/// The preparation as a run of its own, without the game (`--prepare`): everything in the store and on the list compiled for this card
+/// and driver, on all of the processor but two threads. Its progress goes into `progress` as the launcher reads it (thousandths), and
+/// a file beside it ending in `.stop` ends it; what was made stays. Exit status: 0 done, 2 the game's files not read, 3 no device,
+/// 4 stopped.
+pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let t = std::time::Instant::now();
     super::log_here();
-    let cache = crate::native_rt::native_cache();
+    let cache = crate::render::cache();
     let _ = std::fs::create_dir_all(&cache);
+    let stop = progress.with_extension("stop");
+    let _ = std::fs::remove_file(&stop);
     *gpulayer::BINARIES.lock() = Some(cache.join("pipelines.kept"));
     let made = gpulayer::Gpu::new(&[], false, None).and_then(|g| agc::space::Space::new(g, false).map(|s| (g, s)));
     let (g, space) = match made {
@@ -81,6 +117,7 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
             return 3;
         }
     };
+    let whom = made_for(g, space.windows().is_some());
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
     programs.memory(super::memory_left);
@@ -88,17 +125,14 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if !done(&programs) {
         match records(code_dir) {
             Some(l) => {
-                programs.more(l, threads, note_done);
+                programs.more(l, threads, || {});
             }
             None => return 2,
         }
     }
     let write = |f: f64| {
-        if let Some(p) = progress {
-            let k = (f * 1000.0) as u32;
-            let new = p.with_extension("tmp");
-            let _ = std::fs::write(&new, format!("{k} 1000\n{k} 1000\n")).and_then(|_| std::fs::rename(&new, p));
-        }
+        let new = progress.with_extension("tmp");
+        let _ = std::fs::write(&new, format!("{} 1000\n", (f * 1000.0) as u32)).and_then(|_| std::fs::rename(&new, progress));
     };
     let mut said = 0;
     let mut stopping = false;
@@ -108,8 +142,8 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         if n >= of {
             break;
         }
-        if !stopping && progress.is_some_and(|p| p.with_extension("stop").exists()) {
-            crate::info!("prepare: the launcher's stop file: nothing more is begun");
+        if !stopping && stop.exists() {
+            crate::info!("prepare: asked to stop: nothing more is begun");
             programs.stop();
             stopping = true;
         }
@@ -120,15 +154,17 @@ pub fn prepare(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    // (The last thread's note is written after the last program is counted.)
-    let end = std::time::Instant::now();
-    while !stopping && !done(&programs) && end.elapsed().as_secs() < 5 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    if !stopping {
+        note_done(&whom);
     }
+    let _ = std::fs::remove_file(progress);
+    let _ = std::fs::remove_file(&stop);
     crate::info!("prepare: {} in {:.1} s on {threads} threads: {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
     if stopping { 4 } else { 0 }
 }
 
+/// The list has been worked through in this session.
+static LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The list is being read: what it asks for isn't counted yet.
 static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -163,7 +199,7 @@ pub fn before_the_game() {
                 placeholder: String::new(),
                 max_len: 0,
                 caret: false,
-                hint: "This takes a few minutes the first time, and again after a driver update.".into(),
+                hint: "This takes a few minutes the first time and again after a driver update.".into(),
                 keys: None,
                 list: None,
             });
@@ -173,6 +209,16 @@ pub fn before_the_game() {
     if said.is_some() {
         crate::info!("render: the game goes on after {:.1} s of preparation", t.elapsed().as_secs_f64());
     }
+    // (The launcher's answer: noted once nothing is left to be made. What little is left now is made beside the game.)
+    let (programs, whom) = (b.programs.clone(), super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default());
+    let _ = std::thread::Builder::new().name("render-noted".into()).spawn(move || {
+        while { let (made, of) = programs.warmed(); made < of } || READING.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if done(&programs) || LISTED.load(Relaxed) {
+            note_done(&whom);
+        }
+    });
 }
 
 /// Starts it on a thread of its own, once the game's files are known (`crate::game`). (`DS_RENDER_AHEAD=0` or `DS_RENDER_LIST=0`: not.)
@@ -192,7 +238,7 @@ pub fn start(code_dir: String) {
         // (The game waits for them, `before_the_game`: all of the processor but what the window needs.)
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
         // (Noted only once all are made: a start that ends before goes on from where it was the next time.)
-        if l.is_some_and(|l| programs.more(l, threads, note_done) == 0) {
+        if l.is_some_and(|l| programs.more(l, threads, || LISTED.store(true, std::sync::atomic::Ordering::Relaxed)) == 0) {
             crate::info!("render: all of them are in the store already");
         }
         READING.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -505,7 +505,6 @@ sysv! {
         if !valid(fiber) { return ERR_INVALID; }
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
-        crate::native_rt::solo::let_go();
         let ok = with(|m| {
             if m.get(&fiber).is_none_or(|f| f.running) { return None; }
             let f = m.get_mut(&fiber).unwrap();
@@ -528,7 +527,6 @@ sysv! {
     fn sceFiberReturnToThread(ret: u64, arg_on_run: *mut u64) -> i32 {
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
-        crate::native_rt::solo::let_go();
         let p = RUN_RESULT_PTR.with(|c| c.get());
         if p != 0 { *(p as *mut u64) = ret; }
         let report = with(|m| {

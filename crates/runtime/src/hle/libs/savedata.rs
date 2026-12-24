@@ -428,10 +428,8 @@ sysv! {
         let f = match std::fs::File::open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
         let out = std::slice::from_raw_parts_mut(buf, size as usize);
         out.fill(0);
-        // The kernel writes the buffer: write-tracked pages cannot fault.
-        let _w = crate::memhooks::host_write(buf as u64, size);
         let what = || format!("save data memory read [{offset:#x}+{size:#x}] into {:#x}", buf as u64);
-        let _ = crate::mem::kernel_io(&what, buf as u64, size, true, || f.seek_read(&mut out[..], offset as u64));
+        let _ = crate::mem::kernel_io(&what, buf as u64, size, || f.seek_read(&mut out[..], offset as u64));
         0
     }
     // ---- PS5: Mount3 {i32 user, pad, dir_name* @8, u64 blocks @16,
@@ -556,7 +554,7 @@ sysv! {
         if let Some(d) = path.parent() { backup_once(d); }
         let f = match std::fs::OpenOptions::new().write(true).open(&path) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
         let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
-        if crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64)).is_err() { return ERR_INTERNAL; }
+        if crate::mem::kernel_io(&what, buf as u64, size, || f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64)).is_err() { return ERR_INTERNAL; }
         0
     }
 }
@@ -776,7 +774,7 @@ fn list_finish(g: &mut Option<SaveList>, chosen: Option<usize>) {
     LIST_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (The wheel turned over the list is not the game's: its menus would scroll by it.)
     WHEEL_REST.store(0, std::sync::atomic::Ordering::Relaxed);
-    crate::gpu::vk::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
+    crate::host::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The pad's buttons held (bit i: `input::PAD_BUTTONS[i]`) and its left stick (XInput's range,
@@ -1004,7 +1002,7 @@ sysv! {
                 // (The named focus's name only when the focus is by name: the field is not
                 // meant to be read otherwise.)
                 let named_p = *(items.add(48) as *const u64) as *const u8;
-                let named = if focus != FOCUS_DIRNAME || named_p.is_null() || !crate::gpu::cp::guest_readable(named_p as u64, 32) { String::new() } else { cstr(named_p).to_string() };
+                let named = if focus != FOCUS_DIRNAME || named_p.is_null() || !crate::mem::readable(named_p as u64, 32) { String::new() } else { cstr(named_p).to_string() };
                 let sel = list_focus(&entries, focus, &named);
                 desc.push_str(&format!(" list of {} (focus {focus})", entries.len()));
                 list = Some(SaveList { items: entries, sel, top: (sel + 1).saturating_sub(LIST_ROWS), repeat: None, opened: std::time::Instant::now() });

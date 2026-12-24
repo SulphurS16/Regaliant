@@ -212,9 +212,6 @@ impl Entity {
         }
     }
 
-    pub fn count(&self) -> usize {
-        1 + self.kids.iter().map(Entity::count).sum::<usize>()
-    }
 }
 
 pub fn salted(g: &[u8; 16], salt: &[u8; 16]) -> [u8; 16] {
@@ -359,7 +356,7 @@ mod tests {
         d.extend_from_slice(&len.to_le_bytes());
         let mut f = parse(&d).expect("parses");
         assert_eq!(serialize(&f), d);
-        assert_eq!(f.roots[0].count(), 2);
+        assert_eq!(f.roots[0].kids.iter().map(|k| k.kids.len()).collect::<Vec<_>>(), [0]);
         let c = clone_entity(&mut f.comps, &f.roots[0], &[(b"Setting".to_vec(), b"PCthing".to_vec())], &salt("x"));
         assert_eq!(f.comps.len(), 3);
         assert_eq!(c.comps[0].1, 2);

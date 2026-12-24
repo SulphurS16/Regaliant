@@ -34,20 +34,8 @@ static EQ_EVENTS: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
 const ERR_EINVAL: i32 = 0x8002_0016u32 as i32;
 const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 
-/// Called by the command processor for RELEASE_MEM interrupts.
-pub fn raise_eop(ctx: u32) {
-    let list = EQ_EVENTS.lock().clone();
-    for (eq, id, _) in list {
-        if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
-            q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS, Some(ctx as u64), None);
-        }
-    }
-}
-
-/// Name of the registered resource containing `addr`, if any (diagnostics).
-pub fn resource_at(addr: u64) -> Option<Resource> {
-    RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()
-}
+/// The graphics queue among the numbers of the compute queues (`render::submit`).
+const GRAPHICS: u32 = u32::MAX;
 
 sysv! {
     fn sceAgcDriverGetResourceRegistrationMaxNameLength() -> u32 { MAX_NAME }
@@ -103,7 +91,7 @@ sysv! {
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
         crate::guestprof::note_frame_thread();
-        crate::gpu::submit(crate::gpu::GFX, vec![(addr, size)]);
+        crate::render::submit(GRAPHICS, &[(addr, size)]);
         0
     }
     fn sceAgcDriverSubmitMultiDcbs(addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
@@ -111,21 +99,21 @@ sysv! {
         if addrs.is_null() || sizes.is_null() { return ERR_EINVAL; }
         let v: Vec<(u64, u32)> = (0..count as usize).map(|i| (*addrs.add(i), *sizes.add(i))).filter(|(a, s)| *a != 0 && *s != 0).collect();
         crate::guestprof::note_frame_thread();
-        crate::gpu::submit(crate::gpu::GFX, v);
+        crate::render::submit(GRAPHICS, &v);
         0
     }
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
         if packet.is_null() { return ERR_EINVAL; }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
-        crate::gpu::submit(queue, vec![(addr, size)]);
+        crate::render::submit(queue, &[(addr, size)]);
         0
     }
     fn sceAgcDriverSubmitMultiAcbs(queue: u32, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
         if count == 0 { return 0; }
         if addrs.is_null() || sizes.is_null() { return ERR_EINVAL; }
         let v: Vec<(u64, u32)> = (0..count as usize).map(|i| (*addrs.add(i), *sizes.add(i))).filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(queue, v);
+        crate::render::submit(queue, &v);
         0
     }
 

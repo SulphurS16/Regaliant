@@ -57,12 +57,6 @@ static OTHERS_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// beside Vulkan's heap usage).
 static OURS_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// `OURS_VRAM`, None before the first sample.
-pub fn ours_vram() -> Option<u64> {
-    let v = OURS_VRAM.load(std::sync::atomic::Ordering::Relaxed);
-    (v != u64::MAX).then_some(v)
-}
-
 /// The card in use as the GPU counters name it (`luid_0x<high>_0x<low>`, upper-case hex), set
 /// when the device is chosen (`gpu::vk`). Video memory is counted on that card only: a PC with
 /// an integrated GPU beside it lists both, and the sum over both read 40-68 GB of others' memory
@@ -77,19 +71,6 @@ pub fn set_adapter_luid(luid: [u8; 8]) {
     let tag = format!("luid_0x{high:08X}_0x{low:08X}");
     crate::info!("host load: video memory counted on the card in use only ({tag})");
     *ADAPTER.lock() = Some(tag);
-}
-
-/// Other processes' dedicated video memory at the last sample (once a
-/// second), bytes; None while the sampler is off or has not sampled yet.
-pub fn others_vram() -> Option<u64> {
-    // (`DS_SIM_OTHERS_MIB=<n>`: that count instead, a test of the image cache's limit under a
-    // count like issue #5's 38 GB on a 12 GB card.)
-    static SIM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(s) = *SIM.get_or_init(|| std::env::var("DS_SIM_OTHERS_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m << 20)) {
-        return Some(s);
-    }
-    let v = OTHERS_VRAM.load(std::sync::atomic::Ordering::Relaxed);
-    (v != u64::MAX).then_some(v)
 }
 
 /// A process's 3D engine use from which it counts as loading the machine

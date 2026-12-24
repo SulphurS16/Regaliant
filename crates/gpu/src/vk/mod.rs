@@ -418,6 +418,7 @@ impl Gpu {
                 vendor,
                 device,
                 uuid: p_id.device_uuid,
+                luid: (p_id.device_luid_valid != 0).then_some(p_id.device_luid),
                 dual_source: f.dual_src_blend != 0 && !without("dual_source"),
                 wide_fill: f.fill_mode_non_solid != 0,
                 anisotropy: if f.sampler_anisotropy != 0 { limits.max_sampler_anisotropy } else { 1.0 },

@@ -25,6 +25,8 @@ pub struct Caps {
     pub vendor: u32,
     pub device: u32,
     pub uuid: [u8; 16],
+    /// The card's name for Windows' own counters, where the system gives one.
+    pub luid: Option<[u8; 8]>,
     pub dual_source: bool,
     pub wide_fill: bool,
     pub anisotropy: f32,

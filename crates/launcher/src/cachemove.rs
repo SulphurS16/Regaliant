@@ -73,7 +73,7 @@ pub fn startup(mut p: Paths, ask: bool) -> Paths {
         }
         if ask {
             if let Err(e) = paths::clear_cache_pointer(&p.user) {
-                unsafe { ui::message(std::ptr::null_mut(), &format!("Could not change {}: {e}", p.user.join(paths::CACHE_POINTER).display()), TITLE, MB_ICONERROR | MB_OK) };
+                unsafe { ui::message(std::ptr::null_mut(), &format!("{} could not be changed ({e}).", p.user.join(paths::CACHE_POINTER).display()), TITLE, MB_ICONERROR | MB_OK) };
             }
         }
         // (`Paths::installed` takes the default for a named folder that is not there.)
@@ -95,7 +95,7 @@ fn busy(app: &App) -> Option<&'static str> {
     if crate::shaders::running(app) {
         return Some("The shaders are being prepared. Stop preparing them first.");
     }
-    if crate::shaders::checking(app) {
+    if crate::shaders::checking() {
         return Some("The launcher is still checking the game. Try again in a minute.");
     }
     if crate::game::compressing(app) {
@@ -195,14 +195,14 @@ fn copy_tree(from: &Path, to: &Path, copied: &AtomicU64, cancel: &AtomicBool) ->
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let (src, dst) = (from.join(&rel), to.join(&rel));
-        std::fs::create_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        for e in std::fs::read_dir(&src).map_err(|e| format!("{}: {e}", src.display()))? {
+        std::fs::create_dir_all(&dst).map_err(|e| format!("{}, {e}", dst.display()))?;
+        for e in std::fs::read_dir(&src).map_err(|e| format!("{}, {e}", src.display()))? {
             if cancel.load(Relaxed) {
                 return Err("stopped".into());
             }
-            let e = e.map_err(|e| format!("{}: {e}", src.display()))?;
+            let e = e.map_err(|e| format!("{}, {e}", src.display()))?;
             let s = e.path();
-            let t = e.file_type().map_err(|e| format!("{}: {e}", s.display()))?;
+            let t = e.file_type().map_err(|e| format!("{}, {e}", s.display()))?;
             if t.is_symlink() {
                 return Err(format!("{} is a link, which is not moved", s.display()));
             }
@@ -211,10 +211,10 @@ fn copy_tree(from: &Path, to: &Path, copied: &AtomicU64, cancel: &AtomicBool) ->
                 continue;
             }
             let d = dst.join(e.file_name());
-            let n = std::fs::copy(&s, &d).map_err(|e| format!("{}: {e}", s.display()))?;
-            let m = std::fs::metadata(&d).map_err(|e| format!("{}: {e}", d.display()))?.len();
+            let n = std::fs::copy(&s, &d).map_err(|e| format!("{}, {e}", s.display()))?;
+            let m = std::fs::metadata(&d).map_err(|e| format!("{}, {e}", d.display()))?.len();
             if m != n {
-                return Err(format!("{}: {m} bytes written of {n}", d.display()));
+                return Err(format!("{}, {m} bytes written of {n}", d.display()));
             }
             copied.fetch_add(n, Relaxed);
         }
@@ -226,7 +226,7 @@ fn copy_tree(from: &Path, to: &Path, copied: &AtomicU64, cancel: &AtomicBool) ->
 /// recorded by removing the record).
 fn record(user: &Path, chosen: &Path, to: &Path) -> Result<(), String> {
     let r = if norm(to) == norm(&Paths::default_cache()) { paths::clear_cache_pointer(user) } else { paths::write_cache_pointer(user, chosen) };
-    r.map_err(|e| format!("{}: {e}", user.join(paths::CACHE_POINTER).display()))
+    r.map_err(|e| format!("{}, {e}", user.join(paths::CACHE_POINTER).display()))
 }
 
 /// Removes the old folder (only a folder named Regaliant): what could not be removed.
@@ -235,7 +235,7 @@ fn remove_old(from: &Path) -> Vec<String> {
         return vec![format!("{} was left in place", from.display())];
     }
     match std::fs::remove_dir_all(from) {
-        Err(e) if from.exists() => vec![format!("{}: {e}", from.display())],
+        Err(e) if from.exists() => vec![format!("{}, {e}", from.display())],
         _ => Vec::new(),
     }
 }
@@ -326,12 +326,12 @@ pub fn start(app: &mut App) {
         match record(&app.paths.user, &chosen, &to) {
             Ok(()) => {
                 switched(app, &to);
-                crate::shaders::log(app, &format!("the folder for prepared shaders and logs is now {} (used as it was)", to.display()));
+                crate::log(app, &format!("the folder for prepared shaders and logs is now {} (used as it was)", to.display()));
                 app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
                 crate::shaders::refresh(app);
             }
             Err(e) => {
-                say(app.hwnd, &format!("Could not record the folder: {e}"), MB_ICONERROR);
+                say(app.hwnd, &format!("The folder could not be noted ({e})."), MB_ICONERROR);
             }
         }
         return;
@@ -340,7 +340,7 @@ pub fn start(app: &mut App) {
     let free = sys::free_space(&chosen);
     let mut t = format!("Move the prepared shaders and logs ({}) from {} to {}?", sys::gb(total), from.display(), to.display());
     if let Some(f) = free.filter(|&f| f < STORE_MAX + MARGIN) {
-        t.push_str(&format!("\n\nThat drive has {} free, and prepared shaders can take up to 5 GB.", sys::gb(f)));
+        t.push_str(&format!("\n\nThat drive has {} free, and prepared shaders can take up to 2 GB.", sys::gb(f)));
     }
     if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
@@ -350,11 +350,11 @@ pub fn start(app: &mut App) {
         if let Err(e) = record(&app.paths.user, &chosen, &to) {
             let back = std::fs::rename(&to, &from).is_ok();
             let where_ = if back { from.display().to_string() } else { to.display().to_string() };
-            say(app.hwnd, &format!("Could not record the new folder: {e}\n\nThe prepared shaders and logs are in {where_}."), MB_ICONERROR);
+            say(app.hwnd, &format!("The new folder could not be noted ({e}).\n\nThe prepared shaders and logs are in {where_}."), MB_ICONERROR);
             return;
         }
         switched(app, &to);
-        crate::shaders::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (renamed)", from.display(), to.display()));
+        crate::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (renamed)", from.display(), to.display()));
         app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
         crate::shaders::refresh(app);
         return;
@@ -375,7 +375,7 @@ pub fn start(app: &mut App) {
         }
         r.map(|_| Vec::new())
     });
-    crate::shaders::log(app, &format!("moving the folder for prepared shaders and logs from {} to {} ({})", from.display(), to.display(), sys::gb(total)));
+    crate::log(app, &format!("moving the folder for prepared shaders and logs from {} to {} ({})", from.display(), to.display(), sys::gb(total)));
     app.cachemove = Some(Job { from, to, total, copied, cancel, thread: Some(thread), removing: false });
     unsafe { SetTimer(app.hwnd, TIMER, 250, None) };
     app.update_play();
@@ -387,7 +387,7 @@ pub fn start(app: &mut App) {
 pub fn stop(app: &mut App) {
     if let Some(job) = app.cachemove.as_ref().filter(|j| !j.removing) {
         job.cancel.store(true, Relaxed);
-        app.set_status("Stopping the move...");
+        app.set_status("Stopping the move.");
     }
 }
 
@@ -417,12 +417,12 @@ pub fn tick(app: &mut App) {
     };
     if !job.thread.as_ref().is_some_and(|t| t.is_finished()) {
         let (text, permille) = if job.removing {
-            (format!("Removing the old folder {}...", job.from.display()), 1000)
+            (format!("Removing the old folder {}.", job.from.display()), 1000)
         } else if job.cancel.load(Relaxed) {
-            ("Stopping the move...".to_string(), 0)
+            ("Stopping the move.".to_string(), 0)
         } else {
             let c = job.copied.load(Relaxed);
-            (format!("Moving the prepared shaders and logs to {}: {} of {} copied...", job.to.display(), sys::gb(c), sys::gb(job.total)), (c.saturating_mul(1000) / job.total.max(1)) as u32)
+            (format!("Moving the prepared shaders and logs to {}, {} of {} copied.", job.to.display(), sys::gb(c), sys::gb(job.total)), (c.saturating_mul(1000) / job.total.max(1)) as u32)
         };
         crate::shaders::show_move(app, &text, permille);
         return;
@@ -434,7 +434,7 @@ pub fn tick(app: &mut App) {
             Ok(_) => {
                 // Copied, checked and recorded: the new folder from now on, then the old one goes.
                 switched(app, &to);
-                crate::shaders::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (copied)", from.display(), to.display()));
+                crate::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (copied)", from.display(), to.display()));
                 if let Some(job) = app.cachemove.as_mut() {
                     let f = from.clone();
                     job.removing = true;
@@ -447,9 +447,9 @@ pub fn tick(app: &mut App) {
                 if stopped {
                     app.set_status(&format!("The move was stopped. Prepared shaders and logs stay in {}.", from.display()));
                 } else {
-                    crate::shaders::log(app, &format!("moving the folder for prepared shaders and logs to {} failed: {e}", to.display()));
+                    crate::log(app, &format!("moving the folder for prepared shaders and logs to {} failed: {e}", to.display()));
                     app.set_status("The move did not finish.");
-                    unsafe { ui::message(app.hwnd, &format!("The move did not finish: {e}\n\nPrepared shaders and logs stay in {}.", from.display()), TITLE, MB_ICONERROR | MB_OK) };
+                    unsafe { ui::message(app.hwnd, &format!("The move did not finish ({e}).\n\nPrepared shaders and logs stay in {}.", from.display()), TITLE, MB_ICONERROR | MB_OK) };
                 }
             }
         }
@@ -459,7 +459,7 @@ pub fn tick(app: &mut App) {
     finish(app);
     app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
     if !left.is_empty() {
-        crate::shaders::log(app, &format!("the old folder could not be removed completely: {}", left.join("; ")));
+        crate::log(app, &format!("the old folder could not be removed completely: {}", left.join("; ")));
         let t = format!("Prepared shaders and logs are now kept in {}.\n\nSome files of the old folder could not be removed. You can delete {} yourself.", to.display(), from.display());
         unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONWARNING | MB_OK) };
     }

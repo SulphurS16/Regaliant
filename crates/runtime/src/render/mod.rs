@@ -1,12 +1,10 @@
-//! The full-native renderer (docs/native/PLAN.md section 3), the game's own parts: chosen per run
-//! with `DS_RENDERER=new` while the released renderer stays the default (PLAN.md section 6). Neither
-//! the released renderer nor main's is started then; the general parts are the `gpu` layer
-//! (`gpulayer` here, the Colossus port's), `agc` (the library's work and the game's addresses as the
-//! card sees them) and `rdna` (the translator, in its `Spec::numbers` form).
+//! The renderer (docs/native/PLAN.md section 3), the game's own parts. The general parts are the `gpu` layer (`gpulayer` here, the
+//! Colossus port's), `agc` (the PS5 library's work and the game's addresses as the card sees them) and `rdna` (the translator, in its
+//! `Spec::numbers` form).
 //!
-//! What it does so far (step 1 of the plan, docs/native/STATUS.md):
 //! - [`memory`]: the game's GPU memory imported where it lies as the system maps it, and the page
 //!   table translated programs read it through (`agc::space`).
+//! - [`made`], [`files`]: the engine's makers of textures, taken over; [`drain`]: its one routine that wrote commands past the library.
 //! - [`textures`]: the engine's textures as images, numbered in their descriptors by the makers
 //!   (`agc::images`), their pixels detiled and uploaded where they arrive.
 //! - [`makers`]: the other functions of the game that form texture and sampler descriptors, and its
@@ -25,31 +23,64 @@ pub mod ahead;
 pub mod between;
 pub mod book;
 pub mod buffers;
+pub mod chosen;
+pub mod drain;
+pub mod files;
 pub mod generate;
+pub mod helpers;
+pub mod made;
 pub mod makers;
 pub mod memory;
 pub mod particles;
+pub mod pixelform;
 pub mod pixels;
 pub mod pool;
 pub mod present;
 pub mod rays;
 pub mod results;
 pub mod statics;
+pub mod swizzle_tables;
 pub mod textures;
+pub mod tiling;
 pub mod upscale;
 pub mod watching;
 
 use std::sync::OnceLock;
 
-/// Whether this run draws with the full-native renderer (`DS_RENDERER=new`).
-pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(asked)
+/// The game's functions the renderer takes over (`own::all`).
+pub fn tables() -> Vec<crate::own::Replace> {
+    let mut t = made::table();
+    t.extend(drain::table());
+    t.extend(files::table());
+    t.extend(makers::table());
+    t.extend(buffers::table());
+    t.extend(statics::rows());
+    if !memory::import_all() {
+        t.extend(pixels::table());
+    }
+    t
 }
 
-/// `DS_RENDERER=new`, read straight from the environment (`main` asks before anything else runs).
-pub fn asked() -> bool {
-    std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("new"))
+/// Single calls of the game's that come here (`own::all_calls`).
+pub fn calls() -> Vec<crate::own::Call> {
+    let mut l = pixels::calls();
+    l.extend(buffers::calls());
+    l.extend(results::calls());
+    l.extend(rays::calls());
+    l.extend(particles::calls());
+    l.extend(memory::calls());
+    l
+}
+
+/// Where the programs and pipelines made for this card and driver are kept. (`DS_NATIVE_CACHE_DIR=<folder>`: another one, under the
+/// port's cache folder unless it is a whole path.)
+pub fn cache() -> std::path::PathBuf {
+    let base = crate::paths().cache.clone();
+    match std::env::var_os("DS_NATIVE_CACHE_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {
+        Some(d) if d.is_absolute() => d,
+        Some(d) => base.join(d),
+        None => crate::paths().shaders().join("made"),
+    }
 }
 
 struct Parts {
@@ -244,7 +275,7 @@ impl agc::build::Host for GameHost {
             Some(n) => n.min(64),
             None => std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(2)),
         };
-        let dir = crate::native_rt::native_cache();
+        let dir = crate::render::cache();
         let _ = std::fs::create_dir_all(&dir);
         Some((dir.join("programs.bin"), threads))
     }
@@ -319,10 +350,13 @@ impl agc::build::Host for GameHost {
     }
 }
 
+/// The player's Texture Filtering: at least this much anisotropic, 0 as the game has it.
+pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The player's choices the renderer answers (`pcsettings::apply`, and once the device is there).
 pub fn settings() {
     let Some(s) = samplers() else { return };
-    let taste = agc::samplers::Taste { anisotropy: crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, bias16: upscale::bias16() };
+    let taste = agc::samplers::Taste { anisotropy: ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, bias16: upscale::bias16() };
     match s.set(taste) {
         Ok(true) => crate::info!("render: the surfaces' textures filtered {}, their levels {:+.2}", if taste.anisotropy > 1 { format!("{}x anisotropic at least", taste.anisotropy) } else { "as the engine does".into() }, taste.bias16 as f32 / 16.0),
         Ok(false) => {}
@@ -396,20 +430,10 @@ fn gpu_log(level: u8, text: &str) {
 /// device and the game's address space. Without them the game cannot run on this renderer: the
 /// player is told and the game ends.
 pub fn init() {
-    if !on() {
-        return;
-    }
     gpulayer::set_log(gpu_log);
     let _ = gpulayer::ON_LOST.set(|| {
         let _ = std::thread::Builder::new().name("render-lost".into()).spawn(|| crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics device was lost"));
     });
-    // (Every mapping must be a view with an alias the card can import: section-backed memory, which
-    // the guest range's reservation chose already for `DS_RENDERER=new` in the environment. Asked
-    // for later, from the player's diagnostics.txt, it came too late.)
-    if !crate::sections::on() {
-        crate::error!("render: the full-native renderer needs section-backed guest memory: DS_RENDERER=new must be set in the environment before the game starts (not in diagnostics.txt), and DS_SECTIONS not 0");
-        crate::no_gpu_exit("the new renderer needs DS_RENDERER=new in the environment");
-    }
     let validate = std::env::var("DS_RENDERER_VALIDATE").ok().as_deref() == Some("1");
     // (Diagnosis of a card that stops answering: a lower limit stops a program whose every invocation loops long, and
     // the watchdog's record names it.)
@@ -421,8 +445,8 @@ pub fn init() {
     // (What the driver compiled in earlier runs: each pipeline's own binaries in a file of the port's, or where the
     // device can't hand them out its whole cache, `keep_compiled`. NVIDIA's driver holds about a gigabyte for every
     // program of the PC together, and lets go of ours.)
-    let _ = std::fs::create_dir_all(crate::native_rt::native_cache());
-    *gpulayer::BINARIES.lock() = Some(crate::native_rt::native_cache().join("pipelines.kept"));
+    let _ = std::fs::create_dir_all(crate::render::cache());
+    *gpulayer::BINARIES.lock() = Some(crate::render::cache().join("pipelines.kept"));
     // (`DS_RENDER_BETWEEN=<n>`: so many pictures between two frames; the control command `between` changes it.)
     if let Some(n) = std::env::var("DS_RENDER_BETWEEN").ok().and_then(|v| v.trim().parse().ok()) {
         between::set(n);
@@ -446,8 +470,11 @@ pub fn init() {
                 crate::info!("render: textures from files are made without their {n} largest levels (DS_RENDER_DROP)");
             }
             let c = &p.gpu.caps;
+            if let Some(l) = c.luid {
+                crate::hostload::set_adapter_luid(l);
+            }
             crate::info!(
-                "render: the full-native renderer (DS_RENDERER=new): {} ({}), {} MiB of video memory, imports aligned to {:#x}, {} lanes usually; device and address space made in {:.0} ms{}",
+                "render: {} ({}), {} MiB of video memory, imports aligned to {:#x}, {} lanes usually; device and address space made in {:.0} ms{}",
                 c.name,
                 c.driver,
                 c.video_memory >> 20,
@@ -475,13 +502,13 @@ pub fn init() {
                 }
                 Err(e) => {
                     crate::error!("render: the submissions' builder could not start: {e}");
-                    crate::no_gpu_exit(&format!("the new renderer: {e}"));
+                    crate::no_gpu_exit(&e);
                 }
             }
         }
         Err(e) => {
-            crate::error!("render: the full-native renderer could not start: {e}");
-            crate::no_gpu_exit(&format!("the new renderer: {e}"));
+            crate::error!("render: the renderer could not start: {e}");
+            crate::no_gpu_exit(&e);
         }
     }
 }
@@ -503,7 +530,7 @@ fn device(compiled: &[u8], validate: bool) -> Result<&'static gpulayer::Gpu, Str
 
 /// What the driver compiled for the renderer's programs, in its own form for this driver and card.
 fn compiled_file() -> std::path::PathBuf {
-    crate::native_rt::native_cache().join("pipelines.bin")
+    crate::render::cache().join("pipelines.bin")
 }
 
 /// Writes `compiled_file` while the game runs, once new programs were made and none came for a while (a
@@ -518,7 +545,7 @@ fn keep_compiled() {
             let (file, t) = (compiled_file(), std::time::Instant::now());
             let data = g.cache_data();
             let next = file.with_extension("new");
-            match std::fs::create_dir_all(crate::native_rt::native_cache()).and_then(|_| std::fs::write(&next, &data)).and_then(|_| std::fs::rename(&next, &file)) {
+            match std::fs::create_dir_all(crate::render::cache()).and_then(|_| std::fs::write(&next, &data)).and_then(|_| std::fs::rename(&next, &file)) {
                 Ok(()) => crate::info!("render: {} MiB of compiled programs kept in {:.0} ms", data.len() >> 20, t.elapsed().as_secs_f64() * 1e3),
                 Err(e) => crate::warn!("render: the compiled programs could not be kept: {e}"),
             }
@@ -557,9 +584,6 @@ pub fn formats(yes: bool) {
 }
 
 pub fn status() -> String {
-    if !on() {
-        return String::new();
-    }
     let mut s = format!("    render: {} submissions taken\n", SUBMITS.load(std::sync::atomic::Ordering::Relaxed));
     if let Some(b) = BUILDER.get() {
         s += &format!("    render: work: {}\n", b.line());
@@ -572,6 +596,10 @@ pub fn status() -> String {
         }
     }
     s += &memory::status();
+    s += &made::status();
+    s += &files::status();
+    s += &drain::status();
+    s += &format!("    render: commands: {}\n", agc::tape::status());
     s += &textures::status();
     s += &pool::status();
     s += &makers::status();

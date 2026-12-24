@@ -38,7 +38,7 @@ pub enum For {
 /// `DS_RENDER_IMPORT_ALL=1`: always any, to compare.
 pub fn asked_for(size: u64) -> For {
     let base = crate::own::base();
-    if size < 64 << 20 || !super::on() || import_all() || base == 0 {
+    if size < 64 << 20 || import_all() || base == 0 {
         return For::Any;
     }
     if BLOCK.get() {
@@ -298,9 +298,6 @@ fn pages() -> Option<(Vec<(String, u64, u64)>, [(u64, u64, u64); 2])> {
 
 /// The calls answered here (`own::calls`).
 pub fn calls() -> Vec<crate::own::Call> {
-    if !super::on() {
-        return Vec::new();
-    }
     vec![
         crate::own::Call { at: ASKS, of: REGION, name: "the frame allocators' blocks", ours: block as *const () as usize },
         crate::own::Call { at: GIVES, of: TAKES, name: "a frame allocators' block given back", ours: back as *const () as usize },
@@ -399,8 +396,6 @@ pub fn tables(draws: i64) {
         for (a, n) in seen {
             let who = if super::buffers::is_ours(a) {
                 "the card's own memory".into()
-            } else if let Some((b, s, c)) = crate::half::allocs::holding(a) {
-                format!("allocation {b:#x}+{s:#x} by {c}")
             } else if let Some((b, (s, c))) = WHOSE.lock().range(..=a).next_back().filter(|x| a < x.0 + x.1 .0).map(|(b, x)| (*b, x.clone())) {
                 format!("mapping {b:#x}+{s:#x} by {}", named(&c))
             } else {

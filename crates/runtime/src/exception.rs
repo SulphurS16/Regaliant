@@ -106,68 +106,6 @@ pub(crate) fn module_offset(addr: u64) -> Option<(String, u64)> {
     }
 }
 
-/// Another module's address by the export it lies in: "module!Export" within 0x40 bytes of an
-/// export's start (the system call stubs are 0x20 bytes, so a thread in a system call is named by
-/// it), else "module+offset" (the offset's 4 KiB page). Cached per address (the hitch flight recorder's samples).
-pub fn export_label(addr: u64) -> String {
-    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
-    type Exports = std::collections::HashMap<u64, std::sync::Arc<Vec<(u32, String)>>>;
-    static CACHE: parking_lot::Mutex<Option<(std::collections::HashMap<u64, String>, Exports)>> = parking_lot::Mutex::new(None);
-    if let Some(s) = CACHE.lock().as_ref().and_then(|c| c.0.get(&addr)) {
-        return s.clone();
-    }
-    let mut m = std::ptr::null_mut();
-    if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) } == 0 {
-        return format!("{addr:#x}");
-    }
-    let base = m as u64;
-    let module = host_module(addr);
-    let exports = {
-        let mut g = CACHE.lock();
-        let c = g.get_or_insert_with(Default::default);
-        c.1.entry(base).or_insert_with(|| std::sync::Arc::new(unsafe { export_table(base) })).clone()
-    };
-    let rva = (addr - base) as u32;
-    let i = exports.partition_point(|e| e.0 <= rva);
-    let label = match i.checked_sub(1).map(|i| &exports[i]) {
-        Some((at, name)) if rva - at < 0x40 => format!("{module}!{name}"),
-        // (Inside a function of no export: by its 4 KiB page, so samples group.)
-        _ => format!("{module}+{:#x}", rva & !0xFFF),
-    };
-    CACHE.lock().get_or_insert_with(Default::default).0.insert(addr, label.clone());
-    label
-}
-
-/// A loaded module's named exports by RVA (code and data alike; forwarders left out).
-unsafe fn export_table(base: u64) -> Vec<(u32, String)> {
-    unsafe {
-        let nt = base + *((base + 0x3C) as *const u32) as u64;
-        // (IMAGE_OPTIONAL_HEADER64's data directories start at +0x70; the export one first.)
-        let dir_rva = *((nt + 0x18 + 0x70) as *const u32) as u64;
-        let dir_size = *((nt + 0x18 + 0x74) as *const u32) as u64;
-        if dir_rva == 0 {
-            return Vec::new();
-        }
-        let d = base + dir_rva;
-        let names = *((d + 0x18) as *const u32) as usize;
-        let funcs = base + *((d + 0x1C) as *const u32) as u64;
-        let name_rvas = base + *((d + 0x20) as *const u32) as u64;
-        let ords = base + *((d + 0x24) as *const u32) as u64;
-        let mut v = Vec::with_capacity(names);
-        for k in 0..names {
-            let ord = *((ords + 2 * k as u64) as *const u16) as u64;
-            let f = *((funcs + 4 * ord) as *const u32);
-            if (f as u64) >= dir_rva && (f as u64) < dir_rva + dir_size {
-                continue;
-            }
-            let np = (base + *((name_rvas + 4 * k as u64) as *const u32) as u64) as *const std::ffi::c_char;
-            v.push((f, std::ffi::CStr::from_ptr(np).to_string_lossy().into_owned()));
-        }
-        v.sort_unstable();
-        v
-    }
-}
-
 /// The file name of the module containing `addr` ("?" if none).
 fn host_module(addr: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
@@ -480,41 +418,6 @@ fn sym_ready(g: &mut Option<bool>) -> bool {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
         SymInitializeW(GetCurrentProcess(), dir.as_ptr(), 1) != 0
     })
-}
-
-/// Source file name and line of a host code address in our executable
-/// (profiles: which line of a function its samples fall on), cached.
-pub fn host_line(addr: u64) -> Option<String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGEHLP_LINEW64, SymGetLineFromAddrW64};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    static LINES: parking_lot::Mutex<Option<std::collections::HashMap<u64, Option<String>>>> = parking_lot::Mutex::new(None);
-    if let Some(l) = LINES.lock().as_ref().and_then(|m| m.get(&addr)) {
-        return l.clone();
-    }
-    let line = {
-        let mut g = SYM.lock();
-        if !sym_ready(&mut g) {
-            return None;
-        }
-        unsafe {
-            let mut l: IMAGEHLP_LINEW64 = std::mem::zeroed();
-            l.SizeOfStruct = std::mem::size_of::<IMAGEHLP_LINEW64>() as u32;
-            let mut disp = 0u32;
-            if SymGetLineFromAddrW64(GetCurrentProcess(), addr, &mut disp, &mut l) != 0 && !l.FileName.is_null() {
-                let mut n = 0;
-                while *l.FileName.add(n) != 0 && n < 1024 {
-                    n += 1;
-                }
-                let path = String::from_utf16_lossy(std::slice::from_raw_parts(l.FileName, n));
-                let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
-                Some(format!("{file}:{}", l.LineNumber))
-            } else {
-                None
-            }
-        }
-    };
-    LINES.lock().get_or_insert_with(Default::default).insert(addr, line.clone());
-    line
 }
 
 /// Name of a host code address: dbghelp symbol (our PDB, or a DLL's
@@ -1184,24 +1087,6 @@ pub fn arm_watch_current_thread(guest: bool) {
     }
 }
 
-/// Re-applies the active watch slots to the calling thread (`set_watch` updates every other
-/// registered thread; a hook arming a slot on the thread it runs on calls this after it).
-pub fn arm_watch_here(guest: bool) {
-    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext};
-    use windows_sys::Win32::System::Threading::GetCurrentThread;
-    unsafe {
-        let mut c: AlignedContext = std::mem::zeroed();
-        c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
-        if GetThreadContext(GetCurrentThread(), &mut c.0) == 0 {
-            return;
-        }
-        apply_slots(&mut c.0, guest);
-        if SetThreadContext(GetCurrentThread(), &c.0) == 0 {
-            crate::warn!("watch: SetThreadContext failed on this thread");
-        }
-    }
-}
-
 /// Sets watch slot `slot` (address 0: off) and re-arms every registered
 /// thread (suspended while its debug registers change). Returns how many
 /// threads were updated.
@@ -1324,34 +1209,7 @@ unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
 /// Pages watched for CPU writes (diagnostics, `DS_RACE_WATCH`): (page, old
 /// protection); the first write to each is recorded with its guest stack.
 static RACE_PAGES: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
-static RACE_HITS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 static RACE_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Write-protects [addr, addr+len) until the first CPU write to each page.
-pub fn race_watch(addr: u64, len: u64) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let mut g = RACE_PAGES.lock();
-    RACE_ACTIVE.store(true, Ordering::SeqCst);
-    let mut p = addr & !0xFFF;
-    while p < addr + len {
-        let mut old = 0u32;
-        if unsafe { VirtualProtect(p as *mut _, 4096, PAGE_READONLY, &mut old) } != 0 {
-            g.push((p, old));
-        }
-        p += 4096;
-    }
-}
-
-/// Restores the watched pages; returns the writes recorded so far.
-pub fn race_unwatch() -> Vec<String> {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
-    let mut g = RACE_PAGES.lock();
-    for (p, old) in g.drain(..) {
-        let mut tmp = 0u32;
-        unsafe { VirtualProtect(p as *mut _, 4096, old, &mut tmp) };
-    }
-    std::mem::take(&mut *RACE_HITS.lock())
-}
 
 fn race_fault(addr: u64, ctx: &CONTEXT) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
@@ -1403,18 +1261,6 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::loose_touch(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
-        // A CPU write to a page the residency mirror armed, or any access to
-        // a GPU-owned page of mirror mode (`gpu::resident`).
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && {
-            crate::gpu::resident::FAULT_RIP.with(|r| r.set((*(*info).ContextRecord).Rip));
-            crate::gpu::resident::on_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1)
-        } {
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
-        }
-        // A CPU write to a write-tracked guest page (texture cache).
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && crate::gpu::track::on_write_fault(rec.ExceptionInformation[1] as u64) {
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
-        }
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
@@ -1457,48 +1303,12 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             // it: it goes on to the driver's handlers and then to the recovery,
             // `native::crashguard`.)
             if !matches!(code, 0xC0000005 | 0xC0000094) || !called_from_our_code(ctx, 3) || gpulayer::guard::armed().is_some() {
-                // (A fault inside the driver while it compiles one of our pipelines: which one,
-                // logged at first chance; its handlers, or none, decide the rest. A breakpoint
-                // too since 2026-11-24 night: NVIDIA's 621.40 compiler stops on one (status
-                // 0x80000003, a player's compute step twice, issue #5's silent ends): unhandled,
-                // the process ended with nothing in its log and nothing on the crash list, so
-                // the launcher's step met it again in every attempt.)
-                if matches!(code, 0xC0000005 | 0xC0000094 | 0xC000001D | 0x80000003) {
-                    // (Main's renderer's compile, else the native renderer's: its own crash
-                    // lists, `native::store`; NATIVE-HARDWARE.md 8.)
-                    let native = crate::gpu::pcache::crumb_report().is_none();
-                    if let Some(what) = crate::gpu::pcache::crumb_report().or_else(::native::store::crumb) {
-                        let module = module_offset(rip).map_or_else(|| format!("{rip:#x}"), |(m, o)| format!("{m}+{o:#x}"));
-                        // (Under the port's host the game has a debugger attached, so code that
-                        // breaks only for a debugger breaks here, and the host passes every such
-                        // exception on: the process ended with 0x80000003 where a game without a
-                        // debugger goes on (the first review of 2026-11-25). Stepped over, as
-                        // without a debugger: a one-byte int3 (Windows reports a breakpoint at
-                        // the int3's own byte), not one in a run of 0xCC padding (a stray jump),
-                        // the first in the compile only, the compile's binaries then not kept;
-                        // no suspect line for it, the compile's in-flight record covers a death
-                        // after it (the second review).)
-                        if code == 0x80000003 && crate::hosted::on() {
-                            let at = rip as *const u8;
-                            let padding = rip & 0xFFF != 0xFFF && *at.add(1) == 0xCC;
-                            let first = if native { ::native::store::note_stepped_break() } else { crate::gpu::pcache::note_stepped_break() };
-                            if *at == 0xCC && !padding && first {
-                                (*(*info).ContextRecord).Rip += 1;
-                                crate::warn!("driver debug break at {module} while compiling {what}: stepped over, as a game without a debugger goes on (the port's host is one)");
-                                crate::log::try_flush();
-                                return -1; // EXCEPTION_CONTINUE_EXECUTION
-                            }
-                        }
-                        crate::warn!("driver fault {code:#010x} at {module} while compiling {what}");
-                        crate::log::try_flush();
-                        // (A suspect: the driver's own handlers may still take it. The fatal
-                        // report confirms it, `pcache::note_crash_suspect`.)
-                        if native {
-                            ::native::store::note_crash_suspect();
-                        } else {
-                            crate::gpu::pcache::note_crash_suspect();
-                        }
-                    }
+                // (A fault inside the driver while it compiles one of our pipelines: logged at first chance. Its handlers take it, or the
+                // thread is sent back from it, `gpulayer::guard`.)
+                if matches!(code, 0xC0000005 | 0xC0000094 | 0xC000001D | 0x80000003) && gpulayer::guard::armed().is_some() {
+                    let module = module_offset(rip).map_or_else(|| format!("{rip:#x}"), |(m, o)| format!("{m}+{o:#x}"));
+                    crate::warn!("driver fault {code:#010x} at {module} while it compiles a pipeline");
+                    crate::log::try_flush();
                 }
                 // (An access violation deep inside NVIDIA's driver, left to its handlers: under
                 // the port's host, a debugger, no unhandled-exception filter runs, so when none
@@ -1555,13 +1365,6 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
         REPORTER.store(me, Ordering::SeqCst);
-        // (A fatal fault in the driver while this thread has it compile a pipeline (another
-        // module's code, called closely from ours or deeper), or the injected compiler crash: the
-        // pipeline goes to the crash list, so no later session makes it again (the preparation's
-        // injected crash of 2026-11-21 night met it in every attempt and the preparation gave up).
-        // A fault in our own code inside a compile (reading or decoding its binaries) is our bug,
-        // not the driver's: until the review of 2026-11-21 night it listed the pipeline too.)
-        let compile_crash = (!in_host && !in_guest(rip) && !stub) || crate::gpu::pcache::sim_crash_now();
         if break_stats_enabled() {
             dump_break_stats();
         }
@@ -1571,12 +1374,6 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         // The first line goes out at once: if composing the rest faults, it survives.
         crate::log::write(crate::log::Level::Error, format_args!("fatal fault (report follows): {}", r.trim_end()));
         crate::log::try_flush();
-        // (The crash list's file work after that line: a fault inside it (a stack overflow's)
-        // had ended the process before any FATAL line; the review of 2026-11-21 night.)
-        if compile_crash {
-            crate::gpu::pcache::note_crash();
-            ::native::store::note_crash();
-        }
         if in_guest(rip) && *(rip as *const u8) == 0xCD && *((rip + 1) as *const u8) == 0x45 {
             // PS5 libc's fatal-error trap: `mov dword ptr fs:[28h], code; int 45h`
             // (the FS store is rewritten to the guest TCB).
@@ -1663,23 +1460,8 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
                 }
             }
-            // The objects the base registers point to, further (0x200 bytes), and what their
-            // pointers point to (64 bytes each, at most 40), each with the engine allocator that
-            // owns its MiB and when the native renderer's GPU results last landed in it: a
-            // pointer read from memory a late write-back changed shows there (the game's fault at
-            // eboot+0x981a06, run 20261212-044621: a pointer three loads deep read as 0x2ce00).
+            // The objects the base registers point to, further (0x200 bytes), and what their pointers point to (64 bytes each, at most 40).
             {
-                let note = |a: u64| -> String {
-                    let mut t = match crate::engine::owner_known(a) {
-                        Some(o) => format!("engine allocator {o}"),
-                        None => "engine allocator not known".to_string(),
-                    };
-                    if let Some(n) = crate::native_rt::exec::wb_landed_note(a) {
-                        t.push_str("; ");
-                        t.push_str(&n);
-                    }
-                    t
-                };
                 let guest = |a: u64| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a);
                 let mut seen: Vec<u64> = Vec::new();
                 let mut next: Vec<(String, u64)> = Vec::new();
@@ -1689,7 +1471,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         continue;
                     }
                     seen.push(a);
-                    let _ = writeln!(r, "  [{name}] {a:#x} ({})", note(a));
+                    let _ = writeln!(r, "  [{name}] {a:#x}");
                     for row in 0..8u64 {
                         let ra = a + row * 64;
                         if !readable(ra) {
@@ -1710,7 +1492,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         continue;
                     }
                     let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((x + i * 8) as *const u64))).collect();
-                    let _ = writeln!(r, "  {what} -> {x:#x} ({}): {}", note(x), q.join(" "));
+                    let _ = writeln!(r, "  {what} -> {x:#x}: {}", q.join(" "));
                 }
             }
             // Unmaps of the memory registers point into: a pointer read from
@@ -1720,10 +1502,6 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&v) {
                     for l in crate::mem::unmaps_covering(v) {
                         let _ = writeln!(r, "  [{name}] unmapped earlier: {l}");
-                    }
-                    // Mirror mode: GPU-written dwords stored to its page.
-                    if let Some(h) = crate::gpu::resident::writeback_history(v) {
-                        let _ = writeln!(r, "  [{name}] mirror write-backs into its page: {h}");
                     }
                 }
             }

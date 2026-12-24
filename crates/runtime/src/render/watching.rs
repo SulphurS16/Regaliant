@@ -172,7 +172,7 @@ pub fn shown(number: u64) {
         let write = move || {
             match sheet(&w.found, &l) {
                 Some((px, pw, ph)) => {
-                    if let Err(e) = std::fs::write(&w.file, crate::gpu::png::encode_level(pw, ph, &px, 1)) {
+                    if let Err(e) = std::fs::write(&w.file, crate::host::png::encode_level(pw, ph, &px, 1)) {
                         crate::warn!("render: watch: {}: {e}", w.file.display());
                     }
                     COUNTS[4].fetch_add(1, Relaxed);
@@ -204,7 +204,7 @@ fn sheet(f: &Found, l: &[watch::Copy]) -> Option<(Vec<u8>, u32, u32)> {
         let wide_format = if c.format == gpulayer::Format::RGBA16F { 8 } else { 4 };
         // SAFETY: mapped, as large, the card done with it.
         let raw = unsafe { std::slice::from_raw_parts(c.buffer.ptr(), (w * h) as usize * wide_format) };
-        let px = crate::gpu::images::to_rgba8(vk_format(c.format)?, raw)?;
+        let px = super::pixelform::to_rgba8(vk_format(c.format)?, raw)?;
         let (whole, ww, wh) = super::present::narrower(&px, w, h, W);
         let (cut, _, _) = crate::hle::libs::videoout::crop_rgba(&px, w, h, (x, y, wide, high));
         let (close, nw, nh) = if wide > W { super::present::narrower(&cut, wide, high, W) } else { (cut, wide, high) };
@@ -254,7 +254,7 @@ fn settings() -> String {
 
 /// Where the player is: the world the game loaded last, and the camera.
 fn place() -> String {
-    let world = crate::gpu::pipeuse::world().unwrap_or_else(|| "no world".into());
+    let world = world().unwrap_or_else(|| "no world".into());
     match crate::jitter::marked(crate::jitter::mark()).and_then(|j| j.cam) {
         Some(c) => format!("{world}, camera at {:.1} {:.1} {:.1} looking {:.2} {:.2} {:.2}", c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2]),
         None => world,
@@ -336,7 +336,7 @@ fn judging(from: mpsc::Receiver<Job>) {
     // (Events are counted through the whole run, a window's change included.)
     let mut before = 0;
     let (mut set, mut looked) = (String::new(), 0u64);
-    let mut end = |j: &mut Judge, number: u64, told: &mut HashMap<u32, String>, before: u32, say: &mut dyn FnMut(&str)| {
+    let end = |j: &mut Judge, number: u64, told: &mut HashMap<u32, String>, before: u32, say: &mut dyn FnMut(&str)| {
         for mut e in j.over(number) {
             let t = told.remove(&e.id).unwrap_or_default();
             e.id += before;
@@ -469,4 +469,18 @@ pub fn finish() {
 pub fn status() -> String {
     let n = |k: usize| COUNTS[k].load(Relaxed);
     if n(0) + n(2) == 0 { String::new() } else { format!("    render: watch: {} pictures watched, {} unwatched, {} looks read; {} found, {} times pictures of them kept\n", n(0), n(2), n(1), n(3), n(4)) }
+}
+
+/// The level the game loaded last, as its own line names it ("1-1").
+static WORLD: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn note_world(name: &str) {
+    let n: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(24).collect();
+    if !n.is_empty() {
+        *WORLD.lock() = Some(n);
+    }
+}
+
+pub fn world() -> Option<String> {
+    WORLD.lock().clone()
 }

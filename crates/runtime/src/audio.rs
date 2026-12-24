@@ -96,21 +96,6 @@ struct Mixer {
 static MIXER: OnceLock<Mixer> = OnceLock::new();
 pub static UNDERRUN_FRAMES: AtomicU64 = AtomicU64::new(0);
 pub static PLAYED_FRAMES: AtomicU64 = AtomicU64::new(0);
-/// UNDERRUN_FRAMES and PLAYED_FRAMES at the last `profile reset`.
-static AT_RESET: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-
-/// Starts a profile window (`profile reset`).
-pub fn reset_window() {
-    AT_RESET[0].store(UNDERRUN_FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
-    AT_RESET[1].store(PLAYED_FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
-}
-
-/// Played and underrun seconds since `profile reset` (profile report).
-pub fn window_line() -> String {
-    let u = UNDERRUN_FRAMES.load(Ordering::Relaxed).saturating_sub(AT_RESET[0].load(Ordering::Relaxed));
-    let p = PLAYED_FRAMES.load(Ordering::Relaxed).saturating_sub(AT_RESET[1].load(Ordering::Relaxed));
-    format!("    audio in the window: {:.1} s played, {:.2} s underrun\n", p as f64 / RATE as f64, u as f64 / RATE as f64)
-}
 
 /// A capture of the mix as played (`audio capture <seconds>`): 32-bit float
 /// stereo WAV in the run directory.

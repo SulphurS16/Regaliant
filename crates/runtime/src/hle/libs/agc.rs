@@ -19,7 +19,6 @@ use parking_lot::Mutex;
 /// grow_callback, user_data, reserved_dw}.
 pub mod cb {
     pub const BOTTOM: u64 = 0x00;
-    pub const TOP: u64 = 0x08;
     pub const CURSOR_UP: u64 = 0x10;
     pub const CURSOR_DOWN: u64 = 0x18;
     pub const CALLBACK: u64 = 0x20;
@@ -66,9 +65,6 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         let p = rd64(buf + cb::CURSOR_UP);
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
         // (`DS_HALF_MEMCHECK`: the command buffers' memory, for the mirror's census.)
-        if crate::half::memcheck::on() {
-            crate::half::memcheck::note_buffer(rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP));
-        }
         p
     }
 }
@@ -80,17 +76,6 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 
 // ---------------------------------------------------------------------------
 // Register defaults
-
-/// ShaderRegister offset convention: dword index within the register's
-/// space (context 0x28000, SH 0xB000, uconfig 0x30000).
-pub fn reg_index(addr: u32) -> u32 {
-    match addr {
-        0x28000..=0x2FFFF => (addr - 0x28000) / 4,
-        0xB000..=0xBFFF => (addr - 0xB000) / 4,
-        0x30000..=0x3FFFF => (addr - 0x30000) / 4,
-        _ => addr / 4,
-    }
-}
 
 /// Builds a RegisterDefaults structure in guest memory mirroring the system
 /// library's shape: {tbl0..tbl3: ShaderRegister**, u32 counts[4],
@@ -147,63 +132,12 @@ static DEFAULTS_PTR: Mutex<(u64, u64)> = Mutex::new((0, 0));
 // u16 special_sizes, u8 type, u8 num_cx_registers, u8 num_sh_registers}.
 // Pointers are stored self-relative until sceAgcCreateShader relocates them.
 
-/// Shader programs created by the title: program address -> (stage, code
-/// bytes, instance-offset user-data slot, registration number).
-static SHADERS: Mutex<std::collections::BTreeMap<u64, (u8, usize, Option<u8>, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+/// Shader programs created by the title: program address -> (stage, code bytes, instance-offset user-data slot).
+static SHADERS: Mutex<std::collections::BTreeMap<u64, (u8, usize, Option<u8>)>> = Mutex::new(std::collections::BTreeMap::new());
 
-/// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
-/// programs stay valid while it is unchanged.
-static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Bumped after each insert into SHADERS: the recording threads' copies of
-/// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
-static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Code size of the program at `addr` (from its shader object), if known.
-pub fn shader_code_size(addr: u64) -> Option<usize> {
-    SHADERS.lock().get(&addr).map(|&(_, n, _, _)| n).filter(|&n| n > 0 && n < 1 << 20)
-}
-
-/// User-data slot (counted from the stage's first user SGPR) in which the
-/// program at `addr` expects a draw's start instance, if it has one.
+/// User-data slot (counted from the stage's first user SGPR) in which the program at `addr` expects a draw's start instance, if it has one.
 pub fn instance_offset_slot(addr: u64) -> Option<u32> {
-    // From this thread's copy: indirect draws ask for every draw, and the
-    // registry's lock is shared by all recording threads. Consecutive draws
-    // mostly keep their shader: the last answer is checked first (the map
-    // lookup was ~10% of the graphics CP's busy time at a vista).
-    thread_local! {
-        static LAST: std::cell::Cell<(u64, u64, Option<u32>)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, None)) };
-        static MEMO: std::cell::RefCell<(u64, crate::gpu::fx::Map<u64, Option<u32>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
-    }
-    let g = SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let (lg, la, lv) = LAST.get();
-    if lg == g && la == addr && crate::gpu::tune::plan_fast() {
-        return lv;
-    }
-    let v = MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.0 != g {
-            m.0 = g;
-            m.1.clear();
-        }
-        if let Some(&v) = m.1.get(&addr) {
-            return v;
-        }
-        let v = SHADERS.lock().get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
-        m.1.insert(addr, v);
-        v
-    });
-    LAST.set((g, addr, v));
-    v
-}
-
-/// How many shader objects have been created (changes with every creation).
-pub fn shader_registrations() -> u64 {
-    REGISTRATIONS.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// The registration number of the shader object whose program is at `addr`.
-pub fn shader_registration(addr: u64) -> Option<u64> {
-    SHADERS.lock().get(&addr).map(|&(_, _, _, r)| r)
+    SHADERS.lock().get(&addr).and_then(|&(_, _, s)| s).map(u32::from)
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in
@@ -246,7 +180,6 @@ pub mod shader {
     pub const OUTPUT_SEMANTICS: u64 = 0x38;
     pub const SHADER_SIZE: u64 = 0x44;
     pub const TYPE: u64 = 0x5A;
-    pub const NUM_CX: u64 = 0x5B;
     pub const NUM_SH: u64 = 0x5C;
     /// ShaderUserData: {direct_resource_offset*, sharp_resource_offset*[4], ...}.
     pub const UD_DIRECT: u64 = 0x00;
@@ -285,7 +218,7 @@ unsafe fn log_shader_info(h: u64) {
     if !*ON.get_or_init(|| std::env::var_os("DS_SHADER_INFO").is_some()) {
         return;
     }
-    let readable = |a: u64, n: u64| a != 0 && crate::gpu::cp::guest_readable(a, n);
+    let readable = |a: u64, n: u64| a != 0 && crate::mem::readable(a, n);
     let words = |a: u64, n: u64| (0..n).map(|i| format!("{:08x}", unsafe { rd32(a + 4 * i) })).collect::<Vec<_>>().join(" ");
     unsafe {
         let stage = *((h + TYPE) as *const u8);
@@ -319,7 +252,6 @@ unsafe fn log_shader_info(h: u64) {
 pub mod specials {
     pub const GE_CNTL: u64 = 0x00;
     pub const VGT_SHADER_STAGES_EN: u64 = 0x08;
-    pub const DISPATCH_MODIFIER: u64 = 0x10;
     pub const USER_DATA_RANGE: u64 = 0x14;
     pub const DRAW_MODIFIER: u64 = 0x18;
     pub const VGT_GS_OUT_PRIM_TYPE: u64 = 0x20;
@@ -476,51 +408,13 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr);
-                    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
-                    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if crate::render::on() {
-                        // (What the renderer knows of the one that lay there goes.)
-                        agc::places::put(addr);
-                        let k = agc::programs::KEY_WORDS.min(size as usize / 4);
-                        let mut first = [0u32; agc::programs::KEY_WORDS];
-                        core::ptr::copy_nonoverlapping(addr as *const u32, first.as_mut_ptr(), k);
-                        agc::programs::loaded(first);
-                    }
-                    // (The native walk's programs at this address decoded again: another shader
-                    // may have been there before, `native_rt::shadow::registered`.)
-                    crate::native_rt::shadow::registered(addr);
-                    crate::native_rt::scan::registered(addr);
-                    if crate::native_rt::cmdcheck::on() {
-                        crate::native_rt::cmdcheck::table(regs, n);
-                    }
-                    // (The native walk's program decoded ahead of its first use, by the PGM_RSRC2
-                    // the object sets: its user dwords.)
-                    if stage <= 2 {
-                        let rsrc2 = [0x213u32, 0x00B, 0x08B][stage as usize];
-                        if let Some(v) = (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == rsrc2).map(|a| rd32(a + 4)) {
-                            crate::native_rt::shadow::created(addr, stage, v);
-                        }
-                    }
-                    // (A compute object's group size and RSRC2, for the native look-ahead's note of
-                    // a program dispatched in a shape it was not met in before.)
-                    if stage == 0 {
-                        let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
-                        let threads = |r: u32| (reg(r).unwrap_or(1) & 0xFFFF).max(1);
-                        crate::native_rt::exec::note_cs_object(addr, [threads(0x207), threads(0x208), threads(0x209)], reg(0x213).unwrap_or(0));
-                    }
-                    if matches!(stage, 1 | 2) && crate::gpu::tune::precompile() > 0 {
-                        crate::gpu::precompile::created_graphics(addr);
-                    }
-                    if stage == 0 && crate::gpu::tune::precompile() > 0 {
-                        // The registers a compute dispatch takes from it
-                        // (`gpu::precompile`).
-                        let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
-                        let sp = rd64(h + SPECIALS);
-                        let modifier = if sp != 0 { rd32(sp + specials::DISPATCH_MODIFIER) } else { 0 };
-                        let threads = |r: u32| reg(r).unwrap_or(1) & 0xFFFF;
-                        crate::gpu::precompile::created(addr, reg(0x213).unwrap_or(0), [threads(0x207), threads(0x208), threads(0x209)], modifier);
-                    }
+                    SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage)));
+                    // (What the renderer knows of the one that lay there goes.)
+                    agc::places::put(addr);
+                    let k = agc::programs::KEY_WORDS.min(size as usize / 4);
+                    let mut first = [0u32; agc::programs::KEY_WORDS];
+                    core::ptr::copy_nonoverlapping(addr as *const u32, first.as_mut_ptr(), k);
+                    agc::programs::loaded(first);
                     break;
                 }
             }

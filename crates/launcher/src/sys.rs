@@ -107,14 +107,6 @@ pub fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
-/// Shader preparation threads: all logical processors but two, at most one per 1.5 GB of memory
-/// beyond 6 GB (each compile holds the driver's memory), 2 to 12.
-pub fn prepare_threads() -> usize {
-    let gb = memory() as f64 / (1u64 << 30) as f64;
-    let by_mem = ((gb - 6.0) / 1.5).floor().max(2.0) as usize;
-    threads().saturating_sub(2).min(by_mem).clamp(2, 12)
-}
-
 /// The launcher's job for the shader preparation's steps (created at the first): it ends its
 /// processes when the launcher ends, however it ends (a launcher that crashed or was ended had
 /// left a hidden step running for hours, holding the game's data folder: the review of
@@ -254,22 +246,6 @@ pub fn watch_process(pid: u32, hwnd: usize, msg: u32) {
     });
 }
 
-/// The compute step's threads (`--precompile-all`, no game running beside it): all logical
-/// processors but one, at most one per 0.75 GB of memory beyond 4 GB, 2 to 32 (2026-11-20:
-/// 17 compiles at once held 1.8 GB in all, ~110 MB each, among the largest programs, and left a
-/// quarter of the CPUs idle).
-pub fn compute_threads() -> usize {
-    let gb = memory() as f64 / (1u64 << 30) as f64;
-    let by_mem = ((gb - 4.0) / 0.75).floor().max(2.0) as usize;
-    threads().saturating_sub(1).min(by_mem).clamp(2, 32)
-}
-
-/// The threads the native renderer's preparation compiles on (the runtime's `--native-prepare`
-/// takes all but two; it begins a job only while its memory fits, so no limit by memory here).
-pub fn native_threads() -> usize {
-    threads().saturating_sub(2).clamp(1, 32)
-}
-
 /// Whether process `pid` runs and is the game (`regaliant.exe`, or `dsport.exe` or the native
 /// line's `dsnative.exe` in a checkout): a
 /// running marker left by a session that crashed can name a process id Windows gave another
@@ -337,55 +313,6 @@ pub fn processes_in(dir: &std::path::Path) -> Vec<(u32, String)> {
         CloseHandle(snap);
     }
     out
-}
-
-/// `DS_SIM_BATTERY=<percent>|<file>` (a test): on battery at that charge, or at the charge the
-/// file holds while it exists (none: on mains power), so that a test can unplug a running PC.
-fn sim_battery() -> Option<Option<u8>> {
-    let v = std::env::var("DS_SIM_BATTERY").ok().filter(|v| !v.is_empty())?;
-    Some(match v.parse::<u8>() {
-        Ok(p) => Some(p.min(100)),
-        Err(_) => std::fs::read_to_string(&v).ok().and_then(|t| t.trim().parse::<u8>().ok()).map(|p| p.min(100)),
-    })
-}
-
-/// The battery's charge (percent) while the PC runs on battery; None on mains power or unknown.
-pub fn battery() -> Option<u8> {
-    if let Some(sim) = sim_battery() {
-        return sim;
-    }
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    // (No system battery (flag 128) or an unknown level (255): taken as mains power, as a PC or a
-    // virtual machine may report its power source offline without a battery; the review of
-    // 2026-11-21.)
-    if unsafe { GetSystemPowerStatus(&mut s) } == 0 || s.ACLineStatus != 0 || s.BatteryFlag & 128 != 0 || s.BatteryLifePercent > 100 {
-        return None;
-    }
-    Some(s.BatteryLifePercent)
-}
-
-/// Mains or battery, and the battery saver (the launcher's log: a laptop on battery prepares
-/// slower).
-pub fn power_text() -> String {
-    if let Some(sim) = sim_battery() {
-        return match sim {
-            Some(p) => format!("on battery, battery {p}% (DS_SIM_BATTERY, a test)"),
-            None => "on mains power (DS_SIM_BATTERY, a test)".into(),
-        };
-    }
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    if unsafe { GetSystemPowerStatus(&mut s) } == 0 {
-        return "power unknown".into();
-    }
-    let source = match s.ACLineStatus {
-        0 => "on battery",
-        1 => "on mains power",
-        _ => "power source unknown",
-    };
-    let battery = if s.BatteryFlag & 128 != 0 { String::new() } else if s.BatteryLifePercent <= 100 { format!(", battery {}%", s.BatteryLifePercent) } else { ", battery level unknown".into() };
-    format!("{source}{battery}{}", if s.SystemStatusFlag == 1 { ", battery saver on" } else { "" })
 }
 
 /// Free space on the drive holding `p` (bytes), if known.

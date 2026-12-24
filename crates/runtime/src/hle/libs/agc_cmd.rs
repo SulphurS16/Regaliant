@@ -38,12 +38,9 @@ pub mod op {
     pub const DRAW_INDEX_INDIRECT: u32 = 0x25;
     pub const INDEX_BASE: u32 = 0x26;
     pub const DRAW_INDEX_2: u32 = 0x27;
-    pub const CONTEXT_CONTROL: u32 = 0x28;
-    pub const INDEX_TYPE: u32 = 0x2A;
     pub const DRAW_INDIRECT_MULTI: u32 = 0x2C;
     pub const DRAW_INDEX_AUTO: u32 = 0x2D;
     pub const NUM_INSTANCES: u32 = 0x2F;
-    pub const DRAW_INDEX_MULTI_AUTO: u32 = 0x30;
     pub const DRAW_INDEX_OFFSET_2: u32 = 0x35;
     pub const WRITE_DATA: u32 = 0x37;
     pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
@@ -51,21 +48,17 @@ pub mod op {
     pub const INDIRECT_BUFFER: u32 = 0x3F;
     pub const COPY_DATA: u32 = 0x40;
     pub const PFP_SYNC_ME: u32 = 0x42;
-    pub const COND_WRITE: u32 = 0x45;
     pub const EVENT_WRITE: u32 = 0x46;
     pub const RELEASE_MEM: u32 = 0x49;
     pub const DMA_DATA: u32 = 0x50;
     pub const ACQUIRE_MEM: u32 = 0x58;
     pub const REWIND: u32 = 0x59;
     pub const LOAD_UCONFIG_REG: u32 = 0x5E;
-    pub const LOAD_SH_REG: u32 = 0x5F;
-    pub const LOAD_CONTEXT_REG: u32 = 0x61;
     pub const LOAD_SH_REG_INDEX: u32 = 0x63;
     pub const SET_CONFIG_REG: u32 = 0x68;
     pub const SET_CONTEXT_REG: u32 = 0x69;
     pub const SET_CONTEXT_REG_INDEX: u32 = 0x6A;
     pub const SET_SH_REG: u32 = 0x76;
-    pub const SET_SH_REG_OFFSET: u32 = 0x77;
     pub const SET_UCONFIG_REG: u32 = 0x79;
     pub const SET_UCONFIG_REG_INDEX: u32 = 0x7A;
     pub const WAIT_REG_MEM64: u32 = 0x93;
@@ -93,22 +86,12 @@ pub mod pop {
     pub const LOD_STATS: u32 = 10; // buffer lo, hi, size, flags
     pub const ACB_RESET: u32 = 11; // op
     pub const CONTEXT_STATE: u32 = 12; // operation
-    /// The new half's upload of a copy's source (`half::copies`): src lo, hi, dst lo, hi, bytes.
-    pub const UPLOAD: u32 = 13;
-    // (14 and 15, `agc::tape::CLEAR_COLOR` and `CLEAR_DEPTH`: the full-native renderer's clears, `renderer_command`.)
+    // (14 and 15, `agc::tape::CLEAR_COLOR` and `CLEAR_DEPTH`: the renderer's clears, `renderer_command`.)
 }
 
-/// A command of the full-native renderer's own (`agc::tape`'s numbers) in graphics command buffer `cb`
-/// (`render::makers`: only with `DS_RENDERER=new`, nothing else knows them).
+/// A command of the renderer's own (`agc::tape`'s numbers) in graphics command buffer `cb` (`render::makers`).
 pub fn renderer_command(cb: u64, operation: u32, args: &[u32]) -> u64 {
     private(cb, DCB, operation, args)
-}
-
-/// The new half's copy from staging memory as an upload (`half::copies`, `DS_HALF_COPIES=1`): a
-/// private command in `cb` (a compute queue's) that the renderer carries out by writing the
-/// source's bytes into the destination in order (the pre-walk's `pre_command`).
-pub fn upload(cb: u64, src: u64, dst: u64, bytes: u32) -> u64 {
-    private(cb, ACB, pop::UPLOAD, &[lo(src), hi(src), lo(dst), hi(dst), bytes])
 }
 
 const ACB: bool = true;
@@ -192,12 +175,6 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
     let at = |o: u64| unsafe { std::ptr::read_volatile((cb + o) as *const u64) };
     let (start, up) = (at(super::agc::cb::BOTTOM), at(super::agc::cb::CURSOR_UP));
     let word = |p: u64, i: u64| unsafe { std::ptr::read((p + 4 * i) as *const u32) };
-    let note = |p: u64, n: usize| {
-        if crate::native_rt::cmdcheck::on() {
-            let v: Vec<u32> = (0..n as u64).map(|i| word(p, i)).collect();
-            crate::native_rt::cmdcheck::wrote(p, &v);
-        }
-    };
     // One more record of a packet of ours (its count address, unused without the indirect count,
     // names it).
     if up >= start + 40 {
@@ -206,7 +183,6 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
             let n = word(p, 5);
             if n < 0x8000 && word(p, 1).wrapping_add(20 * n) == offset {
                 unsafe { std::ptr::write((p + 20) as *mut u32, n + 1) };
-                note(p, 10);
                 tape_words(p, |w| {
                     if let Some(c) = w.get_mut(4) {
                         *c = n + 1;
@@ -228,7 +204,6 @@ fn extend_draw(cb: u64, offset: u32, init: u32) -> Option<u64> {
             // (The buffer grew into another piece of memory: a packet of its own there.)
             let (p, dw): (u64, &[u32]) = if q == up { (p, &[MANY, first, 0, 0, 0, 2, DS_MAGIC, op::DRAW_INDEX_INDIRECT, 20, init]) } else { (q, &[ONE, offset, 0, 0, init]) };
             unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
-            note(p, dw.len());
             if tape::on() {
                 let kind = if q == up { op::DRAW_INDEX_INDIRECT_MULTI } else { op::DRAW_INDEX_INDIRECT };
                 let draw = Op::DrawIndirect { kind, words: Span::default() };
@@ -253,9 +228,6 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
-        if crate::native_rt::cmdcheck::on() {
-            crate::native_rt::cmdcheck::wrote(p, dw);
-        }
     }
     p
 }

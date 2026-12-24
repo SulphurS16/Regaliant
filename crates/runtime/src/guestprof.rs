@@ -53,12 +53,12 @@ fn sampler() {
     let inner = std::env::var("DS_PROFILE_GUEST_INNER").ok().as_deref() == Some("1");
     let exec_too = std::env::var("DS_PROFILE_EXEC").ok().as_deref() == Some("1");
     // (`DS_PROFILE_EVERY_US=<us>`, 200 or more: the sampling period instead of 5 ms;
-    // `DS_PROFILE_NATIVE_ONLY=1`: the native line's threads only, not the title's: an arrival's
+    // `DS_PROFILE_NATIVE_ONLY=1`: the port's own threads only, not the title's: an arrival's
     // two worst frames held 23 of the executor's samples at 5 ms, run -173629.)
     let every = std::env::var("DS_PROFILE_EVERY_US").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&u| u >= 200).unwrap_or(5000);
     let native_only = exec_too && std::env::var("DS_PROFILE_NATIVE_ONLY").ok().as_deref() == Some("1");
     if every != 5000 || native_only {
-        crate::info!("guest profiler: every {every} us{}", if native_only { ", the native line's threads only" } else { "" });
+        crate::info!("guest profiler: every {every} us{}", if native_only { ", the port's own threads only" } else { "" });
     }
     let mut frame_names: HashMap<u64, String> = HashMap::new();
     loop {
@@ -73,45 +73,9 @@ fn sampler() {
                 .collect(),
             (false, None) => continue,
         };
-        // (`DS_PROFILE_EXEC=1`, the native line's diagnosis: the native executor's host thread too.)
+        // (`DS_PROFILE_EXEC=1`: the port's own threads too, the renderer's among them.)
         if exec_too {
-            let t = crate::native_rt::exec::EXEC_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-exec".to_string()));
-            }
-            let t = crate::native_rt::shadow::WALK_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-walk".to_string()));
-            }
-            let t = crate::native_rt::shadow::PREWALK_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-prewalk".to_string()));
-            }
-            let t = crate::native_rt::shadow::REC_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-records".to_string()));
-            }
-            let t = crate::native_rt::shadow::REC2_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-records2".to_string()));
-            }
-            let t = crate::native_rt::exec::LIST_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-list".to_string()));
-            }
-            let t = crate::native_rt::exec::LOOK_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-look".to_string()));
-            }
-            let t = crate::native_rt::imports::IMPORT_TID.load(std::sync::atomic::Ordering::Relaxed);
-            if t != 0 {
-                threads.push((t, "native-imports".to_string()));
-            }
-            // (The recording worker, the submission thread and the other native threads placed
-            // by `thread::pin_native`.)
-            if let Some(v) = crate::thread::NATIVE_OTHERS.try_lock() {
-                threads.extend(v.iter().cloned());
-            }
+            threads.extend(crate::thread::own_threads());
         }
         let mut samples: Vec<(String, String, u64)> = Vec::with_capacity(threads.len());
         for (tid, name) in threads {
@@ -198,7 +162,7 @@ pub fn report() -> String {
     let g = PROFILE.lock();
     let Some(p) = g.as_ref() else { return String::new() };
     let secs = p.since.elapsed().as_secs_f64().max(1e-3);
-    let cpus = |c: u64| crate::gpu::threadcpu::ms(c) / 1000.0 / secs;
+    let cpus = |c: u64| crate::host::threadcpu::ms(c) / 1000.0 / secs;
     let total: u64 = p.kinds.values().sum::<u64>().max(1);
     let mut s = format!("    guest profile ({:.1} s; the title's threads' CPU, sampled every 5 ms and weighted by the CPU used): {:.2} logical CPUs in all\n", secs, cpus(total));
     let mut kinds: Vec<(&String, &u64)> = p.kinds.iter().collect();
@@ -242,21 +206,9 @@ struct Trace {
     main: std::collections::VecDeque<(u64, u32, u64)>,
     /// (time us, the job workers' CPU cycles since the last sample)
     workers: std::collections::VecDeque<(u64, u64)>,
-    /// The graphics command processor: (time us, its host frames' labels innermost first, its CPU
-    /// cycles since its last sample).
-    cp: std::collections::VecDeque<(u64, Vec<u32>, u64)>,
-    /// Its parallel recording workers (gpu-gfx-par*) that ran since the last tick, alike.
-    par: std::collections::VecDeque<(u64, Vec<u32>, u64)>,
-    /// The submission thread (`gpu-submit`), alike: where its calls into the driver wait
-    /// (FINDINGS.md 2026-11-07: vkQueueSubmit2 blocking 2-34 ms ~6 times a second).
-    sub: std::collections::VecDeque<(u64, Vec<u32>, u64)>,
     /// The job workers that ran at least a quarter of the tick (the frame thread left out): (time
     /// us, label index) per worker sampled (2026-12-04: the level start's slow frames).
     busy: std::collections::VecDeque<(u64, u32)>,
-    /// The title's reads of GPU results waiting at each tick (time us, count; the native line's
-    /// alone mode, `native_rt::exec::reads_waiting`): a worker blocked in one uses no CPU, so the
-    /// samples above miss it.
-    reads: std::collections::VecDeque<(u64, u32)>,
     labels: Vec<String>,
     index: HashMap<String, u32>,
 }
@@ -296,7 +248,7 @@ pub fn start_trace() {
     if std::env::var("DS_HITCH_TRACE").ok().as_deref() != Some("1") {
         return;
     }
-    *TRACE.lock() = Some(Trace { main: Default::default(), workers: Default::default(), cp: Default::default(), par: Default::default(), sub: Default::default(), busy: Default::default(), reads: Default::default(), labels: Vec::new(), index: HashMap::new() });
+    *TRACE.lock() = Some(Trace { main: Default::default(), workers: Default::default(), busy: Default::default(), labels: Vec::new(), index: HashMap::new() });
     TRACE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = crate::thread::spawn_host("hitch-trace", 1 << 20, Box::new(tracer));
     crate::info!("hitch trace: the title's frame thread (the job worker that last submitted graphics work), its busy job workers, its reads of GPU results waiting, the graphics command processor and its parallel workers sampled every 2 ms, explained after each hitch");
@@ -312,9 +264,6 @@ fn tracer() {
     let mut guest_labels: HashMap<u64, String> = HashMap::new();
     let mut looked = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let mut main_tid = 0u32;
-    let mut cp_tid = 0u32;
-    let mut par_tids: Vec<u32> = Vec::new();
-    let mut sub_tid = 0u32;
     let mut worker_tids: Vec<u32> = Vec::new();
     let mut live: Vec<(u32, String)> = Vec::new();
     let mut named = 0u32;
@@ -336,10 +285,6 @@ fn tracer() {
                 }
                 worker_tids = live.iter().filter(|(_, n)| n.starts_with("BPE JobWorkerThread")).map(|x| x.0).collect();
             }
-            let fe = crate::gpu::cpu_threads();
-            cp_tid = fe.iter().find(|t| t.0 == "gfx").map_or(0, |t| t.1);
-            par_tids = fe.iter().filter(|t| t.0 == "par" && thread_description(t.1).starts_with("gpu-gfx-par")).map(|t| t.1).collect();
-            sub_tid = fe.iter().find(|t| t.0 == "submit").map_or(0, |t| t.1);
         }
         let now = crate::hle::kernel::time::process_time_us();
         let mut cycles_of = |tid: u32| -> Option<u64> {
@@ -377,7 +322,7 @@ fn tracer() {
         let main = main_used.map(|used| (used, crate::exception::sample_frames(main_tid, 1)));
         // (The job workers that ran at least a quarter of the tick, the frame thread left out: in
         // our code by function, in the title's by 4 KiB page.)
-        let quarter = (crate::gpu::threadcpu::tsc_hz() / 2000.0) as u64;
+        let quarter = (crate::host::threadcpu::tsc_hz() / 2000.0) as u64;
         let busy_labels: Vec<String> = wused
             .iter()
             .filter(|&&(tid, used)| tid != main_tid && used >= quarter)
@@ -408,49 +353,15 @@ fn tracer() {
             },
             None => "(not sampled)".to_string(),
         });
-        let cp = if cp_tid != 0 { cycles_of(cp_tid).and_then(|used| crate::exception::sample_frames(cp_tid, 0).map(|(host, _)| (used, host))) } else { None };
-        // (Other modules' frames by their exports: the system call a frame is in.)
-        let name = |a: u64| if a >= ours_lo && a < ours_hi { crate::exception::frame_label(a) } else { crate::exception::export_label(a) };
-        let cp_labels: Option<(u64, Vec<String>)> = cp.map(|(used, host)| (used, host.iter().map(|&a| name(a)).collect()));
-        let sub = if sub_tid != 0 { cycles_of(sub_tid).and_then(|used| crate::exception::sample_frames(sub_tid, 0).map(|(host, _)| (used, host))) } else { None };
-        let sub_labels: Option<(u64, Vec<String>)> = sub.map(|(used, host)| (used, host.iter().map(|&a| name(a)).collect()));
-        // (The workers that ran since the last tick only: idle ones cost no suspension.)
-        let par_labels: Vec<(u64, Vec<String>)> = par_tids
-            .iter()
-            .filter_map(|&tid| {
-                let used = cycles_of(tid)?;
-                if used == 0 {
-                    return None;
-                }
-                let (host, _) = crate::exception::sample_frames(tid, 0)?;
-                Some((used, host.iter().map(|&a| name(a)).collect()))
-            })
-            .collect();
         let mut g = TRACE.lock();
         let Some(t) = g.as_mut() else { continue };
         if let (Some((used, _)), Some(label)) = (main, label) {
             let k = t.label(label);
             t.main.push_back((now, k, used));
         }
-        if let Some((used, labels)) = cp_labels {
-            let ks: Vec<u32> = labels.into_iter().map(|l| t.label(l)).collect();
-            t.cp.push_back((now, ks, used));
-        }
-        for (used, labels) in par_labels {
-            let ks: Vec<u32> = labels.into_iter().map(|l| t.label(l)).collect();
-            t.par.push_back((now, ks, used));
-        }
-        if let Some((used, labels)) = sub_labels {
-            let ks: Vec<u32> = labels.into_iter().map(|l| t.label(l)).collect();
-            t.sub.push_back((now, ks, used));
-        }
         for l in busy_labels {
             let k = t.label(l);
             t.busy.push_back((now, k));
-        }
-        t.reads.push_back((now, crate::native_rt::exec::reads_waiting() as u32));
-        while t.reads.front().is_some_and(|x| x.0 < now.saturating_sub(4_000_000)) {
-            t.reads.pop_front();
         }
         t.workers.push_back((now, workers));
         let old = now.saturating_sub(4_000_000);
@@ -460,22 +371,13 @@ fn tracer() {
         while t.main.front().is_some_and(|x| x.0 < old) {
             t.main.pop_front();
         }
-        while t.cp.front().is_some_and(|x| x.0 < old) {
-            t.cp.pop_front();
-        }
-        while t.par.front().is_some_and(|x| x.0 < old) {
-            t.par.pop_front();
-        }
-        while t.sub.front().is_some_and(|x| x.0 < old) {
-            t.sub.pop_front();
-        }
         while t.workers.front().is_some_and(|x| x.0 < old) {
             t.workers.pop_front();
         }
     }
 }
 
-/// Where the title's main thread was from `lo` to `hi` (us, `gpu::hitch::now_us`): its labels by
+/// Where the title's main thread was from `lo` to `hi` (us, `host::hitch::now_us`): its labels by
 /// samples (2 ms each), each split into running and waiting by the CPU it used, and the job
 /// workers' CPU meanwhile.
 pub fn explain(lo: u64, hi: u64) -> Option<String> {
@@ -484,7 +386,7 @@ pub fn explain(lo: u64, hi: u64) -> Option<String> {
     let mut by: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut n = 0u32;
     // A sample counts as running when the thread used at least a quarter of the period.
-    let busy_cycles = (crate::gpu::threadcpu::tsc_hz() / 2000.0) as u64;
+    let busy_cycles = (crate::host::threadcpu::tsc_hz() / 2000.0) as u64;
     for &(at, k, used) in t.main.iter().filter(|x| x.0 > lo && x.0 <= hi) {
         n += 1;
         let e = by.entry(k).or_default();
@@ -513,7 +415,7 @@ pub fn explain(lo: u64, hi: u64) -> Option<String> {
         n,
         running * 100 / n,
         parts.join("; "),
-        crate::gpu::threadcpu::ms(wcycles) / 1000.0 / secs.max(1e-3)
+        crate::host::threadcpu::ms(wcycles) / 1000.0 / secs.max(1e-3)
     ))
 }
 
@@ -538,47 +440,6 @@ pub fn explain_busy(lo: u64, hi: u64) -> Option<String> {
     Some(format!("busy job workers {n} samples, {}% in our code, {}% in the title's: {}", ours * 100 / n, (n - ours) * 100 / n, parts.join("; ")))
 }
 
-/// The title's reads of GPU results from `lo` to `hi` (us): in how many ticks one or more waited,
-/// and the most at once (none waiting: no line).
-pub fn explain_reads(lo: u64, hi: u64) -> Option<String> {
-    let g = TRACE.lock();
-    let t = g.as_ref()?;
-    let (mut n, mut w, mut most) = (0u32, 0u32, 0u32);
-    for &(_, c) in t.reads.iter().filter(|x| x.0 > lo && x.0 <= hi) {
-        n += 1;
-        w += (c > 0) as u32;
-        most = most.max(c);
-    }
-    if w == 0 {
-        return None;
-    }
-    Some(format!("the title's reads of GPU results waiting in {w} of {n} ticks ({}%), up to {most} at once", w * 100 / n.max(1)))
-}
-
-/// Where the graphics command processor was from `lo` to `hi` (us): the functions of ours on its
-/// stack by the share of samples they were in (those in nearly every sample left out: its loop),
-/// and its innermost frames while it ran.
-pub fn explain_cp(lo: u64, hi: u64) -> Option<String> {
-    let g = TRACE.lock();
-    let t = g.as_ref()?;
-    explain_samples(t, &t.cp, lo, hi, "graphics CP")
-}
-
-/// The graphics CP's parallel workers from `lo` to `hi` (us), as `explain_cp` (their samples
-/// together: those that ran).
-pub fn explain_par(lo: u64, hi: u64) -> Option<String> {
-    let g = TRACE.lock();
-    let t = g.as_ref()?;
-    explain_samples(t, &t.par, lo, hi, "parallel workers")
-}
-
-/// The submission thread from `lo` to `hi` (us), as `explain_cp`.
-pub fn explain_submit(lo: u64, hi: u64) -> Option<String> {
-    let g = TRACE.lock();
-    let t = g.as_ref()?;
-    explain_samples(t, &t.sub, lo, hi, "submission thread")
-}
-
 /// A thread's description (its name as `thread::spawn_host` set it), or "".
 pub(crate) fn thread_description(tid: u32) -> String {
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
@@ -601,63 +462,4 @@ pub(crate) fn thread_description(tid: u32) -> String {
         windows_sys::Win32::Foundation::LocalFree(p as _);
         s
     }
-}
-
-fn explain_samples(t: &Trace, all: &std::collections::VecDeque<(u64, Vec<u32>, u64)>, lo: u64, hi: u64, who: &str) -> Option<String> {
-    let busy_cycles = (crate::gpu::threadcpu::tsc_hz() / 2000.0) as u64;
-    let samples: Vec<&(u64, Vec<u32>, u64)> = all.iter().filter(|x| x.0 > lo && x.0 <= hi).collect();
-    let n = samples.len() as u32;
-    if n == 0 {
-        return None;
-    }
-    let ours = |k: u32| {
-        let l = &t.labels[k as usize];
-        (l.starts_with("dsport::") || l.starts_with("rdna::")) && !l.contains("parking_lot")
-    };
-    let mut incl: HashMap<u32, u32> = HashMap::new();
-    let mut leaf: HashMap<u64, u32> = HashMap::new();
-    let mut waits: HashMap<u32, u32> = HashMap::new();
-    let mut running = 0u32;
-    for (_, ks, used) in &samples {
-        let mut seen: Vec<u32> = ks.iter().copied().filter(|&k| ours(k)).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        for k in seen {
-            *incl.entry(k).or_default() += 1;
-        }
-        if *used >= busy_cycles {
-            running += 1;
-            // The innermost function of ours and what it was calling (the
-            // module or function; itself when in its own code).
-            if let Some(i) = ks.iter().position(|&k| ours(k)) {
-                *leaf.entry(((ks[i] as u64) << 32) | ks[i.saturating_sub(1)] as u64).or_default() += 1;
-            } else if let Some(&k) = ks.first() {
-                *leaf.entry(((k as u64) << 32) | k as u64).or_default() += 1;
-            }
-        } else if let Some(&k) = ks.iter().find(|&&k| ours(k)) {
-            // Waiting: in the innermost function of ours.
-            *waits.entry(k).or_default() += 1;
-        }
-    }
-    let mut v: Vec<(u32, u32)> = incl.into_iter().filter(|&(_, c)| c * 100 < n * 97).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let short = |k: u32| {
-        let l = &t.labels[k as usize];
-        l.strip_prefix("dsport::").unwrap_or(l).to_string()
-    };
-    let parts: Vec<String> = v.iter().take(14).map(|&(k, c)| format!("{} {}%", short(k), c * 100 / n)).collect();
-    let mut lv: Vec<(u64, u32)> = leaf.into_iter().collect();
-    lv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let leaves: Vec<String> = lv
-        .iter()
-        .take(8)
-        .map(|&(k, c)| {
-            let (f, callee) = ((k >> 32) as u32, k as u32);
-            if f == callee { format!("{} {c}", short(f)) } else { format!("{} > {} {c}", short(f), short(callee)) }
-        })
-        .collect();
-    let mut wv: Vec<(u32, u32)> = waits.into_iter().collect();
-    wv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let waiting: Vec<String> = wv.iter().take(5).map(|&(k, c)| format!("{} {}", short(k), c)).collect();
-    Some(format!("{who} {} samples, running in {}%; in: {}; innermost while running: {}; waiting in: {}", n, running * 100 / n, parts.join(", "), leaves.join(", "), waiting.join(", ")))
 }

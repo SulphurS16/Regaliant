@@ -101,7 +101,7 @@ fn remove(p: &Path, failed: &mut Vec<String>) {
     let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
     if let Err(e) = r {
         if p.exists() {
-            failed.push(format!("{}: {e}", p.display()));
+            failed.push(format!("{} ({e})", p.display()));
         }
     }
 }
@@ -231,8 +231,8 @@ pub fn run(app: &mut App) {
         }
     }
     let (failed, kept) = perform(&paths, &others, delete_saves);
-    let mut text = if failed.is_empty() { "Regaliant was removed.".to_string() } else { format!("Some files could not be removed:\n{}", failed.join("\n")) };
-    text.push_str(&format!("\n\nTo finish, delete the folder it ran from once this window has closed:\n{}\nThe launcher cannot delete its own file while it runs.", paths.exe_dir.display()));
+    let mut text = if failed.is_empty() { "Regaliant was removed.".to_string() } else { format!("Some files could not be removed.\n{}", failed.join("\n")) };
+    text.push_str(&format!("\n\nTo finish, delete the folder it ran from once this window has closed.\n{}\nThe launcher cannot delete its own file while it runs.", paths.exe_dir.display()));
     if !kept.is_empty() {
         text.push_str("\n\n");
         text.push_str(&kept.join("\n"));

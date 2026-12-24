@@ -52,6 +52,7 @@ pub fn wait_line() -> String {
     }
     format!("    acm: {} batch waits ({} polls), {:.0} us from the start on average, at most {:.0} us\n", w(0), w(1), w(2) as f64 / 1e3 / w(0) as f64, w(3) as f64 / 1e3)
 }
+
 static JOBS: AtomicU64 = AtomicU64::new(0);
 static DUMPED: AtomicU32 = AtomicU32::new(0);
 
@@ -105,7 +106,7 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
     if !matches!(job, 50 | 2000 | 6000 | 9000) {
         return;
     }
-    let readable = |a: u64, n: u64| a >= 0x10000 && crate::gpu::cp::guest_readable(a, n);
+    let readable = |a: u64, n: u64| a >= 0x10000 && crate::mem::readable(a, n);
     let stats = |a: u64, bytes: u64| -> String {
         if !readable(a, bytes) {
             return format!("{a:#x} (not readable)");
@@ -201,7 +202,7 @@ fn half(h: u16) -> f32 {
 
 /// The reverb computed (`tune acm_reverb`, default on).
 fn reverb_on() -> bool {
-    crate::gpu::tune::acm_reverb()
+    crate::host::tune::acm_reverb() != 0
 }
 
 /// Computes a convolution job (builder arguments after the batch: convolver

@@ -1234,7 +1234,7 @@ mod tests {
                 ("xview", Art::XView),
             ] {
                 let px = draw(&art);
-                std::fs::write(std::path::Path::new(&dir).join(format!("pc_{name}.png")), crate::gpu::png::encode(128, 128, &px)).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("pc_{name}.png")), crate::host::png::encode(128, 128, &px)).unwrap();
             }
         }
     }

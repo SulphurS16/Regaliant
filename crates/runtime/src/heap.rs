@@ -1,10 +1,7 @@
 //! The host heap: mimalloc, or the Windows process heap with
 //! `DS_ALLOC=system` (decided once, at the process's first allocation).
 //!
-//! The command processors allocate and free many small blocks per draw
-//! (prepared stages, binding lists): with the Windows heap ~19% of the
-//! graphics command processor's busy samples and ~23% of the parallel
-//! workers' were in RtlAllocateHeap/RtlFreeHeap (profile run
+//! The renderer's threads allocate and free many small blocks: with the Windows heap a fifth of their time went into it (profile run
 //! 20261011-211613).
 //!
 //! mimalloc places its segments at hint addresses between 2 and 6 TiB on
@@ -23,7 +20,7 @@ unsafe extern "C" {
     fn mi_collect(force: bool);
 }
 
-/// The heap's free pages given back to Windows (the commit guard, `exec::maybe_evict_pipes`): with
+/// The heap's free pages given back to Windows, when it has no memory left to promise (`sections::commit`, `heap_refused`): with
 /// mimalloc, its collection; Windows' heap keeps its own.
 pub fn give_back() {
     if MODE.load(Ordering::Acquire) == MIMALLOC {

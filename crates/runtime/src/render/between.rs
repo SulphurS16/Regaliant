@@ -70,14 +70,14 @@ pub fn set(n: u32) {
     if MODE.swap(n, Relaxed) != n {
         crate::info!("render: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
-        crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+        crate::host::window::RESIZED.store(true, SeqCst);
     }
 }
 
 /// The player's setting. (`DS_RENDER_BETWEEN` holds over it for the whole run.)
 pub fn choose(on: bool) {
     static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
-    if super::on() && std::env::var_os("DS_RENDER_BETWEEN").is_none() && LAST.swap(on as u32, Relaxed) != on as u32 {
+    if std::env::var_os("DS_RENDER_BETWEEN").is_none() && LAST.swap(on as u32, Relaxed) != on as u32 {
         set(if on { AUTO } else { 0 });
     }
 }
@@ -167,8 +167,8 @@ fn own_time(own: f64, busy: f64, each: f64) -> f64 {
 /// The most pictures a second: the limit that is set, and the display's own rate (every picture is on it for a refresh at least: `present::how`).
 /// (Generated pictures are on the display as well, but the limit that is set is the game's own.)
 fn limit() -> f64 {
-    use crate::gpu::tune;
-    let set = Some(tune::frame_cap()).filter(|&f| f > 0).map_or(if tune::uncapped() { f64::MAX } else { 59.94 }, |f| f as f64);
+    use crate::host::tune;
+    let set = Some(tune::frame_cap()).filter(|&f| f > 0).map_or(if tune::uncapped() != 0 { f64::MAX } else { 59.94 }, |f| f as f64);
     set.min(display().map_or(f64::MAX, |d| d / super::generate::share() as f64))
 }
 
@@ -239,7 +239,7 @@ fn wider(far: f32, turned: f32) -> f32 {
 /// made from a wider projection.
 pub extern "sysv64" fn widen(regs: *const u64, _arg: u32) {
     let vc = VIEW.load(Relaxed);
-    if vc == 0 || MODE.load(Relaxed) == 0 || !super::on() {
+    if vc == 0 || MODE.load(Relaxed) == 0 {
         return;
     }
     // SAFETY: the engine's own objects at the entry of its function; `regs` is the trampoline's save area, which it restores rdx from.
@@ -360,7 +360,7 @@ impl Programs {
             src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).filter(|e| d != ROOT || wanted(&e.0)).collect()).unwrap_or_default()
         };
         let read = |p: &str| src.read(p).map_err(|e| e.to_string());
-        let (bundles, bad) = ::native::shaderlib::read_game_with(&list, &read);
+        let (bundles, bad) = agc::bundles::read_game_with(&list, &read);
         let mut by_words: HashMap<[u32; FIRST], What> = HashMap::new();
         let mut short: Vec<(Vec<u32>, What)> = Vec::new();
         let (mut n, mut twice) = (0, 0);
@@ -380,7 +380,7 @@ impl Programs {
                 What::Once
             };
             for p in &b.programs {
-                let from = ::native::shaderlib::Object::parse(&p.object).and_then(|x| x.program_offset()).unwrap_or(0) as usize / 4;
+                let from = agc::bundles::Object::parse(&p.object).and_then(|x| x.program_offset()).unwrap_or(0) as usize / 4;
                 let code = p.code.get(from..).unwrap_or(&[]);
                 // (As far as it goes: what lies behind it in the game's memory is something else.)
                 let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4) as usize + l.len as usize)).unwrap_or(code.len()).min(code.len());
@@ -459,11 +459,6 @@ impl Programs {
 
 fn read(a: u64, out: &mut [u32]) -> bool {
     agc::build::Host::read(&super::GameHost, a, out)
-}
-
-fn floats(a: u64, n: usize) -> Option<Vec<f32>> {
-    let mut w = vec![0u32; n];
-    read(a, &mut w).then(|| w.into_iter().map(f32::from_bits).collect())
 }
 
 fn pointer(w: &[u32], k: usize) -> u64 {
@@ -2367,7 +2362,7 @@ impl Noting {
         let a = |x: u64| [x as u32, (x >> 32) as u32];
         let [r, w, k] = [a(records), a(self.ways.address), a(self.kept.address)];
         let n = n.min(RECORDS);
-        let mut run = |c: &mut Commands, what: u32| {
+        let run = |c: &mut Commands, what: u32| {
             let mut l = vec![r[0], r[1], w[0], w[1], k[0], k[1], n, mark, part.to_bits(), what];
             l.extend(eyes.iter().flatten().map(|x| x.to_bits()));
             c.compute(&self.program, &l, n.div_ceil(64), 1, 1);

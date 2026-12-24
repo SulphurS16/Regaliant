@@ -241,9 +241,8 @@ pub fn graphics_items() -> Vec<Item> {
         Item {
             id: s("TextureDetail"),
             label: s("Texture Detail"),
-            // (A card's video memory: `::native::exec::tex_less`; Automatic is Reduced where the
-            // card's budget at the start is under 6 GB, 2026-12-12.)
-            tooltip: s("Reduced saves video memory for cards of 6 GB. Automatic picks it on such cards and when video memory runs short."),
+            // (`render::pool`.)
+            tooltip: s("How much memory textures may take. Automatic fits it to the graphics card."),
             kind: ItemKind::Choice(vec![s("Automatic"), s("Full"), s("Reduced")], 0),
         },
         Item {
@@ -308,16 +307,11 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
     ];
-    // (Frame Generation only where the game has it: the native renderer's DLSS-G where its
-    // files are there and the card has not been found without it, or FSR's where its library is
-    // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
-    // only with its switch, `framegen::enabled`, not in 0.1.10.)
-    // (DLSS Model only where native offers DLSS.)
+    // (Frame Generation where a maker's library for it is there and the device can run it, DLSS Model where DLSS is.)
     items
         .into_iter()
-        .filter(|i| i.id != "FrameGeneration" || if crate::render::on() { crate::render::generate::offers() } else { crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled() })
-        .filter(|i| i.id != "InBetweenFrames" || crate::render::on())
-        .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)) || (crate::render::on() && crate::render::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
+        .filter(|i| i.id != "FrameGeneration" || crate::render::generate::offers())
+        .filter(|i| i.id != "DlssModel" || crate::render::upscale::offers(crate::render::chosen::Kind::Dlss))
         .collect()
 }
 
@@ -404,27 +398,13 @@ pub fn apply() {
         Some(2) => 16,
         _ => 0,
     };
-    crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    crate::render::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
     crate::render::settings();
-    // Texture Detail: 0 Automatic, 1 Full, 2 Reduced (`::native::exec::tex_less`). A change of
-    // what it gives makes every texture again under it at the executor's next round
-    // (`native_rt::exec::request_tex_remake`): the setting takes effect at once.
-    static TEX_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    let td = get("TextureDetail").unwrap_or(0).min(2);
-    crate::render::pool::choose(td);
-    let was = TEX_DETAIL.swap(td, std::sync::atomic::Ordering::Relaxed);
-    if was != td {
-        if ::native::exec::set_tex_detail(td as u8) {
-            crate::native_rt::exec::request_tex_remake();
-        }
-        if was != u32::MAX {
-            crate::info!("pc settings: Texture Detail {} (textures held without their top level: {})", ["Automatic", "Full", "Reduced"][td as usize], ::native::exec::tex_less());
-        }
-    }
+    crate::render::pool::choose(get("TextureDetail").unwrap_or(0).min(2));
     // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
-    crate::gpu::vk::sharpen::AMOUNT.store((sharpen * 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    crate::render::present::SHARPEN.store((sharpen * 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
     let sens = get("MouseSensitivity").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
     crate::input::PC_SENSITIVITY.store(sens.to_bits(), std::sync::atomic::Ordering::Relaxed);
     crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
@@ -447,7 +427,7 @@ pub fn apply() {
     let aa = store::raw_value("Setting_PC_AntiAliasing").unwrap_or(AA_TAA);
     convar::want("r_aaMethod", (aa == AA_OFF).then_some(0));
     // (`DS_UPSCALER` decides in development runs.)
-    if std::env::var_os("DS_UPSCALER").is_none() { crate::gpu::upscale::set_choice(match aa {
+    if std::env::var_os("DS_UPSCALER").is_none() { crate::render::chosen::choose(match aa {
         AA_DLSS => "dlss",
         AA_FSR => "fsr",
         AA_XESS => "xess",
@@ -457,10 +437,9 @@ pub fn apply() {
     // in every frame: +9% at the slowest spot, 16 of 16 pairs (NATIVE-FINDINGS.md 2026-12-16).
     // `DS_COUNT_STOP=1`: the title's own.)
     convar::want("cullZeroIndexIndirectCalls", (std::env::var("DS_COUNT_STOP").ok().as_deref() != Some("1")).then_some(0));
-    // (The engine compacts the index buffer of everything in view first, one dispatch an object, some 2,600 in a frame of the
-    // courtyard: work a PC's card does better itself, and the full-native renderer's cost is by the command.
-    // `DS_RENDER_INDEX_CULL=1` leaves it on, to compare.)
-    let culled = !crate::render::on() || std::env::var("DS_RENDER_INDEX_CULL").is_ok_and(|v| v.trim() == "1");
+    // (The engine compacts the index buffer of everything in view first, one dispatch an object, some 2,600 in a frame of the courtyard: work
+    // a PC's card does better itself, and the renderer's cost is by the command. `DS_RENDER_INDEX_CULL=1` leaves it on, to compare.)
+    let culled = std::env::var("DS_RENDER_INDEX_CULL").is_ok_and(|v| v.trim() == "1");
     convar::want("doIndexBufferCulling", (!culled).then_some(0));
     convar::want("doSunShadowIndexBufferCulling", (!culled).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
@@ -482,8 +461,8 @@ pub fn apply() {
     let above = |fps: u32| fps == 0 || fps > 60;
     let was = FRAME_LIMIT.swap(fps, std::sync::atomic::Ordering::Relaxed);
     if was != fps && !(was == NOT_YET && fps == 60) {
-        crate::gpu::tune::set_default("frame_cap", if fps == 60 || fps == u32::MAX { 0 } else { fps as u64 });
-        crate::gpu::tune::set_default("uncapped", above(fps) as u64);
+        crate::host::tune::set_default("frame_cap", if fps == 60 || fps == u32::MAX { 0 } else { fps as u64 });
+        crate::host::tune::set_default("uncapped", above(fps) as u64);
         crate::render::present::beyond(fps == u32::MAX);
         crate::info!("pc settings: Frame Rate Limit {}", match fps {
             0 => "the display's rate".to_string(),
@@ -493,8 +472,8 @@ pub fn apply() {
         // (In exclusive fullscreen at the Automatic refresh rate the mode follows the limit:
         // a whole multiple of 60 Hz up to 60 frames a second, else the highest rate: `display`.)
         let uncapped_changed = above(fps) != (was != NOT_YET && above(was));
-        if uncapped_changed && crate::gpu::vk::window::window_mode() == 2 {
-            crate::gpu::vk::window::reapply_mode();
+        if uncapped_changed && crate::host::window::window_mode() == 2 {
+            crate::host::window::reapply_mode();
         }
     }
     UI_SIZE.store(UI_SIZES.get(get("UiSize").unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
@@ -510,17 +489,9 @@ pub fn apply() {
     let factor = UPSCALE_FACTORS[mode as usize];
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
     crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
-    // Frame Generation: Off or the multiplier (the card's largest at most), the native
-    // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     crate::render::between::choose(get("InBetweenFrames") != Some(0));
     crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
-    if crate::native_rt::own() {
-        crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
-        crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
-    } else if crate::gpu::upscale::framegen::enabled() {
-        crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
-    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's
@@ -529,7 +500,7 @@ pub fn apply() {
     let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
     if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
-            crate::gpu::vk::window::set_window_mode(m.min(2));
+            crate::host::window::set_window_mode(m.min(2));
         }
     }
 }
@@ -584,7 +555,7 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     L.get_or_init(|| {
         let mut v = vec![(AA_TAA, "TAA"), (AA_OFF, "Off")];
         for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS")] {
-            if crate::gpu::upscale::offered(name) {
+            if crate::render::upscale::offers(crate::render::chosen::Kind::parse(name)) {
                 v.push((code, label));
             }
         }
@@ -607,7 +578,7 @@ pub fn ui_size() -> f32 {
 /// Menu & HUD Size's percentages (option 0 the original's).
 pub const UI_SIZES: [u32; 4] = [100, 90, 80, 70];
 
-/// The size now, in percent (`apply`; read per frame by `gpu::uiscale`).
+/// The size now, in percent (`apply`; read for each picture of the interface, `render::upscale`).
 static UI_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 /// The display safe area for the PC tab's HUD Margin (None: the whole screen).
@@ -659,25 +630,25 @@ pub fn state_report() {
     use std::sync::atomic::Ordering::Relaxed;
     let v = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| x.to_string());
     let f = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| format!("{:.2}", f32::from_bits(x)));
-    let up = crate::gpu::upscale::choice();
+    let up = crate::render::chosen::choice();
     let lines = [
-        format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::vk::window::window_mode()),
+        format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::host::window::window_mode()),
         format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
-        format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::gpu::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
-        format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::gpu::vk::sharpen::AMOUNT.load(Relaxed))),
+        format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::render::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
+        format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::render::present::SHARPEN.load(Relaxed))),
         format!("MouseSensitivity {} (in effect {:.2})", f("MouseSensitivity"), f32::from_bits(crate::input::PC_SENSITIVITY.load(Relaxed))),
         format!("InvertMouseY {} (in effect {})", v("InvertMouseY"), crate::input::PC_INVERT_Y.load(Relaxed)),
         format!("AudioOutput {} (in effect {})", v("AudioOutput"), crate::hle::libs::audio2::OUTPUT_CHOICE.load(Relaxed)),
         format!("QualityPreset (shown {})", presets::current()),
         format!("GeometryDetail {}", v("GeometryDetail")),
         format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),
-        format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::gpu::images::ANISO.load(Relaxed)),
-        format!("TextureDetail {} (top levels left out {})", v("TextureDetail"), ::native::exec::tex_less()),
+        format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::render::ANISO.load(Relaxed)),
+        format!("TextureDetail {}", v("TextureDetail")),
         format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
-        format!("FrameLimit {} (frame cap {}, uncapped {})", v("FrameLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
+        format!("FrameLimit {} (frame cap {}, uncapped {})", v("FrameLimit"), crate::host::tune::frame_cap(), crate::host::tune::uncapped()),
         format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
         format!("PerfOverlay {} ({})", v("PerfOverlay"), crate::perfhud::status()),
         format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
@@ -1648,16 +1619,4 @@ fn text(orig: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
-}
-
-#[cfg(test)]
-mod frame_generation_tests {
-    /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
-    /// game (`framegen::enabled`) or the native renderer offers its own.
-    #[test]
-    fn frame_generation_row_only_with_the_switch() {
-        if std::env::var_os("DS_FRAMEGEN").is_none() && !crate::native_rt::framegen::may_offer() {
-            assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
-        }
-    }
 }

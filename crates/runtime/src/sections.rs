@@ -1,19 +1,12 @@
-//! Section-backed guest memory (`DS_SECTIONS=1`, boot; `mem` uses it).
+//! What is behind the game's memory (`mem`).
 //!
-//! Direct memory is one pagefile section (offset = physical address) and the
-//! other guest memory (flexible, modules, runtime-owned) a second one with an
-//! offset allocator; every guest mapping is a view of its section, mapped into
-//! a placeholder of the reserved guest range. So, as on the console, physical
-//! pages keep their contents while unmapped and show them wherever they are
-//! mapped next, and two mappings of the same pages share them. Each guest
-//! mapping also gets an alias view at `va + alias_delta(slot)`: GPU imports
-//! are made of the alias (never protected), so the guest view may be
-//! protected for CPU-write tracking (protecting imported pages lost the
-//! device on the RTX 4090). Alias slots: an alias view still referenced or
-//! still imported keeps its range; a later mapping at the same guest address
-//! takes the next free slot. Views and placeholders work at 16 KiB
-//! granularity, and one import may span adjacent views (boot test,
-//! `gpu::resident::section_test`).
+//! Direct memory is one pagefile section (offset = physical address) and the other memory of the game (flexible, modules, the runtime's
+//! own) a second one with an offset allocator; every mapping is a view of its section, put into a placeholder of the reserved range. So,
+//! as on the console, physical pages keep their contents while unmapped and show them wherever they are mapped next, and two mappings of
+//! the same pages share them. Each mapping also gets an alias view at `va + alias_delta(slot)`: the card imports that one, which is never
+//! protected (protecting imported pages lost the device on the RTX 4090). Alias slots: an alias view still referenced or still imported
+//! keeps its range; a later mapping at the same address takes the next free slot. Views and placeholders work at 16 KiB granularity, and
+//! one import may span adjacent views.
 
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -130,72 +123,147 @@ struct Alias {
 
 unsafe impl Send for State {}
 
-static ON: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Alias views no longer referenced but possibly imported: (slot, guest start).
 static DEFERRED: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
-
-/// Section-backed guest memory is on (set by `reserve`).
-pub fn on() -> bool {
-    ON.load(Ordering::Acquire)
-}
 
 fn err<T>(what: &str) -> Result<T, String> {
     Err(format!("{what}: error {}", unsafe { GetLastError() }))
 }
 
-/// Creates the sections and reserves the guest range [base, base+size) and
-/// its alias ranges as placeholders. Allocates nothing (it may run inside
-/// the first heap allocation, `mem::reserve_guest_range_early`); the error is
-/// the Win32 error.
-pub fn reserve(base: u64, size: u64, dmem_size: u64, anon_size: u64) -> Result<(), u32> {
-    reserve_with(base, size, dmem_size, anon_size, true)
+/// The grain in which parts of the range are left out, and the most of them: more is no stray block.
+const HOLE: u64 = 64 << 20;
+const MOST_HOLES: usize = 64;
+/// The parts of the game's range left out because other memory of this process sat in them already (start, size), and what that was
+/// (start, size, type). On a player's PC the stacks of Windows' own threads lay inside the range at every start (issue #15). Kept without
+/// allocating: they are noted inside the heap's first allocation.
+struct Holes {
+    left_out: [(u64, u64); MOST_HOLES],
+    n: usize,
+    held: [(u64, u64, u32); 16],
+    k: usize,
+}
+static HOLES: Mutex<Holes> = Mutex::new(Holes { left_out: [(0, 0); MOST_HOLES], n: 0, held: [(0, 0, 0); 16], k: 0 });
+
+/// Those of the game's range.
+#[allow(clippy::type_complexity)]
+pub fn holes() -> (Vec<(u64, u64)>, Vec<(u64, u64, u32)>) {
+    let h = HOLES.lock();
+    (h.left_out[..h.n].to_vec(), h.held[..h.k].to_vec())
 }
 
-/// `reserve` without the guest range (a placeholder of the mixed range's
-/// already: its views, `mem::view_rules`) and without turning section-backed
-/// memory on.
-pub fn reserve_aliases(base: u64, size: u64, dmem_size: u64, anon_size: u64) -> Result<(), u32> {
-    reserve_with(base, size, dmem_size, anon_size, false)
-}
-
-/// The sections are made (`reserve`, `reserve_aliases`).
-pub fn ready() -> bool {
-    STATE.lock().is_some()
-}
-
-fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: bool) -> Result<(), u32> {
-    unsafe {
-        let dmem = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (dmem_size >> 32) as u32, dmem_size as u32, std::ptr::null());
-        if dmem.is_null() {
-            return Err(GetLastError());
+/// Reserves [at, at+size) as placeholders: one, or, where other memory sits in it, one for each run of `HOLE`s nothing holds. `needed` has
+/// to be free (none: anything may be left out). What is left out goes into `h`. The error is the system's; nothing is kept then.
+fn reserve_around(at: u64, size: u64, needed: std::ops::Range<u64>, h: &mut Holes) -> Result<(), u32> {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    let place = |a: u64, n: u64| unsafe { VirtualAlloc2(std::ptr::null_mut(), a as _, n as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+    if !place(at, size).is_null() {
+        return Ok(());
+    }
+    let why = unsafe { GetLastError() };
+    let end = at + size;
+    (h.n, h.k) = (0, 0);
+    let mut a = at;
+    while a < end {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return Err(why);
         }
-        let anon = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (anon_size >> 32) as u32, anon_size as u32, std::ptr::null());
-        if anon.is_null() {
-            return Err(GetLastError());
-        }
-        for slot in (if guest { 0 } else { 1 })..=ALIAS_SLOTS as u64 {
-            let at = if slot == 0 { base } else { alias_of(base, (slot - 1) as u8) };
-            let p = VirtualAlloc2(std::ptr::null_mut(), at as _, size as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
-            if p.is_null() {
-                return Err(GetLastError());
+        let (s, e) = (m.BaseAddress as u64, m.BaseAddress as u64 + m.RegionSize as u64);
+        if m.State != MEM_FREE {
+            if s < needed.end && needed.start < e {
+                return Err(why);
+            }
+            if h.k < h.held.len() {
+                h.held[h.k] = (s, e - s, m.Type);
+                h.k += 1;
+            }
+            // (Its whole `HOLE`s, joined to the last ones where they meet.)
+            let (lo, hi) = (s.max(at) & !(HOLE - 1), e.min(end).next_multiple_of(HOLE).min(end));
+            match h.n.checked_sub(1).map(|i| &mut h.left_out[i]) {
+                Some(l) if l.0 + l.1 >= lo => l.1 = (l.0 + l.1).max(hi) - l.0,
+                _ if h.n < MOST_HOLES => {
+                    h.left_out[h.n] = (lo, hi - lo);
+                    h.n += 1;
+                }
+                _ => return Err(why),
             }
         }
-        *STATE.lock() = Some(State {
-            dmem,
-            anon,
-            anon_size,
-            anon_free: BTreeMap::new(),
-            anon_init: false,
-            aliases: BTreeMap::new(),
-            dirty: [BTreeMap::new(), BTreeMap::new()],
-            zero_next: BTreeMap::new(),
-        });
+        a = e.max(a + 0x1000);
     }
-    if guest {
-        ON.store(true, Ordering::Release);
+    let left: u64 = h.left_out[..h.n].iter().map(|x| x.1).sum();
+    if h.n == 0 || left > MOST_HOLES as u64 * HOLE {
+        return Err(why);
+    }
+    // The runs between them.
+    let run = |i: usize| {
+        let s = if i == 0 { at } else { h.left_out[i - 1].0 + h.left_out[i - 1].1 };
+        (s, if i == h.n { end } else { h.left_out[i].0 })
+    };
+    for i in 0..=h.n {
+        let (s, e) = run(i);
+        if s < e && place(s, e - s).is_null() {
+            for (s, _) in (0..i).map(run).filter(|r| r.0 < r.1) {
+                unsafe { VirtualFree(s as _, 0, MEM_RELEASE) };
+            }
+            return Err(why);
+        }
     }
     Ok(())
+}
+
+/// Creates the sections and reserves the game's range [base, base+size) and its alias ranges as placeholders, around what other memory of
+/// this process holds there already (but not in `needed`). Allocates nothing (it may run inside the first heap allocation,
+/// `mem::reserve_guest_range_early`); the error is the system's.
+pub fn reserve(base: u64, size: u64, dmem_size: u64, anon_size: u64, needed: std::ops::Range<u64>) -> Result<(), u32> {
+    let section = |n: u64| {
+        // SAFETY: a new section of ours.
+        let h = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (n >> 32) as u32, n as u32, std::ptr::null()) };
+        if h.is_null() { Err(unsafe { GetLastError() }) } else { Ok(h) }
+    };
+    let mut h = HOLES.lock();
+    reserve_around(base, size, needed, &mut h)?;
+    // (An alias range with something in it: mappings there take another slot.)
+    for slot in 0..ALIAS_SLOTS as u8 {
+        let mut other = Holes { left_out: [(0, 0); MOST_HOLES], n: 0, held: [(0, 0, 0); 16], k: 0 };
+        reserve_around(alias_of(base, slot), size, 0..0, &mut other)?;
+    }
+    let (dmem, anon) = (section(dmem_size)?, section(anon_size)?);
+    *STATE.lock() = Some(State {
+        dmem,
+        anon,
+        anon_size,
+        anon_free: BTreeMap::new(),
+        anon_init: false,
+        aliases: BTreeMap::new(),
+        dirty: [BTreeMap::new(), BTreeMap::new()],
+        zero_next: BTreeMap::new(),
+    });
+    Ok(())
+}
+
+/// Commits the pages of [a, a+n), refused for want of memory (Windows' commit limit, memory and page file) tried again for some 3 s while
+/// memory frees up. Then the game ends with a message: it would fail on it in a way no player could read. Other failures: the system's error.
+fn commit(a: u64, n: u64, prot: u32) -> Result<(), u32> {
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    const ERROR_COMMITMENT_LIMIT: u32 = 1455;
+    // SAFETY: pages of a view or of private memory of ours; those that are there stay as they are.
+    let once = || if unsafe { VirtualAlloc(a as _, n as usize, MEM_COMMIT, prot) }.is_null() { Err(unsafe { GetLastError() }) } else { Ok(()) };
+    let e = match once() {
+        Err(e @ (ERROR_NOT_ENOUGH_MEMORY | ERROR_COMMITMENT_LIMIT)) => e,
+        r => return r,
+    };
+    crate::warn!("sections: Windows refused {n:#x} bytes at {a:#x} (error {e}: out of memory); trying again");
+    crate::heap::give_back();
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if once().is_ok() {
+            crate::info!("sections: the memory at {a:#x} was there on a later try");
+            return Ok(());
+        }
+    }
+    crate::error!("sections: Windows still refuses {n:#x} bytes at {a:#x}: out of memory");
+    crate::fatal_exit(crate::EXIT_MEMORY, "out of memory")
 }
 
 /// Guest range being split right now (`split_begin`): faults inside it wait
@@ -220,17 +288,11 @@ pub fn split_begin(lo: u64, hi: u64, why: usize) {
     *LAST_SPLIT.lock() = (lo, hi, crate::log::elapsed_ms());
     SPLIT_LO.store(lo, Ordering::SeqCst);
     SPLIT_HI.store(hi, Ordering::SeqCst);
-    // (The host retries faults inside it: handled here they would
-    // overwrite the guest's red zone.)
-    crate::hosted::splitting(lo, hi);
 }
 
 /// Waits while a split overlapping [lo, hi) is in progress (kernel-mode
 /// accesses cannot fault into `wait_split`); whether one was.
 pub fn wait_split_range(lo: u64, hi: u64) -> bool {
-    if !on() {
-        return false;
-    }
     let mut waited = false;
     loop {
         let (a, b) = (SPLIT_LO.load(Ordering::SeqCst), SPLIT_HI.load(Ordering::SeqCst));
@@ -240,11 +302,6 @@ pub fn wait_split_range(lo: u64, hi: u64) -> bool {
         waited = true;
         std::thread::yield_now();
     }
-}
-
-/// Bytes zeroed for new mappings (diagnostics): direct, anonymous.
-pub fn zeroed() -> (u64, u64) {
-    (ZEROED[0].load(Ordering::Relaxed), ZEROED[1].load(Ordering::Relaxed))
 }
 
 /// Splits so far and the last one (diagnostics).
@@ -258,15 +315,11 @@ pub fn split_line() -> String {
 pub fn split_end() {
     SPLIT_HI.store(0, Ordering::SeqCst);
     SPLIT_LO.store(0, Ordering::SeqCst);
-    crate::hosted::splitting(0, 0);
 }
 
 /// A fault at `addr` inside a range being split: waits for the split to end
 /// (the access is then retried). Asked by the exception handler.
 pub fn wait_split(addr: u64) -> bool {
-    if !on() {
-        return false;
-    }
     let (lo, hi) = (SPLIT_LO.load(Ordering::SeqCst), SPLIT_HI.load(Ordering::SeqCst));
     if hi == 0 || addr < lo || addr >= hi {
         return false;
@@ -389,8 +442,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         if v.Value.is_null() {
             return err(&format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x})"));
         }
-        if VirtualAlloc(va as _, n as usize, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null() {
-            let e = GetLastError();
+        if let Err(e) = commit(va, n, PAGE_EXECUTE_READWRITE) {
             UnmapViewOfFile2(GetCurrentProcess(), v, MEM_PRESERVE_PLACEHOLDER);
             return Err(format!("committing {va:#x}+{n:#x}: error {e}"));
         }
@@ -520,9 +572,14 @@ pub const WATCHED: u8 = 0x40;
 pub fn map_watched(va: u64, n: u64) -> Result<(), String> {
     const MEM_WRITE_WATCH: u32 = 0x0020_0000;
     isolate(va, n)?;
-    // SAFETY: a placeholder of the reserved guest range, exactly as large.
-    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
+    // SAFETY: a placeholder of the reserved range, exactly as large.
+    if unsafe { VirtualAlloc2(GetCurrentProcess(), va as _, n as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_READWRITE, std::ptr::null_mut(), 0) }.is_null() {
         return err(&format!("watched memory at {va:#x}+{n:#x}"));
+    }
+    if let Err(e) = commit(va, n, PAGE_READWRITE) {
+        // SAFETY: the allocation just made.
+        unsafe { VirtualFree(va as _, n as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        return Err(format!("watched memory at {va:#x}+{n:#x}: error {e}"));
     }
     Ok(())
 }
@@ -594,8 +651,7 @@ pub fn loose_here(a: u64, n: u64) {
     for (&s, &e) in g.range(first..(a + n).max(first)) {
         let (x, y) = (s.max(a) & !0xFFF, e.min(a + n));
         if x < y {
-            // SAFETY: inside `map_loose`'s range; pages that are there stay as they are.
-            unsafe { VirtualAlloc(x as _, (y - x) as usize, MEM_COMMIT, PAGE_READWRITE) };
+            let _ = commit(x, y - x, PAGE_READWRITE);
         }
     }
 }
@@ -610,8 +666,7 @@ pub fn loose_touch(addr: u64) -> bool {
     let (lo, hi) = ((addr & !0xFFFF).max(s), ((addr & !0xFFFF) + 0x10000).min(e));
     LOOSE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     LOOSE_COUNTS[1].store(addr, Ordering::Relaxed);
-    // SAFETY: inside `map_loose`'s range; pages that are there stay as they are.
-    !unsafe { VirtualAlloc(lo as _, (hi - lo) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    commit(lo, hi - lo, PAGE_READWRITE).is_ok()
 }
 
 /// Memory for addresses of the port's own that otherwise have nothing behind them (`mem::alloc_addresses`), for a while: a
@@ -698,26 +753,10 @@ pub fn alias_free(a: u64, n: u64, slot: u8) -> bool {
     STATE.lock().as_ref().is_none_or(|s| !s.aliases.range(..(slot, a + n)).next_back().is_some_and(|(&(sl, st), al)| sl == slot && st + al.size > a))
 }
 
-/// Whether alias views in `slot` cover guest [a, a+n) without a gap.
-pub fn alias_covers(a: u64, n: u64, slot: u8) -> bool {
-    STATE.lock().as_ref().is_some_and(|s| covers(s, slot, a, n))
-}
-
-fn covers(s: &State, slot: u8, a: u64, n: u64) -> bool {
-    let mut p = a;
-    while p < a + n {
-        match s.aliases.range(..=(slot, p)).next_back() {
-            Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size => p = st + al.size,
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// The guest bytes [va, va+n) no longer map through their alias in `slot`:
 /// once an alias view has none left it is unmapped, unless `imported(slot,
 /// alias guest range)` says a GPU import may still use it (`retry_deferred`
-/// later). The full-native renderer is told first (`render::memory::
+/// later). The renderer is told first (`render::memory::
 /// alias_done`): it lets its import of the view go.
 pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u8, u64, u64) -> bool) {
     let done = {
@@ -757,14 +796,6 @@ pub fn retry_deferred(imported: impl Fn(u8, u64, u64) -> bool) {
         }
     }
     DEFERRED.lock().extend(keep);
-}
-
-/// The alias slot whose adjacent alias views cover guest [a, a+n) without
-/// a gap (one import may span them), if any.
-pub fn alias_slot_for(a: u64, n: u64) -> Option<u8> {
-    let g = STATE.lock();
-    let s = g.as_ref()?;
-    (0..ALIAS_SLOTS as u8).find(|&slot| covers(s, slot, a, n))
 }
 
 #[cfg(test)]
@@ -865,78 +896,6 @@ mod tests {
             windows_sys::Win32::Foundation::CloseHandle(sec);
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree((base + 3 * k) as _, 0, MEM_RELEASE);
-        }
-    }
-
-    /// The mixed range's private part (`mem`, `DS_MIXED=1`): a placeholder
-    /// whose windows are replaced at first use by reserve-only private
-    /// write-watched allocations, pages committed, written, decommitted and
-    /// protected inside them; which calls may span two such allocations; a
-    /// partly committed allocation released back to a placeholder (a window
-    /// given to a view later).
-    #[test]
-    fn windowed_private_allocations() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
-        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6300_0000_0000u64;
-        let w = 1u64 << 20;
-        unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
-            assert!(!p.is_null(), "placeholder: error {}", GetLastError());
-            for k in 0..2 {
-                isolate(base + k * w, w).expect("isolating a window");
-                let q = VirtualAlloc2(std::ptr::null_mut(), (base + k * w) as _, w as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, std::ptr::null_mut(), 0);
-                assert!(!q.is_null(), "a reserve-only write-watched allocation in window {k}: error {}", GetLastError());
-            }
-            let (a, n) = (base + w - 0x4000, 0x8000usize);
-            // Calls across the two allocations.
-            let commit = !VirtualAlloc(a as _, n, MEM_COMMIT, PAGE_READWRITE).is_null();
-            let commit_err = if commit { 0 } else { GetLastError() };
-            for k in 0..2 {
-                let (s, e) = (a.max(base + k * w), (a + n as u64).min(base + (k + 1) * w));
-                assert!(!VirtualAlloc(s as _, (e - s) as usize, MEM_COMMIT, PAGE_READWRITE).is_null(), "commit inside window {k}: error {}", GetLastError());
-            }
-            let mut old = 0u32;
-            let protect = VirtualProtect(a as _, n, PAGE_READONLY, &mut old) != 0;
-            let protect_err = if protect { 0 } else { GetLastError() };
-            for k in 0..2 {
-                let (s, e) = (a.max(base + k * w), (a + n as u64).min(base + (k + 1) * w));
-                assert!(VirtualProtect(s as _, (e - s) as usize, PAGE_READWRITE, &mut old) != 0, "protect inside window {k}: error {}", GetLastError());
-            }
-            // Committing reads as no write; writes are reported per window.
-            let take = |at: u64| -> Vec<u64> {
-                let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 64];
-                let (mut count, mut gran) = (addrs.len(), 0u32);
-                assert_eq!(GetWriteWatch(1, at as _, w as usize, addrs.as_mut_ptr(), &mut count, &mut gran), 0, "query at {at:#x}: error {}", GetLastError());
-                addrs[..count].iter().map(|&x| x as u64 - at).collect()
-            };
-            assert_eq!((take(base), take(base + w)), (vec![], vec![]), "marks after committing");
-            std::ptr::write_volatile((a + 0x1000) as *mut u32, 1);
-            std::ptr::write_volatile((a + 0x5000) as *mut u32, 2);
-            assert_eq!((take(base), take(base + w)), (vec![w - 0x3000], vec![0x1000]), "pages written");
-            let decommit = VirtualFree(a as _, n, MEM_DECOMMIT) != 0;
-            let decommit_err = if decommit { 0 } else { GetLastError() };
-            eprintln!("windowed_private_allocations: across two allocations commit {commit} (error {commit_err}), protect {protect} (error {protect_err}), decommit {decommit} (error {decommit_err})");
-            for k in 0..2 {
-                let (s, e) = (a.max(base + k * w), (a + n as u64).min(base + (k + 1) * w));
-                assert!(VirtualFree(s as _, (e - s) as usize, MEM_DECOMMIT) != 0, "decommit inside window {k}: error {}", GetLastError());
-            }
-            // Committed again: zeros, and no marks.
-            assert!(!VirtualAlloc((a + 0x4000) as _, 0x4000, MEM_COMMIT, PAGE_READWRITE).is_null());
-            assert_eq!(std::ptr::read_volatile((a + 0x5000) as *const u32), 0, "a decommitted page committed again");
-            let again = take(base + w);
-            eprintln!("windowed_private_allocations: marks after decommitting and committing again {again:x?}");
-            // A partly committed allocation back to a placeholder, coalesced
-            // with the untouched third window; a view could go there.
-            assert!(VirtualFree((base + w) as _, w as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "releasing a partly committed allocation to a placeholder: error {}", GetLastError());
-            assert!(VirtualFree((base + w) as _, (2 * w) as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0, "coalescing: error {}", GetLastError());
-            let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (2 * w) as u32, std::ptr::null());
-            let v = MapViewOfFile3(sec, GetCurrentProcess(), (base + w) as _, 0, (2 * w) as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
-            assert!(!v.Value.is_null(), "a view where the allocation was: error {}", GetLastError());
-            UnmapViewOfFile2(GetCurrentProcess(), v, 0);
-            windows_sys::Win32::Foundation::CloseHandle(sec);
-            VirtualFree(base as _, 0, MEM_RELEASE);
-            VirtualFree((base + w) as _, 0, MEM_RELEASE);
         }
     }
 
@@ -1050,7 +1009,7 @@ mod tests {
     #[test]
     fn views_follow_section_pages() {
         let base = 0x6000_0000_0000u64;
-        reserve(base, 1 << 30, 64 << 20, 64 << 20).expect("reserving the test range");
+        reserve(base, 1 << 30, 64 << 20, 64 << 20, base..base + (1 << 30)).expect("reserving the test range");
         let k = 16u64 << 10;
         // A view at offset 0, written; unmapped; mapped elsewhere: same data.
         map_view(base, 4 * k, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
@@ -1072,17 +1031,11 @@ mod tests {
         // A new mapping where an alias is still referenced takes another slot.
         let slot2 = map_alias(base + (1 << 20), k, Sec::Dmem, 0).unwrap();
         assert_ne!(slot, slot2);
-        assert_eq!(alias_slot_for(base + (1 << 20), 4 * k), Some(slot));
-        assert_eq!(alias_slot_for(base + (1 << 20), k), Some(slot.min(slot2)));
-        assert_eq!(alias_slot_for(base + (1 << 20), 5 * k), None);
-        // Bridging: an alias of the next view in the first one's slot makes
-        // that slot cover both.
+        // An alias of the next view fits into the first one's slot.
         assert!(!alias_free(base + (1 << 20), k, slot));
         assert!(alias_free(base + (1 << 20) + 4 * k, k, slot));
         map_alias_in(base + (1 << 20) + 4 * k, k, Sec::Dmem, 4 * k, slot).unwrap();
-        assert!(alias_covers(base + (1 << 20) + 4 * k, k, slot));
         assert!(map_alias_in(base + (1 << 20) + 4 * k, k, Sec::Dmem, 4 * k, slot).is_err(), "taken");
-        assert_eq!(alias_slot_for(base + (1 << 20), 5 * k), Some(slot));
         // Unmapped placeholders coalesce for a larger view.
         unmap_view(base + (1 << 20)).unwrap();
         unmap_view(base + (1 << 20) + k).unwrap();
@@ -1135,5 +1088,25 @@ mod tests {
         assert_eq!(rs_take(&mut m, 50, 60), vec![]);
         assert_eq!(rs_take(&mut m, 35, 45), vec![(35, 40)]);
         assert_eq!(m.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), vec![(30, 35)]);
+    }
+
+    /// Something sits in the range already: it is reserved around that, what must be free is not left out, and too much is no hole.
+    #[test]
+    fn reserved_around_what_is_there() {
+        let base = 0x6400_0000_0000u64;
+        let new = || Holes { left_out: [(0, 0); MOST_HOLES], n: 0, held: [(0, 0, 0); 16], k: 0 };
+        unsafe {
+            let at = base + 3 * HOLE + 0x20_0000;
+            assert!(!VirtualAlloc(at as _, 0x1_0000, MEM_RESERVE, PAGE_NOACCESS).is_null());
+            assert!(!VirtualAlloc((at + HOLE) as _, 0x1_0000, MEM_RESERVE, PAGE_NOACCESS).is_null());
+            let mut h = new();
+            assert!(reserve_around(base, 16 * HOLE, base + 3 * HOLE..base + 5 * HOLE, &mut h).is_err());
+            assert!(reserve_around(base, 16 * HOLE, base..base + HOLE, &mut h).is_ok());
+            assert_eq!((h.n, h.left_out[0]), (1, (base + 3 * HOLE, 2 * HOLE)));
+            assert_eq!((h.k, h.held[0].0), (2, at));
+            // (Both sides are placeholders: a view fits there, not across.)
+            assert!(isolate(base + 2 * HOLE, HOLE).is_ok() && isolate(base + 5 * HOLE, HOLE).is_ok());
+            assert!(isolate(base + 2 * HOLE, 2 * HOLE).is_err());
+        }
     }
 }

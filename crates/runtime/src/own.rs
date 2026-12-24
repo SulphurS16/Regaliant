@@ -36,21 +36,12 @@ pub struct Replace {
 
 /// Every `own!` table of the port, in the order they go in.
 pub fn all() -> Vec<Replace> {
-    crate::half::tables()
+    crate::render::tables()
 }
 
 /// Every table of calls, likewise.
 pub fn all_calls() -> Vec<Call> {
-    if !crate::half::on() {
-        return Vec::new();
-    }
-    let mut l = crate::render::pixels::calls();
-    l.extend(crate::render::buffers::calls());
-    l.extend(crate::render::results::calls());
-    l.extend(crate::render::rays::calls());
-    l.extend(crate::render::particles::calls());
-    l.extend(crate::render::memory::calls());
-    l
+    crate::render::calls()
 }
 
 /// Puts the table's functions in; how many it were.

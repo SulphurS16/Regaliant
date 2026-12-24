@@ -72,7 +72,7 @@ fn base() -> Option<u64> {
 /// `n` bytes of the ring.
 fn take(n: u64) -> Option<u64> {
     let base = base()?;
-    let flip = crate::gpu::FRAMES.load(Relaxed) + 1;
+    let flip = crate::host::FRAMES.load(Relaxed) + 1;
     for _ in 0..2 {
         let at = GIVEN.fetch_add(n, Relaxed);
         if at % SIZE + n > SIZE {
@@ -141,7 +141,7 @@ pub fn leaves() -> u32 {
 
 /// The calls answered here (`own::calls`). `DS_RENDER_RESULTS=0`: none, to compare.
 pub fn calls() -> Vec<crate::own::Call> {
-    if !super::on() || std::env::var("DS_RENDER_RESULTS").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("DS_RENDER_RESULTS").is_ok_and(|v| v.trim() == "0") {
         return Vec::new();
     }
     let call = |at: u32, ours: extern "sysv64" fn(u64, u64, u32, u32) -> u64| crate::own::Call { at, of: ALLOCATE, name: "memory of the views' masks", ours: ours as usize };

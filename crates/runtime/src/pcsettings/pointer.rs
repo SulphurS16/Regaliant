@@ -56,10 +56,10 @@ pub fn test_move(x: f32, y: f32) {
 /// Tests: the pointer at `(u, v)` of the picture as shown (1080 units high), placed in the
 /// window's client area as a real mouse there would be (through Menu & HUD Size's mapping).
 pub fn test_screen(u: f32, v: f32) -> Result<(), String> {
-    let cw = crate::gpu::vk::window::CLIENT_W.load(Relaxed);
-    let ch = crate::gpu::vk::window::CLIENT_H.load(Relaxed);
+    let cw = crate::host::window::CLIENT_W.load(Relaxed);
+    let ch = crate::host::window::CLIENT_H.load(Relaxed);
     let (ow, oh) = crate::dispmode::output_size();
-    let (rx, ry, rw, rh) = crate::gpu::vk::present::fit(ow, oh, cw, ch);
+    let (rx, ry, rw, rh) = crate::host::window::fit(ow, oh, cw, ch);
     if rw == 0 || rh == 0 {
         return Err("no picture in the window".into());
     }
@@ -368,15 +368,6 @@ fn grid_cell_at(t: &uistate::Tree, found: &[u64], (x, y): (f32, f32)) -> Option<
         .map(|(c, _)| c)
 }
 
-/// Status: direct jumps made and moves in lists the hook did not serve.
-pub fn direct_line() -> String {
-    let (a, b, c) = (DIRECT_STATS[0].load(Relaxed), DIRECT_STATS[1].load(Relaxed), DIRECT_STATS[2].load(Relaxed));
-    if a == 0 && b == 0 && c == 0 {
-        return String::new();
-    }
-    format!("    menu pointer: {a} direct jumps to the item under the pointer, {c} in lists a data provider fills, {b} list moves without the item\n")
-}
-
 /// The pointer on the canvas (None: outside the frame, or unknown).
 fn canvas_pos() -> Option<(f32, f32)> {
     if let Some(p) = *TEST_AT.lock() {
@@ -386,12 +377,12 @@ fn canvas_pos() -> Option<(f32, f32)> {
     if x < 0 || y < 0 {
         return None;
     }
-    let cw = crate::gpu::vk::window::CLIENT_W.load(Relaxed);
-    let ch = crate::gpu::vk::window::CLIENT_H.load(Relaxed);
+    let cw = crate::host::window::CLIENT_W.load(Relaxed);
+    let ch = crate::host::window::CLIENT_H.load(Relaxed);
     // The frame as the presenter fits it; the canvas 1080 units high, as wide as the output's
     // shape (wider than 1920 with another Aspect Ratio).
     let (ow, oh) = crate::dispmode::output_size();
-    let (rx, ry, rw, rh) = crate::gpu::vk::present::fit(ow, oh, cw, ch);
+    let (rx, ry, rw, rh) = crate::host::window::fit(ow, oh, cw, ch);
     if rw == 0 || rh == 0 {
         return None;
     }
@@ -511,7 +502,7 @@ pub fn tick() {
     let want = menu && pointable && input::last_device() == input::DEVICE_KBM;
     if ACTIVE.swap(want, Relaxed) != want {
         crate::info!("pointer: {}", if want { "on (a menu with items is open, keyboard and mouse in use)" } else { "off" });
-        crate::gpu::vk::window::pointer_mode_changed();
+        crate::host::window::pointer_mode_changed();
         EVENTS.lock().clear();
         if !want {
             *TEST_AT.lock() = None;

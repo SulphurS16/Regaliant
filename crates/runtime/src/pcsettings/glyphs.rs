@@ -6,7 +6,7 @@
 //! (`prompts`) are files of this layout with its own pixels, so the title loads and draws them
 //! as its own.
 
-use crate::gpu::tiling;
+use crate::render::tiling;
 
 pub const SIZE: u32 = 128;
 pub const MIPS: u32 = 8;
@@ -127,7 +127,7 @@ mod tests {
             for name in names.iter().map(|s| s.as_str()) {
                 if let Some(g) = game_glyph(name) {
                     let px = decode(&g).unwrap();
-                    let png = crate::gpu::png::encode(SIZE, SIZE, &px);
+                    let png = crate::host::png::encode(SIZE, SIZE, &px);
                     std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png).unwrap();
                 }
             }

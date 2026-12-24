@@ -1,6 +1,6 @@
 [package]
 name = "agc"
-description = "The PS5 graphics library's work done natively: the engine's commands as it records them (the new half of the renderer, docs/rebuild/PLAN.md section 2)"
+description = "The PS5 graphics library's work done natively: the engine's commands as it records them, carried out on the PC's card"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,8 +16,6 @@ zstd = { version = "0.13", default-features = false }
 
 # (The kept frames' player, examples/frame.rs: memory for the card.)
 [dev-dependencies]
-# (The checks' reference: the game's library of programs, memory made up for them, `native::check`.)
-native = { path = "../native", default-features = false }
 # (The game's anti-aliasing step done by an upscaler, `frame --upscale`.)
 between = { path = "../between" }
 resolve = { path = "../resolve" }

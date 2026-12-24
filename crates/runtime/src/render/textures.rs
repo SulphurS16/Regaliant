@@ -1,5 +1,5 @@
 //! The engine's textures as the full-native renderer's images (`agc::images`), from the makers the
-//! new half takes over (`half::textures`, `half::streaming`): made and numbered the moment the engine
+//! port takes over (`made`, `files`): made and numbered the moment the engine
 //! makes them, their pixels detiled and uploaded where they arrive. Nothing reads a texture's pixels
 //! from memory later, and nothing watches it.
 //!
@@ -148,12 +148,9 @@ fn make_at(at: u64, how: How, missing: u32, what: &str) -> Option<Arc<Tex>> {
     }
 }
 
-/// A texture `CTexture::Create` made (`half::textures`): its object `t`, the GPU writing it when
+/// A texture `CTexture::Create` made (`made`): its object `t`, the GPU writing it when
 /// `usage` is not 0.
 pub fn created(t: u64, usage: u32, name: &str) {
-    if !super::on() {
-        return;
-    }
     let kind = Kind::of_usage(usage);
     // (A depth target's stencil plane, by its description's register pairs: 1 DB_STENCIL_INFO, 3 and 7 the plane's address.)
     let pair = |k: u64| rd::<u32>(t + DEPTH_TARGET + 8 * k + 4).unwrap_or(0);
@@ -177,14 +174,11 @@ fn renumber(tex: u64) {
     }
 }
 
-/// A texture file's object `tex` (`half::streaming`, eboot+0x8fe750): its image made and numbered, with
+/// A texture file's object `tex` (`files`, eboot+0x8fe750): its image made and numbered, with
 /// the levels that are resident (its memory's first `resident` bytes) and their pixels. The engine loads the
 /// larger ones only where they are seen from near: whole, the courtyard's textures took 6.7 GiB of the card's
 /// memory for 1.3 GiB loaded (until 2026-12-22).
 pub fn filed(tex: u64) {
-    if !super::on() {
-        return;
-    }
     let resident = rd::<u32>(tex + 0x27c).unwrap_or(0) as u64;
     let missing = rd::<[u32; 8]>(tex + DESCRIPTOR).map_or(0, |w| first_loaded(&TDesc::decode(&w), resident));
     let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None }, missing, "a texture file") else { return };
@@ -192,12 +186,9 @@ pub fn filed(tex: u64) {
     super::memory::uploaded(x.t.base, resident);
 }
 
-/// A streamed texture's part raised (`half::streaming`, `SetCurrentStreamingChunk`): the levels in
+/// A streamed texture's part raised (`files`, `SetCurrentStreamingChunk`): the levels in
 /// its memory's [off, off + size) are resident now, as all before them: its image grows by them.
 pub fn raised(tex: u64, base: u64, off: u64, size: u64) {
-    if !super::on() {
-        return;
-    }
     renumber(tex);
     let Some(im) = images() else { return };
     let Some(x) = im.at(base) else { return lost("a streamed part", base) };
@@ -212,9 +203,6 @@ pub fn raised(tex: u64, base: u64, off: u64, size: u64) {
 /// A part lowered: the first `resident` bytes of its memory at `base` stay. The descriptor kept numbered, the image
 /// without the levels that went.
 pub fn lowered(tex: u64, base: u64, resident: u64) {
-    if !super::on() {
-        return;
-    }
     renumber(tex);
     if let Some((im, x)) = images().and_then(|im| Some((im, im.at(base)?))) {
         im.shrink(&x, first_loaded(&x.t, resident));
@@ -224,9 +212,9 @@ pub fn lowered(tex: u64, base: u64, resident: u64) {
 /// The first level of texture `t` whose bytes lie in the first `resident` of its memory (the chain is laid out smallest
 /// first), 0 where its layout isn't known here; the last where none does.
 fn first_loaded(t: &TDesc, resident: u64) -> u32 {
-    let Some(el) = crate::gpu::images::elem_log2(t.format).filter(|_| !t.three_d() && t.sw_mode != 0) else { return 0 };
+    let Some(el) = crate::render::pixelform::elem_log2(t.format).filter(|_| !t.three_d() && t.sw_mode != 0) else { return 0 };
     let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
-    let Some(lay) = crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block) else { return 0 };
+    let Some(lay) = crate::render::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block) else { return 0 };
     // (Of an array the last slice's: they lie one after another.)
     let before = lay.slice_size * t.layers().saturating_sub(1) as u64;
     (0..lay.mips.len()).find(|&k| before + end_of(&lay, k) <= resident).unwrap_or(lay.mips.len().saturating_sub(1)) as u32
@@ -234,16 +222,13 @@ fn first_loaded(t: &TDesc, resident: u64) -> u32 {
 
 /// Where level `k`'s bytes end in a slice: at the next larger level's (the chain is laid out smallest first, the largest
 /// last).
-fn end_of(lay: &crate::gpu::tiling::Layout, k: usize) -> u64 {
+fn end_of(lay: &crate::render::tiling::Layout, k: usize) -> u64 {
     lay.mips[..k].iter().map(|m| m.offset).filter(|&o| o > lay.mips[k].offset).min().unwrap_or(lay.slice_size)
 }
 
 /// A texture file put into slices [slice, slice + faces) of the array object `pool` (`half::
 /// streaming`, eboot+0x8fedc0).
 pub fn into_pool(pool: u64, slice: u32, faces: u32) {
-    if !super::on() {
-        return;
-    }
     let Some(w) = rd::<[u32; 8]>(pool + 0xbc) else { return };
     let base = TDesc::decode(&w).base;
     let Some(x) = images().and_then(|im| im.at(base)) else { return lost("a file put into an array's slice", base) };
@@ -275,7 +260,7 @@ fn left_out(x: &Tex, why: &str) {
 fn upload(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) {
     let t = &x.t;
     if t.three_d() {
-        let Some(el) = crate::gpu::images::elem_log2(t.format) else { return left_out(x, "a format whose texels' size isn't known") };
+        let Some(el) = crate::render::pixelform::elem_log2(t.format) else { return left_out(x, "a format whose texels' size isn't known") };
         return upload_3d(x, to, el, rdna::format::gfx10(t.format).is_some_and(|f| f.block));
     }
     let Some(px) = pixels(x, from, to, slices) else { return };
@@ -293,12 +278,12 @@ fn pixels(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) -> Option<Vec
         left_out(x, why);
         None
     };
-    let Some(el) = crate::gpu::images::elem_log2(t.format) else { return out("a format whose texels' size isn't known") };
+    let Some(el) = crate::render::pixelform::elem_log2(t.format) else { return out("a format whose texels' size isn't known") };
     let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
     if t.sw_mode == 0 {
         return out("a linear texture's aren't read here yet");
     }
-    let Some(lay) = crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, x.levels, block) else {
+    let Some(lay) = crate::render::tiling::layout(t.sw_mode, el, t.width, t.height, x.levels, block) else {
         return out("a layout not known here");
     };
     let (s0, s1, to) = match slices {
@@ -336,19 +321,19 @@ fn pixels(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) -> Option<Vec
 
 /// The bytes the memory of texture `t` takes, by its layout (0: a layout not known here).
 pub fn bytes(t: &TDesc) -> u64 {
-    let Some(el) = crate::gpu::images::elem_log2(t.format) else { return 0 };
+    let Some(el) = crate::render::pixelform::elem_log2(t.format) else { return 0 };
     if t.three_d() {
-        return if t.levels() == 1 { crate::gpu::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth).map_or(0, |l| l.size()) } else { 0 };
+        return if t.levels() == 1 { crate::render::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth).map_or(0, |l| l.size()) } else { 0 };
     }
     let block = rdna::format::gfx10(t.format).is_some_and(|f| f.block);
-    crate::gpu::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block).map_or(0, |l| l.size(t.layers()))
+    crate::render::tiling::layout(t.sw_mode, el, t.width, t.height, t.levels(), block).map_or(0, |l| l.size(t.layers()))
 }
 
 /// The pixels of a 3D texture (one level, in thick blocks: the game's look-up tables and volumes),
 /// once all of them are there.
 fn upload_3d(x: &Tex, to: u64, el: u32, block: bool) {
     let t = &x.t;
-    let lay = (x.levels == 1 && !block && crate::gpu::tiling::is_thick_3d(t.sw_mode)).then(|| crate::gpu::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth)).flatten();
+    let lay = (x.levels == 1 && !block && crate::render::tiling::is_thick_3d(t.sw_mode)).then(|| crate::render::tiling::layout_3d(t.sw_mode, el, t.width, t.height, t.depth)).flatten();
     let Some(lay) = lay else { return left_out(x, "a 3D texture of a kind not read here yet") };
     let size = lay.size();
     if to < size || !crate::mem::readable(t.base, size) {
@@ -374,7 +359,7 @@ mod tests {
         for (ty, depth) in [(9u32, 1u32), (13, 3)] {
             let t = TDesc::decode(&[0x115a0000, 0xcb500000, 0x81ffc1ff, 0x01bb0fac | ty << 28, depth - 1, 0x00b0, 0, 0]);
             assert_eq!((t.width, t.height, t.levels(), t.layers(), t.sw_mode), (2048, 2048, 12, depth, 27));
-            let lay = crate::gpu::tiling::layout(27, 4, 2048, 2048, 12, true).unwrap();
+            let lay = crate::render::tiling::layout(27, 4, 2048, 2048, 12, true).unwrap();
             let before = lay.slice_size * (depth as u64 - 1);
             assert_eq!(first_loaded(&t, bytes(&t)), 0);
             assert_eq!(first_loaded(&t, 0), 11);

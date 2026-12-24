@@ -15,7 +15,7 @@ const FULL: u64 = 8192;
 const LEAST: u64 = 512;
 const REDUCED: u64 = 1536;
 /// The engine's keeper of its textures (a pointer to it), and what they take together now, in bytes, as it counts them.
-const KEEPER: u64 = 0x2f684b0;
+const KEEPER: u64 = 0x2f6a138;
 const HELD: u64 = 0x286048;
 
 static CHOICE: AtomicU32 = AtomicU32::new(0);

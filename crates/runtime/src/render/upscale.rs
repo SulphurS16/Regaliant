@@ -6,7 +6,7 @@
 //! runs). One such start may have been ended by something else (the player, the power): the next tries again. After two in a row
 //! (`upscaler-ended-*.txt` counts them) the port goes on without that upscaler until its files or the driver change.
 
-use crate::gpu::upscale::Kind;
+use crate::render::chosen::Kind;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -31,7 +31,7 @@ static KNOWN: AtomicBool = AtomicBool::new(false);
 // --- Trials -------------------------------------------------------------------------------------------------------------------
 
 fn notes() -> PathBuf {
-    crate::native_rt::native_cache()
+    crate::render::cache()
 }
 
 /// A step into a maker's library under way.
@@ -77,7 +77,7 @@ fn identity(files: &[&str]) -> String {
     let dir = crate::paths().upscalers();
     let mut l: Vec<String> = files.iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok().map(|m| format!("{f} {}", m.len()))).collect();
     if let Some(s) = std::env::var_os("SystemRoot") {
-        l.extend(crate::gpu::upscale::file_version(&PathBuf::from(s).join("System32").join("nvapi64.dll")));
+        l.extend(crate::render::chosen::file_version(&PathBuf::from(s).join("System32").join("nvapi64.dll")));
     }
     l.join(", ")
 }
@@ -85,7 +85,7 @@ fn identity(files: &[&str]) -> String {
 /// Looks at the libraries before the device is made: those that may be asked what they need of it. None: none is there.
 pub fn wishes() -> Option<&'static upscale::Wishes> {
     static WISHES: upscale::Wishes = upscale::Wishes;
-    let dir = crate::native_rt::upscale::lib_dir();
+    let dir = crate::render::chosen::folder();
     let mut any = false;
     for (_, m, maker, files) in ALL {
         if !files.iter().all(|f| dir.join(f).is_file()) {
@@ -97,7 +97,7 @@ pub fn wishes() -> Option<&'static upscale::Wishes> {
         }
         let (times, step) = ended(m, &identity(files));
         let why = match times {
-            0 | 1 => files.iter().find_map(|f| crate::gpu::upscale::check_signature(&dir.join(f), maker).err()),
+            0 | 1 => files.iter().find_map(|f| crate::render::chosen::check_signature(&dir.join(f), maker).err()),
             _ => Some(format!("{times} starts in a row ended inside it ({step})")),
         };
         if times == 1 {
@@ -157,13 +157,13 @@ pub fn none_here(why: &str) {
 
 /// Whether the menu offers it here. (The menu is made before the device: by its files until then.)
 pub fn offers(k: Kind) -> bool {
-    let files = || ALL.iter().find(|x| x.0 == k).is_some_and(|x| x.3.iter().all(|f| crate::native_rt::upscale::lib_dir().join(f).is_file()));
+    let files = || ALL.iter().find(|x| x.0 == k).is_some_and(|x| x.3.iter().all(|f| crate::render::chosen::folder().join(f).is_file()));
     k != Kind::Off && !OFF[k as usize].load(Relaxed) && (KNOWN.load(Relaxed) || files())
 }
 
 /// Whether one makes the picture now.
 pub fn active() -> bool {
-    let k = crate::gpu::upscale::choice();
+    let k = crate::render::chosen::choice();
     k != Kind::Off && offers(k)
 }
 
@@ -180,7 +180,7 @@ pub fn bias16() -> i32 {
         return 0;
     }
     let (r, o) = sizes();
-    let more = if crate::gpu::upscale::choice() == Kind::Xess { 0.0 } else { 1.0 };
+    let more = if crate::render::chosen::choice() == Kind::Xess { 0.0 } else { 1.0 };
     (((r.1.max(1) as f32 / o.1.max(1) as f32).log2() - more) * 16.0).round() as i32
 }
 
@@ -190,7 +190,7 @@ pub fn fit(render: (u32, u32), output: (u32, u32)) -> (u32, u32) {
     type Range = Option<((u32, u32), (u32, u32))>;
     static KNOWN: Mutex<Vec<(Method, (u32, u32), (u32, u32), Range)>> = Mutex::new(Vec::new());
     static ASKED: Mutex<Vec<(Method, (u32, u32), (u32, u32))>> = Mutex::new(Vec::new());
-    let m = method(crate::gpu::upscale::choice());
+    let m = method(crate::render::chosen::choice());
     if !active() || !self::KNOWN.load(Relaxed) || !matches!(m, Method::Dlss | Method::Xess) {
         return render;
     }
@@ -388,7 +388,7 @@ pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<
             s.seen = None;
             let images = super::images()?;
             let user = regs.compute().user;
-            let n = resolve::Named::read(images, &read, [user[0], user[1]], drawn).ok().filter(|n| crate::gpu::upscale::main_view(n.size.0, n.size.1, flip))?;
+            let n = resolve::Named::read(images, &read, [user[0], user[1]], drawn).ok().filter(|n| crate::render::chosen::main_view(n.size.0, n.size.1, flip))?;
             let size = n.size;
             s.seen = Some((tag, n.clone()));
             (s.with.moves(n).inspect_err(|e| crate::warn!("render: no generated pictures for a frame: {e}")).ok(), size)
@@ -408,7 +408,7 @@ pub(super) fn for_generated<R>(f: impl FnOnce(&resolve::Resolve) -> Result<R, St
 }
 
 fn upscaled(g: &mut Option<State>, regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<agc::build::Behind> {
-    let k = crate::gpu::upscale::choice();
+    let k = crate::render::chosen::choice();
     match picture(g, k, regs, tag, drawn) {
         Ok(Some(b)) => {
             COUNTS[0].fetch_add(1, Relaxed);
@@ -484,7 +484,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         }
     };
     let flip = super::present::frames();
-    if !crate::gpu::upscale::main_view(n.size.0, n.size.1, flip) {
+    if !crate::render::chosen::main_view(n.size.0, n.size.1, flip) {
         return Ok(None);
     }
     let view = crate::jitter::marked((tag as i64 - JITTER.lock().2).max(0) as u64);

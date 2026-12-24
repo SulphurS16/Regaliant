@@ -46,6 +46,13 @@ struct Window {
     said: (u32, u32, u32, u32),
 }
 
+/// The player's Sharpening (a float's bits, 0 off): how strongly the picture is sharpened on its way into the window.
+pub static SHARPEN: AtomicU32 = AtomicU32::new(0);
+fn sharpen() -> f32 {
+    let v = f32::from_bits(SHARPEN.load(Relaxed));
+    if v.is_finite() && v > 0.0 { v.min(4.0) } else { 0.0 }
+}
+
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 /// The window can't be drawn to: said once, the game goes on without.
 static NONE: AtomicBool = AtomicBool::new(false);
@@ -112,7 +119,7 @@ fn how(hdr: bool, shared: bool) -> Showing {
     });
     // (Uncapped: the newest at each refresh, whole.)
     let mode = asked.unwrap_or(if BEYOND.load(Relaxed) { gpulayer::Present::Newest } else { gpulayer::Present::Wait });
-    Showing { mode, hdr, alone: crate::gpu::vk::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) }
+    Showing { mode, hdr, alone: crate::host::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) }
 }
 
 /// The window's surface takes HDR10 pictures (false before its first images).
@@ -122,7 +129,7 @@ pub fn hdr10_offered() -> bool {
 
 impl Window {
     fn new() -> Result<Option<Window>, String> {
-        let Some(w) = crate::gpu::vk::window::get() else { return Ok(None) };
+        let Some(w) = crate::host::window::get() else { return Ok(None) };
         let gpu = super::gpu().ok_or("no device")?;
         let swap = gpu.swapchain(gpu.surface(w.hinstance, w.hwnd)?)?;
         // (The table's last sampler: the engine's few dozen are numbered from its beginning.)
@@ -133,7 +140,7 @@ impl Window {
 
     /// Images for the window as it is now, where it isn't what they were made for.
     fn fit(&mut self, hdr: bool) -> Result<(), String> {
-        use crate::gpu::vk::window;
+        use crate::host::window;
         let how = how(hdr && (OFFERS_HDR.load(Relaxed) || !self.swap.there()), self.trouble.shared);
         let resized = window::RESIZED.swap(false, SeqCst);
         if !resized && !self.changed && !self.lost && how == self.swap.how {
@@ -293,7 +300,7 @@ impl Window {
             let (image, view, signal) = self.swap.image(i);
             c.image(image, Access::Nothing, Access::Color);
             c.barriers();
-            self.screen.draw(&mut c, from, size, view, window, at, crate::gpu::vk::sharpen::amount(), hdr)?;
+            self.screen.draw(&mut c, from, size, view, window, at, sharpen(), hdr)?;
             for (s, at) in self.small.iter().zip(over) {
                 if let (Some(s), Some(at)) = (s, at) {
                     self.screen.over(&mut c, s, view, at, hdr)?;
@@ -308,7 +315,7 @@ impl Window {
                 c.image(image, Access::Color, Access::CopyFrom);
                 c.barriers();
                 if let Some(w) = want {
-                    let bytes = window.0 as u64 * window.1 as u64 * crate::gpu::images::texel_bytes(image.raw().1).max(1) as u64;
+                    let bytes = window.0 as u64 * window.1 as u64 * crate::render::pixelform::texel_bytes(image.raw().1).max(1) as u64;
                     let back = gpu.readback_buffer(bytes)?;
                     c.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &back, 0, false);
                     crate::info!("render: the window's frame {number} goes into {}", w.path.file_name().unwrap_or_default().to_string_lossy());
@@ -676,9 +683,9 @@ fn files(number: u64) {
             // SAFETY: mapped, the card done with it.
             let raw = unsafe { std::slice::from_raw_parts(b.buffer.ptr(), bytes as usize) }.to_vec();
             drop(b.buffer);
-            let r = crate::gpu::images::to_rgba8(b.format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {:?}", b.format)).and_then(|rgba| {
+            let r = crate::render::pixelform::to_rgba8(b.format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {:?}", b.format)).and_then(|rgba| {
                 let (rgba, w, h) = if b.to.width > 0 && b.to.width < w { narrower(&rgba, w, h, b.to.width) } else { (rgba, w, h) };
-                std::fs::write(&b.to.path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
+                std::fs::write(&b.to.path, crate::host::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
             });
             let n = match r {
                 Ok(()) => 0,
@@ -747,13 +754,13 @@ fn one(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: bool,
     match read(addr) {
         Ok((raw, format, w, h)) => {
             let write = move || {
-                let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
+                let r = crate::render::pixelform::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
                     let (rgba, w, h) = match crop {
                         Some(c) => crate::hle::libs::videoout::crop_rgba(&rgba, w, h, c),
                         None => (rgba, w, h),
                     };
                     let (rgba, w, h) = if half { crate::hle::libs::videoout::half_rgba(&rgba, w, h) } else { (rgba, w, h) };
-                    std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
+                    std::fs::write(&path, crate::host::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
                 });
                 match r {
                     Ok(()) => {
@@ -791,7 +798,7 @@ fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
     let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the buffer")?;
     let (w, h) = (tex.t.width, tex.t.height);
     let format = tex.image.raw().1;
-    let bpp = crate::gpu::images::texel_bytes(format).max(1) as u64;
+    let bpp = crate::render::pixelform::texel_bytes(format).max(1) as u64;
     let bytes = w as u64 * h as u64 * bpp;
     let back = gpu.readback_buffer(bytes)?;
     let mut c = gpu.commands()?;

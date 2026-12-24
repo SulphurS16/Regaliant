@@ -114,7 +114,7 @@ fn h(v: usize) -> HWND {
 }
 
 fn log(app: &App, line: &str) {
-    crate::shaders::log(app, &format!("update: {line}"));
+    crate::log(app, &format!("update: {line}"));
 }
 
 /// A release version as numbers (`0.1.9`, `v0.1.9`); None for anything else (a pre-release's).
@@ -154,10 +154,10 @@ fn make_ours(dir: &Path) -> Result<(), String> {
         if !ours(dir) {
             return Err(format!("{} is in the way", dir.display()));
         }
-        std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::remove_dir_all(dir).map_err(|e| format!("{}, {e}", dir.display()))?;
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::write(dir.join(MARKER), "Made by the Regaliant launcher's update. It removes this folder itself.\r\n").map_err(|e| format!("{}: {e}", dir.display()))
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}, {e}", dir.display()))?;
+    std::fs::write(dir.join(MARKER), "Made by the Regaliant launcher's update. It removes this folder itself.\r\n").map_err(|e| format!("{}, {e}", dir.display()))
 }
 
 /// The update's folders in `install` (Uninstall removes them) and its journal, when there.
@@ -311,7 +311,7 @@ fn check(url: &str) -> Result<Option<Offer>, String> {
     if status != 200 {
         return Err(format!("GitHub answered {status}"));
     }
-    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("the release document: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("the release document, {e}"))?;
     offer_from(&v, VERSION)
 }
 
@@ -519,7 +519,7 @@ const PROBE: &str = ".regaliant-write-check-";
 /// Says that Windows refuses changes to `dir` and what to do instead (`then`), and offers the
 /// releases' page.
 pub fn refused(app: &App, dir: &Path, then: &str) {
-    let t = format!("Windows does not let the launcher change this folder:\n{}\n\n{then} Open the release page?", dir.display());
+    let t = format!("Windows does not let the launcher change this folder.\n{}\n\n{then} Open the release page?", dir.display());
     if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONWARNING | MB_YESNO) } == IDYES {
         ui::open_url(RELEASES_PAGE);
     }
@@ -534,7 +534,7 @@ pub fn tick(app: &mut App) {
     let r = job.result.lock().unwrap().take();
     let Some(r) = r else {
         let status = match job.step.load(Relaxed) {
-            0 => format!("Downloading Regaliant {}: {} of {} MB.", job.version, job.done.load(Relaxed) >> 20, (job.total + (1 << 19)) >> 20),
+            0 => format!("Downloading Regaliant {}, {} of {} MB.", job.version, job.done.load(Relaxed) >> 20, (job.total + (1 << 19)) >> 20),
             1 => format!("Checking the download of Regaliant {}.", job.version),
             _ => format!("Unpacking Regaliant {}.", job.version),
         };
@@ -551,7 +551,7 @@ pub fn tick(app: &mut App) {
         }
         Err(e) => {
             log(app, &format!("{} not installed: {e}", job.version));
-            app.set_status(&format!("The update did not complete: {e}. Regaliant {VERSION} stays."));
+            app.set_status(&format!("The update did not complete ({e}). Regaliant {VERSION} stays."));
         }
     }
     refresh(app);
@@ -560,7 +560,7 @@ pub fn tick(app: &mut App) {
 /// The download thread: the signature, then the zip (resumed where an earlier try stopped), the
 /// signature checked, the files unpacked into `staging` and checked to be the offered version.
 fn fetch(o: &Offer, dir: &Path, staging: &Path, done: &AtomicU64, step: &AtomicU64) -> Result<(PathBuf, Vec<String>), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("the download folder: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("the download folder, {e}"))?;
     let zip = dir.join(format!("Regaliant-{}.zip", o.version));
     let part = zip.with_extension("zip.part");
     // (Earlier versions' leftovers go.)
@@ -583,7 +583,7 @@ fn fetch(o: &Offer, dir: &Path, staging: &Path, done: &AtomicU64, step: &AtomicU
     download(&o.zip_url, &part, o.zip_size, done)?;
     step.store(1, Relaxed);
     // (Read whole, then the file goes: a checked, refused or broken download is never kept.)
-    let bytes = std::fs::read(&part).map_err(|e| format!("the download: {e}"))?;
+    let bytes = std::fs::read(&part).map_err(|e| format!("the download, {e}"))?;
     let _ = std::fs::remove_file(&part);
     verify(&bytes, &sig)?;
     step.store(2, Relaxed);
@@ -611,7 +611,7 @@ fn readme_version(dir: &Path) -> Option<(u32, u32, u32)> {
 /// Downloads `url` (`size` bytes) into `part`, going on from what an earlier try left there when
 /// the server sends that range (and starting again when it sends the whole).
 pub(crate) fn download(url: &str, part: &Path, size: u64, done: &AtomicU64) -> Result<(), String> {
-    let io = |e: std::io::Error| format!("the download: {e}");
+    let io = |e: std::io::Error| format!("the download, {e}");
     for _ in 0..2 {
         let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(part).map_err(io)?;
         let mut have = f.seek(SeekFrom::End(0)).map_err(io)?;
@@ -703,7 +703,7 @@ fn verify(data: &[u8], sig: &[u8]) -> Result<(), String> {
 fn verify_with(key: &[u8; 32], data: &[u8], sig: &[u8]) -> Result<(), String> {
     let pk = ed25519_compact::PublicKey::from_slice(key).map_err(|_| "the built-in key".to_string())?;
     let sig = ed25519_compact::Signature::from_slice(sig).map_err(|_| "the signature is not one".to_string())?;
-    pk.verify(data, &sig).map_err(|_| "the download's signature does not match: it is not a Regaliant release".to_string())
+    pk.verify(data, &sig).map_err(|_| "the download is not a genuine Regaliant release, its signature does not match".to_string())
 }
 
 /// The zip's files into `staging` (made anew as a folder of the update's own), each written to
@@ -721,10 +721,10 @@ fn unpack(z: &[u8], staging: &Path) -> Result<Vec<String>, String> {
         let data = zip::read(z, e)?;
         let out = staging.join(&name);
         if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p).map_err(|e| format!("the update's folder: {e}"))?;
+            std::fs::create_dir_all(p).map_err(|e| format!("the update's folder, {e}"))?;
         }
-        let mut f = std::fs::File::create(&out).map_err(|e| format!("{name}: {e}"))?;
-        f.write_all(&data).and_then(|_| f.sync_all()).map_err(|e| format!("{name}: {e}"))?;
+        let mut f = std::fs::File::create(&out).map_err(|e| format!("{name}, {e}"))?;
+        f.write_all(&data).and_then(|_| f.sync_all()).map_err(|e| format!("{name}, {e}"))?;
         names.push(name);
     }
     for need in [GAME_EXE, LAUNCHER_EXE] {
@@ -754,14 +754,14 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn mv(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(p) = to.parent() {
-        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::create_dir_all(p).map_err(|e| format!("{}, {e}", p.display()))?;
     }
-    rename_retry(from, to).map_err(|e| format!("{}: {e}", from.display()))
+    rename_retry(from, to).map_err(|e| format!("{}, {e}", from.display()))
 }
 
 fn write_synced(p: &Path, text: &str) -> Result<(), String> {
-    let mut f = std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", p.display()))
+    let mut f = std::fs::File::create(p).map_err(|e| format!("{}, {e}", p.display()))?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{}, {e}", p.display()))
 }
 
 /// Moves each installed file named in `out_names` into `backup` (made anew), then each of
@@ -822,7 +822,7 @@ fn swap(install: &Path, incoming: &Path, in_names: &[String], out_names: &[Strin
         }
     }
     if !left.is_empty() {
-        return Err(format!("{e}, and some files could not be put back ({}): the launcher tries again at its next start", left.join("; ")));
+        return Err(format!("{e}, and some files could not be put back ({}), which the launcher tries again at its next start", left.join(", ")));
     }
     let _ = std::fs::remove_file(&journal);
     let _ = std::fs::remove_dir_all(backup);
@@ -876,7 +876,7 @@ fn recover_at(paths: &dsconfig::paths::Paths) -> Option<String> {
         }
     }
     if !left.is_empty() {
-        return Some(format!("An update was interrupted and could not be undone yet ({}). Close other programs and start the launcher again.", left.join("; ")));
+        return Some(format!("An update was interrupted and could not be undone yet ({}). Close other programs and start the launcher again.", left.join(", ")));
     }
     let _ = std::fs::remove_file(&journal);
     if files_under(&backup).is_empty() {
@@ -928,7 +928,7 @@ fn install(app: &mut App, s: &Staged) {
     let backup = backup_dir(&install, VERSION);
     if let Err(e) = swap(&install, &s.dir, &s.names, &out, &backup) {
         log(app, &format!("{} not installed: {e}", s.version));
-        app.set_status(&format!("The update could not be installed: {e}. Regaliant {VERSION} stays."));
+        app.set_status(&format!("The update could not be installed ({e}). Regaliant {VERSION} stays."));
         return;
     }
     app.update.staged = None;
@@ -1045,8 +1045,8 @@ fn started(app: &mut App, ok: bool) {
             format!("Regaliant {} did not start, so Regaliant {} is back. Please report this.", h.to, h.from)
         }
         Err(e) => {
-            log(app, &format!("{} did not come up, and {} could not be put back: {e}", h.to, h.from));
-            format!("Regaliant {} did not start, and Regaliant {} could not be put back: {e}", h.to, h.from)
+            log(app, &format!("{} did not come up, and {} could not be put back ({e}).", h.to, h.from));
+            format!("Regaliant {} did not start, and Regaliant {} could not be put back ({e}).", h.to, h.from)
         }
     };
     app.update.backup = find_backup(app);
@@ -1084,7 +1084,7 @@ fn roll_back(app: &mut App) {
     }
     if let Err(e) = swap(&install, &from, &names, &out, &rolled_dir(&install, VERSION)) {
         log(app, &format!("roll back to {old} failed: {e}"));
-        app.set_status(&format!("Regaliant {old} could not be put back: {e}."));
+        app.set_status(&format!("Regaliant {old} could not be put back ({e})."));
         return;
     }
     let _ = std::fs::remove_dir_all(&from);
@@ -1111,7 +1111,7 @@ pub fn after_start(app: &mut App) {
     app.set_status(&format!("Updated to Regaliant {VERSION}."));
     let changes = changes_text(changes);
     if !changes.is_empty() {
-        let text = format!("Regaliant {VERSION} is installed.\n\nWhat changed:\n{changes}");
+        let text = format!("Regaliant {VERSION} is installed.\n\nWhat changed\n{changes}");
         unsafe { ui::message(app.hwnd, &text, TITLE, MB_ICONINFORMATION | MB_OK) };
     }
 }

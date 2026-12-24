@@ -182,165 +182,49 @@ pub fn enter(t: &'static GuestThread) {
     crate::log::set_thread_name(&t.name());
     t.host_tid.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64, Ordering::SeqCst);
     crate::exception::arm_watch_current_thread(true);
-    let cpus = crate::gpu::tune::guest_cpus();
+    let cpus = guest_cpus();
     if cpus != 0 {
         set_cpus(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, cpus);
     }
 }
 
-/// The native renderer's own threads (the pre-walk, the records' thread, the walk, the executor, its
-/// guest, look, grave and texture refresh threads, the submission thread and the recording worker)
-/// on the front end's logical CPUs (`gpu::tune::cp_cpus`, by default one last-level cache's where
-/// a PC has several, `gpu::prio::auto_cpus`; the title's threads on the rest), so that the guest
-/// memory and records they hand each other stay in one cache: on this Ryzen 9 5900X the level load
-/// +3.8% and the turn +3.5%, the chain ~1 ms shorter (NATIVE-FINDINGS.md 2026-12-04 morning).
-/// `DS_NATIVE_AFFINITY=<hex mask>` another mask, `0` none.
-/// The native threads placed so far (`pin_native`) and alive: (OS thread id, name), for the
-/// sampler (`crate::sample`).
-pub fn native_threads() -> Vec<(u32, String)> {
-    use windows_sys::Win32::System::Threading::GetThreadId;
-    NATIVE_PINNED.lock().iter().map(|(h, n)| (unsafe { GetThreadId(*h as _) }, n.clone())).filter(|(t, _)| *t != 0).collect()
-}
-
-pub fn pin_native() {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetExitCodeThread, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
-    let name = std::thread::current().name().unwrap_or("").to_string();
-    // (Placed under the list's lock, so that `walk_core` never misses a thread placed meanwhile.)
-    let mut v = NATIVE_PINNED.lock();
-    let m = placed(&name, WALK_CORE.load(Ordering::Relaxed));
-    if m != 0 {
-        set_cpus(unsafe { GetCurrentThread() }, m);
+/// The port's own threads (the renderer's, the window's, sound's, all but the game's and the driver's): their ids and names, looked up
+/// again once a second at most. For the diagnoses and the performance figures.
+pub fn own_threads() -> Vec<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    type Looked = (Option<std::time::Instant>, Vec<(u32, String)>);
+    static KNOWN: Mutex<Looked> = Mutex::new((None, Vec::new()));
+    let mut g = KNOWN.lock();
+    if g.0.is_some_and(|t| t.elapsed().as_secs() < 1) {
+        return g.1.clone();
     }
-    // (Kept for `walk_core`: a handle of this thread with the right to set its CPUs, held open so
-    // that its id is never another thread's; those of threads that have ended closed here.)
-    let h = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) };
-    if !h.is_null() {
-        v.retain(|&(t, _)| {
-            let mut code = 0u32;
-            let live = unsafe { GetExitCodeThread(t as _, &mut code) } != 0 && code == 259;
-            if !live {
-                unsafe { CloseHandle(t as _) };
-            }
-            live
-        });
-        if matches!(name.as_str(), "native-record" | "native-submit" | "native-guest" | "native-snaps" | "native-grave") {
-            NATIVE_OTHERS.lock().push((unsafe { GetCurrentThreadId() }, name.clone()));
+    // (Not to be had while a thread is being made: the last answer.)
+    let Some(game) = THREADS.try_lock().map(|l| l.iter().map(|t| t.host_tid.load(Ordering::Relaxed) as u32).collect::<Vec<_>>()) else { return g.1.clone() };
+    let mut l = Vec::new();
+    // SAFETY: a snapshot of the system's threads, read as its functions ask and closed.
+    unsafe {
+        let pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return g.1.clone();
         }
-        v.push((h as usize, name));
+        let mut e: THREADENTRY32 = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snap, &mut e) != 0;
+        while more {
+            if e.th32OwnerProcessID == pid && !game.contains(&e.th32ThreadID) {
+                let name = crate::guestprof::thread_description(e.th32ThreadID);
+                if !name.is_empty() {
+                    l.push((e.th32ThreadID, name));
+                }
+            }
+            more = Thread32Next(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
     }
-}
-
-/// The native threads `pin_native` placed: a handle of each and its name (`walk_core`).
-static NATIVE_PINNED: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
-/// The host thread ids of the native threads `pin_native` placed (the performance overlay's
-/// busiest thread, `gpu::threadcpu::known_thread_cycles`).
-pub fn native_thread_ids() -> Vec<u32> {
-    NATIVE_PINNED.lock().iter().map(|&(h, _)| unsafe { windows_sys::Win32::System::Threading::GetThreadId(h as _) }).filter(|&t| t != 0).collect()
-}
-
-/// The native threads `pin_native` placed whose names the guest profiler does not list itself
-/// (`guestprof`, `DS_PROFILE_EXEC=1`): their host thread ids and names, the recording worker's
-/// and the submission thread's among them.
-pub static NATIVE_OTHERS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
-
-/// The walk's core (`walk_core`) while it has one: its logical CPUs; 0 none.
-static WALK_CORE: AtomicU64 = AtomicU64::new(0);
-
-/// `DS_NATIVE_PLACES=<name>:<hex mask>[+<name>:<mask>...]` (a trial of where the native threads run): the
-/// logical CPUs of those whose name begins so, the first that fits.
-fn places() -> &'static [(String, u64)] {
-    static P: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let v = std::env::var("DS_NATIVE_PLACES").unwrap_or_default();
-        v.split('+').filter_map(|x| x.split_once(':')).filter_map(|(n, m)| Some((n.trim().to_string(), u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok()?))).collect()
-    })
-}
-
-/// A native thread's CPUs: the native threads' (`native_mask`, 0 all), or with the walk on a core
-/// of its own (`core`) that core for the walk's thread and the others' without it.
-fn placed(name: &str, core: u64) -> u64 {
-    if let Some(m) = places().iter().find(|p| name.starts_with(p.0.as_str())) {
-        return m.1;
-    }
-    if core == 0 {
-        return native_mask();
-    }
-    if name == "native-walk" {
-        return core;
-    }
-    let base = match native_mask() {
-        0 => crate::gpu::prio::process_mask(),
-        m => m,
-    };
-    base & !core
-}
-
-/// The last physical core whose logical CPUs all lie in the native threads' (`native_mask`, the
-/// process's where 0) and how many such cores there are.
-fn last_core() -> (u64, u32) {
-    let base = match native_mask() {
-        0 => crate::gpu::prio::process_mask(),
-        m => m,
-    };
-    let within: Vec<u64> = (0..64).map(crate::gpu::prio::core_mask).take_while(|&c| c != 0).filter(|&c| c & base == c).collect();
-    (within.iter().copied().max_by_key(|c| c.trailing_zeros()).unwrap_or(0), within.len() as u32)
-}
-
-/// Whether the walk takes a core of its own by default (`walk_core`): where the native threads have
-/// CPUs of their own (`native_mask`, one last-level cache's of several) over at least four
-/// physical cores, as on this Ryzen 9 5900X (+1.5% at window 2's spot, NATIVE-FINDINGS.md
-/// 2026-12-09 night). Elsewhere the title's threads share the native threads' CPUs and the others
-/// would lose a core of few: untested there.
-pub fn walk_core_fits() -> bool {
-    native_mask() != 0 && last_core().1 >= 4
-}
-
-/// `native set walkcore 0|1` (A/B; NATIVE-DESIGN.md 10 step 4): the walk's thread alone on the
-/// last physical core of the native threads' CPUs (both its logical CPUs), every other native
-/// thread off that core; off, all of them on the native threads' CPUs again. The walk sets the
-/// pace at window 2's spot (~75% of its added time reaches the frame) and shares its core with
-/// whichever native thread the scheduler puts beside it. Applied by the walk's thread when the
-/// switch changes (`shadow::submit`). Tried for the four busiest threads on 2026-12-04, when the
-/// executor set the pace, and within the boots' spread (NATIVE-TRIED.md).
-pub fn walk_core(on: bool) {
-    use windows_sys::Win32::System::Threading::SetThreadAffinityMask;
-    let (core, cores) = last_core();
-    if on && (core == 0 || cores < 2) {
-        crate::warn!("native: the walk's core not set (no physical core of its own beside others in the native threads' CPUs {:#x})", native_mask());
-        return;
-    }
-    let v = NATIVE_PINNED.lock();
-    WALK_CORE.store(if on { core } else { 0 }, Ordering::Relaxed);
-    let all = match native_mask() {
-        0 => crate::gpu::prio::process_mask(),
-        m => m,
-    };
-    for (h, name) in v.iter() {
-        let m = match placed(name, if on { core } else { 0 }) {
-            0 => all,
-            m => m,
-        };
-        unsafe { SetThreadAffinityMask(*h as _, m as usize) };
-    }
-    crate::info!("native: the walk on a core of its own {} (walkcore): its CPUs {core:#x}, {} native threads placed", if on { "on" } else { "off" }, v.len());
-}
-
-/// The native threads' CPUs (`pin_native`): 0 all.
-fn native_mask() -> u64 {
-    static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        let m = match std::env::var("DS_NATIVE_AFFINITY") {
-            Ok(v) => u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0),
-            Err(_) => match crate::gpu::tune::cp_cpus() {
-                crate::gpu::prio::CPUS_AUTO => crate::gpu::prio::auto_cpus(),
-                m => m,
-            },
-        };
-        crate::info!("native: the native renderer's threads on logical CPUs {m:#x} (0: all; DS_NATIVE_AFFINITY=<hex mask> another, 0 none)");
-        m
-    })
+    *g = (Some(std::time::Instant::now()), l.clone());
+    l
 }
 
 /// Restricts a host thread to the logical CPUs of `mask` (0: all of the
@@ -360,7 +244,15 @@ fn set_cpus(h: windows_sys::Win32::Foundation::HANDLE, mask: u64) {
     }
 }
 
-/// `tune guest_cpus <mask>`: the title's threads, running and later ones,
+/// The logical CPUs the game's threads keep to (`tune game_cpus`), 0 all.
+pub fn guest_cpus() -> u64 {
+    match crate::host::tune::game_cpus() {
+        crate::host::cpus::AUTO => crate::host::cpus::auto_game_cpus(),
+        m => m,
+    }
+}
+
+/// `tune game_cpus <mask>`: the title's threads, running and later ones,
 /// on the logical CPUs of `mask` (0: all of the process's).
 pub fn apply_guest_cpus(mask: u64) {
     use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
@@ -497,7 +389,7 @@ pub fn short_sleep(d: std::time::Duration) {
         static TIMER: Timer = Timer(unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) });
     }
     // Zero: yield as std's sleep does (Sleep(0)).
-    if d.is_zero() || !crate::gpu::tune::timer_sleep() {
+    if d.is_zero() || crate::host::tune::timer_sleep() == 0 {
         std::thread::sleep(d);
         return;
     }

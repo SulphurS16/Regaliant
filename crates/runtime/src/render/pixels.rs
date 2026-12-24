@@ -81,7 +81,7 @@ fn take(size: u64, whole: bool) -> Option<u64> {
         Memory { size, committed }
     };
     let mut g = ALL.lock();
-    let flip = crate::gpu::FRAMES.load(Relaxed);
+    let flip = crate::host::FRAMES.load(Relaxed);
     while g.resting.front().is_some_and(|x| x.2 <= flip) {
         let (at, n, _) = g.resting.pop_front()?;
         // (What was still there of it.)
@@ -172,7 +172,7 @@ pub fn gone(memory: u64) -> bool {
     match g.live.remove(&memory) {
         Some(m) => {
             BYTES.fetch_sub(m.committed, Relaxed);
-            g.resting.push_back((memory, m.size, crate::gpu::FRAMES.load(Relaxed) + REST));
+            g.resting.push_back((memory, m.size, crate::host::FRAMES.load(Relaxed) + REST));
         }
         None => crate::error!("render: textures: {memory:#x} given up, which is no texture's memory of ours"),
     }
@@ -187,7 +187,7 @@ crate::own::own! {
 
 /// The calls answered here (`own::calls`).
 pub fn calls() -> Vec<crate::own::Call> {
-    if !super::on() || super::memory::import_all() {
+    if super::memory::import_all() {
         return Vec::new();
     }
     SITES.iter().map(|&at| crate::own::Call { at, of: ALLOCATE, name: "a texture's memory", ours: allocate as Allocate as usize }).collect()

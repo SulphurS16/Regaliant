@@ -387,8 +387,6 @@ fn worker(n: usize, q: &'static Queue) {
         };
         let (res, err_off) = execute(&s);
         if s.result != 0 {
-            // (Not into a page being imported: `importgate`.)
-            let _gate = crate::native_rt::importgate::store();
             unsafe {
                 wr32(s.result, res as u32);
                 wr32(s.result + 4, err_off);
@@ -416,10 +414,9 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         return Err(EINVAL);
     }
     if let Some(d) = &f.mem {
-        let _w = crate::memhooks::host_write(dest, size);
         let what = || format!("apr: read {} [{offset:#x}] into {dest:#x} (memory)", f.path);
         let src = &d[offset as usize..(offset + size) as usize];
-        crate::mem::kernel_io(&what, dest, size, true, || {
+        crate::mem::kernel_io(&what, dest, size, || {
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest as *mut u8, src.len()) };
             Ok(())
         })
@@ -445,14 +442,11 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
     if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
         crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x}", f.path);
     }
-    // The kernel writes the buffer: write-tracked pages cannot fault.
-    let _w = crate::memhooks::host_write(dest, size);
-    crate::gpu::exec::trace_writes(|| format!("apr read of {} [{offset:#x}]", f.path), dest, size);
     let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
     let mut done = 0usize;
     while done < buf.len() {
         let what = || format!("apr: read {} [{:#x}] into {:#x}", f.path, offset + done as u64, dest + done as u64);
-        match crate::mem::kernel_io(&what, dest + done as u64, (buf.len() - done) as u64, true, || h.seek_read(&mut buf[done..], offset + done as u64)) {
+        match crate::mem::kernel_io(&what, dest + done as u64, (buf.len() - done) as u64, || h.seek_read(&mut buf[done..], offset + done as u64)) {
             Ok(0) => return Err(EIO),
             Ok(n) => done += n,
             Err(e) => {
@@ -574,7 +568,6 @@ fn execute(s: &Submission) -> (i32, u32) {
                             lo | (hi << 32)
                         }
                     };
-                    let _gate = crate::native_rt::importgate::store();
                     unsafe { wr64(a, value) };
                     Ok(REC_FIXED)
                 }

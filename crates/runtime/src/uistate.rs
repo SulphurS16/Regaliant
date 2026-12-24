@@ -280,15 +280,6 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
             }
             let mut a = c;
             while a < end && a + len <= hi {
-                // (A page the GPU holds, no-access while its newer words are elsewhere: a read
-                // would force its release, about 3,650 a sweep; UI nodes are never there.)
-                if a & 0xFFF == 0 || a == c {
-                    let page = a & !0xFFF;
-                    if crate::hosted::page_held(page) {
-                        a = page + 0x1000;
-                        continue;
-                    }
-                }
                 if unsafe { std::ptr::read_volatile(a as *const u64) } == word {
                     f(a, (lo, hi));
                 }

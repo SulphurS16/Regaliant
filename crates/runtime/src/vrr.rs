@@ -133,7 +133,7 @@ pub fn start() {
             let mut waiting: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let Some((_, device)) = crate::gpu::vk::window::current_monitor() else {
+                let Some((_, device)) = crate::host::window::current_monitor() else {
                     DRIVER.store(0, Relaxed);
                     continue;
                 };
@@ -160,14 +160,14 @@ pub fn start() {
                 // Exclusive fullscreen held and presenting at a rate kept for variable refresh,
                 // and the screen refreshes at its mode's steady rate for five seconds: it does
                 // not take here.
-                let exclusive = crate::gpu::vk::window::exclusive_wanted().is_some() && crate::gpu::FRAMES.load(Relaxed) > 0;
-                if exclusive && ASSUMED.load(Relaxed) && crate::gpu::tune::vrr() == 2 && !NOT_TAKEN.load(Relaxed) && crate::displayclock::snapshot().is_some() && !crate::displayclock::vrr_seen() {
+                let exclusive = crate::host::window::exclusive_wanted().is_some() && crate::host::FRAMES.load(Relaxed) > 0;
+                if exclusive && ASSUMED.load(Relaxed) && crate::host::tune::vrr() == 2 && !NOT_TAKEN.load(Relaxed) && crate::displayclock::snapshot().is_some() && !crate::displayclock::vrr_seen() {
                     let since = *waiting.get_or_insert_with(Instant::now);
                     if since.elapsed() > Duration::from_secs(5) {
                         NOT_TAKEN.store(true, Relaxed);
                         ASSUMED.store(false, Relaxed);
                         crate::info!("vrr: {device}: exclusive fullscreen for five seconds and the screen keeps its mode's steady refreshes (the driver: active {}): paced as a fixed-refresh screen, its mode chosen again", flags & 1);
-                        crate::gpu::vk::window::reapply_mode();
+                        crate::host::window::reapply_mode();
                     }
                 } else {
                     waiting = None;
@@ -180,7 +180,7 @@ pub fn start() {
 /// Whether the window's display refreshes at a variable rate now (the display's own
 /// behaviour, `displayclock::vrr_seen`).
 pub fn active() -> bool {
-    match crate::gpu::tune::vrr() {
+    match crate::host::tune::vrr() {
         0 => false,
         1 => true,
         _ => crate::displayclock::vrr_seen(),
@@ -191,7 +191,7 @@ pub fn active() -> bool {
 /// driver's answer, asked now; None where there is none): the screen then keeps its own
 /// refresh rate there (`display::wanted_mode`).
 pub fn possible_on(device: &str) -> Option<bool> {
-    let r = match crate::gpu::tune::vrr() {
+    let r = match crate::host::tune::vrr() {
         0 => Some(false),
         1 => Some(true),
         _ if NOT_TAKEN.load(Relaxed) => Some(false),
@@ -207,7 +207,7 @@ pub fn status_line() -> String {
     let driver = if d & KNOWN != 0 { format!("the driver says active {}, possible {}, requested {}", d & 1, d >> 1 & 1, d >> 2 & 1) } else { "no driver answer".into() };
     format!(
         "    variable refresh (`tune vrr` {}): {}; the display clock {}; {driver}{}\n",
-        crate::gpu::tune::vrr(),
+        crate::host::tune::vrr(),
         if active() { "taken as active" } else { "taken as off" },
         if crate::displayclock::vrr_seen() { "sees refreshes follow the presents" } else { "sees the mode's steady refreshes" },
         if NOT_TAKEN.load(Relaxed) { " (exclusive fullscreen kept the screen's rate for it and it did not take)" } else { "" }

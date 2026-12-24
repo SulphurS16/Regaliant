@@ -130,7 +130,7 @@ pub fn refresh(app: &App) {
     let text = if app.dlss.job.is_some() {
         if FG_OFFERED { "Downloading NVIDIA's DLSS files.".to_string() } else { "Downloading NVIDIA's DLSS file.".to_string() }
     } else if miss.is_empty() {
-        if FG_OFFERED { "DLSS and frame generation: NVIDIA's files are in place.".to_string() } else { "DLSS: NVIDIA's file is in the upscalers folder.".to_string() }
+        if FG_OFFERED { "NVIDIA's files for DLSS and frame generation are in place.".to_string() } else { "NVIDIA's file for DLSS is in place.".to_string() }
     } else if miss.iter().all(|f| f.name != FILE) {
         format!("Frame generation needs NVIDIA's {names}.")
     } else if miss.len() == 1 {
@@ -175,14 +175,14 @@ fn start(app: &mut App) {
     // (The folder first: Windows may refuse changes to it, as it refused a player's update
     // folder, 2026-12-02. Made when missing, as the download would make it.)
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| crate::update::writable(&dir)) {
-        crate::shaders::log(app, &format!("DLSS {noun}: Windows refuses changes to {}: {e}", dir.display()));
+        crate::log(app, &format!("DLSS {noun}: Windows refuses changes to {}: {e}", dir.display()));
         let own = if one { "a copy of NVIDIA's file" } else { "copies of NVIDIA's files" };
-        let t = format!("Windows does not let the launcher change this folder:\n{}\n\nCopy {own} into it yourself, or move Regaliant to a folder outside Program Files.", dir.display());
+        let t = format!("Windows does not let the launcher change this folder.\n{}\n\nCopy {own} into it yourself, or move Regaliant to a folder outside Program Files.", dir.display());
         unsafe { ui::message(app.hwnd, &t, crate::TITLE, MB_ICONWARNING | MB_OK) };
         return;
     }
     let text = format!(
-        "Download NVIDIA's DLSS {noun} ({names}, {mb} MB) from NVIDIA's repositories on GitHub?\n\n{it} NVIDIA's software. By downloading {accept} you accept {lic}:\n{licenses}\n\nThe launcher checks the {noun} and puts {accept} in the upscalers folder."
+        "Download NVIDIA's DLSS {noun} ({names}, {mb} MB) from NVIDIA's repositories on GitHub?\n\n{it} NVIDIA's software. By downloading {accept} you accept {lic}.\n{licenses}\n\nThe launcher checks the {noun} and puts {accept} in the upscalers folder."
     );
     if unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
@@ -195,7 +195,7 @@ fn start(app: &mut App) {
         *r.lock().unwrap() = Some(out);
     });
     app.dlss.job = Some(Job { done, total, noun, result });
-    crate::shaders::log(app, &format!("DLSS {noun}: the player accepted NVIDIA's license, the download of {names} started"));
+    crate::log(app, &format!("DLSS {noun}: the player accepted NVIDIA's license, the download of {names} started"));
     unsafe { SetTimer(app.hwnd, TIMER, 250, None) };
     refresh(app);
 }
@@ -203,7 +203,7 @@ fn start(app: &mut App) {
 /// The missing files' downloads into `dir` (each resumed where an earlier try stopped), checked,
 /// then named; `done` counts the bytes of all of them.
 pub fn fetch(dir: &Path, done: &AtomicU64) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("the upscalers folder: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("the upscalers folder could not be made, {e}"))?;
     let mut before = 0u64;
     for f in missing(dir) {
         let part: PathBuf = dir.join(format!("{}.part", f.name));
@@ -226,7 +226,7 @@ pub fn fetch(dir: &Path, done: &AtomicU64) -> Result<(), String> {
         });
         r?;
         let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let sha = dsconfig::sha::file_sha256(&part).map_err(|e| format!("reading the download: {e}"))?;
+        let sha = dsconfig::sha::file_sha256(&part).map_err(|e| format!("the download could not be read, {e}"))?;
         if got != f.size || !sha.eq_ignore_ascii_case(f.sha256) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("the download of {} is not NVIDIA's file as released", f.name));
@@ -236,7 +236,7 @@ pub fn fetch(dir: &Path, done: &AtomicU64) -> Result<(), String> {
             // (One appeared meanwhile, the player's own: it stays.)
             let _ = std::fs::remove_file(&part);
         } else {
-            std::fs::rename(&part, &to).map_err(|e| format!("naming {}: {e}", f.name))?;
+            std::fs::rename(&part, &to).map_err(|e| format!("{} could not be put in place, {e}", f.name))?;
         }
         before += f.size;
         done.store(before, Relaxed);
@@ -251,7 +251,7 @@ pub fn tick(app: &mut App) {
     };
     let r = job.result.lock().unwrap().take();
     let Some(r) = r else {
-        app.set_status(&format!("Downloading NVIDIA's DLSS {}: {} of {} MB.", job.noun, job.done.load(Relaxed) / 1_000_000, (job.total + 500_000) / 1_000_000));
+        app.set_status(&format!("Downloading NVIDIA's DLSS {}, {} of {} MB.", job.noun, job.done.load(Relaxed) / 1_000_000, (job.total + 500_000) / 1_000_000));
         return;
     };
     unsafe { KillTimer(app.hwnd, TIMER) };
@@ -260,7 +260,7 @@ pub fn tick(app: &mut App) {
     let (is, were) = if noun == "file" { ("is", "was") } else { ("are", "were") };
     match r {
         Ok(()) => {
-            crate::shaders::log(app, &format!("DLSS {noun}: downloaded and checked"));
+            crate::log(app, &format!("DLSS {noun}: downloaded and checked"));
             app.set_status(&format!("NVIDIA's DLSS {noun} {is} ready."));
             let text = match (app.running.is_some(), FG_OFFERED) {
                 (true, true) => "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display.",
@@ -271,10 +271,10 @@ pub fn tick(app: &mut App) {
             unsafe { ui::message(app.hwnd, text, crate::TITLE, MB_ICONINFORMATION | MB_OK) };
         }
         Err(e) => {
-            crate::shaders::log(app, &format!("DLSS {noun}: not downloaded: {e}"));
+            crate::log(app, &format!("DLSS {noun}: not downloaded: {e}"));
             app.set_status(&format!("NVIDIA's DLSS {noun} {were} not downloaded."));
             let own = if FG_OFFERED { "nvngx_dlss.dll, nvngx_dlssg.dll and NvLowLatencyVk.dll" } else { "nvngx_dlss.dll" };
-            let text = format!("NVIDIA's DLSS {noun} could not be downloaded: {e}.\n\nYou can copy your own {own} into the upscalers folder instead.");
+            let text = format!("NVIDIA's DLSS {noun} could not be downloaded ({e}).\n\nYou can copy your own {own} into the upscalers folder instead.");
             unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONERROR | MB_OK) };
         }
     }

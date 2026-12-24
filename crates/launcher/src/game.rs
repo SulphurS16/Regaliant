@@ -61,7 +61,7 @@ pub fn build(app: &mut App) {
     let dir = app.paths.chosen_game().filter(|d| d.exists()).map(|d| d.display().to_string()).unwrap_or_default();
     unsafe {
         let r = (16, 67, 100, 20);
-        app.put(0, b.label("Game:", r, -1), r);
+        app.put(0, b.label("Game", r, -1), r);
         let r = (116, 64, 340, 24);
         app.game.dir = app.put(0, b.edit(&dir, r, ID_DIR), r) as usize;
         let r = (464, 63, 96, 26);
@@ -79,16 +79,15 @@ pub fn build(app: &mut App) {
         let r = (26, 218, 730, 120);
         app.game.pc = app.put(0, b.label("", r, -1), r) as usize;
         let r = (16, 360, 748, 40);
-        app.game.safe = app.put(0, b.check("Start in safe mode once: default settings for that session, in a window, without an upscaler. Use it when the game does not start.", r, ID_SAFE), r) as usize;
+        app.game.safe = app.put(0, b.check("Start once in safe mode, with default settings, in a window and without an upscaler. Use it when the game does not start.", r, ID_SAFE), r) as usize;
         ui::set_check(h(app.game.safe), app.launch.safe_mode);
-        // (Also in the launcher's log: what the player was told about this PC, in bug reports and
-        // the small-card tests.)
+        // (In the launcher's log too, for bug reports.)
         let pc = pc_text();
         ui::set_text(h(app.game.pc), &pc);
-        crate::shaders::log(app, &format!("this PC: {}", pc.replace('\n', " | ")));
+        crate::log(app, &format!("this PC: {}", pc.replace('\n', " | ")));
     }
     if dir.is_empty() {
-        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive: the PS5 game Demon's Souls (PPSA01341 or PPSA01342), version 01.007.000, with its executable decrypted.") };
+        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive. It has to be the PS5 game Demon's Souls (PPSA01341 or PPSA01342), version 01.007.000, with its executable decrypted.") };
         app.game.ok = false;
     } else {
         check(app, Path::new(&dir), false);
@@ -101,39 +100,31 @@ fn pc_text() -> String {
     let mut lines = Vec::new();
     match sys::gpu() {
         Ok(g) => {
-            lines.push(format!("Graphics card: {}, {} of video memory, driver {}.", g.name, sys::gb(g.vram), g.driver_text));
+            lines.push(format!("{} with {} of video memory and driver {}.", g.name, sys::gb(g.vram), g.driver_text));
             if g.api < ash::vk::API_VERSION_1_3 {
                 lines.push("It offers an older Vulkan than the game needs (1.3). Update the graphics driver.".into());
             }
             if !g.barycentric && !g.geometry {
                 lines.push("This card lacks shader features the game needs. Surfaces will look faceted.".into());
             } else if !g.barycentric {
-                lines.push("This card lacks fragment shader barycentrics. The game draws some surfaces another way, which costs some speed.".into());
+                lines.push("This card lacks a feature the game uses for some surfaces. They are drawn another way, which costs some speed.".into());
             }
             if g.vendor == sys::VENDOR_AMD || g.vendor == sys::VENDOR_INTEL {
                 lines.push("AMD and Intel graphics cards are untested with this port. Please report how it runs.".into());
             }
-            // (Measured in smaller rooms simulated on a 24 GB card, 2026-11-22: from 7 GB of room
-            // the picture stays right with textures in system memory in busy places; 4 GB of room
-            // and 3.5 GB (what a 4 GB card leaves a game) draw right in the 8-level tour, slowly; what a
-            // 3 GB card leaves drew parts of some levels wrong.)
+            // (The game's textures keep to what the card has left.)
             if g.vram < 3584 << 20 {
-                lines.push("Cards with less than 4 GB of video memory are not supported. Parts of the game can draw wrong.".into());
+                lines.push("Cards with less than 4 GB of video memory are not supported.".into());
             } else if g.vram < 5632 << 20 {
-                lines.push("This card has little video memory for this game. It runs, but slowly. The Low preset in the game's PC tab helps.".into());
+                lines.push("This card has little video memory for this game. The Low preset in the game's PC tab helps.".into());
             } else if g.vram < 11 << 30 {
-                lines.push("On this card the game keeps some textures in system memory. Busy places can run slower.".into());
+                lines.push("On this card the game loads fewer fine textures where a place needs many.".into());
             }
         }
         Err(e) => lines.push(e),
     }
     let mem = sys::memory();
-    lines.push(format!("Memory: {}. Processor: {} threads.", sys::gb(mem), sys::threads()));
-    // (The card reads the game's memory through Windows' graphics share of it, about half the
-    // installed memory. A 16 GB PC simulated on the tested one: on 2026-11-22 afternoon the game
-    // froze at the first level load and lost its graphics device; since that night's eviction
-    // and write-back fallback it played every tested level, a first session as fast as with
-    // room.)
+    lines.push(format!("{} of memory and {} processor threads.", sys::gb(mem), sys::threads()));
     if mem < 15 << 30 {
         lines.push("The game needs 16 GB of memory. It may stop when memory runs out.".into());
     } else if mem < 24 << 30 {
@@ -154,7 +145,7 @@ pub fn check(app: &mut App, dir: &Path, keep: bool) {
         Ok(g) => {
             if keep {
                 if let Err(e) = app.paths.set_game(&g.app) {
-                    app.set_status(&format!("Could not save the game folder: {e}"));
+                    app.set_status(&format!("The game folder could not be saved ({e})."));
                 }
             }
             let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
@@ -181,13 +172,9 @@ pub fn check(app: &mut App, dir: &Path, keep: bool) {
     app.game.ok = ok;
     app.game.text = text.clone();
     unsafe { ui::set_text(h(app.game.status), &text) };
-    // (A folder chosen now: the prepared shaders' check, which needs the game's files, begins;
-    // the Shaders page says what it can do now.)
+    // (A folder chosen now: the Shaders page says what it can do.)
     if keep {
-        if ok {
-            crate::shaders::start_check(app);
-            unsafe { SetTimer(app.hwnd, crate::shaders::CHECK_TIMER, 500, None) };
-        }
+        crate::shaders::start_check(app);
         crate::shaders::refresh(app);
     }
     update(app);
@@ -289,7 +276,7 @@ fn start_compress(app: &mut App) {
     let (done, total, stop, result) = (job.done.clone(), job.total.clone(), job.stop.clone(), job.result.clone());
     // (Every logical processor but one: the launcher stays responsive.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    crate::shaders::log(app, &format!("compress: {} into {} on {threads} threads (zstd level {})", from.display(), out.display(), dsconfig::zar::LEVEL));
+    crate::log(app, &format!("compress: {} into {} on {threads} threads (zstd level {})", from.display(), out.display(), dsconfig::zar::LEVEL));
     let spawned = std::thread::Builder::new().name("compress".into()).spawn(move || {
         let r = dsconfig::zar::write_folder(&from, &out, dsconfig::zar::LEVEL, threads, &|d, t| {
             done.store(d, Relaxed);
@@ -334,7 +321,7 @@ pub fn tick(app: &mut App) {
     let Some(r) = finished else {
         let (d, t) = (j.done.load(Relaxed), j.total.load(Relaxed).max(1));
         let secs = j.t0.elapsed().as_secs_f64();
-        let mut s = format!("Compressing the game into {}: {}% ({} of {}).", ui::short(&j.out, 70), d * 100 / t, gib(d), gib(t));
+        let mut s = format!("Compressing the game into {}, {}% ({} of {}).", ui::short(&j.out, 70), d * 100 / t, gib(d), gib(t));
         if j.stop.load(Relaxed) {
             s.push_str("\nStopping...");
         } else if d > 0 && secs > 5.0 {
@@ -354,17 +341,17 @@ pub fn tick(app: &mut App) {
         let what = match &r {
             Ok(_) => "done just before the stop".to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => "stopped".to_string(),
-            Err(e) => format!("failed: {e}"),
+            Err(e) => format!("failed, {e}"),
         };
-        crate::shaders::log(app, &format!("compress: {what} after {secs:.0} s; the launcher closes"));
+        crate::log(app, &format!("compress: {what} after {secs:.0} s; the launcher closes"));
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(app.hwnd, windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0, 0) };
         return;
     }
     match r {
         Ok(w) => {
-            crate::shaders::log(app, &format!("compress: done in {secs:.0} s: {} files, {} bytes read, an archive of {} bytes", w.files, w.bytes_in, w.bytes_out));
+            crate::log(app, &format!("compress: done in {secs:.0} s: {} files, {} bytes read, an archive of {} bytes", w.files, w.bytes_in, w.bytes_out));
             let t = format!(
-                "The archive is ready: {} ({}% of the game folder's {}).\n\nPlay from the archive from now on?\n\nThe game folder stays as it is. Delete it yourself to free its space. Keep it if you want to switch back.",
+                "The archive is ready. It takes {} ({}% of the game folder's {}).\n\nPlay from the archive from now on?\n\nThe game folder stays as it is. Delete it yourself to free its space. Keep it if you want to switch back.",
                 gib(w.bytes_out),
                 w.bytes_out * 100 / w.bytes_in.max(1),
                 gib(w.bytes_in)
@@ -376,13 +363,13 @@ pub fn tick(app: &mut App) {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-            crate::shaders::log(app, &format!("compress: stopped after {secs:.0} s"));
+            crate::log(app, &format!("compress: stopped after {secs:.0} s"));
             unsafe { ui::set_text(h(app.game.status), &format!("{}\n\nCompressing was stopped. No archive was kept.", app.game.text)) };
         }
         Err(e) => {
-            crate::shaders::log(app, &format!("compress: failed after {secs:.0} s: {e}"));
+            crate::log(app, &format!("compress: failed after {secs:.0} s: {e}"));
             unsafe { ui::set_text(h(app.game.status), &app.game.text) };
-            let t = format!("The archive could not be made ({e}).\n\nThe game folder is unchanged: {}", j.from.display());
+            let t = format!("The archive could not be made ({e}).\n\nThe game folder is unchanged.\n{}", j.from.display());
             unsafe { ui::message(app.hwnd, &t, crate::TITLE, MB_ICONWARNING | MB_OK) };
         }
     }

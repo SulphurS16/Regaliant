@@ -10,8 +10,6 @@
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use windows_sys::Win32::Devices::Display::*;
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 pub use dsconfig::display::{Mode, Monitor, current_mode, modes, monitors};
@@ -109,7 +107,7 @@ pub fn wanted_mode(device: &str) -> Option<Mode> {
 /// multiple (165 Hz) the limit's frames are three refreshes each: an even 55 a second
 /// (`displayclock::refreshes_for`).
 fn paced_rate(at: &[Mode]) -> Option<u32> {
-    if crate::gpu::tune::uncapped() {
+    if crate::host::tune::uncapped() != 0 {
         return None;
     }
     at.iter().map(|m| m.hz).filter(|&r| r >= 59 && ((r as f64 / 60.0) - (r as f64 / 60.0).round()).abs() < 0.02).max()
@@ -301,7 +299,7 @@ pub fn set_monitor_index(i: u32) {
     }
     save();
     crate::info!("display: monitor {} ({})", m.name, m.device);
-    crate::gpu::vk::window::reapply_mode();
+    crate::host::window::reapply_mode();
 }
 
 pub fn set_resolution_index(i: u32) {
@@ -310,7 +308,7 @@ pub fn set_resolution_index(i: u32) {
         c.res = res;
     }
     save();
-    crate::gpu::vk::window::reapply_mode();
+    crate::host::window::reapply_mode();
 }
 
 pub fn set_refresh_index(i: u32) {
@@ -319,7 +317,7 @@ pub fn set_refresh_index(i: u32) {
         c.hz = hz;
     }
     save();
-    crate::gpu::vk::window::reapply_mode();
+    crate::host::window::reapply_mode();
 }
 
 /// Whether the monitor the window is on has Windows' HDR turned on now, and its SDR white.

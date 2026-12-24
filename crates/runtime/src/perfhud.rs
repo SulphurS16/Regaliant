@@ -321,11 +321,11 @@ impl Sampler {
         }
         // The busiest thread: the most cycles any thread ran since the last sample.
         let at = std::time::Instant::now();
-        let now_cycles: std::collections::HashMap<u32, u64> = crate::gpu::threadcpu::known_thread_cycles().into_iter().collect();
+        let now_cycles: std::collections::HashMap<u32, u64> = crate::host::threadcpu::known_thread_cycles().into_iter().collect();
         let busiest = self.threads.as_ref().and_then(|(before, t0)| {
             let secs = at.duration_since(*t0).as_secs_f64().max(1e-3);
             let most = now_cycles.iter().filter_map(|(tid, c)| Some(c.saturating_sub(*before.get(tid)?))).max()?;
-            Some((crate::gpu::threadcpu::ms(most) / 1000.0 / secs * 100.0).min(100.0))
+            Some((crate::host::threadcpu::ms(most) / 1000.0 / secs * 100.0).min(100.0))
         });
         self.threads = Some((now_cycles, at));
         out.push(vec![l("CPU busiest thread "), v(busiest.map_or("-".into(), |p| format!("{p:.0}%")))]);
@@ -339,8 +339,7 @@ impl Sampler {
             gpu.push(v(format!("{mhz} MHz")));
         }
         out.push(gpu);
-        // (The native renderer's device where it runs, else the translated renderer's.)
-        let local = crate::native_rt::local_heap_use().or_else(|| crate::gpu::vk::try_ctx().and_then(|c| c.local_heap_use()));
+        let local = crate::render::gpu().and_then(|g| Some((g.memory_share()?.0, g.caps.video_memory)));
         let ours = local.map(|x| x.0).or(host.map(|h| h.vram_ours as u64));
         let all = nv.and_then(|n| n.2).or_else(|| Some(((host?.vram_ours + host?.vram_other) as u64, local?.1)));
         let mut vram = vec![l("VRAM "), v(ours.map_or("-".into(), gb))];

@@ -63,7 +63,7 @@ pub fn build(app: &mut App) {
     let b: Builder = app.builder();
     unsafe {
         let r = (16, 67, 100, 20);
-        app.put(3, b.label("Save folder:", r, -1), r);
+        app.put(3, b.label("Save folder", r, -1), r);
         let r = (116, 64, 544, 24);
         app.saves.folder = app.put(3, b.field("", r, -1), r) as usize;
         let r = (668, 63, 96, 26);
@@ -77,7 +77,7 @@ pub fn build(app: &mut App) {
         let r = (164, 362, 180, 28);
         app.put(3, b.button("Open backups folder", r, ID_OPEN_BACKUPS), r);
         let r = (16, 404, 400, 44);
-        app.put(3, b.label("Saves made elsewhere, such as a decrypted PS5 save: choose the folder that holds them.", r, -1), r);
+        app.put(3, b.label("For saves made elsewhere, such as a decrypted PS5 save, choose the folder that holds them.", r, -1), r);
         let r = (424, 410, 150, 28);
         app.saves.import = app.put(3, b.button("Import saves...", r, ID_IMPORT), r) as usize;
         let r = (582, 410, 182, 28);
@@ -149,11 +149,11 @@ fn import(app: &mut App) {
     let title = app.game.id.clone().unwrap_or_else(|| dsconfig::game::TITLE_ID.to_string());
     let r = dsconfig::saves::import(&from, &save_folder(app), &title, &dsconfig::utc_stamp());
     let names: Vec<String> = r.imported.iter().map(|(n, _, _)| label(n)).collect();
-    crate::shaders::log(app, &format!("saves imported from a folder the player chose: {} ({} kept as backups, {} left out)", if names.is_empty() { "none".to_string() } else { names.join(", ") }, r.kept.len(), r.notes.len()));
+    crate::log(app, &format!("saves imported from a folder the player chose: {} ({} kept as backups, {} left out)", if names.is_empty() { "none".to_string() } else { names.join(", ") }, r.kept.len(), r.notes.len()));
     let text = if names.is_empty() {
         format!("No saves of the game were found in {}.\n\nChoose the folder that holds them, for example a decrypted PS5 save or another program's save folder.", ui::short(&from, 80))
     } else {
-        let mut t = format!("Imported: {}.", names.join(", "));
+        let mut t = format!("Imported {}.", names.join(", "));
         if !r.kept.is_empty() {
             t.push_str("\n\nThe saves they replaced are kept as backups.");
         }
@@ -215,7 +215,7 @@ fn restore(app: &mut App) {
             app.set_status("Save restored.");
         }
         Err(e) => {
-            unsafe { ui::message(app.hwnd, &format!("The save could not be restored: {e}\n\nThe backups are unchanged."), crate::TITLE, MB_ICONERROR | MB_OK) };
+            unsafe { ui::message(app.hwnd, &format!("The save could not be restored ({e}).\n\nThe backups are unchanged."), crate::TITLE, MB_ICONERROR | MB_OK) };
         }
     }
     refresh(app);

@@ -132,7 +132,7 @@ extern "sysv64" fn choose(_renderer: u64, job: u64, manager: u64, whole: u8) {
 
 /// The call answered here. `DS_RENDER_PARTICLES=0`: the engine's own, to compare.
 pub fn calls() -> Vec<crate::own::Call> {
-    if !super::on() || std::env::var("DS_RENDER_PARTICLES").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("DS_RENDER_PARTICLES").is_ok_and(|v| v.trim() == "0") {
         return Vec::new();
     }
     let ours: extern "sysv64" fn(u64, u64, u64, u8) = choose;

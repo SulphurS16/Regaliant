@@ -123,7 +123,7 @@ impl App {
 
     pub fn save_launch(&mut self) {
         if let Err(e) = self.launch.save(&self.paths) {
-            self.set_status(&format!("Could not save {}: {e}", self.paths.launch_file().display()));
+            self.set_status(&format!("{} could not be saved ({e}).", self.paths.launch_file().display()));
         }
     }
 
@@ -170,7 +170,7 @@ impl App {
     }
 }
 
-/// Play: the shaders first when they are not prepared (unless turned off), then the game.
+/// Play. (The game makes its shaders itself at its start, where they aren't made yet.)
 pub fn play(app: &mut App) {
     if app.running.is_some() || !app.game.ok || game::compressing(app) {
         return;
@@ -184,26 +184,7 @@ pub fn play(app: &mut App) {
         return;
     }
     if shaders::running(app) {
-        let t = "The shaders are still being prepared. Stop preparing them and start the game now?\n\nThe next preparation goes on where this one stops.";
-        if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
-            shaders::stop_then_play(app);
-        }
-        return;
-    }
-    // (During the game's check: Play goes on once it answers, the store judged with it.)
-    if shaders::defer_play(app) {
-        return;
-    }
-    // (Not again after the player declined preparing for lack of space in this session. Not on
-    // battery either: an hour of the PC's full load would come before the game; the page says how
-    // to prepare later, 2026-11-21.)
-    if app.launch.prepare_shaders && !app.shaders.space_declined && !shaders::prepared(app) {
-        if let Some(pct) = sys::battery() {
-            shaders::note_battery(app, pct);
-            start_game(app);
-            return;
-        }
-        shaders::start(app, true);
+        shaders::play_after(app);
         return;
     }
     start_game(app);
@@ -219,25 +200,20 @@ fn open_logs(app: &App) {
     }
 }
 
-/// Whether the game runs on the native renderer (the default since 2026-12-10, the user: it
-/// replaces main's in this line), unless `DS_RENDERER=main` is asked for in the launcher's
-/// environment or the player's diagnostics.txt, as the game decides it (`dsport`'s
-/// `main_renderer`). Its shaders are prepared by `dsport --native-prepare` (`shaders`).
-pub fn native_renderer() -> bool {
-    let main = |v: &str| v.trim().eq_ignore_ascii_case("main");
-    if let Ok(v) = std::env::var("DS_RENDERER") {
-        return !main(&v);
+/// The launcher's own log (`<logs>\launcher.log`): what it did and decided, for a player's report. Kept under a megabyte (the older
+/// half goes). No names of folders or people.
+pub fn log(app: &App, line: &str) {
+    use std::io::Write;
+    let p = app.paths.logs().join("launcher.log");
+    let _ = std::fs::create_dir_all(app.paths.logs());
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20)
+        && let Ok(b) = std::fs::read(&p)
+    {
+        let _ = std::fs::write(&p, &b[b.len() / 2..]);
     }
-    let file = dsconfig::paths::Paths::current().diagnostics_file().and_then(|f| std::fs::read(f).ok()).map(|b| {
-        // (As the game reads it: UTF-16 with a byte-order mark, else UTF-8.)
-        if b.starts_with(&[0xFF, 0xFE]) {
-            String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>())
-        } else {
-            String::from_utf8_lossy(&b).into_owned()
-        }
-    });
-    let asked_main = file.is_some_and(|t| t.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')).filter(|l| !l.starts_with('#')).any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "DS_RENDERER" && main(v))));
-    !asked_main
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{} {line}", dsconfig::utc_stamp());
+    }
 }
 
 /// Starts the game (the launcher minimized while it runs; it comes back when the game exits).
@@ -260,10 +236,6 @@ pub fn start_game(app: &mut App) {
         unsafe { ui::message(app.hwnd, &format!("{} was not found next to the launcher.", dsconfig::paths::GAME_EXE), TITLE, MB_ICONERROR) };
         return;
     }
-    // (The translation check runs the game for a few seconds when the launcher opens, and the
-    // prepared shaders' probe after it.)
-    shaders::wait_check();
-    shaders::settle_probe(app);
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&app.paths.exe_dir);
     let safe = game::safe_mode(app);
@@ -286,7 +258,7 @@ pub fn start_game(app: &mut App) {
             unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
         }
         Err(e) => unsafe {
-            ui::message(app.hwnd, &format!("Could not start {}: {e}", exe.display()), TITLE, MB_ICONERROR);
+            ui::message(app.hwnd, &format!("{} could not be started ({e}).", exe.display()), TITLE, MB_ICONERROR);
         },
     }
 }
@@ -329,9 +301,11 @@ fn game_exited(app: &mut App, code: i32) {
         SetForegroundWindow(app.hwnd);
         ui::redraw(app.hwnd);
     }
+    // (It makes the shaders at its start where they weren't.)
+    shaders::start_check(app);
     match code {
         0 => {
-            app.set_status(shaders::battery_note(app).unwrap_or(""));
+            app.set_status("");
             // (The update's backup is no longer needed once a session of the new version ended
             // normally.)
             update::session_ok(app);
@@ -344,7 +318,7 @@ fn game_exited(app: &mut App, code: i32) {
             let errs = log.as_deref().map(last_errors).unwrap_or_default();
             app.set_status(&format!("The game stopped with an error (code {code:#x})."));
             let text = format!(
-                "The game stopped with an error (code {code:#x}).\n\n{}\n\nIts log is in:\n{}\n\nPlease attach that log when you report the problem. Open the log folder now?",
+                "The game stopped with an error (code {code:#x}).\n\n{}\n\nIts log is in this folder.\n{}\n\nPlease attach that log when you report the problem. Open the folder now?",
                 if errs.is_empty() { "No error was recorded.".to_string() } else { errs.join("\n") },
                 log.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| app.paths.logs().display().to_string())
             );
@@ -372,7 +346,7 @@ fn reset_settings(app: &mut App) {
         let mut b = f.clone().into_os_string();
         b.push(".bak");
         if let Err(e) = std::fs::rename(f, PathBuf::from(b)) {
-            failed.push(format!("{}: {e}", f.display()));
+            failed.push(format!("{}, {e}", f.display()));
         }
     }
     // (The Display page shows the defaults now.)
@@ -380,7 +354,7 @@ fn reset_settings(app: &mut App) {
     if failed.is_empty() {
         app.set_status("Settings reset. The game starts with its defaults.");
     } else {
-        unsafe { ui::message(app.hwnd, &format!("Some settings could not be reset:\n{}", failed.join("\n")), TITLE, MB_ICONERROR | MB_OK) };
+        unsafe { ui::message(app.hwnd, &format!("Some settings could not be reset.\n{}", failed.join("\n")), TITLE, MB_ICONERROR | MB_OK) };
     }
 }
 
@@ -397,12 +371,11 @@ fn close(app: &mut App) -> bool {
         }
         return false;
     }
-    if shaders::running(app) && !shaders::stopping(app) {
-        let t = "The shaders are still being prepared. Stop and close?\n\nThe next preparation goes on where this one stops.";
+    if shaders::running(app) {
+        let t = "The shaders are still being made. Stop and close?\n\nThe next time it goes on from there.";
         if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
             return false;
         }
-        shaders::stop(app);
         shaders::end_for_close(app);
     }
     true
@@ -646,13 +619,9 @@ fn main() {
         app.show_page(first);
         app.update_play();
         startup_status(&mut app);
-        // (The prepared shaders checked against this build's translation, once a game folder
-        // passes its check: the check reads the game's shader files, and without one it ran the
-        // game only to fail and log an error at every start of a new player's launcher
-        // (`game::check` begins it when a folder is chosen); `--shot` runs skip it.)
-        if arg("--shot").is_none() && app.game.ok {
+        // (Whether its shaders are made: asked of the game's program.)
+        if arg("--shot").is_none() {
             shaders::start_check(&app);
-            SetTimer(hwnd, shaders::CHECK_TIMER, 500, None);
         }
         // (A newer release asked for at every start, the player's check box allowing.)
         if arg("--shot").is_none() {

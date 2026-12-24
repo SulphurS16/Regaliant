@@ -96,8 +96,9 @@ pub fn fixed_step_code(counter: u64) -> Vec<u8> {
 
 /// What went by the frame and goes by the game's time now, as fast as at the console's 60 frames a second (found by tools/perframe.py, which lists every place in the game's
 /// code that adds, keeps or shares by a constant: these two were all there was in things that last).
-/// Of a noise's reach 0.99 stayed at each frame: with the step `t`, which both functions are given in xmm0, 0.99^(60 t) = 1 - 0.603 t to less than a five-thousandth.
-static NOISE: [f32; 2] = [-0.603_020_1, 1.0];
+/// Of a noise's reach 0.99 stayed at each frame: with the step `t`, which both functions are given in xmm0, 1 - 0.6 t. That is the console's at 60 frames a second, and
+/// after a second at any other rate within a third of a hundredth of it.
+static NOISE: [f32; 2] = [-0.6, 1.0];
 
 /// xmm1 = what stays of a noise's reach in a step of xmm0 (rax is free there).
 fn noise_stays() -> Vec<u8> {
@@ -194,9 +195,6 @@ struct Rec {
     /// The player's position (the gameplay camera's copy) and the camera's yaw, where known.
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
-    /// `DS_PACE_PAIR=1`: the flip that shows this frame (0: not known) and when it was shown.
-    own_flip: u64,
-    shown: Option<Instant>,
 }
 
 /// The game's clock as the port keeps it: which flip the last frame step's time came from.
@@ -367,141 +365,10 @@ impl Clock {
     }
 }
 
-/// Diagnosis (`DS_PACE_PAIR=1`): lines left to log.
-static PAIR_LEFT: AtomicU32 = AtomicU32::new(0);
-
-fn pair_diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DS_PACE_PAIR").is_some())
-}
-
-/// Control `gamestep pair <n>`: the next n frame steps and frame submits are logged (`DS_PACE_PAIR=1`).
-pub fn pair_log(n: u32) {
-    PAIR_LEFT.store(n, Relaxed);
-}
-
-/// `DS_PACE_PAIR=1`: the last frame submitted with a flip: the title's number for it (esi at
-/// CRenderContext::SubmitAndFlip, one up a frame) and the flip that will show it. The flips
-/// follow the submits one for one, so a submit's flip is its place in their order plus a
-/// constant, learned at a submit with no flip waiting (two blank flips come before the first).
-static LAST_SUBMIT: Mutex<Option<(u32, u64)>> = Mutex::new(None);
-/// Submits with a flip so far, and the constant (flip number minus the submit's place; 0: not
-/// learned yet).
-static SUBMITS: AtomicU64 = AtomicU64::new(0);
-static SUBMIT_FLIP: AtomicU64 = AtomicU64::new(0);
-
-/// The flip that will show the frame being stepped (`DS_PACE_PAIR=1`; 0: not known): the
-/// frame's number is the last submitted one's, up by the steps of the title's ring of eight
-/// frame packets between them, and frame numbers and flips run in step.
-fn own_flip(ring: i32) -> u64 {
-    let Some((frame, flip)) = *LAST_SUBMIT.lock() else { return 0 };
-    if !(0..8).contains(&ring) {
-        return 0;
-    }
-    let ahead = (ring as u32).wrapping_sub(frame) & 7;
-    flip + if ahead == 0 { 8 } else { ahead as u64 }
-}
-
-/// The last frame submitted: the title's number for it and the walk's flip that ends it (the
-/// executor's numbering, frame generation's and Reflex's frame number: the title's number plus
-/// a constant, 1 in play, `framegen::walk_less_title`).
-static LAST_WALK: Mutex<Option<(u32, u64)>> = Mutex::new(None);
-
-/// The walk's flip that will end the frame being stepped (0: not known yet): the title's ring of
-/// eight frame packets says how far it is ahead of the last frame submitted.
-fn walk_flip_of_step(ring: i32) -> u64 {
-    let Some((frame, flip)) = *LAST_WALK.lock() else { return 0 };
-    if !(0..8).contains(&ring) {
-        return 0;
-    }
-    let ahead = (ring as u32).wrapping_sub(frame) & 7;
-    flip + if ahead == 0 { 8 } else { ahead as u64 }
-}
-
-/// Hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's number, edx
-/// the display buffer, rbx the caller's submit object): the frame's flip in the walk's numbering
-/// (`LAST_WALK`), and with `DS_PACE_PAIR=1` in videoout's (diagnosis).
-pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
-    {
-        let frame = unsafe { *regs.add(6) } as u32;
-        crate::native_rt::framegen::note_submit(frame);
-        crate::jitter::note_submit(frame);
-        let flip = crate::native_rt::framegen::walk_less_title().map(|k| u64::from(frame).wrapping_add(k));
-        *LAST_WALK.lock() = flip.map(|f| (frame, f));
-        if let Some(f) = flip {
-            crate::native_rt::framegen::diag(|| format!("the title's submit of its frame {frame}: the walk's flip {f}"));
-        }
-    }
-    if !pair_diag() && PAIR_LEFT.load(Relaxed) == 0 && crate::native_rt::framegen::AB_FG_DIAG.load(Relaxed) == 0 {
-        return;
-    }
-    {
-        let frame = unsafe { *regs.add(6) } as u32;
-        let seq = SUBMITS.fetch_add(1, Relaxed) + 1;
-        let (queued, shown) = (crate::hle::libs::videoout::QUEUED_FLIP.load(Relaxed), crate::gpu::FRAMES.load(Relaxed));
-        if queued == shown && shown > 0 {
-            let k = (queued + 1).wrapping_sub(seq);
-            let was = SUBMIT_FLIP.swap(k, Relaxed);
-            if was != 0 && was != k {
-                crate::info!("pace pair: flips minus submits now {k} (was {was}): flips came without a frame's submit, or a submit without a flip");
-            }
-        }
-        let k = SUBMIT_FLIP.load(Relaxed);
-        *LAST_SUBMIT.lock() = (k != 0).then_some((frame, seq.wrapping_add(k)));
-        crate::native_rt::framegen::diag(|| format!("the title's submit {seq} of its frame {frame} ({frame:#x}); the walk at flip {}", crate::native_rt::exec::WALK_FLIP.load(Relaxed)));
-    }
-    if PAIR_LEFT.load(Relaxed) == 0 {
-        return;
-    }
-    PAIR_LEFT.fetch_sub(1, Relaxed);
-    let (rdi, rsi, rdx, rbx) = unsafe { (*regs.add(7), *regs.add(6), *regs.add(2), *regs.add(3)) };
-    let q = |a: u64| if a > 0x10000 && crate::gpu::cp::guest_readable(a, 8) { rdq(a) } else { 0 };
-    let words: Vec<String> = (0..8u64).map(|i| format!("{:x}", q(rbx + i * 8))).collect();
-    crate::info!(
-        "pace pair: submit ctx {rdi:#x} esi {:#x} edx {:#x} obj {rbx:#x} [{}] flips queued {} shown {}",
-        rsi as u32,
-        rdx as u32,
-        words.join(" "),
-        crate::hle::libs::videoout::QUEUED_FLIP.load(Relaxed),
-        crate::gpu::FRAMES.load(Relaxed)
-    );
-}
-
 /// After the title's frame step returned (eboot+0xb27f7c: `mov rax,[rbx+28E8h]`; rbx the
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let app = unsafe { *regs.add(3) };
-    // (Frame generation's and Reflex's markers: the end of this frame's simulation, Reflex's
-    // sleep and the start of the next one's, numbered by the walk's flip that ends each.)
-    if crate::native_rt::framegen::markers_on() {
-        let base = BASE.load(Relaxed);
-        let render = if base != 0 { rdq(base + RENDER) } else { 0 };
-        let ring = if render != 0 { unsafe { ((render + 8) as *const i32).read_volatile() } } else { -1 };
-        let f = walk_flip_of_step(ring);
-        if f != 0 {
-            crate::native_rt::framegen::on_step(f);
-        }
-    }
-    // (`DS_PACE_PAIR=1`: the flip that will show this frame, by the title's ring of frame
-    // packets, whose index was just moved on for it.)
-    let own_flip = if pair_diag() {
-        let base = BASE.load(Relaxed);
-        let render = if base != 0 { rdq(base + RENDER) } else { 0 };
-        let ring = if render != 0 { unsafe { ((render + 8) as *const i32).read_volatile() } } else { -1 };
-        let own = own_flip(ring);
-        if PAIR_LEFT.load(Relaxed) > 0 {
-            PAIR_LEFT.fetch_sub(1, Relaxed);
-            crate::info!(
-                "pace pair: step packet {:#x} ring {ring} its flip {own}; flips queued {} shown {}",
-                unsafe { *regs.add(15) },
-                crate::hle::libs::videoout::QUEUED_FLIP.load(Relaxed),
-                crate::gpu::FRAMES.load(Relaxed)
-            );
-        }
-        own
-    } else {
-        0
-    };
     let forced = unsafe { *regs.add(13) } as u8 != 0;
     let timer = rdq(app + APP_TIMER);
     let base = BASE.load(Relaxed);
@@ -521,13 +388,13 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let max = setting(base, MAX_DT);
     let max = if max.is_finite() && max > 0.001 { max as f64 } else { 0.1 };
     let pace = crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 * 1e-9;
-    let (fed, exact) = s.clock.step(interval, max, crate::gpu::tune::pace_smooth() as usize, pace);
+    let (fed, exact) = s.clock.step(interval, max, crate::host::tune::pace_smooth() as usize, pace);
     let fixed = FIXED_FEED.load(Relaxed);
     let fed = if fixed { TITLE_STEP as f64 } else { fed };
     // (A test's: every frame as long as it says.)
     let told = crate::speeds::told();
     let fed = told.unwrap_or(fed);
-    let feed = crate::gpu::tune::pace_step() && !forced && s.total_frames >= 8;
+    let feed = crate::host::tune::pace_step() != 0 && !forced && s.total_frames >= 8;
     let (step, phys) = if feed {
         // (Never zero: the title divides by its step. The self-play's speed, `SPEED_X100`.)
         let speed = SPEED_X100.load(Relaxed).clamp(25, 400) as f64 / 100.0;
@@ -540,7 +407,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
         // suite's scripts keep their timing with it.)
         // The physics' fixed step: the frame limit's time a frame, so that a frame at the
         // limit is one physics step (uncapped, and with `tune pace_phys` 2: the game's step).
-        let phys = match crate::gpu::tune::pace_phys() {
+        let phys = match crate::host::tune::pace_phys() {
             _ if fixed => TITLE_STEP,
             _ if told.is_some() => step / (step / (PHYS_MAX * 1.01)).ceil().max(1.0),
             0 => TITLE_STEP,
@@ -568,15 +435,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
         (title, rdf(base + EXPECTED))
     };
     let phase = crate::hle::libs::videoout::latest_flip().map_or(0.0, |(_, at, _)| now.saturating_duration_since(at).as_secs_f32());
-    let rec = Rec { at: now, title, step, interval: interval as f32, flip, newest, phase, phys, pos: crate::camhook::player_pos(), yaw: crate::camhook::camera_yaw(), own_flip, shown: None };
-    // (The frames before it whose flips have been shown since: when.)
-    if own_flip != 0 {
-        for r in s.recs.iter_mut().rev().take(16) {
-            if r.shown.is_none() && r.own_flip != 0 {
-                r.shown = crate::hle::libs::videoout::flip_time(r.own_flip);
-            }
-        }
-    }
+    let rec = Rec { at: now, title, step, interval: interval as f32, flip, newest, phase, phys, pos: crate::camhook::player_pos(), yaw: crate::camhook::camera_yaw() };
     LAG.store((1.0 - 0.9f32.powf(60.0 * step)).to_bits(), Relaxed);
     s.frames += 1;
     s.game += step as f64;
@@ -623,11 +482,7 @@ pub fn report() -> String {
     // How far the picture's time strays from the flips' (0: every frame moves by exactly the
     // time it is shown after the one before).
     let window: Vec<Rec> = s.recs.iter().rev().take(s.frames as usize).rev().copied().collect();
-    let stray = match own_stray(&window) {
-        // (`DS_PACE_PAIR=1`: against the flip that showed each frame.)
-        Some((frames, sd, per, mean_lag)) => format!("{:.2} ms from its own flips' (a frame's step {:.2} ms off the time it is shown after the frame before; {frames} frames, shown {:.1} ms after their step)", sd * 1e3, per * 1e3, mean_lag * 1e3),
-        None => format!("{:.2} / {:.2} ms from the flips' (a frame shown one / two flips after its step)", stray(&window, 1) * 1e3, stray(&window, 2) * 1e3),
-    };
+    let stray = format!("{:.2} / {:.2} ms from the flips' (a frame shown one / two flips after its step)", stray(&window, 1) * 1e3, stray(&window, 2) * 1e3);
     let rate = title_rate();
     let settings = if base != 0 { format!("gameMinDeltaTime {}, gameMaxDeltaTime {}, tolerance {}", setting(base, MIN_DT), setting(base, MAX_DT), setting(base, TOLERANCE)) } else { String::new() };
     let out = format!(
@@ -673,35 +528,6 @@ fn stray(recs: &[Rec], d: usize) -> f64 {
     (e.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / e.len() as f64).sqrt()
 }
 
-/// With each frame's own flip known (`DS_PACE_PAIR=1`): over the frames of `recs` that were
-/// shown, how many, the standard deviation (s) of the game time a frame holds minus the time
-/// it was shown, the standard deviation of a frame's step minus the time between its flip and
-/// the frame before's (what the eye sees as uneven motion), and the mean time from a frame's
-/// step to its flip. None without the pairing.
-fn own_stray(recs: &[Rec]) -> Option<(usize, f64, f64, f64)> {
-    let t0 = recs.first()?.at;
-    let mut game = 0.0f64;
-    let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new(); // game time, shown, step, lag
-    for r in recs {
-        game += r.step as f64;
-        if let Some(sh) = r.shown {
-            let shown = sh.saturating_duration_since(t0).as_secs_f64() - t0.saturating_duration_since(sh).as_secs_f64();
-            pts.push((game, shown, r.step as f64, sh.saturating_duration_since(r.at).as_secs_f64()));
-        }
-    }
-    if pts.len() < 16 {
-        return None;
-    }
-    let sd = |v: &[f64]| {
-        let m = v.iter().sum::<f64>() / v.len() as f64;
-        (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
-    };
-    let e: Vec<f64> = pts.iter().map(|p| p.0 - p.1).collect();
-    let per: Vec<f64> = pts.windows(2).map(|w| (w[1].0 - w[0].0) - (w[1].1 - w[0].1)).collect();
-    let lag = pts.iter().map(|p| p.3).sum::<f64>() / pts.len() as f64;
-    Some((pts.len(), sd(&e), sd(&per), lag))
-}
-
 /// Status line: how the game's step is set.
 pub fn status() -> String {
     let g = STATE.lock();
@@ -711,10 +537,10 @@ pub fn status() -> String {
     }
     format!(
         "    game step (`tune pace_step` {}): {} frame steps, {} set by the port from the flips' times (mean of {} frames); {} found no new flip, {} skips; game time {:.1} s\n",
-        crate::gpu::tune::pace_step() as u8,
+        crate::host::tune::pace_step() as u8,
         s.total_frames,
         s.fed,
-        crate::gpu::tune::pace_smooth(),
+        crate::host::tune::pace_smooth(),
         s.starved,
         s.resyncs,
         s.total_game
@@ -753,8 +579,7 @@ pub fn log(n: usize) -> String {
 
 /// Control `gamestep dump <n>`: the last n frame steps as CSV in the run directory
 /// (`gamestep-<flip>.csv`: the step's time, the title's and the port's step, the time between
-/// flips taken, the flip it came from and the newest then, and with `DS_PACE_PAIR=1` the flip
-/// that showed the frame and when, times in ms from the first step), for offline study of
+/// flips taken, the flip it came from and the newest then, times in ms from the first step), for offline study of
 /// step rules (PACING.md "Open" 2). Returns the file written.
 pub fn dump(n: usize) -> String {
     let g = STATE.lock();
@@ -763,22 +588,20 @@ pub fn dump(n: usize) -> String {
     drop(g);
     let Some(t0) = recs.first().map(|r| r.at) else { return "gamestep dump: no frame steps".into() };
     let ms = |t: Instant| t.saturating_duration_since(t0).as_secs_f64() * 1e3 - t0.saturating_duration_since(t).as_secs_f64() * 1e3;
-    let mut out = String::from("at_ms,title_ms,step_ms,interval_ms,flip,newest,own_flip,shown_ms\n");
+    let mut out = String::from("at_ms,title_ms,step_ms,interval_ms,flip,newest\n");
     for r in &recs {
         out += &format!(
-            "{:.4},{:.4},{:.4},{:.4},{},{},{},{}\n",
+            "{:.4},{:.4},{:.4},{:.4},{},{}\n",
             ms(r.at),
             r.title as f64 * 1e3,
             r.step as f64 * 1e3,
             r.interval as f64 * 1e3,
             r.flip,
-            r.newest,
-            r.own_flip,
-            r.shown.map_or(String::new(), |t| format!("{:.4}", ms(t)))
+            r.newest
         );
     }
     let Some(dir) = crate::run_dir() else { return "gamestep dump: no run directory".into() };
-    let path = dir.join(format!("gamestep-{}.csv", crate::gpu::FRAMES.load(Relaxed)));
+    let path = dir.join(format!("gamestep-{}.csv", crate::host::FRAMES.load(Relaxed)));
     match std::fs::write(&path, out) {
         Ok(()) => format!("gamestep dump: {} frame steps written to {}", recs.len(), path.display()),
         Err(e) => format!("gamestep dump: {e}"),
@@ -946,6 +769,7 @@ mod tests {
 
     #[test]
     fn memory_let_go_waits() {
+        crate::hle::kernel::time::init();
         static HELD: AtomicU64 = AtomicU64::new(0);
         let mut c = flush_code(HELD.as_ptr() as u64);
         // (What would follow: the function's own instructions.)

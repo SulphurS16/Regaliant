@@ -109,7 +109,7 @@ pub fn build(app: &mut App) {
     unsafe {
         let r = (16, 58, 748, 40);
         app.put(PAGE, b.label("How the game shows for the next start. The game's SETTINGS > PC tab changes the same settings while you play.", r, -1), r);
-        let rows = [("Window mode:", ID_MODE), ("Monitor:", ID_MONITOR), ("Fullscreen resolution:", ID_RES), ("Fullscreen refresh rate:", ID_RATE), ("Render scale:", ID_SCALE), ("Frame rate limit:", ID_LIMIT)];
+        let rows = [("Window mode", ID_MODE), ("Monitor", ID_MONITOR), ("Fullscreen resolution", ID_RES), ("Fullscreen refresh rate", ID_RATE), ("Render scale", ID_SCALE), ("Frame rate limit", ID_LIMIT)];
         let mut hs = Vec::new();
         for (i, (label, id)) in rows.iter().enumerate() {
             let y = 108 + 40 * i as i32;
@@ -142,7 +142,7 @@ pub fn refresh(app: &mut App) {
     let mons: Vec<String> = if app.display.monitors.is_empty() {
         vec!["Primary".into()]
     } else {
-        app.display.monitors.iter().enumerate().map(|(i, m)| format!("{}: {}{}", i + 1, m.name, if m.primary { " (primary)" } else { "" })).collect()
+        app.display.monitors.iter().enumerate().map(|(i, m)| format!("{}  {}{}", i + 1, m.name, if m.primary { " (primary)" } else { "" })).collect()
     };
     unsafe {
         fill(h(app.display.mode), &MODES.iter().map(|s| s.to_string()).collect::<Vec<_>>(), setting(app, "WindowMode").unwrap_or(0) as usize);
@@ -224,7 +224,7 @@ fn save(app: &mut App) {
     match r {
         Ok(()) if own.is_none() => app.set_status(&format!("The custom frame rate can be {} to {}.", disp::NUMBERS.0, disp::NUMBERS.1)),
         Ok(()) => app.set_status("Display settings saved for the next start."),
-        Err(e) => app.set_status(&format!("Could not save the display settings: {e}")),
+        Err(e) => app.set_status(&format!("The display settings could not be saved ({e}).")),
     }
     update(app);
 }

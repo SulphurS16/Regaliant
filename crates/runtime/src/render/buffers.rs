@@ -206,7 +206,7 @@ pub fn read(a: u64, out: &mut [u32]) -> bool {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::on() && !std::env::var("DS_RENDER_OWN").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| !std::env::var("DS_RENDER_OWN").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// `DS_RENDER_OWN=check`: where a mesh's streams were copied from, and what lay there (a sum).
@@ -269,7 +269,7 @@ impl All {
 
     /// What has rested long enough can be used again.
     fn wake(&mut self) {
-        let flip = crate::gpu::FRAMES.load(Relaxed);
+        let flip = crate::host::FRAMES.load(Relaxed);
         while self.resting.front().is_some_and(|x| x.2 <= flip) {
             let Some((at, b, _)) = self.resting.pop_front() else { return };
             if !b.small && self.lent.contains_key(&at) {
@@ -521,7 +521,7 @@ fn given_up(memory: u64) -> bool {
     if !b.small {
         g.before.remove(&memory);
     }
-    g.resting.push_back((memory, b, crate::gpu::FRAMES.load(Relaxed) + REST));
+    g.resting.push_back((memory, b, crate::host::FRAMES.load(Relaxed) + REST));
     true
 }
 
