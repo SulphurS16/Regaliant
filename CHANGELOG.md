@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- A new renderer of the port's own draws the whole game. The preparation before the first start
+  takes a few minutes now instead of up to half an hour, and later starts take seconds for it.
+- Real pictures between two of the game's own make motion smoother (In-Between Frames). DLSS and FSR
+  Frame Generation work beside them.
+- New frame rate limits of 90, 120, 144, 165 and 240, the display's own rate and a number of your own.
+- Cloth moves as on the PS5 at every frame rate. Before, it was stiff and trembled at high ones.
+- What falls, rolls or slides comes to rest after as long as on the PS5. Before, it stopped too early
+  at high frame rates.
+- Holding a direction in a menu moves as fast as on the PS5. Before, it went up to a quarter faster at
+  high frame rates.
+- The frame rate limit steps aside while an area loads.
+- When a slow PC can't keep up with the sound, it no longer clicks.
+- Less memory of the graphics card is used, and what is no longer needed is given back.
+- On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66). Not
+  yet tested on such a card.
+- DLSS no longer turns itself off on some laptops (issue #73). Not yet tested on such a laptop.
+- The game starts even when another program has taken some of its memory addresses (issue #15).
+- A new launcher. It has every setting of the game's PC tab and all keys and buttons, and mouse,
+  keyboard or controller each do for all of it.
+- The launcher and the port's own pages and messages in the game are in all the game's languages.
+- A new version unpacked beside a portable one takes over its settings, saves and shaders.
+- The game can be muted or paused while another window is in front (Mute in Background, Pause in
+  Background).
+- A key the port has no name for no longer resets all key bindings at the next start.
+- In the PC tab's lists there is more room for the names. Menu & HUD Size ran into its value.
 - Up to 2 percent more frames in places with much scenery.
 - The backs of cloth, hair, leaves and branches get their own light. Before, some were black or too
   dark.
