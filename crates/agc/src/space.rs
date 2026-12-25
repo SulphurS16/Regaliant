@@ -57,6 +57,49 @@ pub struct Import {
     buffer: std::mem::ManuallyDrop<Buffer>,
     gpu: &'static Gpu,
     graves: Arc<Mutex<Vec<(u64, u64, u64)>>>,
+    /// How many recordings on their way write here at the card's own address, not through the table (`Writes`).
+    writers: std::sync::atomic::AtomicU32,
+    /// Somebody waits for those to be through: no new ones meanwhile (`Space::share`).
+    closing: std::sync::atomic::AtomicU32,
+    /// Where only a part of it has memory (`Space::own_part`).
+    grown: Mutex<Option<gpu::Grown>>,
+}
+
+/// Memory of the card's own stays where it is while this is there: whoever records something that writes to it at the card's own address holds one until that is on its way (`Space::to_write`). What
+/// `moved` copies has all of it then. (Until 2026-12-25 it was enough that nobody had written so for two seconds: the first such write after that could be recorded in the very moment the memory moved,
+/// went to the old place, and what programs read at the new one was from before.)
+pub struct Writes(Arc<Import>);
+
+/// So long writes on their way are waited for, and new ones wait for that: they last as long as a recording takes to be sent. (Not for good: one may stand behind the other in the card's queue.)
+const CLOSING: std::time::Duration = std::time::Duration::from_millis(8);
+
+impl Writes {
+    pub fn new(i: &Arc<Import>) -> Writes {
+        if i.closing.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let t = std::time::Instant::now();
+            while i.closing.load(std::sync::atomic::Ordering::SeqCst) != 0 && t.elapsed() < CLOSING {
+                std::thread::yield_now();
+            }
+        }
+        i.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Writes(i.clone())
+    }
+    pub fn of(&self, i: &Arc<Import>) -> bool {
+        Arc::ptr_eq(&self.0, i)
+    }
+}
+
+impl Clone for Writes {
+    fn clone(&self) -> Writes {
+        self.0.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Writes(self.0.clone())
+    }
+}
+
+impl Drop for Writes {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Import {
@@ -481,7 +524,7 @@ impl Space {
         }
         let g = self.twins.read();
         let (Some(watch), false) = (self.watch.get(), g.is_empty()) else { return Ok(None) };
-        let (mut c, mut runs, mut parts) = (None::<gpu::Commands>, Vec::new(), Vec::new());
+        let (mut all, mut runs) = (Vec::new(), Vec::new());
         for t in g.iter() {
             runs.clear();
             match named.iter().find(|x| x.0 == t.guest) {
@@ -498,26 +541,28 @@ impl Space {
             if runs.is_empty() {
                 continue;
             }
-            parts.clear();
-            parts.extend(runs.iter().map(|&(a, n)| (a - t.here.host, a - t.here.host, n)));
-            if c.is_none() {
-                let mut x = self.gpu.commands_on(Queue::Copies)?;
-                if x.queue() == Queue::Main {
-                    x.buffers(Access::Work, Access::CopyTo);
-                    x.barriers();
-                }
-                c = Some(x);
-            }
-            c.as_mut().unwrap().copy_buffer_parts(&t.here.buffer, &t.there.buffer, &parts);
+            let parts: Vec<(u64, u64, u64)> = runs.iter().map(|&(a, n)| (a - t.here.host, a - t.here.host, n)).collect();
             self.sent[0].fetch_add(parts.len() as u64, Relaxed);
             self.sent[1].fetch_add(parts.iter().map(|p| p.2).sum::<u64>(), Relaxed);
+            all.push((&t.here.buffer, &t.there.buffer, parts));
         }
-        let Some(mut c) = c else { return Ok(None) };
-        if c.queue() == Queue::Main {
-            c.buffers(Access::CopyTo, Access::Work);
-            c.barriers();
+        if all.is_empty() {
+            return Ok(None);
         }
-        let s = c.finish();
+        // (Nobody says a second time what was written: it has to go through, `Gpu::surely`.)
+        let s = self.gpu.surely(Queue::Copies, &|c| {
+            if c.queue() == Queue::Main {
+                c.buffers(Access::Work, Access::CopyTo);
+                c.barriers();
+            }
+            for (here, there, parts) in &all {
+                c.copy_buffer_parts(here, there, parts);
+            }
+            if c.queue() == Queue::Main {
+                c.buffers(Access::CopyTo, Access::Work);
+                c.barriers();
+            }
+        })?;
         self.sent[2].fetch_add(1, Relaxed);
         self.sent[3].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
         Ok(Some(s))
@@ -537,41 +582,63 @@ impl Space {
         let shift = self.table().1;
         let n: u64 = l.iter().filter(|c| c.to.is_some()).map(|c| c.size >> shift).sum();
         let from = self.gpu.staging_buffer((n * 8).max(16))?;
-        let mut c = self.gpu.commands()?;
-        c.buffers(Access::Work, Access::CopyTo);
-        c.barriers();
-        // (What moves into the card's own memory first.)
-        if l.iter().any(|x| x.from.is_some()) {
-            c.buffers(Access::Work, Access::CopyFrom);
+        // (It has to go through, `Gpu::surely`: the memory the table shows without it goes away.)
+        let s = self.gpu.surely(Queue::Main, &|c| {
+            c.buffers(Access::Work, Access::CopyTo);
             c.barriers();
-        }
-        for x in &l {
-            if let (Some((to, a)), Some((from, b))) = (&x.to, &x.from) {
-                c.copy_buffer(&from.buffer, *b, &to.buffer, *a, x.size);
+            // (What moves into the card's own memory first.)
+            if l.iter().any(|x| x.from.is_some()) {
+                c.buffers(Access::Work, Access::CopyFrom);
+                c.barriers();
             }
-        }
-        let (mut rest, mut at) = (&l[..], 0);
-        while !rest.is_empty() {
-            // (Copies to one place have an order only across a barrier: a part ends before a change that comes back
-            // to a place.)
-            let mut taken = BTreeMap::new();
-            let n = rest
-                .iter()
-                .position(|c| {
-                    let over = taken.range(..c.at + c.size).next_back().is_some_and(|(&a, &n): (&u64, &u64)| a + n > c.at);
-                    taken.insert(c.at, c.size);
-                    over
-                })
-                .unwrap_or(rest.len());
-            self.enter(&mut c, &rest[..n], &from, &mut at);
-            c.buffers(Access::CopyTo, Access::Work);
-            c.barriers();
-            rest = &rest[n..];
-        }
+            // (And one move after another that brought there what it takes away.)
+            let mut came: Vec<(*const Import, u64, u64)> = Vec::new();
+            for x in &l {
+                if let (Some((to, a)), Some((from, b))) = (&x.to, &x.from) {
+                    let over = |i: &Arc<Import>, at: u64| came.iter().any(|c| c.0 == Arc::as_ptr(i) && c.1 < at + x.size && at < c.1 + c.2);
+                    if over(from, *b) || over(to, *a) {
+                        c.buffers(Access::CopyTo, Access::CopyFrom);
+                        c.buffers(Access::CopyTo, Access::CopyTo);
+                        c.barriers();
+                        came.clear();
+                    }
+                    came.push((Arc::as_ptr(to), *a, x.size));
+                    c.copy_buffer(&from.buffer, *b, &to.buffer, *a, x.size);
+                }
+            }
+            let (mut rest, mut at) = (&l[..], 0);
+            while !rest.is_empty() {
+                // (Copies to one place have an order only across a barrier: a part ends before a change that comes back
+                // to a place.)
+                let mut taken = BTreeMap::new();
+                let n = rest
+                    .iter()
+                    .position(|c| {
+                        let over = taken.range(..c.at + c.size).next_back().is_some_and(|(&a, &n): (&u64, &u64)| a + n > c.at);
+                        taken.insert(c.at, c.size);
+                        over
+                    })
+                    .unwrap_or(rest.len());
+                self.enter(c, &rest[..n], &from, &mut at);
+                c.buffers(Access::CopyTo, Access::Work);
+                c.barriers();
+                rest = &rest[n..];
+            }
+        });
+        let s = match s {
+            Ok(s) => s,
+            Err(e) => {
+                // (Still to come, before whatever changed since.)
+                let mut g = self.changes.lock();
+                let since = std::mem::replace(&mut *g, l);
+                g.extend(since);
+                return Err(e);
+            }
+        };
         self.counts[5].fetch_add(1, Relaxed);
         self.counts[6].fetch_add(l.len() as u64, Relaxed);
         self.counts[7].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-        Ok(Some(c.finish()))
+        Ok(Some(s))
     }
 
     /// The zero page's buffer (its LOD statistics past the page).
@@ -598,7 +665,7 @@ impl Space {
                 return Err(e);
             }
         };
-        let imp = Arc::new(Import { host, size, buffer: std::mem::ManuallyDrop::new(b), gpu: self.gpu, graves: self.graves.clone() });
+        let imp = Arc::new(Import { host, size, buffer: std::mem::ManuallyDrop::new(b), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
         let mut g = self.imports.lock();
         if let Some((&s, x)) = g.range(..host + size).next_back() {
             if s + x.size > host {
@@ -651,7 +718,7 @@ impl Space {
         if size == 0 || (guest | size) % grain != 0 || guest < PT_BASE || guest + size > SHADOW {
             return Err(format!("{guest:#x}+{size:#x} is not in whole windows of the table"));
         }
-        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone() });
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
         let mut g = self.change();
         if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
             return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
@@ -662,6 +729,41 @@ impl Space {
         }
         g.insert(guest, Place { guest, size, import: new, offset: 0 });
         Ok(())
+    }
+
+    /// The same for what may need `size` bytes and hardly ever does (a list as long as its longest): only the first `first` have memory of their own, until `grow`. (`gpu::Gpu::buffer_in_pages`.)
+    pub fn own_part(&self, guest: u64, size: u64, first: u64) -> Result<(), Said> {
+        let grain = 1u64 << self.table().1;
+        if size == 0 || (guest | size) % grain != 0 || guest < PT_BASE || guest + size > SHADOW {
+            return Err(format!("{guest:#x}+{size:#x} is not in whole windows of the table"));
+        }
+        let (buffer, grown) = self.gpu.buffer_in_pages(size, first)?;
+        let has = grown.has;
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Mutex::new(Some(grown)) });
+        let mut g = self.change();
+        if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
+            return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
+        }
+        self.pending.lock().zeros.push((new.clone(), 0, has.min(size)));
+        if !self.show(guest - PT_BASE, size, &new, 0) {
+            return Err(format!("{guest:#x}+{size:#x}: the table can't show memory at {:#x}", new.buffer.address));
+        }
+        g.insert(guest, Place { guest, size, import: new, offset: 0 });
+        Ok(())
+    }
+
+    /// How much of what `own_part` made at `guest` has memory of its own.
+    pub fn has(&self, guest: u64) -> Option<u64> {
+        self.find(guest)?.import.grown.lock().as_ref().map(|g| g.has)
+    }
+
+    /// The first `upto` bytes of it have, from now on; how many it is then.
+    pub fn grow(&self, guest: u64, upto: u64) -> Result<u64, Said> {
+        let p = self.find(guest).ok_or("nothing is there")?;
+        let mut g = p.import.grown.lock();
+        let g = g.as_mut().ok_or("it has all of its memory")?;
+        self.gpu.more(&p.import.buffer, g, upto)?;
+        Ok(g.has)
     }
 
     /// What waits to go into the card's own memory, submitted now. (Zeros first: nothing is cleared and filled in one go,
@@ -675,39 +777,44 @@ impl Space {
         if p.zeros.is_empty() && p.bytes.is_empty() {
             return Ok(());
         }
-        let mut c = self.gpu.commands_on(Queue::Copies)?;
-        // (Copies have an order only across a barrier: those of the last time come before these, zeros before what goes in their
-        // place, and what goes to one place twice in the order it was asked for.)
-        c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyTo);
-        c.barriers();
-        let zeros = !p.zeros.is_empty();
-        for (own, at, n) in p.zeros.drain(..) {
-            c.fill_buffer(&own.buffer, at, n, 0);
-        }
-        if let Some(from) = p.from.take() {
-            if zeros {
-                c.buffers(Access::CopyTo, Access::CopyTo);
-                c.barriers();
+        // (It has to go through, `Gpu::surely`: nobody asks for it a second time.)
+        let s = self.gpu.surely(Queue::Copies, &|c| {
+            // (Copies have an order only across a barrier: those of the last time come before these, zeros before what goes in their
+            // place, and what goes to one place twice in the order it was asked for.)
+            c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyTo);
+            c.barriers();
+            for (own, at, n) in &p.zeros {
+                c.fill_buffer(&own.buffer, *at, *n, 0);
             }
-            let mut taken: BTreeMap<(usize, u64), u64> = BTreeMap::new();
-            for (own, at, o, n) in p.bytes.drain(..) {
-                let who = Arc::as_ptr(&own) as usize;
-                if taken.range(..(who, at + n)).next_back().is_some_and(|(k, m)| k.0 == who && k.1 + m > at) {
+            if let Some(from) = &p.from {
+                if !p.zeros.is_empty() {
                     c.buffers(Access::CopyTo, Access::CopyTo);
                     c.barriers();
-                    taken.clear();
                 }
-                taken.insert((who, at), n);
-                c.copy_buffer(&from, o, &own.buffer, at, n);
+                let mut taken: BTreeMap<(usize, u64), u64> = BTreeMap::new();
+                for &(ref own, at, o, n) in &p.bytes {
+                    let who = Arc::as_ptr(own) as usize;
+                    if taken.range(..(who, at + n)).next_back().is_some_and(|(k, m)| k.0 == who && k.1 + m > at) {
+                        c.buffers(Access::CopyTo, Access::CopyTo);
+                        c.barriers();
+                        taken.clear();
+                    }
+                    taken.insert((who, at), n);
+                    c.copy_buffer(from, o, &own.buffer, at, n);
+                }
             }
-        }
-        p.at = 0;
-        if c.queue() == Queue::Main {
-            c.buffers(Access::CopyTo, Access::Work);
-            c.barriers();
-        }
+            if c.queue() == Queue::Main {
+                c.buffers(Access::CopyTo, Access::Work);
+                c.barriers();
+            }
+        })?;
         // (Submitted under the lock: in the order it was asked for. Nothing under way uses that memory.)
-        self.gpu.submit_for_all(Queue::Copies, vec![c.finish()], 0).map(|_| ())
+        let r = self.gpu.submit_for_all(Queue::Copies, vec![s], 0).map(|_| ());
+        p.at = 0;
+        p.zeros.clear();
+        p.bytes.clear();
+        p.from = None;
+        r
     }
 
     /// Bytes into the card's own memory at `guest`, there for the next `settle`'s submission and all after it.
@@ -750,57 +857,53 @@ impl Space {
         Ok(())
     }
 
-    /// The card's own memory at [guest, guest + size), whole windows, becomes memory of the process at `host`: with
-    /// `contents` what it holds once the work submitted so far is done comes back; `ready` puts the memory there (just
-    /// before it is written), and the card finds it there from the next submission on. (Work recorded but not submitted
-    /// yet still writes where it was: lost, once.) Its place on the card is kept for it (`back`).
+    /// The card's own memory at [guest, guest + size), whole windows, becomes memory of the process at `host`: with `contents` what it holds then, all work submitted before done with it. `ready` puts the
+    /// memory there, and once this returns the processor may use it. Its place on the card is kept for it (`back`).
+    ///
+    /// The card copies it in the same step that changes the table: what programs write goes to one place or the other, and nothing in between is lost. What is on its way and writes at the card's own address
+    /// (`Writes`) is waited for, a few milliseconds at most. (Until 2026-12-25 it was read back first and the table changed with the next submission; what was written meanwhile was lost.)
     ///
     /// # Safety
     /// [host, host + size) belongs to the caller from `ready` on, and stays until `imported` says no more.
     pub unsafe fn share(&self, guest: u64, host: u64, size: u64, contents: bool, ready: &dyn Fn() -> bool) -> Result<Home, Said> {
+        use std::sync::atomic::Ordering::SeqCst;
         let (own, at) = self.owned(guest, size)?;
         if size == 0 || (guest | size) % (1u64 << self.table().1) != 0 {
             return Err(format!("{guest:#x}+{size:#x} is not in whole windows"));
         }
-        let mut held = None;
-        if contents {
-            let back = self.gpu.readback_buffer(size)?;
-            let mut c = self.gpu.commands()?;
-            c.buffers(Access::Work, Access::CopyFrom);
-            c.barriers();
-            c.copy_buffer(&own.buffer, at, &back, 0, size);
-            c.buffers(Access::CopyTo, Access::Work);
-            c.barriers();
-            let mut failed = None;
-            let n = self.submit(vec![c.finish()], &mut |e| failed = Some(e))?;
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            if !self.gpu.wait(n) {
-                return Err("the card stopped answering".into());
-            }
-            held = Some(back);
-        }
         if !ready() {
             return Err(format!("no memory at {host:#x}+{size:#x}"));
-        }
-        if let Some(back) = held {
-            // SAFETY: the readback buffer, mapped, as large, the card done with it; the caller's memory.
-            unsafe { std::ptr::copy_nonoverlapping(back.ptr() as *const u8, host as *mut u8, size as usize) };
         }
         // SAFETY: the caller's promise.
         unsafe { self.import(host, size) }?;
         let imp = self.imports.lock().get(&host).cloned().ok_or("the import went at once")?;
-        let mut g = self.change();
-        self.cut(&mut g, guest, size)?;
-        self.show(guest - PT_BASE, size, &imp, 0);
-        g.insert(guest, Place { guest, size, import: imp, offset: 0 });
+        // (What waits to go into it comes first: `put`, `clear`.)
+        self.flush()?;
+        own.closing.fetch_add(1, SeqCst);
+        let t = std::time::Instant::now();
+        while own.writers.load(SeqCst) != 0 && t.elapsed() < CLOSING {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        let changed = || -> Result<(), Said> {
+            let mut g = self.change();
+            self.cut(&mut g, guest, size)?;
+            self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((imp.clone(), 0)), from: contents.then(|| (own.clone(), at)), _was: None });
+            g.insert(guest, Place { guest, size, import: imp.clone(), offset: 0 });
+            Ok(())
+        };
+        let r = changed();
+        own.closing.fetch_sub(1, SeqCst);
+        r?;
+        let n = self.now()?;
+        if contents && !self.gpu.wait(n) {
+            return Err("the card stopped answering".into());
+        }
         Ok(Home(own, at))
     }
 
     /// Memory of the process lent for [guest, guest + size) goes back to its place on the card from the next submission on,
     /// with what it holds then. The caller sees to it that the processor writes nothing there any more; the memory has to
-    /// stay until `imported` says no more.
+    /// stay until `imported` says no more. Before anything else is put there: `now`.
     pub fn back(&self, guest: u64, size: u64, home: &Home) -> Result<(), Said> {
         let mut g = self.change();
         match g.get(&guest) {
@@ -862,7 +965,7 @@ impl Space {
         if size == 0 || (guest | size) % grain != 0 {
             return Err(format!("{guest:#x}+{size:#x} is not in whole windows"));
         }
-        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone() });
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
         let mut g = self.change();
         let x = self.cut(&mut g, guest, size)?;
         self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((new.clone(), 0)), from: Some((x.import.clone(), x.offset + (guest - x.guest))), _was: None });
@@ -870,11 +973,88 @@ impl Space {
         Ok(())
     }
 
+    /// What changed so far goes to the card now, ahead of whatever is put there from here on. Needed after `back` and `moved`: they copy whole windows, and with the next submission only. What was `put` into
+    /// one of those in between went ahead of that, and the copy laid the window's old contents over it (found 2026-12-25: a small buffer made in a window just given back held what was there before, a
+    /// mesh's table of buffers for one, and programs went round in endless loops until the watchdog stopped them).
+    ///
+    /// Back comes the submission it is done with.
+    pub fn now(&self) -> Result<u64, Said> {
+        let _order = self.order.lock();
+        match self.settle()? {
+            Some(s) => self.gpu.submit_for_all(Queue::Main, vec![s], self.gpu.next_submission() - 1),
+            None => Ok(self.gpu.next_submission() - 1),
+        }
+    }
+
+    /// Stretches of the game's memory (address, size, hole), whole windows of the card's own, lie from the next submission on in the memory behind the free windows from `hole` on, with what they hold then;
+    /// those show nothing any more. All or none: false where something on its way writes to one of them at the card's own address (`Writes`). All work submitted before is done with them by then, in every
+    /// queue. (Work recorded with the card's address and submitted later still reads the old place: the caller keeps that for a while.) Before anything else is put there: `now`.
+    pub fn moved(&self, l: &[(u64, u64, u64)]) -> Result<bool, Said> {
+        // (What waits to go into them comes first: `put`, `clear`.)
+        self.flush()?;
+        let grain = 1u64 << self.table().1;
+        let mut g = self.change();
+        let place = |a: u64, n: u64| match g.range(..=a).next_back().map(|p| p.1).filter(|x| x.import.host == 0 && a + n <= x.guest + x.size) {
+            Some(x) => Ok((x.import.clone(), x.offset + (a - x.guest))),
+            None => Err(format!("{a:#x}+{n:#x} is no memory of the card's own")),
+        };
+        let mut from_to = Vec::with_capacity(l.len());
+        for &(guest, size, hole) in l {
+            if size == 0 || (guest | size | hole) % grain != 0 || guest < hole + size && hole < guest + size {
+                return Err(format!("{guest:#x}+{size:#x} to {hole:#x}: not whole windows apart from one another"));
+            }
+            let ((own, at), (free, to)) = (place(guest, size)?, place(hole, size)?);
+            if own.writers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Ok(false);
+            }
+            from_to.push(((own, at), (free, to)));
+        }
+        for (&(guest, size, hole), ((own, at), (free, to))) in l.iter().zip(from_to) {
+            self.cut(&mut g, guest, size)?;
+            self.cut(&mut g, hole, size)?;
+            let mut l = self.changes.lock();
+            l.push(Change { at: hole - PT_BASE, size, to: None, from: None, _was: Some(free.clone()) });
+            l.push(Change { at: guest - PT_BASE, size, to: Some((free.clone(), to)), from: Some((own, at)), _was: None });
+            drop(l);
+            g.insert(guest, Place { guest, size, import: free, offset: to });
+            self.join(&mut g, guest);
+        }
+        Ok(true)
+    }
+
+    /// Where game address `g` lies, for something that writes there at the card's own address: it stays there as long as the second is kept.
+    pub fn to_write(&self, g: u64) -> Option<(Place, Writes)> {
+        loop {
+            let v = self.version();
+            let p = self.find(g)?;
+            let w = Writes::new(&p.import);
+            // (Moved in between: looked up again. `moved` changes the version first and asks for writers then.)
+            if self.version() == v {
+                return Some((p, w));
+            }
+        }
+    }
+
+    /// The memory [guest, guest + size) has in the card's own shows behind the free windows from `hole` on again (`moved`), and nothing behind those of `guest`: nobody uses it any more.
+    pub fn given(&self, guest: u64, size: u64, hole: u64) -> Result<(), Said> {
+        let (own, at) = self.owned(guest, size)?;
+        let mut g = self.change();
+        if g.range(..hole + size).next_back().is_some_and(|x| x.1.guest + x.1.size > hole) {
+            return Err(format!("{hole:#x}+{size:#x}: something is mapped there"));
+        }
+        self.cut(&mut g, guest, size)?;
+        self.changes.lock().push(Change { at: guest - PT_BASE, size, to: None, from: None, _was: Some(own.clone()) });
+        self.show(hole - PT_BASE, size, &own, at);
+        g.insert(hole, Place { guest: hole, size, import: own, offset: at });
+        self.join(&mut g, hole);
+        Ok(())
+    }
+
     /// An experiment (`frame --flat`): all of the game's memory in one buffer of the card's as large as the table's span, each
     /// address where it lies in that; the windows `not` stay where they were for whoever asks `find`.
     pub fn flat(&self, not: &std::collections::HashSet<u64>) -> Result<u64, Said> {
         let g = self.places();
-        let all = Arc::new(Import { host: 0, size: PT_END - PT_BASE, buffer: std::mem::ManuallyDrop::new(self.gpu.span(PT_END - PT_BASE)?), gpu: self.gpu, graves: self.graves.clone() });
+        let all = Arc::new(Import { host: 0, size: PT_END - PT_BASE, buffer: std::mem::ManuallyDrop::new(self.gpu.span(PT_END - PT_BASE)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
         let parts: Vec<(u64, u64)> = g.iter().map(|p| (p.guest - PT_BASE, p.size.next_multiple_of(64 << 10))).collect();
         self.gpu.fill(&all.buffer, &parts)?;
         let mut c = self.gpu.commands()?;
@@ -963,13 +1143,13 @@ impl Space {
     /// The places, to change them.
     fn change(&self) -> parking_lot::RwLockWriteGuard<'_, BTreeMap<u64, Place>> {
         let g = self.places.write();
-        self.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         g
     }
 
     /// Changes whenever a place does: what `find` said before is right as long as this, read before it, stays.
     pub fn version(&self) -> u64 {
-        self.version.load(std::sync::atomic::Ordering::Acquire)
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Every stretch the table holds, by address (each keeps its import while the caller has it).

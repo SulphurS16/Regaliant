@@ -13,7 +13,7 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     MARKS,
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
 /// What a device can do beyond the base path.

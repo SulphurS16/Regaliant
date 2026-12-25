@@ -6,7 +6,7 @@ use super::{Gpu, Pipeline, err};
 use crate::{Access, Load, Queue, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 pub(crate) struct Recorder {
@@ -88,6 +88,10 @@ struct Held {
     /// The last submission it was part of.
     last: AtomicU64,
     begun: Begun,
+    /// The driver found no memory for it: it can't be sent.
+    broken: bool,
+    /// It was sent once.
+    sent: AtomicBool,
 }
 unsafe impl Send for Held {}
 unsafe impl Sync for Held {}
@@ -95,6 +99,11 @@ unsafe impl Sync for Held {}
 impl Submission {
     pub fn again(&self) -> bool {
         self.0.r.as_ref().is_some_and(|r| r.again)
+    }
+
+    /// The driver had no memory for all of it. It is left out wherever it is sent (`Gpu::submit`): whoever made it does without its work, or makes it again.
+    pub fn broken(&self) -> bool {
+        self.0.broken
     }
 }
 
@@ -189,7 +198,36 @@ fn points(q: Queue) -> &'static [vk::PipelineBindPoint] {
     }
 }
 
+/// `GPU_BREAK=<n>`, a test: every nth of a frame's recordings, and of those that have to go through (`sure`), is as if the driver had had no memory for it. `GPU_BREAK=s<n>`: only of the latter.
+fn breaks(sure: bool) -> bool {
+    static EVERY: std::sync::LazyLock<Option<(bool, u64)>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("GPU_BREAK").ok()?;
+        let n = v.trim().trim_start_matches('s');
+        n.parse().ok().filter(|&n| n > 0).map(|k| (n.len() < v.trim().len(), k))
+    });
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    EVERY.is_some_and(|(only, n)| (sure || !only) && (COUNT.fetch_add(1, Relaxed) + 1).is_multiple_of(n))
+}
+
 impl Gpu {
+    /// A recording for `queue` that `f` makes, again where the driver had no memory for it.
+    pub fn surely(&'static self, queue: Queue, f: &dyn Fn(&mut Commands)) -> Result<Submission, String> {
+        let from = Instant::now();
+        loop {
+            // (Small ones of the first queue have recorders of their own: `IDLE`.)
+            let mut c = self.recording(queue, false, queue != Queue::Main)?;
+            f(&mut c);
+            let s = c.finished(true, true);
+            if !s.broken() {
+                return Ok(s);
+            }
+            if from.elapsed() > super::PATIENT {
+                return Err("the driver has no memory for a recording".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A new recording for something small.
     pub fn commands(&'static self) -> Result<Commands, String> {
         self.recording(Queue::Main, false, false)
@@ -274,14 +312,14 @@ impl Gpu {
         unsafe {
             let mut r = match free {
                 Some(r) => {
-                    err("reset commands", self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
+                    self.patient("reset commands", || self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
                     r
                 }
                 None => {
                     self.recorders.fetch_add(1, Relaxed);
                     let family = self.families[queue as usize];
-                    let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
-                    let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
+                    let pool = self.patient("command pool", || self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
+                    let raw = self.patient("commands", || self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
                     Recorder { pool, raw, set: 0, copy: 0, queue, again, large, used: Instant::now() }
                 }
             };
@@ -290,7 +328,7 @@ impl Gpu {
             r.copy = copy;
             // (Its next submission may come before the last is done.)
             let flags = if again { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
-            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(flags)))?;
+            self.patient("begin commands", || self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(flags)))?;
             let cmd = r.raw;
             for &p in points(queue) {
                 self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[table], &[]);
@@ -347,8 +385,12 @@ impl Gpu {
 
     /// (With it held until it is sent: whoever submits meanwhile comes after.)
     fn send_small(&self, g: &mut Option<(Commands, u32)>) -> Result<(), String> {
-        if let Some((c, _)) = g.take() {
-            let n = self.sent_to(Queue::Main, vec![c.finish()], 0, &[], None)?;
+        if let Some((c, many)) = g.take() {
+            let s = c.finish();
+            if s.broken() {
+                crate::gpu_log!(2, "the driver had no memory for {many} uploads and copies of images, which are left out");
+            }
+            let n = self.sent_to(Queue::Main, vec![s], 0, &[], None)?;
             self.common[0].fetch_max(n, AcqRel);
         }
         Ok(())
@@ -359,7 +401,18 @@ impl Gpu {
         self.sent_to(queue, l, after, wait, signal)
     }
 
-    fn sent_to(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
+    fn sent_to(&self, queue: Queue, mut l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
+        // (**One the driver had no memory for must not be sent**: it holds launches of programs without what they need, and the card is lost with them, a write at address 0 and
+        // `CTA_THREAD_DIMENSION_ZERO` in Windows' log. 2026-12-25.)
+        l.retain(|s| !s.0.broken);
+        // (**Nor one again that was begun for once**: the driver may use up what it holds the first time. A picture in between that came back to a view it had left did so until 2026-12-25.)
+        for s in l.iter().filter(|s| s.0.sent.swap(true, AcqRel) && !s.again()) {
+            static TIMES: AtomicU64 = AtomicU64::new(0);
+            let n = TIMES.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::gpu_log!(2, "a recording begun for one submission is sent again (its last was {}, {n} times so far)", s.0.last.load(Acquire));
+            }
+        }
         let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.0.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
@@ -383,9 +436,22 @@ impl Gpu {
         let info = [if self.caps.reflex && frame != 0 { info.push_next(&mut belongs) } else { info }];
         // SAFETY: the queue is held; the recordings are finished, and submitted once but for those begun for more.
         l.iter().for_each(|s| self.table.used(s.0.r.as_ref().unwrap().copy, n));
-        let r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
+        let mut r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
+        // (No memory for it: nothing happened, and it may be asked again.)
+        let from = Instant::now();
+        while let Err(e @ (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) = r
+            && from.elapsed() < super::PATIENT
+        {
+            self.short("submit", e);
+            std::thread::sleep(Duration::from_millis(5));
+            // SAFETY: as above.
+            r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
+        }
         if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+            // (With the queues free again: what is said of it asks them how far they had come, `GPU_MARKS`. Held, that stood still for good, 2026-12-25.)
+            drop(q);
             self.lost();
+            return Err("submit: the device is lost".into());
         }
         err("submit", r)?;
         self.open.lock()[queue as usize].push_back(n);
@@ -433,11 +499,22 @@ impl Gpu {
 }
 
 impl Commands {
-    pub fn finish(mut self) -> Submission {
+    pub fn finish(self) -> Submission {
+        let large = self.r.as_ref().is_some_and(|r| r.large);
+        self.finished(large, false)
+    }
+
+    fn finished(mut self, breakable: bool, sure: bool) -> Submission {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
-        let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun }))
+        let mut r = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
+        if breakable && breaks(sure) {
+            r = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        if let Err(e) = r {
+            self.gpu.short("a recording", e);
+        }
+        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun, broken: r.is_err(), sent: AtomicBool::new(false) }))
     }
 
     pub fn gpu(&self) -> &'static Gpu {

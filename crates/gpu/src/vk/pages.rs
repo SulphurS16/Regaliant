@@ -5,7 +5,7 @@
 //! caller, a thread that loads. What a page holds comes after, as for any image. Pages an image no longer needs stay named by it until others take their place there: nobody reads them any more,
 //! as the caller promises when it drops `Pages`, and they go to another image once the device is done with all that was recorded before (`Garbage::Pages`).
 
-use super::{Garbage, Gpu, err};
+use super::{Buffer, Garbage, Gpu, Memory, err};
 use crate::{Image, ImageDesc, ImageKind, gpu_log, usage};
 use ash::vk;
 use parking_lot::Mutex;
@@ -30,8 +30,9 @@ pub(crate) struct Paged {
     tail_once: bool,
     /// Whether each slice's is there.
     tails: Mutex<Vec<bool>>,
-    /// The kind of memory it takes.
+    /// The kind of memory it takes; what its texels are.
     ty: u32,
+    aspect: vk::ImageAspectFlags,
 }
 
 /// Pages in a row: of block `block`, from `first` on.
@@ -59,6 +60,17 @@ impl Drop for Pages {
         }
     }
 }
+
+/// What of a buffer made by `buffer_in_pages` has memory of its own: so many bytes from its beginning.
+pub struct Grown {
+    pub has: u64,
+    ty: u32,
+    _own: Vec<Pages>,
+    _spare: Pages,
+}
+
+/// The memory all the rest of such a buffer lies over, again and again.
+pub const SPARE: u64 = 4 << 20;
 
 struct Block {
     raw: vk::DeviceMemory,
@@ -180,13 +192,16 @@ impl Gpu {
 
     /// An image like `image` makes, without memory: `fill_image` brings it, for the levels and slices named. What has none reads as zeros. Err: not for such an image, or not on this device.
     pub fn image_in_pages(&'static self, d: &ImageDesc) -> Result<Image, String> {
-        if !self.pages_on || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & (usage::COLOR | usage::DEPTH) != 0 {
+        // (Depths as well, but without a stencil plane, which would have pages of its own.)
+        let depth = d.usage & usage::DEPTH != 0;
+        if !self.pages_on || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & usage::COLOR != 0 || depth && !matches!(d.format.depth().0, 40 | 55) {
             return Err("no memory in pages for such an image".into());
         }
         let mut i = self.made_image(d, true)?;
         // SAFETY: the image just made; as many answers as it says there are.
         let (req, parts) = unsafe { (self.dev.get_image_memory_requirements(i.raw), self.dev.get_image_sparse_memory_requirements(i.raw)) };
-        let part = parts.iter().find(|p| p.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR));
+        let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let part = parts.iter().find(|p| p.format_properties.aspect_mask.contains(aspect));
         let refused = |why: &str| Err(format!("no memory in pages for {d:?}: {why}"));
         let Some(p) = part else { return refused("the device says nothing of its pages") };
         let g = p.format_properties.image_granularity;
@@ -204,6 +219,7 @@ impl Gpu {
             tail_once: once,
             tails: Mutex::new(vec![false; if once { 1 } else { d.layers.max(1) as usize }]),
             ty,
+            aspect,
         }));
         Ok(i)
     }
@@ -219,7 +235,9 @@ impl Gpu {
                 break;
             }
             let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
-            let mut info = vk::MemoryAllocateInfo::default().allocation_size(BLOCK as u64 * PAGE).memory_type_index(ty);
+            // (For buffers as well, which programs read by address.)
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut info = vk::MemoryAllocateInfo::default().allocation_size(BLOCK as u64 * PAGE).memory_type_index(ty).push_next(&mut flags);
             if self.memory.ranked() {
                 info = info.push_next(&mut rank);
             }
@@ -228,6 +246,73 @@ impl Gpu {
             self.pool.add(raw, ty, BLOCK);
         }
         Ok(p)
+    }
+
+    /// A buffer for what may take `size` bytes and hardly ever does, filled from its beginning: the first `first` have memory of their own, more once `more` is called, and all behind them lies over the same
+    /// `SPARE` bytes. So what suddenly needs more than it has finds that much room at once. Err: not on this device.
+    pub fn buffer_in_pages(&'static self, size: u64, first: u64) -> Result<(Buffer, Grown), String> {
+        use vk::BufferUsageFlags as U;
+        if !self.aliased || size % PAGE != 0 {
+            return Err("no such buffers on this device, or not of that size".into());
+        }
+        let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+        let sparse = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::SPARSE_ALIASED;
+        // SAFETY: plain object creation; the buffer just made.
+        let (raw, req) = unsafe {
+            let raw = err("a buffer in pages", self.dev.create_buffer(&self.buffer_info().size(size).usage(usage).flags(sparse), None))?;
+            (raw, self.dev.get_buffer_memory_requirements(raw))
+        };
+        let b = self.made(raw, Memory::NONE, size, "in pages");
+        let ty = self.memory.device_type(req.memory_type_bits).filter(|_| req.alignment == PAGE).ok_or_else(|| format!("pages of {} bytes", req.alignment))?;
+        let mut g = Grown { has: 0, ty, _own: Vec::new(), _spare: self.pages(ty, (SPARE / PAGE) as u32)? };
+        let mut binds = Vec::new();
+        while binds.iter().map(|b: &vk::SparseMemoryBind| b.size).sum::<u64>() < size {
+            let at = binds.iter().map(|b: &vk::SparseMemoryBind| b.size).sum();
+            binds.extend(self.behind(&g._spare, at, size));
+        }
+        self.lay(&b, &binds)?;
+        self.more(&b, &mut g, first)?;
+        Ok((b, g))
+    }
+
+    /// The first `upto` bytes of it have memory of their own from now on (what lay there is lost).
+    pub fn more(&'static self, b: &Buffer, g: &mut Grown, upto: u64) -> Result<(), String> {
+        let upto = upto.next_multiple_of(PAGE).min(b.size);
+        if upto <= g.has {
+            return Ok(());
+        }
+        let p = self.pages(g.ty, ((upto - g.has) / PAGE) as u32)?;
+        self.lay(b, &self.behind(&p, g.has, b.size))?;
+        g._own.push(p);
+        g.has = upto;
+        Ok(())
+    }
+
+    /// These pages one after another behind a buffer of `size` bytes, from `at` on.
+    fn behind(&self, p: &Pages, mut at: u64, size: u64) -> Vec<vk::SparseMemoryBind> {
+        let mut l = Vec::new();
+        for r in &p.runs {
+            let n = (r.count as u64 * PAGE).min(size - at);
+            if n > 0 {
+                l.push(vk::SparseMemoryBind::default().resource_offset(at).size(n).memory(self.pool.raw(r.block)).memory_offset(r.first as u64 * PAGE));
+                at += n;
+            }
+        }
+        l
+    }
+
+    fn lay(&self, b: &Buffer, binds: &[vk::SparseMemoryBind]) -> Result<(), String> {
+        let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(binds)];
+        // SAFETY: a buffer made for it, whole pages inside it, memory of ours; the call waited for.
+        unsafe {
+            let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
+            let r = self.binding(|q| self.dev.queue_bind_sparse(q, &[vk::BindSparseInfo::default().buffer_binds(&buffers)], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+            self.dev.destroy_fence(fence, None);
+            if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.lost();
+            }
+            err("pages put behind a buffer", r)
+        }
     }
 
     /// Memory of its own behind the levels and slices named of an image made by `image_in_pages`, whatever lay there before; the device sees it when this returns. (The smallest levels lie together
@@ -275,7 +360,7 @@ impl Gpu {
                     let (x0, y0) = (x * p.tile[0], y * p.tile[1]);
                     binds.push(
                         vk::SparseImageMemoryBind::default()
-                            .subresource(vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: m, array_layer: s })
+                            .subresource(vk::ImageSubresource { aspect_mask: p.aspect, mip_level: m, array_layer: s })
                             .offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
                             .extent(vk::Extent3D { width: (cw * p.tile[0]).min(w - x0), height: (ch * p.tile[1]).min(h - y0), depth: 1 })
                             .memory(memory)

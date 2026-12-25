@@ -187,6 +187,8 @@ struct Clock {
     at: Option<Instant>,
     /// Frame steps in a row that found no new flip.
     starved: u32,
+    /// When the last frame step was.
+    last: Option<Instant>,
     /// The last times between flips taken (s), newest last.
     intervals: VecDeque<f64>,
     /// The frame limit's time a frame as held (s; 0: none), for the exact step while the
@@ -268,7 +270,10 @@ impl Clock {
     /// without a step: a load); the time to this moment when no flip came for three frame
     /// steps or a quarter second (frame steps without flips). Also the flip taken, the newest
     /// one, and what happened (0 a flip's time, 1 no new flip, 2 a skip).
-    fn advance(&mut self, now: Instant) -> (f64, u64, u64, u8) {
+    /// `held`: how long the frame was held back on purpose (`latency`). Flips that ran ahead because of that
+    /// are of frames that were stepped long ago: they are left out, and their time isn't added to one step.
+    fn advance(&mut self, now: Instant, held: Duration) -> (f64, u64, u64, u8) {
+        let idle = self.last.replace(now).map_or(Duration::ZERO, |l| now.saturating_duration_since(l).saturating_sub(held));
         let Some((newest, newest_at, _)) = crate::hle::libs::videoout::latest_flip() else {
             // (No flips yet: real time.)
             let iv = self.at.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f64());
@@ -281,6 +286,11 @@ impl Clock {
             return (0.0, newest, newest, 2);
         };
         let lag = || now.saturating_duration_since(at) > Duration::from_millis(250);
+        let before = if newest > self.flip + 3 && idle < Duration::from_millis(100) { crate::hle::libs::videoout::flip_time(newest - 1) } else { None };
+        if let Some(before) = before {
+            (self.flip, self.at, self.starved) = (newest, Some(newest_at), 0);
+            return (newest_at.saturating_duration_since(before).as_secs_f64(), newest, newest, 0);
+        }
         let (to, flip, what) = if newest > self.flip + 3 {
             (newest_at, newest, 2)
         } else if newest > self.flip {
@@ -359,12 +369,12 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     }
     crate::loading::frame();
     crate::background::wait();
-    crate::latency::begin();
+    let held = crate::latency::begin();
     let now = Instant::now();
     let title = rdf(timer + T_STEP);
     let mut g = STATE.lock();
     let Some(s) = g.as_mut() else { return };
-    let (interval, flip, newest, what) = s.clock.advance(now);
+    let (interval, flip, newest, what) = s.clock.advance(now, held);
     match what {
         1 => s.starved += 1,
         2 => s.resyncs += 1,

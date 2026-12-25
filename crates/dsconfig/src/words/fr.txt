@@ -53,6 +53,10 @@ Performance Overlay	Infos de performances
 Shows the frame rate and more in the corner.	Affiche les images par seconde et plus dans le coin.
 Invert Mouse Y	Inverser la souris Y
 Moving the mouse forward looks down.	Avancer la souris regarde vers le bas.
+Vertical Sensitivity	Sensibilité verticale
+How fast the mouse looks up and down, compared to left and right.	À quelle vitesse la souris regarde en haut et en bas par rapport aux côtés.
+Invert Mouse X	Inverser la souris X
+Moving the mouse left looks right.	La souris à gauche regarde à droite.
 Menu & HUD Size	Taille des menus et ATH
 The size of the menus and the HUD.	La taille des menus et de l'ATH.
 HUD Edge Distance	Marge de l'ATH

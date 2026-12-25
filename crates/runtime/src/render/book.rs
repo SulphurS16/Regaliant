@@ -36,7 +36,12 @@ impl Book {
     /// A free stretch that holds `size`, and whether anything lay there before: in the fullest piece that has one, so that the others
     /// empty and can go (`empty`), the smallest there, so that the large ones stay whole.
     pub fn take(&mut self, size: u64) -> Option<(u64, bool)> {
-        let (_, _, at) = self.free.iter().filter(|x| x.1 .0 >= size).map(|(&at, x)| (self.room[&self.piece(at)], x.0, at)).min()?;
+        self.take_beside(size, u64::MAX)
+    }
+
+    /// The same, but not in the piece `not`.
+    pub fn take_beside(&mut self, size: u64, not: u64) -> Option<(u64, bool)> {
+        let (_, _, at) = self.free.iter().filter(|x| x.1 .0 >= size).map(|(&at, x)| (self.piece(at), x.0, at)).filter(|x| x.0 != not).map(|(p, n, at)| (self.room[&p], n, at)).min()?;
         let (n, used) = self.free.remove(&at)?;
         *self.room.get_mut(&self.piece(at))? -= size;
         if n > size {
@@ -80,6 +85,40 @@ impl Book {
         gone
     }
 
+    /// Pieces that hold something and could hold a quarter more at least, the emptiest first: where each lies, its size, how much of it is in use. Only those whose contents the others have room for, with
+    /// half as much to spare (the holes are of all sizes).
+    pub fn loose(&self) -> Vec<(u64, u64, u64)> {
+        let all: u64 = self.room.values().sum();
+        let mut l: Vec<(u64, u64, u64)> = self.pieces.iter().map(|(&a, &n)| (a, n, n - self.room[&a])).filter(|&(a, n, used)| used > 0 && used <= n / 4 * 3 && all - self.room[&a] >= used / 2 * 3).collect();
+        l.sort_unstable_by_key(|x| (x.2, x.0));
+        l
+    }
+
+    /// The same for a test: any piece with something in it but the largest, by turns.
+    pub fn any(&self, turn: usize) -> Option<(u64, u64, u64)> {
+        let l: Vec<_> = self.pieces.iter().map(|(&a, &n)| (a, n, n - self.room[&a])).filter(|x| x.2 > 0 && x.1 <= 32 << 20).collect();
+        l.get(turn % l.len().max(1)).copied()
+    }
+
+    /// Where the pieces in [a, a + n) lie, and their sizes.
+    pub fn within(&self, a: u64, n: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.pieces.range(a..a + n).map(|(&a, &n)| (a, n))
+    }
+
+    /// The piece at `at` is none of ours any more, whatever lies in it.
+    pub fn remove(&mut self, at: u64) {
+        if let Some(n) = self.pieces.remove(&at) {
+            self.room.remove(&at);
+            let gone: Vec<u64> = self.free.range(at..at + n).map(|x| *x.0).collect();
+            gone.iter().for_each(|a| drop(self.free.remove(a)));
+        }
+    }
+
+    /// Whether `at` lies in one of its pieces.
+    pub fn has(&self, at: u64) -> bool {
+        self.pieces.range(..=at).next_back().is_some_and(|p| at < p.0 + p.1)
+    }
+
     /// How many pieces, and their bytes.
     pub fn pieces(&self) -> usize {
         self.pieces.len()
@@ -118,6 +157,23 @@ mod tests {
         b.give(l[2], 0x4_0000);
         assert_eq!(b.free, BTreeMap::from([(0x10_0000, (0x10_0000, true))]));
         assert_eq!((b.pieces(), b.bytes()), (2, 0x14_0000));
+    }
+
+    /// The emptiest piece whose contents fit elsewhere is named, its contents get places in the others, and it can go.
+    #[test]
+    fn the_emptiest_piece_can_go() {
+        let mut b = Book::new();
+        (0..3).for_each(|k| b.add(k * 0x10_0000, 0x10_0000, false));
+        let l: Vec<u64> = [0x8_0000, 0x8_0000, 0x8_0000, 0x8_0000, 0x3_0000, 0x1_0000].iter().map(|&n| b.take(n).unwrap().0).collect();
+        assert_eq!(l, [0, 0x8_0000, 0x10_0000, 0x18_0000, 0x20_0000, 0x23_0000]);
+        assert_eq!(b.loose(), [], "the others are full");
+        b.give(l[1], 0x8_0000);
+        assert_eq!(b.loose(), [(0x20_0000, 0x10_0000, 0x4_0000), (0, 0x10_0000, 0x8_0000)]);
+        assert_eq!((b.take_beside(0x3_0000, 0x20_0000), b.take_beside(0x1_0000, 0x20_0000)), (Some((0x8_0000, true)), Some((0xB_0000, true))));
+        assert_eq!(b.take_beside(0x8_0000, 0x20_0000), None);
+        b.remove(0x20_0000);
+        assert_eq!((b.pieces(), b.bytes(), b.take(0x5_0000)), (2, 0x20_0000, None));
+        assert_eq!(b.within(0, 0x20_0000).collect::<Vec<_>>(), [(0, 0x10_0000), (0x10_0000, 0x10_0000)]);
     }
 
     /// The fullest piece is filled first, and what empties goes, but for a spare one.

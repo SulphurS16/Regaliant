@@ -53,6 +53,10 @@ Performance Overlay	Suorituskykynäyttö
 Shows the frame rate and more in the corner.	Näyttää kuvataajuuden ja muuta kulmassa.
 Invert Mouse Y	Käänteinen hiiri Y
 Moving the mouse forward looks down.	Hiiri eteenpäin katsoo alas.
+Vertical Sensitivity	Pystyherkkyys
+How fast the mouse looks up and down, compared to left and right.	Kuinka nopeasti hiiri katsoo ylös ja alas verrattuna sivuille.
+Invert Mouse X	Käänteinen hiiri X
+Moving the mouse left looks right.	Hiiri vasemmalle katsoo oikealle.
 Menu & HUD Size	Valikoiden ja HUDin koko
 The size of the menus and the HUD.	Valikoiden ja HUDin koko.
 HUD Edge Distance	HUD-reunaväli

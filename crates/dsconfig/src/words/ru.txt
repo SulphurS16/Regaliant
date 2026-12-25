@@ -53,6 +53,10 @@ Performance Overlay	Оверлей статистики
 Shows the frame rate and more in the corner.	Показывает в углу частоту кадров и другое.
 Invert Mouse Y	Инверсия мыши по Y
 Moving the mouse forward looks down.	Движение мыши вперед опускает взгляд вниз.
+Vertical Sensitivity	Чувствительность по Y
+How fast the mouse looks up and down, compared to left and right.	Как быстро мышь смотрит вверх и вниз по сравнению со сторонами.
+Invert Mouse X	Инверсия мыши по X
+Moving the mouse left looks right.	Движение мыши влево поворачивает взгляд вправо.
 Menu & HUD Size	Размер меню и HUD
 The size of the menus and the HUD.	Размер меню и интерфейса.
 HUD Edge Distance	Отступ интерфейса

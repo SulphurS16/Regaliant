@@ -42,7 +42,7 @@ impl Fault {
         if let Some((size, what, n)) = self.there.lock().remove(&address) {
             let mut g = self.gone.lock();
             g.push_back((address, size, what, n));
-            if g.len() > 2000 {
+            if g.len() > 20_000 {
                 g.pop_front();
             }
         }
@@ -90,6 +90,13 @@ impl Gpu {
             for v in own.iter().take(n.vendor_info_count as usize) {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);
             }
+        }
+        // (Where Windows' log names an address, `ESR 0x40702c=<address / 256>` of a launch the card refused, this tells whose it was.)
+        if let Some(f) = std::env::var_os("GPU_LOST_FILE") {
+            let mut l: Vec<String> = self.fault.there.lock().iter().map(|(a, (n, w, s))| format!("there {a:x} {n:x} {w} {s}")).collect();
+            l.extend(self.fault.gone.lock().iter().map(|(a, n, w, s)| format!("gone {a:x} {n:x} {w} {s}")));
+            l.push(format!("submitted {} finished {}", self.submitted.load(Relaxed), self.finished.load(Relaxed)));
+            let _ = std::fs::write(f, l.join("\n"));
         }
         if let Some(m) = &self.fault.marks {
             let queues = *self.queue.lock();

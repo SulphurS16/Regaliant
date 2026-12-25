@@ -1,0 +1,10 @@
+[package]
+name = "probe"
+description = "The graphics card the renderer would take, and how fast it is, before there is a renderer: for the settings of a first start"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "loaded", "debug"] }

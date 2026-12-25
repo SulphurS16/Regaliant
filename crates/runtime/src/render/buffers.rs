@@ -27,6 +27,13 @@
 //! what keeps coming back stays with the processor, as do its maker's next ones. What the processor is known to fill
 //! first is lent from the start.
 //!
+//! **They move together** where the card's memory is nearly full (`All::tidy`). An area leaves its pieces of memory with holes everywhere: after some of them 967 of 1,658 MiB were in use (2026-12-25). What
+//! lies in the emptiest piece goes into holes of the others, its addresses stay (`Space::moved`), and the piece goes back to the card.
+//!
+//! **The longest lists have memory only where they are used** where the card has little of it (`PARTLY`, `watch`). The engine makes them for the worst that can come: 112 MiB of indices its culling leaves,
+//! 158 for what it tessellates, of which a place uses one or two. An eighth of each has memory of its own, and twice as much as soon as half of that is used; what goes beyond meanwhile isn't lost
+//! (`gpu::Gpu::buffer_in_pages`).
+//!
 //! `DS_RENDER_OWN=0`: none of this, to compare. `DS_RENDER_OWN=check`: whether the processor changes a mesh's streams
 //! after they were copied, looked at in every status report.
 
@@ -39,9 +46,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Where they lie: addresses inside the table's span that the game's own mappings don't come near (its highest is
-/// 0x14_7810_0000).
-pub(super) const FROM: u64 = 0x17_0000_0000;
+/// 0x14_7810_0000). Several times as many as there is memory for: a piece what lay in has moved out of keeps its own (`All::away`),
+/// up to `AWAY` of them.
+pub(super) const FROM: u64 = 0x15_8000_0000;
 const UPTO: u64 = 0x17_F000_0000;
+const AWAY: u64 = 5 << 30;
 /// Each takes whole windows of the table, so that one can go back to shared memory without the others. Small ones share
 /// windows with others of the same maker (4,472 of the courtyard's 5,778 hold 96 or 160 bytes).
 const GRAIN: u64 = 1 << rdna::translate::WINDOW_SHIFT;
@@ -89,6 +98,7 @@ const TIMES: u32 = 4;
 /// How often that is looked after, and how much goes back at a time (the card copies it between two frames).
 const TEND: Duration = Duration::from_millis(20);
 const AT_ONCE: u64 = 4 << 20;
+const LATER: Duration = Duration::from_secs(10);
 
 /// Makers whose buffers the processor uses all the time, whatever their flags say: where their call returns to (as the
 /// touches told, 2026-12-22, the courtyard).
@@ -96,12 +106,20 @@ const AT_ONCE: u64 = 4 << 20;
 /// - 0x9f67dc: 32 bytes written at 0x9f6b96.
 const SHARED: &[u64] = &[0xa2df52, 0x9f67dc];
 
+/// Makers of lists that are as long as the longest there can ever be, filled from their beginning anew in every frame: the indices the static world's culling leaves, the tessellation's indices, corners and
+/// work, the decals'.
+const PARTLY: [u64; 5] = [0x902e72, 0xa2a464, 0xa2a432, 0xa2a4be, 0xa5449a];
+/// `DS_RENDER_PART=<n>`: 0 they have all of their memory, 1 a part whatever the card has. Else where the system lets us have less than this.
+const LITTLE: u64 = 10 << 30;
+
 struct Buf {
     /// What it takes (rounded up).
     size: u64,
     /// It lies in a window of its maker's.
     small: bool,
     maker: u64,
+    /// Which of the two books its place is in (`All::books`).
+    book: usize,
 }
 
 /// Windows lent to the processor (a large buffer's all, or one of small ones): the memory, their place on the card, since
@@ -122,9 +140,10 @@ struct Made {
 }
 
 struct All {
-    book: Book,
-    /// Each maker's windows for small ones.
-    small: BTreeMap<u64, Book>,
+    /// What stays as it was made, whose pieces can move (`All::tidy`); what the card writes, whose can't.
+    books: [Book; 2],
+    /// Each maker's windows for small ones, in either book.
+    small: BTreeMap<(u64, usize), Book>,
     live: BTreeMap<u64, Buf>,
     /// Given up, and the flip from which on their places can be used again.
     resting: VecDeque<(u64, Buf, u64)>,
@@ -141,12 +160,27 @@ struct All {
     returned: (u64, u64),
     /// Pieces of the card's memory given back, their bytes.
     gone: (u64, u64),
-    /// No more of them, and why.
-    full: Option<String>,
+    /// What was moved (a buffer, or a window of small ones): its address, and the places in the book whose memory it has; the same the other way round, with its size.
+    lies: BTreeMap<u64, u64>,
+    guests: BTreeMap<u64, (u64, u64)>,
+    /// Pieces whose memory went back though their addresses still name what was moved out of them: where, how large, how many are left.
+    away: BTreeMap<u64, (u64, u32)>,
+    /// Their memory, until no work recorded before can read it any more.
+    old: Vec<(agc::space::Place, u64)>,
+    /// How much was moved, their bytes; one could not be: none are any more.
+    moved: (u64, u64),
+    stuck: bool,
+    /// How often one waited because something wrote to it.
+    busy: u64,
+    /// Those with a part of their memory (`PARTLY`): address and size; what of them is being looked at, and since when.
+    partly: Vec<(u64, u64)>,
+    look: Option<(gpulayer::Buffer, u64, Vec<u64>)>,
+    /// No more of them, why, and since when: asked again after `LATER`, an area later there may be room.
+    full: Option<(String, Instant)>,
 }
 
 static ALL: Mutex<All> = Mutex::new(All {
-    book: Book::new(),
+    books: [Book::new(), Book::new()],
     small: BTreeMap::new(),
     live: BTreeMap::new(),
     resting: VecDeque::new(),
@@ -158,6 +192,15 @@ static ALL: Mutex<All> = Mutex::new(All {
     stay: BTreeMap::new(),
     returned: (0, 0),
     gone: (0, 0),
+    lies: BTreeMap::new(),
+    guests: BTreeMap::new(),
+    away: BTreeMap::new(),
+    old: Vec::new(),
+    moved: (0, 0),
+    stuck: false,
+    busy: 0,
+    partly: Vec::new(),
+    look: None,
     full: None,
 });
 /// One past the last address of theirs (0: there are none): asked at every fault and every free.
@@ -245,19 +288,19 @@ fn windows(book: &mut Book, space: &agc::space::Space, size: u64) -> Result<(u64
 
 impl All {
     /// A place for `size` bytes (rounded up already), holding zeros as new memory of the console's would.
-    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool) -> Result<u64, String> {
+    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, book: usize) -> Result<u64, String> {
         let (at, used) = if small {
-            let own = self.small.entry(maker).or_insert_with(Book::new);
+            let own = self.small.entry((maker, book)).or_insert_with(Book::new);
             match own.take(size) {
                 Some(x) => x,
                 None => {
-                    let (at, used) = windows(&mut self.book, space, GRAIN)?;
+                    let (at, used) = windows(&mut self.books[book], space, GRAIN)?;
                     own.add(at, GRAIN, used);
                     own.take(size).ok_or("a new window without room")?
                 }
             }
         } else {
-            windows(&mut self.book, space, size)?
+            windows(&mut self.books[book], space, size)?
         };
         if used {
             let lo = at & !(GRAIN - 1);
@@ -281,17 +324,210 @@ impl All {
                 return;
             }
             if b.small {
-                if let Some(own) = self.small.get_mut(&b.maker) {
+                if let Some(own) = self.small.get_mut(&(b.maker, b.book)) {
                     own.give(at, b.size);
                     // (Its windows that empty are anybody's again, but for one.)
-                    for (w, n) in own.empty(GRAIN) {
-                        if self.lent.contains_key(&w) { own.add(w, n, true) } else { self.book.give(w, n) }
+                    let empty = own.empty(GRAIN);
+                    for (w, n) in empty {
+                        if !self.lent.contains_key(&w) {
+                            self.free(w, n);
+                        } else if let Some(own) = self.small.get_mut(&(b.maker, b.book)) {
+                            own.add(w, n, true);
+                        }
                     }
                 }
             } else {
-                self.book.give(at, b.size);
+                self.free(at, b.size);
             }
         }
+    }
+
+    /// A list with an eighth of its memory. None: not on this card.
+    fn part(&mut self, space: &agc::space::Space, size: u64) -> Option<u64> {
+        let at = crate::mem::MEM.lock().alloc_addresses(FROM, UPTO, size, false, "the card's own buffers").ok()?;
+        if let Err(e) = space.own_part(at, size, (size / 8).max(4 << 20)) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::info!("render: buffers: the longest lists have all of their memory: {e}"));
+            crate::mem::MEM.lock().free_addresses(at, size);
+            return None;
+        }
+        END.fetch_max(at + size, Relaxed);
+        self.partly.push((at, size));
+        Some(at)
+    }
+
+    /// Whether one of those is getting full: a few words from places in the second half of what it has are read back (what a longer frame left there stays, so none is missed), and where any holds something
+    /// it gets twice as much.
+    fn watch(&mut self, space: &agc::space::Space, gpu: &'static gpulayer::Gpu) {
+        const WORDS: u64 = 1 << 10;
+        const AT: [u64; 5] = [16, 20, 24, 28, 32];
+        if let Some((back, n, of)) = self.look.take() {
+            if gpu.finished() < n {
+                self.look = Some((back, n, of));
+                return;
+            }
+            // SAFETY: mapped, as large as was asked for, the card done with it.
+            let words = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, of.len() * AT.len() * WORDS as usize / 4) };
+            for (k, &at) in of.iter().enumerate() {
+                let used = words.chunks(AT.len() * WORDS as usize / 4).nth(k).is_some_and(|w| w.iter().any(|&w| w != 0));
+                let Some(has) = space.has(at).filter(|_| used) else { continue };
+                match space.grow(at, has * 2) {
+                    Ok(now) => crate::info!("render: buffers: the list at {at:#x} has {} MiB from now on, half of {} were in use", now >> 20, has >> 20),
+                    Err(e) => crate::warn!("render: buffers: the list at {at:#x} can't grow: {e}"),
+                }
+            }
+            return;
+        }
+        let of: Vec<(u64, u64)> = self.partly.iter().filter_map(|&(at, size)| Some((at, space.has(at).filter(|&h| h < size)?))).collect();
+        if of.is_empty() {
+            return;
+        }
+        let ask = || -> Result<(gpulayer::Buffer, u64), String> {
+            let back = gpu.readback_buffer(of.len() as u64 * AT.len() as u64 * WORDS)?;
+            let mut c = gpu.commands()?;
+            c.buffers(gpulayer::Access::Work, gpulayer::Access::CopyFrom);
+            c.barriers();
+            let mut to = 0;
+            for &(at, has) in &of {
+                let p = space.find(at).ok_or("a list is gone")?;
+                for k in AT {
+                    // (The last: right behind what it has.)
+                    c.copy_buffer(p.import.buffer(), (has / 32 * k) & !255, &back, to, WORDS);
+                    to += WORDS;
+                }
+            }
+            Ok((back, space.submit(vec![c.finish()], &mut |e| crate::warn!("render: buffers: {e}"))?))
+        };
+        match ask() {
+            Ok((back, n)) => self.look = Some((back, n, of.iter().map(|x| x.0).collect())),
+            Err(e) => {
+                crate::warn!("render: buffers: the longest lists can't be looked at any more: {e}");
+                self.partly.clear();
+            }
+        }
+    }
+
+    /// The place at `at` is free again: its own, or the one it was moved to.
+    fn free(&mut self, at: u64, size: u64) {
+        if let Some(k) = self.partly.iter().position(|x| x.0 == at) {
+            self.partly.swap_remove(k);
+            if let Some(space) = super::space() {
+                space.unmap(at, size);
+                crate::mem::MEM.lock().free_addresses(at, size);
+            }
+            return;
+        }
+        let mut give = |at: u64| self.books.iter_mut().filter(|b| b.has(at)).for_each(|b| b.give(at, size));
+        let Some(hole) = self.lies.remove(&at) else { return give(at) };
+        let Some(space) = super::space() else { return };
+        match space.given(at, size, hole) {
+            Ok(()) => give(hole),
+            // (Lost for the rest of the session: nothing else may come to lie there.)
+            Err(e) => return crate::error!("render: buffers: the place of {at:#x}+{size:#x} at {hole:#x} can't be used again: {e}"),
+        }
+        self.guests.remove(&hole);
+        let Some((&piece, left)) = self.away.range_mut(..=at).next_back() else { return };
+        left.1 -= 1;
+        if left.1 == 0 {
+            let n = left.0;
+            self.away.remove(&piece);
+            space.unmap(piece, n);
+            crate::mem::MEM.lock().free_addresses(piece, n);
+        }
+    }
+
+    /// What lies in the emptiest piece of the card's memory goes into the holes of others, and the piece back to the card: one, if there is one like that.
+    fn tidy(&mut self, space: &agc::space::Space) -> bool {
+        if self.away.values().map(|a| a.0).sum::<u64>() > AWAY {
+            return false;
+        }
+        // (**Only what never changes.** A recording names indices and arguments where they lie on the card, and the programs before them in the same recording write them through the table: one recorded
+        // before a move and sent after it would draw with the last frame's. It is little that this leaves: 130 MiB more where the most is in use, 2026-12-25.)
+        let mut l: Vec<_> = (0..if moves() == 4 { 2 } else { 1 }).flat_map(|k| self.books[k].loose().into_iter().map(move |l| (k, l))).collect();
+        if matches!(moves(), 2 | 3) {
+            static TURN: AtomicU64 = AtomicU64::new(0);
+            let t = TURN.fetch_add(1, Relaxed) as usize;
+            let k = if moves() == 3 { t % 2 } else { 0 };
+            l = self.books[k].any(t).map(|x| (k, x)).into_iter().collect();
+            // (Room for it, in a piece of its own.)
+            if let Ok((at, _)) = windows(&mut self.books[k], space, PIECE) {
+                self.books[k].give(at, PIECE);
+            }
+        }
+        for (k, (piece, n, used)) in l {
+            // (Not while the processor has some of it.)
+            if self.lent.range(piece..piece + n).next().is_some() || self.guests.range(piece..piece + n).any(|g| self.lent.contains_key(&g.1.0)) {
+                continue;
+            }
+            // All that lies there: its address, its size, its place in the book.
+            let mut all: Vec<(u64, u64, u64)> = self.live.range(piece..piece + n).filter(|x| !x.1.small).map(|(&a, b)| (a, b.size, a)).collect();
+            all.extend(self.small.values().flat_map(|b| b.within(piece, n)).map(|(a, n)| (a, n, a)));
+            all.extend(self.guests.range(piece..piece + n).map(|(&h, &(a, n))| (a, n, h)));
+            // (Something large that was given up still rests there.)
+            if all.iter().map(|x| x.1).sum::<u64>() != used {
+                continue;
+            }
+            let Some(memory) = all.first().and_then(|x| space.find(x.0)) else { continue };
+            all.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+            let mut places = Vec::with_capacity(all.len());
+            for x in &all {
+                match self.books[k].take_beside(x.1, piece) {
+                    Some(h) => places.push(h.0),
+                    None => break,
+                }
+            }
+            if places.len() < all.len() {
+                places.iter().zip(&all).for_each(|(&h, x)| self.books[k].give(h, x.1));
+                continue;
+            }
+            let moves: Vec<(u64, u64, u64)> = all.iter().zip(&places).map(|(x, &h)| (x.0, x.1, h)).collect();
+            match space.moved(&moves) {
+                Ok(true) => {}
+                // (Something on its way writes there at the card's own address: another time.)
+                Ok(false) => {
+                    places.iter().zip(&all).for_each(|(&h, x)| self.books[k].give(h, x.1));
+                    self.busy += 1;
+                    continue;
+                }
+                Err(e) => {
+                    crate::error!("render: buffers: the piece at {piece:#x} could not move, and none do any more: {e}");
+                    self.stuck = true;
+                    return false;
+                }
+            }
+            let mut own = Vec::new();
+            for (&(a, size, was), &h) in all.iter().zip(&places) {
+                self.guests.remove(&was);
+                self.lies.insert(a, h);
+                self.guests.insert(h, (a, size));
+                self.moved = (self.moved.0 + 1, self.moved.1 + size);
+                if was == a {
+                    own.push((a, size));
+                }
+            }
+            if let Err(e) = space.now() {
+                crate::error!("render: buffers: what moved together could not be told to the card: {e}");
+            }
+            // Its addresses show nothing now but where something was that has moved.
+            own.sort_unstable();
+            let mut at = piece;
+            for &(a, size) in own.iter().chain([&(piece + n, 0)]) {
+                if a > at {
+                    space.unmap(at, a - at);
+                }
+                at = a + size;
+            }
+            self.books[k].remove(piece);
+            if own.is_empty() {
+                crate::mem::MEM.lock().free_addresses(piece, n);
+            } else {
+                self.away.insert(piece, (n, own.len() as u32));
+            }
+            self.old.push((memory, crate::host::FRAMES.load(Relaxed) + REST));
+            self.gone = (self.gone.0 + 1, self.gone.1 + n);
+            return true;
+        }
+        false
     }
 
     /// Windows [lo, hi) are the processor's for a while, with `contents` what the card holds there.
@@ -348,7 +584,7 @@ const SWEEP: Duration = Duration::from_secs(2);
 
 /// Looks after what is lent, and after what isn't needed any more, for as long as the game runs.
 fn tend() {
-    let mut swept = Instant::now();
+    let (mut swept, mut ticks) = (Instant::now(), 0u32);
     loop {
         std::thread::sleep(TEND);
         let Some(space) = super::space() else { continue };
@@ -356,11 +592,27 @@ fn tend() {
         if swept.elapsed() >= SWEEP {
             swept = Instant::now();
             g.wake();
-            for (at, n) in g.book.empty(PIECE) {
+            // (One of each kind stays, unless the card is nearly full.)
+            let spare = if super::gpu().is_some_and(|g| g.tight()) { 0 } else { PIECE };
+            for (at, n) in [0, 1].into_iter().flat_map(|k| g.books[k].empty(spare)).collect::<Vec<_>>() {
                 space.unmap(at, n);
                 crate::mem::MEM.lock().free_addresses(at, n);
                 g.gone = (g.gone.0 + 1, g.gone.1 + n);
             }
+        }
+        if !g.stuck && (matches!(moves(), 2 | 3) || moves() != 0 && ticks % 10 == 0 && super::gpu().is_some_and(|g| g.tight())) {
+            g.wake();
+            g.tidy(space);
+        }
+        if ticks % 5 == 0 && !g.partly.is_empty() {
+            if let Some(gpu) = super::gpu() {
+                g.watch(space, gpu);
+            }
+        }
+        ticks += 1;
+        if !g.old.is_empty() {
+            let flip = crate::host::FRAMES.load(Relaxed);
+            g.old.retain(|x| x.1 > flip);
         }
         if g.lent.is_empty() && g.leaving.is_empty() {
             continue;
@@ -379,9 +631,29 @@ fn tend() {
                 break;
             }
         }
+        if sent > 0 {
+            if let Err(e) = space.now() {
+                crate::error!("render: buffers: what went back to the card could not be told to it: {e}");
+            }
+        }
         space.collect();
         g.leaving.retain(|l| space.imported(l.host(), l.size()));
     }
+}
+
+fn part_on() -> bool {
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    match *SET.get_or_init(|| std::env::var("DS_RENDER_PART").ok().and_then(|v| v.trim().parse().ok())) {
+        Some(n) => n != 0,
+        None => super::gpu().and_then(|g| g.memory_share()).is_some_and(|m| m.1 < LITTLE),
+    }
+}
+
+/// `DS_RENDER_MOVE=<n>`: 0 they stay where they came to lie, to compare; 2 a test, whole pieces of them move all the time, one every 20 ms, into new ones where there is no room; 3 the same with what the
+/// card writes, too; 4 as in play, but with that as well (how it was on 2026-12-25 while the card was lost now and then).
+fn moves() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RENDER_MOVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// `DS_BUFFERS_LOG=1`: every buffer that comes and goes, into buffers.txt in the run's folder (milliseconds, + its address, size, maker, whether what it holds stays as it was made; - its address), to
@@ -417,18 +689,21 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     let small = bytes <= SMALL;
     let size = bytes.next_multiple_of(if small { SMALL_GRAIN } else { GRAIN });
     let mut g = ALL.lock();
-    if g.full.is_some() || g.stay.get(&maker).is_some_and(|&n| n >= 3) {
+    if g.full.as_ref().is_some_and(|f| f.1.elapsed() < LATER) || g.stay.get(&maker).is_some_and(|&n| n >= 3) {
         return None;
     }
     g.wake();
-    let at = match g.place(space, maker, size, small) {
+    let book = !fixed as usize;
+    let part = PARTLY.contains(&maker) && size >= 12 << 20 && part_on();
+    let at = match part.then(|| g.part(space, size)).flatten().map_or_else(|| g.place(space, maker, size, small, book), Ok) {
         Ok(at) => at,
         Err(e) => {
             crate::warn!("render: buffers: no more of the card's own memory for the game's buffers, the next ones are made in shared memory: {e}");
-            g.full = Some(e);
+            g.full = Some((e, Instant::now()));
             return None;
         }
     };
+    g.full = None;
     if filled {
         let (lo, hi) = (at & !(GRAIN - 1), (at + size).next_multiple_of(GRAIN));
         // (Not lent, it is as soon as it is written: only slower.)
@@ -437,7 +712,11 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
         }
     }
     BYTES.fetch_add(size, Relaxed);
-    g.live.insert(at, Buf { size, small, maker });
+    if size >= 8 << 20 {
+        let from: Vec<String> = crate::exception::current_guest_returns(4, &crate::exception::readable).iter().map(|a| format!("{:#x}", a.wrapping_sub(crate::own::base()))).collect();
+        crate::info!("render: buffers: {:.1} MiB at {at:#x} made by {}", size as f64 / 1048576.0, from.join(" from "));
+    }
+    g.live.insert(at, Buf { size, small, maker, book });
     noted(|t| format!("{t} + {at:x} {size:x} {maker:x} {}", fixed as u8));
     let m = g.makers.entry(maker).or_default();
     (m.now, m.bytes, m.all) = (m.now + 1, m.bytes + size, m.all + 1);
@@ -639,6 +918,52 @@ crate::own::own! {
     free (also): 0x7fa380, fn(u64, u32) -> u64, free;
 }
 
+/// What `mark` leaves where nothing is.
+const MARK: u32 = 0x7E57_AB1E;
+
+/// `buffers held|mark|marked [<MiB>]` in the control file, for the engine's buffers at least that large, in windows of 64 KiB: how much of each holds anything but zeros now, and up to where; the same, with a
+/// mark left in every window that holds nothing; and how many of those marks are gone since (something was written there, zeros too).
+pub fn held(what: &str, least: u64) {
+    let Some((space, gpu)) = super::space().zip(super::gpu()) else { return };
+    let l: Vec<(u64, u64, u64)> = ALL.lock().live.iter().filter(|x| x.1.size >= least << 20).map(|(&a, b)| (a, b.size, b.maker)).collect();
+    for (a, size, maker) in l {
+        let read = || -> Result<Vec<(bool, bool)>, String> {
+            let p = space.find(a).filter(|p| a + size <= p.guest + p.size).ok_or("not in one piece")?;
+            let at = p.offset + (a - p.guest);
+            let back = gpu.readback_buffer(size)?;
+            let send = |f: &mut dyn FnMut(&mut gpulayer::Commands)| -> Result<(), String> {
+                let mut c = gpu.commands()?;
+                c.buffers(gpulayer::Access::Work, gpulayer::Access::CopyFrom);
+                c.buffers(gpulayer::Access::Work, gpulayer::Access::CopyTo);
+                c.barriers();
+                f(&mut c);
+                c.buffers(gpulayer::Access::CopyTo, gpulayer::Access::Work);
+                c.barriers();
+                let n = space.submit(vec![c.finish()], &mut |e| crate::warn!("render: buffers: {e}"))?;
+                if gpu.wait(n) { Ok(()) } else { Err("the card stopped answering".into()) }
+            };
+            send(&mut |c| c.copy_buffer(p.import.buffer(), at, &back, 0, size))?;
+            // SAFETY: mapped, as large, the card done with it.
+            let words = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, size as usize / 4) };
+            let l: Vec<(bool, bool)> = words.chunks(GRAIN as usize / 4).map(|x| (x.iter().any(|&w| w != 0 && w != MARK), x.iter().all(|&w| w == MARK))).collect();
+            if what == "mark" {
+                send(&mut |c| l.iter().enumerate().filter(|x| !x.1.0).for_each(|(k, _)| c.fill_buffer(p.import.buffer(), at + k as u64 * GRAIN, GRAIN, MARK)))?;
+            }
+            Ok(l)
+        };
+        let mib = |n: usize| n as f64 / 16.0;
+        match read() {
+            Ok(l) => {
+                let to = l.iter().rposition(|x| x.0).map_or(0, |k| k + 1);
+                let gone = l.iter().filter(|x| !x.1).count();
+                let gone = if what == "marked" { format!("; {:.1} written to since they were marked, up to {:.1}", mib(gone), mib(l.iter().rposition(|x| !x.1).map_or(0, |k| k + 1))) } else { String::new() };
+                crate::info!("render: buffers: {a:#x}, {:.1} MiB made at {maker:#x}: {:.1} MiB hold anything, up to {:.1}{gone}", size as f64 / 1048576.0, mib(l.iter().filter(|x| x.0).count()), mib(to));
+            }
+            Err(e) => crate::warn!("render: buffers: {a:#x} can't be read: {e}"),
+        }
+    }
+}
+
 pub fn status() -> String {
     let g = ALL.lock();
     if g.makers.is_empty() && g.full.is_none() {
@@ -646,13 +971,16 @@ pub fn status() -> String {
     }
     let mib = |n: u64| n as f64 / 1048576.0;
     let mut s = format!(
-        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces ({} given back, {:.0} MiB); {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way{}\n",
+        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces ({} given back, {:.0} MiB; {} buffers and windows moved together, {:.0} MiB, {} times one waited); {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way{}\n",
         g.live.len(),
         mib(g.live.values().map(|b| b.size).sum()),
-        mib(g.book.bytes()),
-        g.book.pieces(),
+        mib(g.books.iter().map(Book::bytes).sum()),
+        g.books.iter().map(Book::pieces).sum::<usize>(),
         g.gone.0,
         mib(g.gone.1),
+        g.moved.0,
+        mib(g.moved.1),
+        g.busy,
         g.makers.values().map(|m| m.all).sum::<u64>(),
         g.resting.len(),
         g.lent.len(),
@@ -660,7 +988,7 @@ pub fn status() -> String {
         g.returned.0,
         mib(g.returned.1),
         g.leaving.len(),
-        g.full.as_ref().map(|e| format!("; no more of them: {e}")).unwrap_or_default()
+        g.full.as_ref().map(|e| format!("; no more of them: {}", e.0)).unwrap_or_default()
     );
     let mut l: Vec<_> = g.makers.iter().collect();
     l.sort_by_key(|x| std::cmp::Reverse(x.1.bytes));

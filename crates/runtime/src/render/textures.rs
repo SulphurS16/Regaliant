@@ -155,8 +155,9 @@ pub fn created(t: u64, usage: u32, name: &str) {
     // (A depth target's stencil plane, by its description's register pairs: 1 DB_STENCIL_INFO, 3 and 7 the plane's address.)
     let pair = |k: u64| rd::<u32>(t + DEPTH_TARGET + 8 * k + 4).unwrap_or(0);
     let stencil = (kind == Kind::Depth && pair(1) & 1 != 0).then(|| (pair(3) as u64) << 8 | ((pair(7) & 0xFF) as u64) << 40).filter(|&b| b != 0);
-    // (The arrays the engine fills from files, a slice as an effect or a light comes up: `into_pool`. Its `BakedShadow`, drawn into, is not one of them.)
-    let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo"));
+    // (The arrays the engine fills from files, a slice as an effect or a light comes up: `into_pool`. And its lamps' shadows, a slice for each lamp whose shadow it draws once: room for 80, 320 MiB, of
+    // which a place uses some ten.)
+    let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
     make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices }, 0, if name.is_empty() { "a texture" } else { name });
 }
 

@@ -288,8 +288,9 @@ pub struct How {
     pub by_slices: bool,
 }
 
-/// Slices get their memory so many at a time: the driver takes milliseconds each time it is told.
+/// Slices get their memory so many at a time: the driver takes milliseconds each time it is told. Large ones (the lamps' shadows, 4 MiB each) fewer.
 const SLICES: u32 = 8;
+const LARGE: (u64, u32) = (4 << 20, 2);
 
 /// One way to read or write an image: what tells the entries a descriptor needs from another's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -391,6 +392,7 @@ impl Tex {
         if mip >= self.levels || slice >= self.layers.max(1) {
             return Err(format!("level {mip} slice {slice} of {} and {}", self.levels, self.layers));
         }
+        self.bring(slice, 1)?;
         let own = self.image.desc.format;
         let depth = self.kind == Kind::Depth;
         let f = format.filter(|f| !depth && self.image.desc.recast && f.bytes() == own.bytes() && self.image.gpu().supports(*f, usage::COLOR)).unwrap_or(own);
@@ -416,11 +418,13 @@ impl Tex {
         self.slices.as_ref().map(|s| s.lock().0.iter().filter(|x| **x).count())
     }
 
-    /// Memory for slices [first, first + n), where it comes slice by slice.
+    /// Memory for slices [first, first + n), where it comes slice by slice. Those of a depth target are cleared, ahead of what is submitted from now on: what was there isn't its own.
     pub fn bring(&self, first: u32, n: u32) -> Result<(), String> {
         let Some(s) = &self.slices else { return Ok(()) };
         let mut g = s.lock();
-        let (from, to) = (first / SLICES * SLICES, (first + n).next_multiple_of(SLICES).min(self.layers));
+        let each = self.image.desc.width as u64 * self.image.desc.height as u64 * self.image.desc.format.bytes() as u64;
+        let step = if self.kind == Kind::Depth && each >= LARGE.0 { LARGE.1 } else { SLICES };
+        let (from, to) = (first / step * step, (first + n).next_multiple_of(step).min(self.layers));
         let mut k = from;
         while k < to {
             let end = (k..to).find(|&j| g.0[j as usize]).unwrap_or(to);
@@ -428,10 +432,28 @@ impl Tex {
                 let p = self.image.gpu().fill_image(&self.image, 0..self.levels, k..end)?;
                 g.1.push(p);
                 (k..end).for_each(|j| g.0[j as usize] = true);
+                if self.kind == Kind::Depth {
+                    self.image.gpu().soon(|c| {
+                        c.image(&self.image, Access::Work, Access::CopyTo);
+                        c.barriers();
+                        (0..self.levels).for_each(|m| c.clear_depth(&self.image, m, k, end - k, Some(0.0), None));
+                        c.image(&self.image, Access::CopyTo, Access::Work);
+                    })?;
+                }
             }
             k = end.max(k + 1);
         }
         Ok(())
+    }
+
+    /// Which of slices [first, first + n) a clear has to clear: where they get their memory one by one, those without read as zeros already (`zero`: so are they to be); else they get it now.
+    pub fn to_clear(&self, first: u32, n: u32, zero: bool) -> Vec<(u32, u32)> {
+        let Some(s) = &self.slices else { return vec![(first, n)] };
+        if !zero && self.bring(first, n).is_ok() {
+            return vec![(first, n)];
+        }
+        let g = s.lock();
+        (first..(first + n).min(self.layers)).filter(|&k| g.0[k as usize]).map(|k| (k, 1)).collect()
     }
 
     /// The size of level `mip`.
@@ -1045,8 +1067,9 @@ impl Images {
             recast,
         };
         // (Not of small ones: each slice's smallest levels take pages of their own.)
-        let by_slices = how.by_slices && how.kind == Kind::Sampled && layers > SLICES && drop == 0 && t.width.min(t.height) >= 512;
-        let in_pages = by_slices.then(|| self.gpu.image_in_pages(&d).or_else(|_| self.gpu.image_in_pages(&ImageDesc { usage: usage::SAMPLED, recast: false, ..d }))).and_then(|r| {
+        let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && drop == 0 && t.width.min(t.height) >= 512;
+        let less = |e| if depth { Err(e) } else { self.gpu.image_in_pages(&ImageDesc { usage: usage::SAMPLED, recast: false, ..d }) };
+        let in_pages = by_slices.then(|| self.gpu.image_in_pages(&d).or_else(less)).and_then(|r| {
             // (Not on this device: all slices at once.)
             r.inspect_err(|e| gpu::say(0, &format!("images: an array of {layers} slices whole: {e}"))).ok()
         });

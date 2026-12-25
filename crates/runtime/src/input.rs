@@ -1440,13 +1440,21 @@ pub fn take_camera_motion() -> Option<(i64, i64)> {
         return None;
     }
     let (dx, dy) = (MOUSE_DX.swap(0, Relaxed), MOUSE_DY.swap(0, Relaxed));
-    Some((dx, if invert_y(&layout()) { -dy } else { dy }))
+    Some((if PC_INVERT_X.load(Relaxed) { -dx } else { dx }, if invert_y(&layout()) { -dy } else { dy }))
 }
 
 /// The PC settings' mouse sensitivity (a factor on controls.txt's, f32 bits) and vertical
 /// inversion (flipping controls.txt's), from the SETTINGS screen's PC tab: read at every use.
 pub static PC_SENSITIVITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 pub static PC_INVERT_Y: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Up and down against left and right (a factor, f32 bits), and left for right.
+pub static PC_SENSITIVITY_Y: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+pub static PC_INVERT_X: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pc_vertical() -> f32 {
+    let v = f32::from_bits(PC_SENSITIVITY_Y.load(Relaxed));
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
 
 fn pc_sensitivity() -> f32 {
     let v = f32::from_bits(PC_SENSITIVITY.load(Relaxed));
@@ -1472,7 +1480,7 @@ pub fn camera_radians_per_count(yaw_speed: f32) -> (f32, f32) {
     let l = layout();
     let k = speed / FULL_SPEED;
     let pc = pc_sensitivity();
-    (k * l.sensitivity * pc * RAW_YAW_SIGN, k * l.sensitivity_y.unwrap_or(l.sensitivity) * pc * RAW_PITCH_SIGN)
+    (k * l.sensitivity * pc * RAW_YAW_SIGN, k * l.sensitivity_y.unwrap_or(l.sensitivity) * pc * pc_vertical() * RAW_PITCH_SIGN)
 }
 
 /// The camera's yaw and pitch rise for rightward and downward motion, as for
@@ -1498,8 +1506,9 @@ fn mouse_look(st: &mut PadState, l: &Layout) {
         let (dx, dy) = (MOUSE_DX.swap(0, Relaxed) as f32, MOUSE_DY.swap(0, Relaxed) as f32);
         let pc = pc_sensitivity();
         let full = FULL_SPEED / (l.sensitivity * pc);
-        let full_y = FULL_SPEED / (l.sensitivity_y.unwrap_or(l.sensitivity) * pc);
+        let full_y = FULL_SPEED / (l.sensitivity_y.unwrap_or(l.sensitivity) * pc * pc_vertical());
         let dy = if invert_y(l) { -dy } else { dy };
+        let dx = if PC_INVERT_X.load(Relaxed) { -dx } else { dx };
         *g = (Some(now), (dx / secs / full).clamp(-1.0, 1.0), (dy / secs / full_y).clamp(-1.0, 1.0));
     }
     // Radially, as the title removes the dead zone.

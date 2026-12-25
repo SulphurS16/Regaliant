@@ -19,7 +19,7 @@ pub use commands::{Commands, Pass, Submission};
 pub use fault::MARKS;
 pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
-pub use pages::Pages;
+pub use pages::{Grown, Pages};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
@@ -99,6 +99,8 @@ pub struct Gpu {
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
+    /// Several parts of such a buffer can lie over the same memory (`buffer_in_pages`).
+    pub(crate) aliased: bool,
     /// Images may have their memory in pages (`pages`): the blocks it comes from, and the queue that is told, where it does nothing else.
     pub(crate) pages_on: bool,
     pub(crate) pool: pages::Pool,
@@ -108,6 +110,9 @@ pub struct Gpu {
     pub(crate) guard: crate::guard::Guard,
     /// The system says how much of the card's memory this program may have (`memory_share`).
     says_budget: bool,
+    /// How often the driver found no memory for a recording or a submission, and when last (`Gpu::short`).
+    shorts: AtomicU64,
+    short_at: Mutex<Option<std::time::Instant>>,
 }
 
 /// Pipeline caches, kept in one file: NVIDIA's driver holds a limited amount in one cache and lets the oldest go for anything new
@@ -125,6 +130,8 @@ pub struct Point {
 
 /// What is let go stays for so many submissions more at least, some two frames' of two queues (and until the recordings begun before were sent: `rest`).
 pub const REST: u64 = 48;
+/// So long the driver is asked again where it finds no memory.
+pub(crate) const PATIENT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
 pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
 const CACHES_MAGIC: &[u8; 8] = b"SOTCPC32";
@@ -438,6 +445,7 @@ impl Gpu {
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             // (Images whose memory comes in pages: read where there is none, they give zeros as well.)
             let pages_on = sparse && f.sparse_residency_image2_d != 0 && !offline && !without("pages");
+            let aliased = sparse && f.sparse_residency_aliased != 0 && !offline && !without("parts");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
                 ("dynamic rendering", f13.dynamic_rendering),
@@ -515,6 +523,7 @@ impl Gpu {
                 sparse_binding: sparse as u32,
                 sparse_residency_buffer: sparse as u32,
                 sparse_residency_image2_d: pages_on as u32,
+                sparse_residency_aliased: aliased as u32,
                 draw_indirect_first_instance: f.draw_indirect_first_instance,
                 robust_buffer_access: f.robust_buffer_access,
                 image_cube_array: f.image_cube_array,
@@ -809,12 +818,15 @@ impl Gpu {
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 sparse,
+                aliased,
                 pages_on,
                 pool: Default::default(),
                 binds,
                 binaries,
                 guard,
                 says_budget,
+                shorts: AtomicU64::new(0),
+                short_at: Mutex::new(None),
             }));
             // (Every entry of the table of images names nothing until an image is put there: one that was never written is
             // undefined for a program that reads it anyway.)
@@ -932,6 +944,34 @@ impl Gpu {
         self.frame.store(id, Relaxed);
     }
 
+    /// The driver found no memory for what it makes by itself: said, and for a while what can go goes (`tight`).
+    pub(crate) fn short(&self, what: &str, e: vk::Result) {
+        let n = self.shorts.fetch_add(1, AcqRel) + 1;
+        *self.short_at.lock() = Some(std::time::Instant::now());
+        if n <= 16 || n.is_power_of_two() {
+            gpu_log!(1, "{what}: {e} ({n} times so far)");
+        }
+    }
+
+    /// `f` again as long as the driver finds no memory for it, for `PATIENT` at the most: what other programs hold comes and goes.
+    pub(crate) fn patient<T>(&self, what: &str, mut f: impl FnMut() -> Result<T, vk::Result>) -> Result<T, String> {
+        let from = std::time::Instant::now();
+        loop {
+            match f() {
+                Err(e @ (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) if from.elapsed() < PATIENT => {
+                    self.short(what, e);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                r => return err(what, r),
+            }
+        }
+    }
+
+    /// How often the driver found no memory for a recording or a submission.
+    pub fn shorts(&self) -> u64 {
+        self.shorts.load(Acquire)
+    }
+
     pub(crate) fn retire(&self, g: Garbage) {
         self.garbage.put(g, self.submitted.load(Acquire) + REST);
     }
@@ -1043,9 +1083,9 @@ impl Gpu {
     pub fn keep_block(&self, block: u32) {
         self.memory.keep(block)
     }
-    /// Whether the card's memory is nearly full, by what the system lets this program have.
+    /// Whether the card's memory is nearly full, by what the system lets this program have; or the driver just found none for itself.
     pub fn tight(&self) -> bool {
-        self.memory_share().is_some_and(|(used, may)| used > may / 100 * 70)
+        self.short_at.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20)) || self.memory_share().is_some_and(|(used, may)| used > may / 100 * 70)
     }
 
     /// What the driver has of the card's memory beside the blocks of this layer, in bytes.

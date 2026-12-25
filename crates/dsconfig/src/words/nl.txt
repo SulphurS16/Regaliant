@@ -53,6 +53,10 @@ Performance Overlay	Prestatie-overlay
 Shows the frame rate and more in the corner.	Toont beeldsnelheid en meer in de hoek.
 Invert Mouse Y	Muis Y omkeren
 Moving the mouse forward looks down.	Muis naar voren kijkt omlaag.
+Vertical Sensitivity	Verticale gevoeligheid
+How fast the mouse looks up and down, compared to left and right.	Hoe snel de muis omhoog en omlaag kijkt vergeleken met opzij.
+Invert Mouse X	Muis X omkeren
+Moving the mouse left looks right.	Muis naar links kijkt naar rechts.
 Menu & HUD Size	Menu- en HUD-grootte
 The size of the menus and the HUD.	De grootte van de menu's en de HUD.
 HUD Edge Distance	HUD-randafstand

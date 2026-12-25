@@ -3,6 +3,7 @@
 //! the PC settings (`table`, `settings`), the keys and buttons (`bindings`), how the game ends
 //! (`exit`) and the port's texts in the game's languages (`words`).
 
+pub mod auto;
 pub mod bindings;
 pub mod display;
 pub mod exit;

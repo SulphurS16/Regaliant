@@ -1252,7 +1252,7 @@ impl Kept {
         let mut l = Before { corners, ..Before::default() };
         for (mut at, mut bytes) in stretches {
             // (What isn't the card's own the processor writes, in its own time.)
-            while let Some(p) = super::space().and_then(|s| s.find(at)).filter(|p| bytes > 0 && p.import.host == 0) {
+            while let Some(p) = lies(at).filter(|p| bytes > 0 && p.import.host == 0) {
                 let n = bytes.min(p.guest + p.size - at);
                 if self.used + n > HANDS {
                     return false;
@@ -1383,6 +1383,17 @@ pub fn made(waited: Duration, next_there: [bool; 2]) -> Option<Vec<Picture>> {
         Vec::new()
     });
     COUNTS[7].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    {
+        let mut g = WRITES.lock();
+        let w = std::mem::take(&mut g.0);
+        if let Some(x) = l.last() {
+            g.1.push_back((x.ticket & !TICKET, w));
+        }
+        // (Pictures that never come are forgotten.)
+        while g.1.len() > 16 {
+            g.1.pop_front();
+        }
+    }
     let blocks = if super::watching::on() { cameras(&p, &a) } else { String::new() };
     let mut m = MADE.lock();
     for (k, x) in l.iter().enumerate() {
@@ -1619,9 +1630,25 @@ struct Stretch {
     old: Vec<f32>,
 }
 
-/// Memory of the card's own at [a, a + n): its place there.
+/// What the pictures that are being made write to at the card's own address, which stays where it is until the card is done with them (`agc::space::Writes`): now, and by the number of the last of a
+/// frame's pictures.
+static WRITES: Mutex<(Vec<agc::space::Writes>, VecDeque<(u64, Vec<agc::space::Writes>)>)> = Mutex::new((Vec::new(), VecDeque::new()));
+
+/// Where game address `a` lies on the card, to write there.
+fn lies(a: u64) -> Option<agc::space::Place> {
+    let (p, w) = super::space()?.to_write(a)?;
+    if p.import.host == 0 {
+        let mut g = WRITES.lock();
+        if !g.0.iter().any(|x| x.of(&p.import)) {
+            g.0.push(w);
+        }
+    }
+    Some(p)
+}
+
+/// Memory of the card's own at [a, a + n): its place there, to write to.
 fn card(a: u64, n: u64) -> Option<(agc::space::Place, u64)> {
-    let p = super::space()?.find(a)?;
+    let p = lies(a)?;
     (p.import.host == 0 && a + n <= p.guest + p.size).then(|| {
         let o = p.offset + (a - p.guest);
         (p, o)
@@ -2099,12 +2126,11 @@ impl State {
 
     /// The frame's lists of stones and splinters, by the card's addresses: their entries, where those are kept meanwhile, how many.
     fn thrown(&mut self, gpu: &'static gpulayer::Gpu, seen: &Seen) -> Result<Vec<(u64, u64, u32)>, String> {
-        let space = super::space().ok_or("no memory")?;
         let mut at = 0;
         let mut l: Vec<(u64, u64, u32)> = seen.thrown.iter().filter_map(|&(a, n)| {
             let bytes = (rdna::translate::notes::MESH * n) as u64;
             // (Whole in one piece of the card's view of the game's memory.)
-            let p = space.find(a).filter(|p| a + bytes <= p.guest + p.size)?;
+            let p = lies(a).filter(|p| a + bytes <= p.guest + p.size)?;
             at += between::THROWN_KEPT * n as u64;
             Some((p.device(a), at - between::THROWN_KEPT * n as u64, n))
         }).collect();
@@ -2427,9 +2453,10 @@ impl Noting {
     }
 }
 
-/// The view's block brought to the card, from `o` on in `new`.
+/// The view's block brought to the card, from `o` on in `new`. (For more than once: a picture comes back to a view it had left, eight to thirteen times, and all of them go in one submission. Begun for
+/// one until 2026-12-25, which Vulkan forbids.)
 fn block(gpu: &'static gpulayer::Gpu, new: &Buffer, o: u64, to: &(agc::space::Place, u64)) -> Result<Submission, String> {
-    let mut c = gpu.commands()?;
+    let mut c = gpu.commands_again(gpulayer::Queue::Main)?;
     c.buffers(Access::All, Access::CopyTo);
     c.barriers();
     c.copy_buffer(new, o, to.0.import.buffer(), to.1, 4 * between::DWORDS as u64);
@@ -2473,6 +2500,12 @@ fn schedule(number: u64, of: u64, part: f32) {
 /// The card is done with a picture.
 pub fn done(ticket: u64) {
     measured(ticket & !TICKET);
+    {
+        let mut g = WRITES.lock();
+        while g.1.front().is_some_and(|x| x.0 <= ticket & !TICKET) {
+            g.1.pop_front();
+        }
+    }
     if let Some(Some(n)) = NOTING.get() {
         n.done(ticket & !TICKET);
     }

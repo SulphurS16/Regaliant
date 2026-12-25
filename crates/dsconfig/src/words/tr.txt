@@ -53,6 +53,10 @@ Performance Overlay	Performans Göstergesi
 Shows the frame rate and more in the corner.	Kare hızını ve dahasını köşede gösterir.
 Invert Mouse Y	Fare Y Ters
 Moving the mouse forward looks down.	Fareyi ileri götürmek aşağı baktırır.
+Vertical Sensitivity	Dikey Hassasiyet
+How fast the mouse looks up and down, compared to left and right.	Farenin yanlara göre yukarı ve aşağı bakma hızı.
+Invert Mouse X	Fare X Ters
+Moving the mouse left looks right.	Fareyi sola götürmek sağa baktırır.
 Menu & HUD Size	Menü ve Gösterge Boyutu
 The size of the menus and the HUD.	Menülerin ve göstergelerin boyutu.
 HUD Edge Distance	Gösterge Kenar Payı

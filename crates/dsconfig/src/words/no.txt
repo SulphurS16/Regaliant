@@ -53,6 +53,10 @@ Performance Overlay	Ytelsesvisning
 Shows the frame rate and more in the corner.	Viser bildefrekvens og mer i hjørnet.
 Invert Mouse Y	Inverter mus Y
 Moving the mouse forward looks down.	Mus fremover ser ned.
+Vertical Sensitivity	Loddrett følsomhet
+How fast the mouse looks up and down, compared to left and right.	Hvor raskt musen ser opp og ned sammenlignet med til sidene.
+Invert Mouse X	Inverter mus X
+Moving the mouse left looks right.	Mus til venstre ser til høyre.
 Menu & HUD Size	Meny- og HUD-størrelse
 The size of the menus and the HUD.	Størrelsen på menyene og HUD-en.
 HUD Edge Distance	HUD-avstand fra kanten

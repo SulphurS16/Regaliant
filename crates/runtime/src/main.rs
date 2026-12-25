@@ -1293,6 +1293,15 @@ fn main() {
     if !cfg.headless {
         display::apply_test_mode();
     }
+    // No settings yet, a first start without the launcher: those that suit this PC.
+    if !cfg.headless && !cfg.safe_mode && !cfg.paths.settings_file().exists() {
+        let c = probe::card().unwrap_or_default();
+        let h = dsconfig::auto::Hardware::of(&cfg.paths, c.name, c.vendor, c.discrete, c.vram_mib, c.step_ms);
+        match dsconfig::auto::begin(&cfg.paths, &h, false) {
+            Ok(l) => l.iter().for_each(|l| info!("pc settings: chosen for this PC: {l}")),
+            Err(e) => warn!("pc settings: the first ones can't be written: {e}"),
+        }
+    }
     pcsettings::init(cfg.paths.settings_file(), cfg.safe_mode);
     // The saves: the PC tab's Save Folder (the port's own by default), a PS5 import asked for.
     hle::libs::savedata::init(pcsettings::saves::start(&cfg.paths, &hle::libs::savedata::title_id()));

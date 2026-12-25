@@ -53,6 +53,10 @@ Performance Overlay	แสดงข้อมูลประสิทธิภา
 Shows the frame rate and more in the corner.	แสดงเฟรมเรตและข้อมูลอื่นๆ ที่มุมจอ
 Invert Mouse Y	กลับด้านเมาส์แกน Y
 Moving the mouse forward looks down.	เลื่อนเมาส์ไปข้างหน้าแล้วกล้องจะก้มลง
+Vertical Sensitivity	ความไวแนวตั้ง
+How fast the mouse looks up and down, compared to left and right.	ความเร็วในการมองขึ้นลงด้วยเมาส์เทียบกับซ้ายขวา
+Invert Mouse X	กลับด้านเมาส์แกน X
+Moving the mouse left looks right.	เลื่อนเมาส์ไปทางซ้ายแล้วกล้องจะหันไปทางขวา
 Menu & HUD Size	ขนาดเมนูและ HUD
 The size of the menus and the HUD.	ขนาดของเมนูและ HUD
 HUD Edge Distance	ระยะห่างของ HUD จากขอบจอ

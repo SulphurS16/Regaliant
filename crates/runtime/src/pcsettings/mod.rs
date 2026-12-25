@@ -229,6 +229,9 @@ pub fn apply() {
     let sens = get("MouseSensitivity").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
     crate::input::PC_SENSITIVITY.store(sens.to_bits(), std::sync::atomic::Ordering::Relaxed);
     crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
+    crate::input::PC_INVERT_X.store(get("InvertMouseX") == Some(1), std::sync::atomic::Ordering::Relaxed);
+    let vertical = get("MouseSensitivityY").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+    crate::input::PC_SENSITIVITY_Y.store(vertical.to_bits(), std::sync::atomic::Ordering::Relaxed);
     prompts::MODE.store(get("ButtonPrompts").unwrap_or(0).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
     MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(2) as u8, std::sync::atomic::Ordering::Relaxed);
     crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);

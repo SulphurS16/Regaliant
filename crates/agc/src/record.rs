@@ -221,6 +221,7 @@ struct Order {
 }
 
 /// Dwords for the game's memory: the address, its place, the values.
+#[derive(Clone)]
 struct Write {
     addr: u64,
     import: Arc<crate::space::Import>,
@@ -231,6 +232,7 @@ struct Write {
 }
 
 /// A write's dwords: nearly always one or two, in place.
+#[derive(Clone)]
 pub(crate) enum Words {
     Few([u32; 2], usize),
     Many(Vec<u32>),
@@ -577,6 +579,8 @@ pub(crate) struct Finished {
     work: Vec<gpu::Submission>,
     news: u64,
     held: Vec<Arc<crate::space::Import>>,
+    /// Where it writes at the card's own address.
+    writes: Vec<crate::space::Writes>,
     held_tex: Vec<Arc<Tex>>,
     tickets: Vec<u64>,
     did: Vec<Did>,
@@ -620,6 +624,7 @@ impl Finished {
             let mut c = gpu.commands()?;
             c.buffers(Access::All, Access::CopyTo);
             c.barriers();
+            f.writes.push(crate::space::Writes::new(&p.import));
             c.write_buffer(p.import.buffer(), p.offset + (addr - p.guest), vals);
             f.held.push(p.import.clone());
             if let Some((here, at)) = space.behind(addr) {
@@ -631,6 +636,7 @@ impl Finished {
             Ok(c.finish())
         });
         match work {
+            Ok(w) if w.broken() => return Finished::label(gpu, space, number, before, news, addr, vals),
             Ok(w) => f.work.push(w),
             Err(e) => gpu::say(2, &format!("render: the end of a frame at {addr:#x} can't be said: {e}")),
         }
@@ -665,6 +671,7 @@ pub(crate) struct Kept {
     anew: bool,
     apart: bool,
     work: gpu::Submission,
+    /// (Not what it writes to at the card's own address, `Writes`: that was for the frame. Until the picture in between comes nothing may hold back who moves memory or lends it.)
     held: Vec<Arc<crate::space::Import>>,
     held_tex: Vec<Arc<Tex>>,
     blocks: Vec<Arc<Block>>,
@@ -1082,7 +1089,7 @@ impl Shared {
             if f.again { &mut d.between } else { &mut d.spans }.extend(f.span);
             d.blocks.extend(f.blocks);
             // (The imports and textures it named go back now: the device frees them after this submission.)
-            drop((f.held, f.held_tex));
+            drop((f.held, f.writes, f.held_tex));
         }
         match sent {
             Ok(n) => {
@@ -1266,8 +1273,11 @@ pub(crate) struct Recorder {
     state_set: (u64, u32),
     /// The pipeline bound in it (its address: the maps hold it).
     piped: usize,
-    /// Imports the current recording names, held until it is submitted (`space::Import`).
+    /// Imports the current recording names, held until it is submitted (`space::Import`); those it writes to at the card's own address, which stay where they are as long.
     held: Vec<Arc<crate::space::Import>>,
+    writes: Vec<crate::space::Writes>,
+    /// The labels and the like it writes (`over_with`).
+    wrote: Vec<Write>,
     /// What the current recording holds.
     did: Vec<Did>,
     span: Option<u32>,
@@ -1352,6 +1362,8 @@ impl Recorder {
             state_set: (0, 0),
             piped: 0,
             held: Vec::new(),
+            writes: Vec::new(),
+            wrote: Vec::new(),
             did: Vec::new(),
             span: None,
             sync: Order::default(),
@@ -1411,6 +1423,7 @@ impl Recorder {
             b.2 = false;
         }
         self.sync = Order { work: !p.clean, pass: !p.clean, ..Order::default() };
+        self.wrote.clear();
         self.cleared = self.shared.cleared.lock().clone();
         self.refresh();
         for part in p.parts {
@@ -1483,8 +1496,9 @@ impl Recorder {
         let (mut work, mut kept) = (Vec::new(), None);
         if std::mem::take(&mut self.twice) {
             work.extend(self.head.take());
-            if let Some(c) = self.cmd.take().map(|c| c.finish()) {
-                work.push(c.clone());
+            let (c, whole) = self.cmd.take().map_or((None, false), |c| self.over_with(c));
+            work.extend(c.clone());
+            if let Some(c) = c.filter(|_| whole) {
                 kept = Some(Kept { number, closes, held: self.held.clone(), held_tex: self.held_tex.clone(), blocks: self.blocks.clone(), did: if self.order.is_some() || self.shared.names_on { self.did.clone() } else { Vec::new() }, ..Kept::of(c) });
             }
             if self.copy {
@@ -1518,7 +1532,14 @@ impl Recorder {
         }
         // (The next ones as large at once.)
         let room = Vec::with_capacity(self.did.len());
-        work.extend(self.cmd.take().map(|c| c.finish()));
+        if let Some(c) = self.cmd.take() {
+            let (c, whole) = self.over_with(c);
+            work.extend(c);
+            // (Its clock was never noted.)
+            if let Some((a, b)) = span.take_if(|_| !whole) {
+                [a, b].into_iter().for_each(|q| self.gpu.forget(gpu::Query::Time, q));
+            }
+        }
         Finished {
             number,
             queue: Queue::Main,
@@ -1527,6 +1548,7 @@ impl Recorder {
             work,
             news,
             held: std::mem::take(&mut self.held),
+            writes: std::mem::take(&mut self.writes),
             held_tex: std::mem::take(&mut self.held_tex),
             tickets,
             did: std::mem::replace(&mut self.did, room),
@@ -1742,6 +1764,31 @@ impl Recorder {
         Some(Spot { import: Arc::as_ptr(&x.place.import), at: x.place.offset + (a - x.place.guest), left: x.place.guest + x.place.size - a })
     }
 
+    /// The same for something that writes there at the card's own address.
+    fn near_to_write(&mut self, a: u64) -> Option<Spot> {
+        loop {
+            let v = self.space.version();
+            let s = self.near(a)?;
+            let i = self.near[(a >> 22) as usize % NEAR].as_ref()?.place.import.clone();
+            if self.writes_to(&i, v) {
+                return Some(s);
+            }
+        }
+    }
+
+    /// What this recording writes to at the card's own address stays where it is until it is on its way (`space::Writes`). False: it has moved since the table's `version`, and is to be looked up again.
+    fn writes_to(&mut self, i: &Arc<crate::space::Import>, version: u64) -> bool {
+        if i.host != 0 || self.writes.iter().any(|w| w.of(i)) {
+            return true;
+        }
+        let w = crate::space::Writes::new(i);
+        let same = self.space.version() == version;
+        if same {
+            self.writes.push(w);
+        }
+        same
+    }
+
     /// Notes the card's clock once everything recorded so far is done, as the end of what `what` says.
     fn timed(&mut self, what: impl FnOnce() -> String) {
         if self.times.is_none() || self.twice {
@@ -1880,11 +1927,39 @@ impl Recorder {
 
     fn put(&mut self, w: Write) {
         self.cmd().write_buffer(w.import.buffer(), w.at, &w.vals);
-        self.held.push(w.import);
-        if let Some((here, at)) = w.behind {
-            self.cmd().write_buffer(here.buffer(), at, &w.vals);
-            self.held.push(here);
+        self.held.push(w.import.clone());
+        if let Some((here, at)) = &w.behind {
+            self.cmd().write_buffer(here.buffer(), *at, &w.vals);
+            self.held.push(here.clone());
         }
+        self.wrote.push(w);
+    }
+
+    /// The recording is over: what goes to the card, and whether that is all of it. Where the driver had no memory for it, its work is left out of the frame, and another one in its place writes the
+    /// labels it had: the game waits for those.
+    fn over_with(&mut self, c: Commands) -> (Option<gpu::Submission>, bool) {
+        let (s, wrote) = (c.finish(), std::mem::take(&mut self.wrote));
+        if !s.broken() {
+            return (Some(s), true);
+        }
+        self.once("no-memory", 2, &format!("render: the driver had no memory for a part of a frame, which lacks its work; {} labels are written without it", wrote.len()));
+        let labels = |c: &mut Commands| {
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            for w in &wrote {
+                c.write_buffer(w.import.buffer(), w.at, &w.vals);
+                if let Some((here, at)) = &w.behind {
+                    c.write_buffer(here.buffer(), *at, &w.vals);
+                }
+                // (One may follow another at the same place.)
+                c.buffers(Access::CopyTo, Access::CopyTo);
+                c.barriers();
+            }
+            c.buffers(Access::CopyTo, Access::All);
+            c.barriers();
+        };
+        let s = self.gpu.surely(self.side, &labels).inspect_err(|e| self.host.say(2, &format!("render: {} labels can't be written: {e}", wrote.len())));
+        (s.ok(), false)
     }
 
     /// Ends the pass under way, if one is.
@@ -1909,9 +1984,13 @@ impl Recorder {
     /// Writes dwords at game address `addr`: a `label`, once everything recorded before is done; else as the command
     /// processor's own writes, for the work after it to see.
     fn write(&mut self, addr: u64, vals: &[u32], label: bool) {
-        let p = match label_place(self.space, addr, vals.len()) {
-            Ok(p) => p,
-            Err(why) => return self.once("label-out", 1, &format!("render: a label write of {} dwords at {addr:#x}, {why}, left out", vals.len())),
+        let p = loop {
+            let v = self.space.version();
+            match label_place(self.space, addr, vals.len()) {
+                Ok(p) if self.writes_to(&p.import, v) => break p,
+                Ok(_) => {}
+                Err(why) => return self.once("label-out", 1, &format!("render: a label write of {} dwords at {addr:#x}, {why}, left out", vals.len())),
+            }
         };
         let at = p.offset + (addr - p.guest);
         self.traced(|| format!("label write at {addr:#x}: {vals:x?}"));
@@ -1953,7 +2032,11 @@ impl Recorder {
         }
         let mut done = 0u64;
         while done < bytes {
+            let v = self.space.version();
             let Some(d) = self.space.find(dst + done) else { break };
+            if !self.writes_to(&d.import, v) {
+                continue;
+            }
             let mut len = (d.guest + d.size - (dst + done)).min(bytes - done);
             let doff = d.offset + (dst + done - d.guest);
             match fill {
@@ -2010,6 +2093,8 @@ impl Recorder {
             }
             None => place.device(to),
         };
+        // (Into the processor's own memory, which never moves.)
+        self.writes.push(crate::space::Writes::new(&place.import));
         self.held.push(place.import.clone());
         self.cmd().barriers();
         let next = next_round(self.round);
@@ -2060,7 +2145,9 @@ impl Recorder {
             let layers = s1.max(s0) - s0 + 1;
             if depth {
                 let (z, s) = (f32::from_bits(w[9]), w[10] as u8);
-                c.clear_depth(&tex.image, m, s0, layers, (w[8] & 1 != 0).then_some(z), (w[8] & 2 != 0 && tex.stencil.is_some()).then_some(s));
+                for (s0, layers) in tex.to_clear(s0, layers, z == 0.0) {
+                    c.clear_depth(&tex.image, m, s0, layers, (w[8] & 1 != 0).then_some(z), (w[8] & 2 != 0 && tex.stencil.is_some()).then_some(s));
+                }
             } else {
                 c.clear_image(&tex.image, m, s0, layers, color, tex.whole());
             }
@@ -2219,7 +2306,7 @@ impl Recorder {
         if made.is_none() {
             return false;
         }
-        let Some(d) = self.near(to).filter(|d| d.left >= bytes && to % 4 == 0) else { return false };
+        let Some(d) = self.near_to_write(to).filter(|d| d.left >= bytes && to % 4 == 0) else { return false };
         let Some(s) = self.near(from).filter(|s| s.left >= reads && from % 4 == 0) else { return false };
         const LARGE: u64 = 256 << 10;
         self.space.uses(to, bytes);
@@ -2525,7 +2612,9 @@ impl Recorder {
         self.end_pass();
         self.want();
         self.before_work(false);
-        self.cmd().clear_depth(&tex.image, d.mip, d.slice, 1, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
+        for (s, n) in tex.to_clear(d.slice, 1, g.clear_depth == Some(0.0)) {
+            self.cmd().clear_depth(&tex.image, d.mip, s, n, g.clear_depth, g.clear_stencil.filter(|_| d.stencil));
+        }
         self.sync.wanted = true;
         self.held_tex.push(tex);
         self.did.push(Did::ClearDepth { width: d.width, height: d.height });

@@ -33,7 +33,7 @@ Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	ゲー
 Frames In Between	中間フレーム
 Draws more frames for smoother motion when the card has time.	GPUに余裕があるとき、追加のフレームを描画して動きをなめらかにします。
 Low Latency	低遅延
-Starts each frame as late as possible for faster response.	各フレームの開始をできるだけ遅らせ、反応を速くします
+Starts each frame as late as possible for faster response.	各フレームの開始をできるだけ遅らせ、反応を速くします。
 Motion Blur Fix	モーションブラー調整
 No Blur keeps everything sharp while the camera moves.	ブラーなしでは、カメラが動いても鮮明なままです。
 Bloom	ブルーム
@@ -53,6 +53,10 @@ Performance Overlay	パフォーマンス表示
 Shows the frame rate and more in the corner.	画面の端にフレームレートなどを表示します。
 Invert Mouse Y	マウス上下反転
 Moving the mouse forward looks down.	マウスを前に動かすと下を向きます。
+Vertical Sensitivity	上下の感度
+How fast the mouse looks up and down, compared to left and right.	左右に対する、マウスで上下を向く速さ。
+Invert Mouse X	マウス左右反転
+Moving the mouse left looks right.	マウスを左に動かすと右を向きます。
 Menu & HUD Size	メニューとHUDの大きさ
 The size of the menus and the HUD.	メニューとHUDの大きさ。
 HUD Edge Distance	HUDの端からの距離

@@ -33,7 +33,7 @@ Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	在遊
 Frames In Between	中間畫面
 Draws more frames for smoother motion when the card has time.	顯示卡有餘力時補充畫面，動作更順。
 Low Latency	低延遲
-Starts each frame as late as possible for faster response.	盡量延後每個畫面開始，反應更快
+Starts each frame as late as possible for faster response.	盡量延後每個畫面開始，反應更快。
 Motion Blur Fix	動態模糊修正
 No Blur keeps everything sharp while the camera moves.	無模糊可在視角移動時保持一切清晰。
 Bloom	泛光
@@ -53,6 +53,10 @@ Performance Overlay	效能顯示
 Shows the frame rate and more in the corner.	在角落顯示 FPS 等資訊。
 Invert Mouse Y	滑鼠上下反轉
 Moving the mouse forward looks down.	滑鼠前移時向下看。
+Vertical Sensitivity	垂直靈敏度
+How fast the mouse looks up and down, compared to left and right.	滑鼠上下看相對於左右看的速度。
+Invert Mouse X	滑鼠左右反轉
+Moving the mouse left looks right.	滑鼠左移時向右看。
 Menu & HUD Size	選單與 HUD 大小
 The size of the menus and the HUD.	選單與 HUD 的大小。
 HUD Edge Distance	HUD 邊距

@@ -53,6 +53,10 @@ Performance Overlay	Leistungsanzeige
 Shows the frame rate and more in the corner.	Zeigt Bildrate und mehr in der Ecke.
 Invert Mouse Y	Maus Y umkehren
 Moving the mouse forward looks down.	Maus nach vorn blickt nach unten.
+Vertical Sensitivity	Vertikale Empfindlichkeit
+How fast the mouse looks up and down, compared to left and right.	Wie schnell die Maus nach oben und unten blickt, verglichen mit links und rechts.
+Invert Mouse X	Maus X umkehren
+Moving the mouse left looks right.	Maus nach links blickt nach rechts.
 Menu & HUD Size	Menü- und HUD-Größe
 The size of the menus and the HUD.	Die Größe der Menüs und des HUD.
 HUD Edge Distance	HUD-Randabstand

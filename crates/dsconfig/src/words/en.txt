@@ -54,6 +54,10 @@ Performance Overlay
 Shows the frame rate and more in the corner.
 Invert Mouse Y
 Moving the mouse forward looks down.
+Vertical Sensitivity
+How fast the mouse looks up and down, compared to left and right.
+Invert Mouse X
+Moving the mouse left looks right.
 Menu & HUD Size
 The size of the menus and the HUD.
 HUD Edge Distance

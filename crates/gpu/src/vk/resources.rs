@@ -669,7 +669,7 @@ impl Gpu {
     }
 
     /// (Every queue uses every buffer and image, in whatever order their work gives.)
-    fn buffer_info(&self) -> vk::BufferCreateInfo<'_> {
+    pub(super) fn buffer_info(&self) -> vk::BufferCreateInfo<'_> {
         let i = vk::BufferCreateInfo::default();
         if self.sharing.len() > 1 { i.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.sharing) } else { i }
     }
@@ -701,7 +701,7 @@ impl Gpu {
         }
     }
 
-    fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
+    pub(super) fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
         // SAFETY: the buffer was made for it.
         let address = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         self.fault.made(address, size, what, self.next_submission() - 1);

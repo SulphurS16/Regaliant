@@ -14,7 +14,11 @@
   high frame rates.
 - The frame rate limit steps aside while an area loads.
 - When a slow PC can't keep up with the sound, it no longer clicks.
-- Less memory of the graphics card is used, and what is no longer needed is given back.
+- What you do shows on the screen sooner. Low Latency is on from the start and works with every
+  graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
+- Up to 2 GB less memory of the graphics card is used, and what is no longer needed is given back.
+- The first start picks the settings that suit your graphics card and screen.
+- The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
 - On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66). Not
   yet tested on such a card.
 - DLSS no longer turns itself off on some laptops (issue #73). Not yet tested on such a laptop.

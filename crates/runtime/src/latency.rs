@@ -109,9 +109,14 @@ fn note(n: u64, step: Step) {
     });
 }
 
-/// The engine's main thread is about to begin a frame: here it waits until it is to.
-pub fn begin() {
+/// The engine's main thread is about to begin a frame: here it waits until it is to. How long that was.
+pub fn begin() -> Duration {
     let came = Instant::now();
+    begun(came);
+    came.elapsed()
+}
+
+fn begun(came: Instant) {
     let n = NOW.load(Relaxed) + 1;
     let way = way();
     let frame = |begun: Instant| {
@@ -501,9 +506,13 @@ pub fn report() -> String {
             p.push(v);
         }
     }
+    // (The card's work comes in with its answers, some frames at once: over eight of them.)
+    let mut work: Vec<f64> = l.windows(9).filter(|w| w[0].n > from).map(|w| w[8].card.saturating_sub(w[0].card) as f64 / 8e6).collect();
+    work.sort_by(f64::total_cmp);
+    let work = if work.is_empty() { String::new() } else { format!("; the card at work {:.2} ms for each, {:.2} at the least", work[work.len() / 2], work[0]) };
     let n = parts[0].len();
     let names = ["a frame every", "held back", "the controller last read after", "the main thread's part", "waits for the render thread", "the render thread's part", "to the first work", "that waits for the card", "the card's and the rest", "the builder's flip to the card done", "waits for its moment", "FROM THE CONTROLS TO THE DISPLAY"];
-    format!("{n} frames, ms: {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "))
+    format!("{n} frames{work}, ms: {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "))
 }
 
 /// From a frame's beginning to its going to the display, over the last second (ms).

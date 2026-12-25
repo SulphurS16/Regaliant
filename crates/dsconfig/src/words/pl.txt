@@ -53,6 +53,10 @@ Performance Overlay	Licznik wydajności
 Shows the frame rate and more in the corner.	Pokazuje liczbę klatek i więcej w rogu.
 Invert Mouse Y	Odwróć mysz Y
 Moving the mouse forward looks down.	Ruch myszy w przód obraca widok w dół.
+Vertical Sensitivity	Czułość w pionie
+How fast the mouse looks up and down, compared to left and right.	Jak szybko mysz patrzy w górę i w dół w porównaniu z bokami.
+Invert Mouse X	Odwróć mysz X
+Moving the mouse left looks right.	Ruch myszy w lewo obraca widok w prawo.
 Menu & HUD Size	Wielkość menu i HUD
 The size of the menus and the HUD.	Wielkość menu i HUD.
 HUD Edge Distance	Odstęp HUD od krawędzi

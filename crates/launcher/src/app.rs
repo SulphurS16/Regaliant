@@ -186,6 +186,7 @@ impl App {
         a.look_at_game();
         a.running_before();
         a.carried(carried);
+        a.first();
         if let Some(n) = note {
             a.fail(n);
         }
@@ -475,6 +476,13 @@ impl App {
                     Err(e) => self.failed("DLSS", e),
                 }
                 self.end();
+            }
+            Told::Chosen(r) => {
+                match r {
+                    Ok(l) => l.iter().for_each(|l| log(&self.paths, &format!("settings for this PC: {l}"))),
+                    Err(e) => log(&self.paths, &format!("the first settings can't be written, {e}")),
+                }
+                self.read_again();
             }
             Told::Release(Ok(o)) => {
                 log(&self.paths, &o.as_ref().map_or_else(|| format!("update: {VERSION} is the newest"), |o| format!("update: {} is out", o.version)));
@@ -1049,6 +1057,13 @@ impl App {
             _ => {}
         }
     }
+    /// No settings yet: those that suit this PC (`dsconfig::auto`).
+    fn first(&self) {
+        if !self.unread && !self.paths.settings_file().exists() {
+            self.work.choose(&self.paths, false);
+        }
+    }
+
     /// The settings, display choices, keys and the audio device as at first. The files there were are kept as `.bak`; where the saves are stays as it is.
     fn reset(&mut self) {
         let folder = self.settings.number("SaveFolder");
@@ -1068,6 +1083,7 @@ impl App {
             self.settings.set("SaveFolder", folder);
             self.write();
         }
+        self.work.choose(&self.paths, folder != 0.0);
         self.say("All settings are back to default.");
     }
 

@@ -15,6 +15,7 @@ files = { path = "../files" }
 dsconfig = { path = "../dsconfig" }
 letters = { path = "../letters" }
 sdl = { path = "../sdl" }
+probe = { path = "../probe" }
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 miniz_oxide = "0.8"
 # The updates' signature check (Ed25519 verification only; docs/UPDATES.md).

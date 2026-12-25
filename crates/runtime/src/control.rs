@@ -256,6 +256,25 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 }
                 Ok(())
             }
+            // `camera [<name>]`: where the camera stands and which way it looks (degrees), by the last view the engine worked out.
+            "camera" => {
+                let name = parts.next().unwrap_or("-").to_string();
+                match jitter::mark().checked_sub(2).and_then(jitter::view) {
+                    Some((c, _)) => {
+                        let (yaw, pitch) = (c.fwd[0].atan2(c.fwd[2]).to_degrees(), c.fwd[1].clamp(-1.0, 1.0).asin().to_degrees());
+                        info!("camera {name}: yaw {yaw:.2} pitch {pitch:.2} at {:.3} {:.3} {:.3}, {:.1} degrees high", c.pos[0], c.pos[1], c.pos[2], c.fov_y.to_degrees());
+                        Ok(())
+                    }
+                    None => Err("no camera yet".into()),
+                }
+            }
+            // `buffers held|mark|marked [<MiB>]`: how much of the engine's largest buffers is ever used (`render::buffers::held`).
+            "buffers" => {
+                let what = parts.next().unwrap_or("held").to_string();
+                let least = parts.next().and_then(|v| v.parse().ok()).unwrap_or(8);
+                let _ = std::thread::Builder::new().name("buffers-held".into()).spawn(move || render::buffers::held(&what, least));
+                Ok(())
+            }
             // `memory [<name>]`: where the card's memory goes now, in one line.
             "memory" => {
                 let used = render::gpu().map(|g| (g.memory_share().map_or(0, |m| m.0 >> 20), g.memory_told())).unwrap_or_default();

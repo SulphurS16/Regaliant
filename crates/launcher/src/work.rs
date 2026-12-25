@@ -55,6 +55,8 @@ pub enum Told {
     Moved(Result<Moved, Failed>),
     Carried(Result<(), String>),
     Dlss(Result<(), Failed>),
+    /// The first settings are there, chosen for this PC: what they are.
+    Chosen(std::io::Result<Option<String>>),
     Release(Result<Option<Offer>, String>),
     Fetched(Offer, Result<Vec<String>, Failed>),
     Installed(Result<(), Failed>),
@@ -111,6 +113,15 @@ impl Work {
     pub fn check(&self, p: &Paths) {
         let p = p.clone();
         self.on(move |t| t.tell(Told::Checked(crate::shaders::ask(&p))));
+    }
+    /// The settings a first start begins with, or one after a `reset`, by how fast the card is (a second at most).
+    pub fn choose(&self, p: &Paths, reset: bool) {
+        let p = p.clone();
+        self.on(move |t| {
+            let c = probe::card().unwrap_or_default();
+            let h = dsconfig::auto::Hardware::of(&p, c.name, c.vendor, c.discrete, c.vram_mib, c.step_ms);
+            t.tell(Told::Chosen(dsconfig::auto::begin(&p, &h, reset)));
+        });
     }
     pub fn tested(&self, g: dsconfig::game::Game) {
         self.on(move |t| {

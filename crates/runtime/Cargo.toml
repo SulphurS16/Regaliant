@@ -18,6 +18,7 @@ path = "src/main.rs"
 files = { path = "../files" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
+probe = { path = "../probe" }
 rdna = { path = "../rdna" }
 # The renderer: the engine's commands as it records them, carried out on the card (docs/native/PLAN.md section 3).
 agc = { path = "../agc" }

@@ -33,7 +33,7 @@ Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	게임
 Frames In Between	중간 프레임
 Draws more frames for smoother motion when the card has time.	그래픽 카드에 여유가 있으면 프레임을 더 그려 움직임이 부드러워집니다.
 Low Latency	저지연
-Starts each frame as late as possible for faster response.	각 프레임을 가능한 한 늦게 시작해 반응을 빠르게 합니다
+Starts each frame as late as possible for faster response.	각 프레임을 가능한 한 늦게 시작해 반응을 빠르게 합니다.
 Motion Blur Fix	모션 블러 조정
 No Blur keeps everything sharp while the camera moves.	블러 없음은 카메라가 움직여도 모든 것을 선명하게 유지합니다.
 Bloom	블룸
@@ -53,6 +53,10 @@ Performance Overlay	성능 표시
 Shows the frame rate and more in the corner.	구석에 프레임 등을 표시합니다.
 Invert Mouse Y	마우스 상하 반전
 Moving the mouse forward looks down.	마우스를 앞으로 움직이면 시점이 내려갑니다.
+Vertical Sensitivity	상하 감도
+How fast the mouse looks up and down, compared to left and right.	좌우에 비해 마우스로 위아래를 보는 속도.
+Invert Mouse X	마우스 좌우 반전
+Moving the mouse left looks right.	마우스를 왼쪽으로 움직이면 시점이 오른쪽으로 돕니다.
 Menu & HUD Size	메뉴와 HUD 크기
 The size of the menus and the HUD.	메뉴와 HUD의 크기.
 HUD Edge Distance	HUD 가장자리 간격

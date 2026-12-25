@@ -85,6 +85,8 @@ pub const DEFS: &[Def] = &[
     // (Players' suggestion of 2026-11-26 evening: `crate::perfhud`.)
     d("PerfOverlay", "Performance Overlay", "Shows the frame rate and more in the corner.", Choice(&["Off", "Small", "Full"], 0)),
 
+    d("MouseSensitivityY", "Vertical Sensitivity", "How fast the mouse looks up and down, compared to left and right.", Slider(0.1, 3.0, 1.0)),
+    d("InvertMouseX", "Invert Mouse X", "Moving the mouse left looks right.", Toggle(false)),
     d("InvertMouseY", "Invert Mouse Y", "Moving the mouse forward looks down.", Toggle(false)),
     d("UiSize", "Menu & HUD Size", "The size of the menus and the HUD.", Choice(&["100%", "90%", "80%", "70%"], 0)),
     d("HudMargin", "HUD Edge Distance", "How far the HUD stays from the screen's edges.", Choice(&["0%", "5%", "10%", "15%", "20%"], 0)),
@@ -116,7 +118,7 @@ pub const GRAPHICS: &[&str] = &[
     "AspectRatio", "Monitor", "Resolution", "RefreshRate", "PerfOverlay",
 ];
 /// The Controls, Sound & Saves list.
-pub const GAME: &[&str] = &["InvertMouseY", "UiSize", "HudMargin", "HudArea", "ButtonPrompts", "AudioOutput", "AudioDevice", "PadSpeaker", "MuteBackground", "PauseBackground", "SkipIntro", "LanguageRegion", "SaveFolder", "ImportSaves"];
+pub const GAME: &[&str] = &["MouseSensitivityY", "InvertMouseX", "InvertMouseY", "UiSize", "HudMargin", "HudArea", "ButtonPrompts", "AudioOutput", "AudioDevice", "PadSpeaker", "MuteBackground", "PauseBackground", "SkipIntro", "LanguageRegion", "SaveFolder", "ImportSaves"];
 
 /// What else the game's pages say in its own letters: the lists' names, the trophies, what a row says while it waits.
 pub const GAME_TEXTS: &[&str] = &[
@@ -140,7 +142,7 @@ pub const PAGES: [Page; 6] = [
     Page { name: "Graphics", ids: &["QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail"] },
     Page { name: "Image", ids: &["AntiAliasing", "UpscaleMode", "DlssModel", "RenderScale", "Sharpness", "UiSize", "HudMargin", "HudArea"] },
     Page { name: "Effects", ids: &["MouseMotionBlur", "Bloom", "Vignette"] },
-    Page { name: "Controls", ids: &["MouseSensitivity", "InvertMouseY", "ButtonPrompts"] },
+    Page { name: "Controls", ids: &["MouseSensitivity", "MouseSensitivityY", "InvertMouseX", "InvertMouseY", "ButtonPrompts"] },
     Page { name: "General", ids: &["AudioOutput", "AudioDevice", "PadSpeaker", "MuteBackground", "PauseBackground", "PerfOverlay", "SkipIntro", "LanguageRegion"] },
 ];
 /// Settings the launcher shows otherwise than as a row of a page: beside the limit, on the page of saves, or as what it does itself at once.
@@ -231,7 +233,7 @@ mod tests {
         }
         for t in texts {
             // (Shapes like 16:9 keep their colon; numbers and names need no translation.)
-            let words = t.chars().filter(|c| c.is_ascii_lowercase()).count() > 1 && !["PlayStation", "Xbox", "XeSS", "Sonic / Atmos", "Native AA"].contains(&t);
+            let words = t.chars().filter(|c| c.is_ascii_lowercase()).count() > 1 && !["PlayStation", "Xbox", "XeSS", "Sonic / Atmos", "Native AA", "NVIDIA Reflex", "Reflex + Boost"].contains(&t);
             assert!(t.chars().count() <= 90 && (!words || !t.contains([':', ';'])), "{t}");
             assert!(!words || known.contains(t) || t.ends_with(" Surround"), "not in words/en.txt: {t}");
         }

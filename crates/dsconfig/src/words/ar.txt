@@ -53,6 +53,10 @@ Performance Overlay	مؤشرات الأداء
 Shows the frame rate and more in the corner.	تعرض سرعة الإطارات وغيرها في زاوية الشاشة.
 Invert Mouse Y	عكس محور Y للماوس
 Moving the mouse forward looks down.	تحريك الماوس إلى الأمام يوجه النظر إلى الأسفل.
+Vertical Sensitivity	الحساسية العمودية
+How fast the mouse looks up and down, compared to left and right.	سرعة النظر بالماوس إلى الأعلى والأسفل مقارنة بالجانبين.
+Invert Mouse X	عكس محور X للماوس
+Moving the mouse left looks right.	تحريك الماوس إلى اليسار يوجه النظر إلى اليمين.
 Menu & HUD Size	حجم القوائم والواجهة
 The size of the menus and the HUD.	حجم القوائم وشاشة العرض الرأسية.
 HUD Edge Distance	هامش شاشة العرض الرأسية
