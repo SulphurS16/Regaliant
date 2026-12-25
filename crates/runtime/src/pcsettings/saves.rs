@@ -1,4 +1,4 @@
-//! The save folder (Game & Controls: Save Folder) and the import of saves made elsewhere, both
+//! The save folder (Controls, Sound & Saves: Save Folder) and the import of saves made elsewhere, both
 //! applied when the port starts: the title keeps its saves open while it runs.
 //!
 //! A changed folder that holds no saves of the game gets a copy of those in the folder used
@@ -12,8 +12,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// The Save Folder choice's options.
-pub const FOLDERS: [&str; 3] = ["Game Folder", "Documents", "Saved Games"];
 /// The folder the import reads (`import_dir`).
 pub const IMPORT_DIR: &str = "PS5 Saves";
 

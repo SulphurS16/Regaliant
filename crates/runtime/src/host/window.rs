@@ -303,6 +303,11 @@ pub fn set_window_mode(mode: u32) {
     }
 }
 
+/// The game's window has the keyboard: no other is in front.
+pub fn in_front() -> bool {
+    FOCUSED.load(Ordering::Relaxed)
+}
+
 /// Tests (`window background|foreground`): the activation message Alt+Tab sends.
 pub fn simulate_activation(active: bool) {
     if let Some(w) = WINDOW.get() {

@@ -36,7 +36,10 @@ pub struct Replace {
 
 /// Every `own!` table of the port, in the order they go in.
 pub fn all() -> Vec<Replace> {
-    crate::render::tables()
+    let mut t = crate::render::tables();
+    t.extend(crate::cloth::table());
+    t.extend(crate::rest::table());
+    t
 }
 
 /// Every table of calls, likewise.

@@ -25,16 +25,22 @@ pub fn name_key(id: u32) -> String {
     format!("PC_TROPHY_NAME_{id:02}")
 }
 
-/// The notices' text keys and texts (with the PC settings' lines): a small line saying what
+/// The notices' text keys and texts in a language (with the PC settings' lines): a small line saying what
 /// could not take effect, a large one saying what the game does instead.
-pub const NOTE_TEXTS: [(&str, &str); 6] = [
-    ("PC_NOTE_DLSS", "DLSS COULD NOT RUN"),
-    ("PC_NOTE_FSR", "FSR COULD NOT RUN"),
-    ("PC_NOTE_XESS", "XESS COULD NOT RUN"),
-    ("PC_NOTE_FG", "FRAME GENERATION COULD NOT RUN"),
-    ("PC_NOTE_TAA", "The game's TAA is used"),
-    ("PC_NOTE_FG_OFF", "It stays off for now"),
-];
+pub fn note_texts(language: &str) -> Vec<(&'static str, String)> {
+    use dsconfig::words::{capitals, say};
+    // (Lines of the title's captions, which end without a stop.)
+    let end = |t: String| t.trim_end_matches(['.', '\u{3002}']).to_string();
+    let not = |name: &str| end(capitals(language, &format!("{name} can't be used here.")));
+    vec![
+        ("PC_NOTE_DLSS", not("DLSS")),
+        ("PC_NOTE_FSR", not("FSR")),
+        ("PC_NOTE_XESS", not("XeSS")),
+        ("PC_NOTE_FG", not("Frame Generation")),
+        ("PC_NOTE_TAA", end(say(language, "The game's own filter takes its place."))),
+        ("PC_NOTE_FG_OFF", end(say(language, "It stays off for now."))),
+    ]
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
@@ -57,7 +63,7 @@ static STATE: Mutex<State> = Mutex::new(State { queue: Vec::new(), current: None
 /// Notices given since the last tick (any thread).
 static NOTES: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 
-/// A notice in the pop-up: `small` and `large` keys of `NOTE_TEXTS`, shown after those before it
+/// A notice in the pop-up: `small` and `large` keys of `note_texts`, shown after those before it
 /// once no menu is open.
 pub fn note(small: &'static str, large: &'static str) {
     NOTES.lock().push(Item::Note(small, large));

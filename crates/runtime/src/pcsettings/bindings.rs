@@ -21,62 +21,12 @@ use std::time::{Duration, Instant};
 
 /// The design width of the PC lists' rows (`mod.rs` gives their Element it); each bindings list's
 /// own differs by a part of a unit, by which `focused_row` knows it from every other list.
-pub const ROW_WIDTH: f32 = 520.0;
-pub const KEYS_WIDTH: f32 = 520.25;
-pub const PAD_WIDTH: f32 = 520.5;
+pub const ROW_WIDTH: f32 = 740.0;
+pub const KEYS_WIDTH: f32 = 740.25;
+pub const PAD_WIDTH: f32 = 740.5;
 
-/// The actions (layout targets) in the order of the list, with their names.
-pub const ACTIONS: &[(&str, &str)] = &[
-    ("ls_up", "Move Forward"),
-    ("ls_down", "Move Back"),
-    ("ls_left", "Move Left"),
-    ("ls_right", "Move Right"),
-    ("walk", "Walk"),
-    ("circle", "Roll, Dash"),
-    ("r1", "Attack"),
-    ("r2", "Strong Attack"),
-    ("l1", "Guard"),
-    ("l2", "Parry"),
-    ("triangle", "Two-Handed"),
-    ("square", "Use Item"),
-    ("cross", "Interact"),
-    ("r3", "Lock On"),
-    // (The touch pad's left half, then its right: the game's Left and Right TouchPad Mode set
-    // what each opens, the Tool Belt for both by default; a key reaches the right half only here.
-    // The controller's list keeps one row: its 16 targets sit on 16 buttons, and a PlayStation
-    // controller's finger picks the half itself.)
-    ("touchpad", "Tool Belt"),
-    ("touchpad_r", "Touch Pad Right"),
-    ("options", "Menu"),
-    ("up", "Next Spell"),
-    ("down", "Next Item"),
-    ("right", "Right Weapon"),
-    ("left", "Left Weapon"),
-    ("rs_up", "Camera Up"),
-    ("rs_down", "Camera Down"),
-    ("rs_left", "Camera Left"),
-    ("rs_right", "Camera Right"),
-];
-
-/// The controller's actions (pad button targets) in the order of its list, with their names.
-pub const PAD_ACTIONS: &[(&str, &str)] = &[
-    ("cross", "Interact"),
-    ("circle", "Roll, Dash"),
-    ("square", "Use Item"),
-    ("triangle", "Two-Handed"),
-    ("r1", "Attack"),
-    ("r2", "Strong Attack"),
-    ("l1", "Guard"),
-    ("l2", "Parry"),
-    ("r3", "Lock On"),
-    ("l3", "Left Stick Press"),
-    ("touchpad", "Tool Belt"),
-    ("options", "Menu"),
-    ("up", "Next Spell"),
-    ("down", "Next Item"),
-    ("right", "Right Weapon"),
-    ("left", "Left Weapon"),
-];
+/// The actions of the two lists in their order, with their names (the launcher's too).
+pub use dsconfig::bindings::{ACTIONS, PAD_ACTIONS};
 
 /// Which list a row is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,73 +54,33 @@ pub fn inputs() -> &'static [Option<(PromptInput, u8)>] {
     })
 }
 
-fn key_label(k: u8) -> String {
-    match k {
-        b'A'..=b'Z' | b'0'..=b'9' => (k as char).to_string(),
-        0x70..=0x7B => format!("F{}", k - 0x6F),
-        0x20 => "Space".into(),
-        0x0D => "Enter".into(),
-        0x1B => "Esc".into(),
-        0x09 => "Tab".into(),
-        0x08 => "Backspace".into(),
-        0x26 => "Up".into(),
-        0x28 => "Down".into(),
-        0x25 => "Left".into(),
-        0x27 => "Right".into(),
-        0x10 => "Shift".into(),
-        0xA0 => "L Shift".into(),
-        0xA1 => "R Shift".into(),
-        0x11 => "Ctrl".into(),
-        0xA2 => "L Ctrl".into(),
-        0xA3 => "R Ctrl".into(),
-        0x12 => "Alt".into(),
-        0xA4 => "L Alt".into(),
-        0xA5 => "R Alt".into(),
-        0x14 => "Caps Lock".into(),
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        0x24 => "Home".into(),
-        0x23 => "End".into(),
-        0x21 => "Page Up".into(),
-        0x22 => "Page Down".into(),
-        _ => format!("Key {k:#04x}"),
-    }
-}
-
-/// An input's name in the menu.
-pub fn label(i: Option<(PromptInput, u8)>) -> String {
-    let Some((i, mods)) = i else { return "-".into() };
-    let mut s = String::new();
-    for (bit, name) in [(input::PROMPT_CTRL, "Ctrl+"), (input::PROMPT_ALT, "Alt+"), (input::PROMPT_SHIFT, "Shift+")] {
-        if mods & bit != 0 {
-            s += name;
-        }
-    }
-    s += &match i {
-        PromptInput::Key(k) => key_label(k),
-        PromptInput::Mouse(0) => "Left Mouse".into(),
-        PromptInput::Mouse(1) => "Right Mouse".into(),
-        PromptInput::Mouse(2) => "Middle Mouse".into(),
-        PromptInput::Mouse(m) => format!("Mouse {}", m + 1),
-        PromptInput::WheelUp => "Wheel Up".into(),
-        PromptInput::WheelDown => "Wheel Down".into(),
+/// An input's name in the menu, in a language.
+pub fn label(i: Option<(PromptInput, u8)>, language: &str) -> String {
+    use dsconfig::bindings::{ALT, CTRL, Input, SHIFT};
+    let input = |i| match i {
+        PromptInput::Key(k) => Input::Key(k),
+        PromptInput::Mouse(m) => Input::Mouse(m),
+        PromptInput::WheelUp => Input::WheelUp,
+        PromptInput::WheelDown => Input::WheelDown,
     };
-    s
+    let mods = |m: u8| [(input::PROMPT_SHIFT, SHIFT), (input::PROMPT_CTRL, CTRL), (input::PROMPT_ALT, ALT)].iter().filter(|b| m & b.0 != 0).fold(0, |a, b| a | b.1);
+    dsconfig::bindings::label(i.map(|(i, m)| (input(i), mods(m))), language)
 }
 
-/// The option shown while a row waits for its key ("Press a key"): one past `inputs`.
+/// The option shown while a row waits for its key ("Press a key..."): one past `inputs`.
 pub fn capture_option() -> u32 {
     inputs().len() as u32
 }
 
-/// The controller rows' options: the pad buttons (`input::PAD_BUTTONS`), then "-" (a target no
-/// button has: a file edited so) and "Press a button".
-pub fn pad_options() -> Vec<String> {
+/// The controller rows' options in a language: the pad buttons (`input::PAD_BUTTONS`), then "-" (a target no
+/// button has: a file edited so) and "Press a button...".
+pub fn pad_options(language: &str) -> Vec<String> {
+    use dsconfig::words::say;
     // (A PlayStation controller in use: its buttons' names, `input::pad_label`.)
-    (0..input::PAD_BUTTONS.len()).map(|i| input::pad_label(i).to_string()).chain(["-".to_string(), "Press a button".to_string()]).collect()
+    (0..input::PAD_BUTTONS.len()).map(|i| say(language, input::pad_label(i))).chain(["-".to_string(), say(language, "Press a button...")]).collect()
 }
 
-/// The controller rows' "-" and "Press a button" options.
+/// The controller rows' "-" and "Press a button..." options.
 pub fn pad_none_option() -> u32 {
     input::PAD_BUTTONS.len() as u32
 }
@@ -324,6 +234,8 @@ pub fn key_down(vk: u8, sided: Option<u8>) -> bool {
         0x1B => finish(None),
         _ if list == List::Pad => {}
         0x10 | 0x11 | 0x12 => {}
+        // (Only keys the layout file has a name for: a line with another one can't be read at the next start, and every binding would be back to its default.)
+        _ if !input::bindable_keys().contains(&vk) => {}
         _ => finish(Some((PromptInput::Key(vk), held_mods()))),
     }
     let _ = sided;
@@ -424,6 +336,37 @@ pub fn tick(tree: &crate::uistate::Tree, focused: &[u64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher changes the layout file by rules of its own (`dsconfig::bindings`): they are these.
+    #[test]
+    fn the_launcher_writes_the_same_file() {
+        use dsconfig::bindings::{DEFAULT, Input, Layout, PAD_BUTTONS, PS_LABELS, XBOX_LABELS, keys};
+        assert_eq!(DEFAULT, input::DEFAULT_LAYOUT);
+        assert_eq!(PAD_BUTTONS.map(|b| b.0).to_vec(), input::PAD_BUTTONS.iter().map(|b| b.0).collect::<Vec<_>>());
+        assert_eq!(PAD_BUTTONS.map(|b| input::button_bit(b.1).unwrap()), input::PAD_DEFAULT);
+        assert_eq!((XBOX_LABELS.to_vec(), PS_LABELS), (input::PAD_BUTTONS.iter().map(|b| b.1).collect::<Vec<_>>(), input::PS_LABELS));
+        assert_eq!(keys().collect::<Vec<_>>(), input::bindable_keys());
+        // The same changes made by both, from the same file: an input that was free, one another action had, one taken away, and two buttons of the controller.
+        let path = std::env::temp_dir().join(format!("dsport-layout-{}.txt", std::process::id()));
+        std::fs::write(&path, DEFAULT).unwrap();
+        input::init(&path);
+        let mut l = Layout::read(DEFAULT).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let changes = [("r1", Some((PromptInput::Mouse(3), 0)), Some((Input::Mouse(3), 0))), ("walk", Some((PromptInput::Key(b'W'), 0)), Some((Input::Key(b'W'), 0))), ("options", None, None), ("touchpad_r", Some((PromptInput::WheelUp, input::PROMPT_CTRL)), Some((Input::WheelUp, dsconfig::bindings::CTRL)))];
+        for (target, theirs, ours) in changes {
+            input::rebind(target, theirs).unwrap();
+            l.set(target, ours);
+            assert_eq!(l.write(DEFAULT), read(), "{target}");
+            assert_eq!(l.of(target).is_some(), input::binding_of(target).is_some());
+        }
+        for (target, button) in [("cross", 1), ("l1", 7)] {
+            input::rebind_pad(target, button).unwrap();
+            l.set_pad(target, button);
+            assert_eq!(l.write(DEFAULT), read(), "{target}");
+        }
+        assert_eq!(Layout::read(&read()).unwrap(), l);
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// A settings list with as many rows as a bindings list is none of them (GitHub 71).
     #[test]

@@ -9,7 +9,9 @@
 mod log;
 mod achievements;
 mod audio;
+mod background;
 mod camhook;
+mod cloth;
 mod control;
 mod cpucheck;
 mod display;
@@ -29,6 +31,7 @@ mod input;
 mod jitter;
 mod jobidle;
 mod loader;
+mod loading;
 mod mem;
 mod own;
 mod patch;
@@ -36,6 +39,8 @@ mod pcsettings;
 mod perfhud;
 mod pspad;
 mod quit;
+mod redzone;
+mod rest;
 mod render;
 mod sample;
 mod sections;
@@ -200,10 +205,10 @@ fn release_heap_room() {
 /// 15 s (a thread holding a lock the end needs, the log's, while it waits in `heap_refused`;
 /// stack walks or a log flush stuck under heavy paging). The message is made here, while the
 /// room is free.
-fn end_begun(code: u32, reason: &str) -> PreparedMessage {
+fn end_begun(code: u32) -> PreparedMessage {
     let _ = ENDER.try_with(|e| e.set(true));
     release_heap_room();
-    let text = fatal_text(code, reason);
+    let text = fatal_text(code);
     // (The message prepared here, its text in UTF-16 and whether it is shown: the watchdog
     // allocates nothing, and is an ender too, so that memory run out cannot hold it in
     // `heap_refused` after it has claimed the telling, the review of 2026-12-12.)
@@ -298,14 +303,14 @@ static ALLOCATOR: GuardedAlloc = GuardedAlloc;
 
 /// A failure before the log exists, written to `early-failure.txt` in a dated folder of its own
 /// in the logs folder, as a session's (so the launcher's Open logs selects it), personal paths
-/// left out as in the log; the sentence naming that file for the player's message, or nothing
+/// left out as in the log; that file's place for the player's message, or nothing
 /// when it could not be written.
 fn early_failure_note(what: &str) -> String {
     let dir = paths().logs().join(utc_stamp());
     let file = dir.join("early-failure.txt");
     let text = format!("{}\n", log::redact(what));
     if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, text).is_ok() {
-        format!("\n\nThe details are in {} (the launcher's Open logs shows its folder).", log::redact(&file.display().to_string()))
+        format!("\n\n{}", log::redact(&file.display().to_string()))
     } else {
         String::new()
     }
@@ -381,10 +386,9 @@ fn parse_args() -> Config {
         Some(Ok(g)) => (g.app, g.code, g.source, g.code_dir, None),
         Some(Err(e)) => {
             let dir = chosen.clone().unwrap_or_default();
-            let what = if dsconfig::zar::is_archive_path(&dir) { "The game archive" } else { "The game folder" };
-            (dir.clone(), dir.join("decrypted"), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Some(format!("{e}\n\n{what} is {}.\nStart {} to choose another.", dir.display(), dsconfig::paths::LAUNCHER_EXE)))
+            (dir.clone(), dir.join("decrypted"), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Some(format!("{e}\n\n{}", dir.display())))
         }
-        None => (PathBuf::new(), PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Some(format!("The game folder is not set. Start {} and choose it.", dsconfig::paths::LAUNCHER_EXE))),
+        None => (PathBuf::new(), PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Some("Choose the game in the launcher first.".to_string())),
     };
     let game_unset = chosen.is_none();
     // (The launcher's quick checks log apart from the game's sessions: `Paths::check_logs`.)
@@ -618,11 +622,13 @@ struct PreparedMessage {
     text: Vec<u16>,
 }
 
+/// (In the player's language, `dsconfig::words`: the texts themselves are English here and in the log.)
 fn player_error_prepare(text: &str) -> PreparedMessage {
+    textbox::speak();
     let dev = paths().layout == dsconfig::paths::Layout::Dev;
     let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev) && !HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    PreparedMessage { show, title: w("Regaliant"), text: w(text) }
+    PreparedMessage { show, title: w("Regaliant"), text: w(&dsconfig::words::t(text)) }
 }
 
 /// Shows a prepared message (`player_error_prepare`), allocating nothing.
@@ -634,19 +640,14 @@ fn player_error_show(m: &PreparedMessage) {
     unsafe { MessageBoxW(std::ptr::null_mut(), m.text.as_ptr(), m.title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
 }
 
-/// What the player is told when the game has to end (`fatal_exit`), with its log folder.
-fn fatal_text(code: u32, reason: &str) -> String {
-    let log = RUN_DIR.get().map(|d| format!("\n\nThe log is in {}.", d.display())).unwrap_or_default();
-    match code {
-        EXIT_DEVICE_LOST => format!("The graphics card stopped responding, so the game has to close.\n\nUpdating the graphics driver may help. If it happens again, please report it and attach the log.{log}"),
-        EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
-        EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
-        EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver. The game needs a graphics card with Vulkan 1.3.{log}"),
-        _ => match hle::kernel::fs::missing_game_files() {
-            // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
-            (n, first) if n > 0 => format!("The game has to close because {n} of its files are missing from the game folder. One of them is {}.\n\nCopy the game from your PS5 again and choose the new folder in the launcher.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
-            _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
-        },
+/// What the player is told when the game has to end (`fatal_exit`; the log has the reason), and its log folder.
+fn fatal_text(code: u32) -> String {
+    let log = RUN_DIR.get().map(|d| format!("\n\n{}", d.display())).unwrap_or_default();
+    let said = dsconfig::exit::said(code).unwrap_or_default();
+    match hle::kernel::fs::missing_game_files() {
+        // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
+        (n, first) if n > 0 && said == dsconfig::exit::FAULT => format!("The game's files are incomplete. {} is missing.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
+        _ => format!("{said}{log}"),
     }
 }
 
@@ -787,7 +788,7 @@ fn single_instance(cfg: &Config) {
     }
     if !take(&game) {
         error!("another game session runs with the same data folder: this start ends");
-        player_error("The game is already running.");
+        player_error(dsconfig::exit::said(EXIT_RUNNING).unwrap_or_default());
         log::flush();
         std::process::exit(EXIT_RUNNING as i32);
     }
@@ -811,7 +812,7 @@ pub fn no_gpu_exit(reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    let text = end_begun(EXIT_NO_GPU, reason);
+    let text = end_begun(EXIT_NO_GPU);
     display::restore_on_exit();
     session_ended();
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}"));
@@ -843,7 +844,7 @@ fn compile_watch() {
         loop {
             std::thread::sleep(WAKE);
             let (d, f) = (gpulayer::guard::DONE.load(Relaxed), host::FRAMES.load(Relaxed));
-            let moved = if f != 0 { f != flip } else { d != done || gpulayer::guard::ACTIVE.load(Relaxed) == 0 };
+            let moved = if background::held() { true } else if f != 0 { f != flip } else { d != done || gpulayer::guard::ACTIVE.load(Relaxed) == 0 };
             (done, flip) = (d, f);
             if moved || gpulayer::guard::RECOVERED.load(Relaxed) == 0 {
                 still = 0;
@@ -864,7 +865,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    let text = end_begun(code, reason);
+    let text = end_begun(code);
     // Exclusive fullscreen's display mode back first (the desktop must not stay changed).
     display::restore_on_exit();
     session_ended();
@@ -1095,7 +1096,7 @@ fn main() {
         // (Before the log exists, the reason also goes to a file in the logs folder, which the
         // launcher's Open logs shows: a hidden step's player saw only "status 10", issue #15.)
         let note = early_failure_note(&e);
-        player_error(&format!("The game could not have the memory addresses it needs, because other software in it holds them ({e}).\n\nRestart the PC and try again.{note}"));
+        player_error(&format!("{}{note}", dsconfig::exit::said(EXIT_EARLY).unwrap_or_default()));
         std::process::exit(EXIT_EARLY as i32);
     }
     let slot = match tls::init_slot() {
@@ -1103,7 +1104,7 @@ fn main() {
         Err(e) => {
             eprintln!("{e}");
             let note = early_failure_note(&format!("setting up the threads' slot failed: {e}"));
-            player_error(&format!("The game could not set up its threads ({e}).{note}"));
+            player_error(&format!("{}{note}", dsconfig::exit::said(EXIT_START).unwrap_or_default()));
             std::process::exit(EXIT_EARLY as i32);
         }
     };
@@ -1111,19 +1112,22 @@ fn main() {
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.
-    if let Some(why) = cfg.paths.cache_problem() {
-        eprintln!("{why}");
-        player_error(&format!("{why}\n\nPlug that drive in, or start the launcher to choose the folder again."));
+    if let Some((said, why)) = cfg.paths.cache_fault() {
+        eprintln!("{said} ({why})");
+        player_error(&said);
         std::process::exit(EXIT_EARLY as i32);
     }
     // A test run reads none of the system's devices (before the window and the input's threads).
     let no_devices = input::devices_off_for_tests();
     PATHS.set(cfg.paths.clone()).ok();
+    // (The language of what the port says, now: a message at the end may have no memory left to look for it.)
+    textbox::speak();
     HEADLESS.store(cfg.headless, std::sync::atomic::Ordering::Relaxed);
     // (The run's own logs folder: a check's log lies apart from the sessions'.)
     prune_runs(cfg.run_dir.parent().unwrap_or(&cfg.paths.logs()), cfg.paths.logs_kept());
     if let Err(e) = std::fs::create_dir_all(&cfg.run_dir).and_then(|_| log::init(&cfg.run_dir.join("dsport.log"))) {
-        player_error(&format!("The game could not write its log in {} ({e}).", cfg.run_dir.display()));
+        eprintln!("{}: {e}", cfg.run_dir.display());
+        player_error(&format!("The port can't write to its folder. The disk may be full.\n\n{}", cfg.run_dir.display()));
         std::process::exit(1);
     }
     RUN_DIR.set(cfg.run_dir.clone()).ok();
@@ -1422,7 +1426,7 @@ fn main() {
         }
         if stall_watch > 0 && stall_left > 0 {
             let f = host::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            if f != stall_at.0 {
+            if f != stall_at.0 || background::held() {
                 stall_at = (f, Instant::now(), false);
             } else if f > 30 && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
@@ -1490,19 +1494,21 @@ mod end_tests {
 
     #[test]
     fn crash_message_names_missing_game_files() {
-        assert!(fatal_text(0xD501, "fatal exception").contains("cannot recover"));
+        assert!(fatal_text(0xD501).contains("because of a fault"));
         hle::kernel::fs::note_missing_game_file("/savedata0/not-a-game-file");
         assert_eq!(hle::kernel::fs::missing_game_files().0, 0);
         hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
         hle::kernel::fs::note_missing_game_file("/app0/levels/b.cmsh");
         // (A missing file opened again counts once.)
         hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
-        let t = fatal_text(0xD501, "fatal exception");
-        assert!(t.contains("2 of its files are missing"), "{t}");
-        assert!(t.contains("app0/levels/a.cmsh"), "{t}");
-        assert!(!t.contains(';'));
+        assert_eq!(hle::kernel::fs::missing_game_files().0, 2);
+        let t = fatal_text(0xD501);
+        assert!(t.contains("files are incomplete. app0/levels/a.cmsh is missing."), "{t}");
         // (The other ends keep their own messages.)
-        assert!(fatal_text(EXIT_MEMORY, "out of memory").contains("ran out of memory"));
+        assert!(fatal_text(EXIT_MEMORY).contains("ran out of memory"));
+        // The numbers are the launcher's too.
+        use dsconfig::exit::*;
+        assert_eq!([EXIT_GAME_FILES, EXIT_CPU, EXIT_DEVICE_LOST, EXIT_START, EXIT_RUNNING, EXIT_EARLY, EXIT_MEMORY, EXIT_NO_GPU], [FILES, PROCESSOR, CARD, START, RUNNING, EARLY, MEMORY, NO_CARD]);
     }
 }
 

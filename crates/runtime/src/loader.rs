@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const TRAMPOLINE_SPACE: u64 = 0x10000;
+const TRAMPOLINE_SPACE: u64 = 0x10_0000;
 const PT_GNU_RELRO: u32 = 0x6474_E552;
 const PT_NOTE: u32 = 4;
 
@@ -451,6 +451,14 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     if m.code.1 > m.code.0 {
         p.patch_raw_fs_zero(m.code.1 - m.base, &mut stats);
     }
+    // Functions that keep values below their stack (`redzone`), but for those changed below.
+    let mut not: Vec<u64> = Vec::new();
+    if m.is_main {
+        not.extend(crate::titlefix::places());
+        not.extend(crate::own::all().iter().map(|r| r.at as u64));
+        not.extend(crate::own::all_calls().iter().map(|c| c.at as u64));
+    }
+    crate::redzone::move_all(&mut p, &ranges, &not, &m.name);
     if m.is_main {
         crate::exception::install_text_hooks(&mut p, &ranges);
         crate::titlefix::apply(&mut p, &ranges);

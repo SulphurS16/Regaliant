@@ -257,6 +257,32 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 render::keep_frames(&name, flips, <[f32; 3]>::try_from(at).ok());
                 Ok(())
             }
+            // `rest <name> <seconds>`: how many bodies of the physics are awake meanwhile; `rest on|off`: ours, or as the game does it (`rest`).
+            "rest" => {
+                match (parts.next(), parts.next().and_then(|v| v.parse().ok())) {
+                    (Some(name), Some(s)) => crate::rest::tell(name, s),
+                    (v, _) => crate::rest::OFF.store(v == Some("off"), std::sync::atomic::Ordering::Relaxed),
+                }
+                Ok(())
+            }
+            // `background <0|1|2>`: the window counts as in the background (1), in front (2), or as it is; `background mute|pause <0|1>`: the player's settings.
+            "background" => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let (what, on) = (parts.next().unwrap_or(""), parts.next() == Some("1"));
+                match what {
+                    "mute" => crate::background::MUTE.store(on, Relaxed),
+                    "pause" => crate::background::PAUSE.store(on, Relaxed),
+                    n => crate::background::SAID.store(n.parse().unwrap_or(0), Relaxed),
+                }
+                Ok(())
+            }
+            // `loadinglimit <0|1>`: 1 the frame limit holds while a place loads, to compare (`loading`).
+            "loadinglimit" => {
+                crate::loading::KEEP.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            // `cloth <name> <seconds>`: how every cloth moves, `cloth on|off` the console's steps or one a frame, `cloth film <name> <seconds>` every point (`cloth::command`).
+            "cloth" => crate::cloth::command(&parts.collect::<Vec<_>>()),
             // `betweenwithout <what>+<what>` (nothing: all of it): what the pictures between leave as the frame has it, to find where a fault comes from.
             "betweenwithout" => {
                 render::between::leave_out(parts.next().unwrap_or(""));

@@ -366,7 +366,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         c.barriers();
         // (As they are, in the picture's own terms; the window's come when they are drawn there.)
         for (slot, o) in [f.slot, s.bare.as_ref().unwrap().2.first].into_iter().zip(&m.whole) {
-            screen.draw(c, slot, from, &o.view, size, gpulayer::Rect { x: 0, y: 0, width: size.0, height: size.1 }, 0.0, None)?;
+            screen.draw(c, slot, from, &o.view, size, gpulayer::Rect { x: 0, y: 0, width: size.0, height: size.1 }, 0.0, 1.0, None)?;
             c.end();
         }
         m.whole.iter().for_each(|o| c.image(&o.image, Access::Color, Access::Work));

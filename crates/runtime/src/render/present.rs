@@ -300,7 +300,7 @@ impl Window {
             let (image, view, signal) = self.swap.image(i);
             c.image(image, Access::Nothing, Access::Color);
             c.barriers();
-            self.screen.draw(&mut c, from, size, view, window, at, sharpen(), hdr)?;
+            self.screen.draw(&mut c, from, size, view, window, at, sharpen(), crate::hle::libs::videoout::gamma(), hdr)?;
             for (s, at) in self.small.iter().zip(over) {
                 if let (Some(s), Some(at)) = (s, at) {
                     self.screen.over(&mut c, s, view, at, hdr)?;
@@ -600,11 +600,28 @@ pub fn notice(c: &crate::textbox::Content) -> bool {
         w.screen.blank(&mut cmd, view, window);
         w.screen.over(&mut cmd, &small, view, ((window.0.saturating_sub(bw) / 2) as i32, (window.1.saturating_sub(bh) / 2) as i32), None)?;
         cmd.end();
-        cmd.image(image, Access::Color, Access::Present);
+        // (A picture of it, where one is asked for: `burst`.)
+        let want = if w.swap.readable { wanted() } else { None };
+        let mut back = None;
+        if let Some(to) = want {
+            cmd.image(image, Access::Color, Access::CopyFrom);
+            cmd.barriers();
+            let bytes = window.0 as u64 * window.1 as u64 * crate::render::pixelform::texel_bytes(image.raw().1).max(1) as u64;
+            let buffer = gpu.readback_buffer(bytes)?;
+            cmd.copy_from_image(image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [window.0, window.1, 1] }, &buffer, 0, false);
+            back = Some(Back { number: 0, buffer, format: image.raw().1, size: window, to });
+            cmd.image(image, Access::CopyFrom, Access::Present);
+        } else {
+            cmd.image(image, Access::Color, Access::Present);
+        }
         cmd.barriers();
         let n = gpu.submit(vec![cmd.finish()], &[], Some(signal))?;
         gpu.wait(n);
         gpu.collect();
+        if let Some(b) = back {
+            BACK.lock().push_front(b);
+            files(0);
+        }
         Ok(())
     };
     match drawn() {

@@ -51,6 +51,8 @@ pub struct Caps {
     pub dynamic_clamp: bool,
     /// Pixel programs can read a triangle's three corners.
     pub barycentric: bool,
+    /// Pixel programs can ask the other three pixels of their block of 2x2 (the quad operations of Vulkan 1.1, in that stage).
+    pub quads: bool,
     /// Pipelines may have a geometry stage (`PipelineDesc::geometry`; Metal has none).
     pub geometry: bool,
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.

@@ -131,7 +131,6 @@ pub struct Port {
     vblanks: u64,
     vblank_time: u64,
     vblank_tsc: u64,
-    gamma: f32,
 }
 
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
@@ -143,6 +142,11 @@ static FLIP_TIMES: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new())
 /// Wakes the vblank thread when a flip is queued ready or becomes ready (off the grid it
 /// shows a ready frame without waiting for a tick).
 static FLIP_READY: std::sync::LazyLock<crate::thread::Waker> = std::sync::LazyLock::new(crate::thread::Waker::new);
+/// What the game asks of the display's colours (`sceVideoOutAdjustColor_`, 0.1 to 2; f32 bits): every colour goes to this power, so less is brighter.
+static GAMMA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+pub fn gamma() -> f32 {
+    f32::from_bits(GAMMA.load(std::sync::atomic::Ordering::Relaxed))
+}
 /// The time between flips the frame limit asks for now (ns; 0: none, the frame rate uncapped).
 pub static PACE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -613,7 +617,6 @@ sysv! {
             vblanks: 0,
             vblank_time: 0,
             vblank_tsc: 0,
-            gamma: 1.0,
         });
         drop(g);
         crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
@@ -637,9 +640,11 @@ sysv! {
     fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 {
         if settings.is_null() { return ERR_INVALID_ADDRESS; }
         let gamma = *settings;
-        port(h, |p| {
-            p.gamma = gamma;
-            crate::info!("sceVideoOutAdjustColor: gamma {gamma} (recorded; not applied to presentation yet)");
+        port(h, |_| {
+            // (The picture gets it as its last step on the way to the window: `render::present`.)
+            if GAMMA.swap(gamma.to_bits(), std::sync::atomic::Ordering::Relaxed) != gamma.to_bits() {
+                crate::info!("video: the display's gamma is {gamma}, by the game");
+            }
             0
         }).unwrap_or_else(|e| e)
     }

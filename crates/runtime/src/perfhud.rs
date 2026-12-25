@@ -108,6 +108,11 @@ pub fn note_shown(us: u64) {
     }
 }
 
+/// The game was held: the times before count no more.
+pub fn anew() {
+    SHOWN.lock().clear();
+}
+
 /// The picture to put over a frame `frame_h` lines high (HDR10 or not), None while the overlay
 /// is off or not drawn for this frame yet (the next sample draws it, within half a second).
 pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {

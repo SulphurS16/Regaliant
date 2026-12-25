@@ -139,6 +139,8 @@ struct All {
     stay: BTreeMap<u64, u32>,
     /// How many went back to the card, their bytes.
     returned: (u64, u64),
+    /// Pieces of the card's memory given back, their bytes.
+    gone: (u64, u64),
     /// No more of them, and why.
     full: Option<String>,
 }
@@ -155,6 +157,7 @@ static ALL: Mutex<All> = Mutex::new(All {
     touched: BTreeMap::new(),
     stay: BTreeMap::new(),
     returned: (0, 0),
+    gone: (0, 0),
     full: None,
 });
 /// One past the last address of theirs (0: there are none): asked at every fault and every free.
@@ -280,6 +283,10 @@ impl All {
             if b.small {
                 if let Some(own) = self.small.get_mut(&b.maker) {
                     own.give(at, b.size);
+                    // (Its windows that empty are anybody's again, but for one.)
+                    for (w, n) in own.empty(GRAIN) {
+                        if self.lent.contains_key(&w) { own.add(w, n, true) } else { self.book.give(w, n) }
+                    }
                 }
             } else {
                 self.book.give(at, b.size);
@@ -336,12 +343,25 @@ impl All {
     }
 }
 
-/// Looks after what is lent, for as long as the game runs.
+/// How often pieces nothing lies in are given back to the card (an area's, once the next one is there).
+const SWEEP: Duration = Duration::from_secs(2);
+
+/// Looks after what is lent, and after what isn't needed any more, for as long as the game runs.
 fn tend() {
+    let mut swept = Instant::now();
     loop {
         std::thread::sleep(TEND);
         let Some(space) = super::space() else { continue };
         let mut g = ALL.lock();
+        if swept.elapsed() >= SWEEP {
+            swept = Instant::now();
+            g.wake();
+            for (at, n) in g.book.empty(PIECE) {
+                space.unmap(at, n);
+                crate::mem::MEM.lock().free_addresses(at, n);
+                g.gone = (g.gone.0 + 1, g.gone.1 + n);
+            }
+        }
         if g.lent.is_empty() && g.leaving.is_empty() {
             continue;
         }
@@ -609,11 +629,13 @@ pub fn status() -> String {
     }
     let mib = |n: u64| n as f64 / 1048576.0;
     let mut s = format!(
-        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces; {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way{}\n",
+        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces ({} given back, {:.0} MiB); {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way{}\n",
         g.live.len(),
         mib(g.live.values().map(|b| b.size).sum()),
         mib(g.book.bytes()),
         g.book.pieces(),
+        g.gone.0,
+        mib(g.gone.1),
         g.makers.values().map(|m| m.all).sum::<u64>(),
         g.resting.len(),
         g.lent.len(),

@@ -456,19 +456,6 @@ const FIXES: &[Fix] = &[
         why: "a stereo movie track routed like a 5.1 movie's mono tracks keeps only its left channel",
         only_with: None,
     },
-    // A per-frame simulation stepped by 1/the display's refresh rate whatever the frame took
-    // (eboot+0xe6f180: `vdivss xmm0,xmm0,[rax+28h]` at +0xe6f1f4, then `mov rax,[rbx+0F8h]`):
-    // its step from the port (`gamestep::fixed_step_code`: the game's step, at most the
-    // title's 1/59.94 s), so that it keeps its speed above 60 frames a second.
-    Fix {
-        name: "a per-frame simulation keeps its speed above 60 fps",
-        offset: 0xe6f1f9,
-        from: (7, 0x108842cc7285899d),
-        change: Change::Insert { at: 0, code: crate::gamestep::fixed_step_code },
-        kind: "PC frame rates, `tune pace_step`",
-        why: "it steps by 1/59.94 s every frame, so twice as fast at 120 frames a second",
-        only_with: None,
-    },
     // What the enemies hear (a list of noises, each with its reach at +0x14 and the time it has left at +0x18; eboot+0x10a7a0 for a list, +0x10a840 for one): the reach lost a
     // hundredth at every frame. `vmovss xmm1,[0.99]` came before `mov rbx,rdi; mov rax,r14`; the second is a function of its own, whole.
     Fix {
@@ -546,6 +533,11 @@ fn cmesh_unload_code(counter: u64) -> Vec<u8> {
     c
 }
 
+/// Where they are, from the module's start.
+pub fn places() -> impl Iterator<Item = u64> {
+    FIXES.iter().map(|f| f.offset as u64)
+}
+
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
@@ -600,5 +592,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::jobidle::status() + &crate::gamestep::status() + &crate::loading::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
 }

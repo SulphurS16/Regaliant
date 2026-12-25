@@ -243,6 +243,10 @@ pub fn before_the_game() {
             if said.is_none() {
                 crate::info!("render: the game waits for its programs: {made} of {of} made");
             }
+            // (For tests, `DS_NOTICE_SHOTS=1`: pictures of this screen, the control file isn't read yet.)
+            if std::env::var_os("DS_NOTICE_SHOTS").is_some() && k % 20 == 0 {
+                super::present::burst(format!("notice{k}"), 1, 1280);
+            }
             said = Some(k);
             super::present::notice(&crate::textbox::Content {
                 title: "Preparing the game for this PC".into(),

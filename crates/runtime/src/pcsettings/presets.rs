@@ -3,30 +3,9 @@
 //! are the original's (High); no preset is chosen for the player (the user, 2026-11-06 night: a
 //! launcher may offer one later).
 
-/// The Quality Preset choice's options: 0 Custom, then the presets in order.
-pub const NAMES: [&str; 5] = ["Custom", "Low", "Medium", "High", "Ultra"];
-
-/// The row's default, which Reset gives: High, whose settings are the settings' own defaults.
-/// (Custom until 2026-12-16: Reset showed it though nothing had changed.)
-pub const DEFAULT: u32 = 3;
-
-/// Each preset's settings: (PC setting id, option index). High is the PS5's own quality (the
-/// settings' defaults: the Visual Mode's render size, tessellation and texture filtering);
-/// Ultra goes beyond it (the screen's own resolution, the finest tessellation, 16x filtering),
-/// Medium and Low trade detail for speed on modest GPUs (a lower render scale first: the largest
-/// saving on the GPU) and on the CPU side (a shorter reach of the sun's shadows: fewer draws
-/// into its cascades). Shadows stay on: the title's own switches turn them off altogether (the
-/// torches then light through walls).
-const PRESETS: [&[(&str, u32)]; 4] = [
-    // Low: 67% render scale, the title's PS4 Pro tessellation, the sun's shadows to 25 m.
-    &[("RenderScale", 3), ("GeometryDetail", 1), ("ShadowDistance", 3), ("TextureFiltering", 0)],
-    // Medium: 85%, the Performance mode's tessellation, the sun's shadows to 40 m.
-    &[("RenderScale", 5), ("GeometryDetail", 2), ("ShadowDistance", 2), ("TextureFiltering", 0)],
-    // High: as the PS5.
-    &[("RenderScale", 0), ("GeometryDetail", 0), ("ShadowDistance", 0), ("TextureFiltering", 0)],
-    // Ultra: 100% (the screen's resolution), the finest tessellation, 16x anisotropic filtering.
-    &[("RenderScale", 6), ("GeometryDetail", 5), ("ShadowDistance", 0), ("TextureFiltering", 2)],
-];
+use dsconfig::table::PRESETS;
+/// Its options, and the one Reset gives (the settings' own defaults), in the table the launcher has too: 0 Custom, then the presets in order.
+pub use dsconfig::table::{PRESET_DEFAULT as DEFAULT, PRESET_NAMES as NAMES};
 
 fn key(id: &str) -> String {
     format!("Setting_PC_{id}")
@@ -34,11 +13,7 @@ fn key(id: &str) -> String {
 
 /// The preset the settings match (its option), 0 (Custom) when none.
 pub fn current() -> u32 {
-    PRESETS
-        .iter()
-        .position(|p| p.iter().all(|(id, v)| super::store::value(&key(id)) == Some(*v)))
-        .map(|i| i as u32 + 1)
-        .unwrap_or(0)
+    dsconfig::table::preset(|id| super::store::value(&key(id)).unwrap_or(u32::MAX))
 }
 
 /// Sets a preset's settings (an option of the Quality Preset choice; Custom changes nothing).

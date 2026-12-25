@@ -62,10 +62,6 @@ const TITLE_STEP: f32 = 1.0 / 59.94;
 /// The longest physics step the port asks for (the title's 30 fps mode's).
 const PHYS_MAX: f32 = 2.0 / 59.94;
 
-/// The step the per-frame simulation at eboot+0xe6f180 takes (f32 bits; `fixed_step_code`
-/// loads it): the game's step, at most the title's 1/59.94 s.
-static FIXED_STEP: AtomicU32 = AtomicU32::new(0x3C88_AB85);
-
 /// The game's speed in hundredths (100: real time). Only the shader preparation's self-play sets
 /// another (`prepplay`): its levels play at twice the speed, each frame's step twice the time
 /// between its flips (the title's own 30 fps mode's step at 60 frames a second), so its walks and
@@ -79,20 +75,6 @@ pub static SPEED_X100: AtomicU32 = AtomicU32::new(100);
 /// the frames come as fast as the PC makes them (2026-11-20: the levels at ~30 frames a second
 /// had stretched every frame-counted wait to twice its time).
 pub static FIXED_FEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The code inserted at eboot+0xe6f1f9 (`titlefix`): the run counted (`lock inc qword ptr
-/// [counter]`), then `mov rax, &FIXED_STEP; vmovss xmm0, [rax]` in place of the title's
-/// 1/refresh rate in xmm0. rax is loaded by the displaced instruction next, and the flags the
-/// count changes are set again by the function's next `test` before any use.
-pub fn fixed_step_code(counter: u64) -> Vec<u8> {
-    let mut c = vec![0x48, 0xb8];
-    c.extend_from_slice(&counter.to_le_bytes());
-    c.extend_from_slice(&[0xf0, 0x48, 0xff, 0x00]);
-    c.extend_from_slice(&[0x48, 0xb8]);
-    c.extend_from_slice(&(FIXED_STEP.as_ptr() as u64).to_le_bytes());
-    c.extend_from_slice(&[0xc5, 0xfa, 0x10, 0x00]);
-    c
-}
 
 /// What went by the frame and goes by the game's time now, as fast as at the console's 60 frames a second (found by tools/perframe.py, which lists every place in the game's
 /// code that adds, keeps or shares by a constant: these two were all there was in things that last).
@@ -375,6 +357,8 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     if timer == 0 || base == 0 {
         return;
     }
+    crate::loading::frame();
+    crate::background::wait();
     let now = Instant::now();
     let title = rdf(timer + T_STEP);
     let mut g = STATE.lock();
@@ -427,11 +411,11 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
         if physics != 0 {
             wrf(physics + PHYSICS_STEP, phys);
         }
-        FIXED_STEP.store(step.min(TITLE_STEP).to_bits(), Relaxed);
+        crate::rest::frame(phys, step);
         s.fed += 1;
         (step, phys)
     } else {
-        FIXED_STEP.store(TITLE_STEP.to_bits(), Relaxed);
+        crate::rest::frame(title, title);
         (title, rdf(base + EXPECTED))
     };
     let phase = crate::hle::libs::videoout::latest_flip().map_or(0.0, |(_, at, _)| now.saturating_duration_since(at).as_secs_f32());

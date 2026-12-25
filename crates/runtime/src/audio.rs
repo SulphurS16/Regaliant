@@ -86,6 +86,53 @@ struct Stream {
     dry: u64,
     dry_frames: u64,
     dry_request: usize,
+    /// How much of it is heard: it comes and goes over `FADE` frames where it would else break off; and its last frame, as the output has it.
+    gain: f32,
+    last: [f32; 12],
+}
+
+/// Frames over which a stream dies away when it runs dry, and comes back (2.7 ms): a gap broken off sharply clicks. (After another port of the owner's.)
+const FADE: f32 = 128.0;
+
+impl Stream {
+    /// Adds the next `frames` of it to `out` (`och` channels); how many it had.
+    fn mix(&mut self, out: &mut [f32], frames: usize, och: usize) -> usize {
+        let mut done = 0usize;
+        while done < frames {
+            let Some((gch, front)) = self.grains.front() else {
+                // (What was heard last dies away.)
+                for o in out[och * done..och * frames].chunks_exact_mut(och) {
+                    if self.gain <= 0.0 {
+                        break;
+                    }
+                    self.gain = (self.gain - 1.0 / FADE).max(0.0);
+                    o.iter_mut().zip(&self.last).for_each(|(o, l)| *o += l * self.gain);
+                }
+                break;
+            };
+            let gch = *gch;
+            let n = (front.len() / gch - self.offset).min(frames - done);
+            for i in 0..n {
+                let g = &front[gch * (self.offset + i)..gch * (self.offset + i + 1)];
+                let o = &mut out[och * (done + i)..och * (done + i + 1)];
+                if self.gain < 1.0 || i + 1 == n {
+                    self.gain = (self.gain + 1.0 / FADE).min(1.0);
+                    self.last = [0.0; 12];
+                    add_frame(&mut self.last[..och], och, g, gch);
+                    o.iter_mut().zip(&self.last).for_each(|(o, l)| *o += l * self.gain);
+                } else {
+                    add_frame(o, och, g, gch);
+                }
+            }
+            done += n;
+            self.offset += n;
+            if self.offset * gch >= front.len() {
+                self.grains.pop_front();
+                self.offset = 0;
+            }
+        }
+        done
+    }
 }
 
 struct Mixer {
@@ -355,38 +402,25 @@ fn add_frame(o: &mut [f32], och: usize, g: &[f32], gch: usize) {
 /// Mixes `frames` frames of `och` channels from all streams into `out` (zero-filled first).
 fn mix_into(out: &mut [f32], frames: usize, och: usize) {
     out[..och * frames].fill(0.0);
+    // (Held with the game, once it has died away: nothing is taken from what the game has ready.)
+    let (held, muted) = (crate::background::held(), crate::background::muted());
+    if held && f32::from_bits(HEARD.load(Ordering::Relaxed)) <= 0.0 {
+        return;
+    }
     let m = mixer();
     let mut s = m.streams.lock();
     let mut starved = false;
     for (id, st) in s.iter_mut().enumerate() {
-        let mut done = 0usize;
-        while done < frames {
-            let Some((gch, front)) = st.grains.front() else {
-                // Dry while playing: frames left silent in this mix.
-                if done > 0 || st.fed {
-                    starved = true;
-                    st.dry += 1;
-                    st.dry_frames += (frames - done) as u64;
-                    st.dry_request = st.dry_request.max(frames);
-                    static LOGGED: AtomicU64 = AtomicU64::new(0);
-                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
-                        crate::info!("audio: stream {id} ran dry: {} of {frames} frames silent ({} pushed so far)", frames - done, st.pushed);
-                    }
-                }
-                break;
-            };
-            let gch = *gch;
-            let avail = front.len() / gch - st.offset;
-            let n = avail.min(frames - done);
-            for i in 0..n {
-                let g = &front[gch * (st.offset + i)..gch * (st.offset + i + 1)];
-                add_frame(&mut out[och * (done + i)..och * (done + i + 1)], och, g, gch);
-            }
-            done += n;
-            st.offset += n;
-            if st.offset * gch >= front.len() {
-                st.grains.pop_front();
-                st.offset = 0;
+        let done = st.mix(out, frames, och);
+        if done < frames && (done > 0 || st.fed) {
+            // Dry while playing: frames left silent in this mix.
+            starved = true;
+            st.dry += 1;
+            st.dry_frames += (frames - done) as u64;
+            st.dry_request = st.dry_request.max(frames);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                crate::info!("audio: stream {id} ran dry: {} of {frames} frames silent ({} pushed so far)", frames - done, st.pushed);
             }
         }
         st.fed = done > 0;
@@ -411,7 +445,24 @@ fn mix_into(out: &mut [f32], frames: usize, och: usize) {
     for v in out[..och * frames].iter_mut() {
         *v = soft_knee(*v);
     }
+    hear(&mut out[..och * frames], och, !(held || muted));
     PLAYED_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
+}
+
+/// How much of the sound is heard (a float's bits): none while the game is muted or held in the background.
+static HEARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// The whole sound comes or goes over `FADE` frames.
+fn hear(out: &mut [f32], och: usize, on: bool) {
+    let mut h = f32::from_bits(HEARD.load(Ordering::Relaxed));
+    if on && h >= 1.0 {
+        return;
+    }
+    for f in out.chunks_exact_mut(och) {
+        h = (h + if on { 1.0 } else { -1.0 } / FADE).clamp(0.0, 1.0);
+        f.iter_mut().for_each(|v| *v *= h);
+    }
+    HEARD.store(h.to_bits(), Ordering::Relaxed);
 }
 
 /// A soft knee above 0.8 instead of clipping at full scale (loud transients
@@ -820,5 +871,47 @@ mod wasapi {
             let _ = CloseHandle(event);
             Err("event wait failed".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Muted and heard again: no jump, silent in between.
+    #[test]
+    fn muting_does_not_click() {
+        let mut all = vec![0.5f32; 2 * 600];
+        hear(&mut all[..400], 2, false);
+        hear(&mut all[400..800], 2, false);
+        hear(&mut all[800..], 2, true);
+        let left: Vec<f32> = all.iter().step_by(2).copied().collect();
+        assert!(left.windows(2).all(|w| (w[1] - w[0]).abs() <= 0.5 / FADE + 1e-6));
+        assert!(left[130..400].iter().all(|v| *v == 0.0) && left[540..].iter().all(|v| *v == 0.5));
+    }
+
+    /// A stream that runs dry in the middle and goes on later: no jump greater than the sound's own.
+    #[test]
+    fn a_gap_does_not_click() {
+        let tone = |n: usize, from: usize| -> Vec<f32> { (from..from + n).flat_map(|k| [((k as f32) * 0.02).cos() * 0.8; 2]).collect() };
+        let mut st = Stream::default();
+        let mut all = Vec::new();
+        for k in 0..8 {
+            // (Nothing comes for the third to the fifth.)
+            if !(2..5).contains(&k) {
+                st.grains.push_back((2, tone(300, k * 480)));
+                st.grains.push_back((2, tone(180, k * 480 + 300)));
+            }
+            let mut out = vec![0f32; 2 * 480];
+            let had = st.mix(&mut out, 480, 2);
+            assert_eq!(had, if (2..5).contains(&k) { 0 } else { 480 });
+            all.extend(out);
+        }
+        let left: Vec<f32> = all.iter().step_by(2).copied().collect();
+        let most = left.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(most < 0.02 * 0.8 + 1.0 / FADE + 1e-3, "{most}");
+        // Whole where it plays, silent in the gap.
+        assert!((left[600] - (600.0f32 * 0.02).cos() * 0.8).abs() < 1e-5);
+        assert!(left[2 * 480 + 200..5 * 480].iter().all(|v| *v == 0.0));
     }
 }

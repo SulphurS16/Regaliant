@@ -81,8 +81,9 @@ impl Screen {
     }
 
     /// Begins a pass over the window's image `to` (it can be drawn to now) and draws the picture `picture` (its place in the table,
-    /// readable now) of `size` into `at`, black around it. `over` may follow, then `Commands::end`.
-    pub fn draw(&mut self, c: &mut Commands, picture: u32, size: (u32, u32), to: &View, window: (u32, u32), at: Rect, sharpen: f32, hdr: Option<Hdr>) -> Result<(), String> {
+    /// readable now) of `size` into `at`, black around it. `over` may follow, then `Commands::end`. `power`: what the
+    /// game asks of the display's colours (1: nothing).
+    pub fn draw(&mut self, c: &mut Commands, picture: u32, size: (u32, u32), to: &View, window: (u32, u32), at: Rect, sharpen: f32, power: f32, hdr: Option<Hdr>) -> Result<(), String> {
         let p = self.pipelines(to.desc.format)?;
         let mut pass = Pass { colors: [None; 8], depth: None, width: window.0, height: window.1, layers: 1 };
         // (Nothing is left of what was there where the picture covers all.)
@@ -93,7 +94,7 @@ impl Screen {
         c.topology(Topology::Triangles);
         c.plain_state();
         c.viewports(&[Viewport { x: at.x as f32, y: at.y as f32, width: at.width as f32, height: at.height as f32, min: 0.0, max: 1.0 }], &[at]);
-        c.words(0, &[size.0, size.1, 0, 0, picture, self.smoothed, if hdr == Some(Hdr::Linear) { LINEAR } else { 0 }, sharpen.to_bits(), 0]);
+        c.words(0, &[size.0, size.1, 0, 0, picture, self.smoothed, if hdr == Some(Hdr::Linear) { LINEAR } else { 0 }, sharpen.to_bits(), if (power - 1.0).abs() < 0.004 { 0 } else { power.to_bits() }]);
         c.draw(3, 1, 0, 0);
         Ok(())
     }

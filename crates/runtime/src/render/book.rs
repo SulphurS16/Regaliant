@@ -12,24 +12,33 @@ pub const REST: u64 = 8;
 pub struct Book {
     pieces: BTreeMap<u64, u64>,
     free: BTreeMap<u64, (u64, bool)>,
+    /// How much of each piece is free.
+    room: BTreeMap<u64, u64>,
 }
 
 impl Book {
     pub const fn new() -> Book {
-        Book { pieces: BTreeMap::new(), free: BTreeMap::new() }
+        Book { pieces: BTreeMap::new(), free: BTreeMap::new(), room: BTreeMap::new() }
     }
 
     /// Another piece; `used`: it doesn't hold zeros.
     pub fn add(&mut self, at: u64, size: u64, used: bool) {
         self.pieces.insert(at, size);
         self.free.insert(at, (size, used));
+        self.room.insert(at, size);
     }
 
-    /// The smallest free stretch that holds `size`, so that the large ones stay whole, and whether anything lay there
-    /// before.
+    /// The piece `at` lies in.
+    fn piece(&self, at: u64) -> u64 {
+        self.pieces.range(..=at).next_back().map_or(0, |p| *p.0)
+    }
+
+    /// A free stretch that holds `size`, and whether anything lay there before: in the fullest piece that has one, so that the others
+    /// empty and can go (`empty`), the smallest there, so that the large ones stay whole.
     pub fn take(&mut self, size: u64) -> Option<(u64, bool)> {
-        let (&at, &(n, used)) = self.free.iter().filter(|x| x.1 .0 >= size).min_by_key(|x| x.1 .0)?;
-        self.free.remove(&at);
+        let (_, _, at) = self.free.iter().filter(|x| x.1 .0 >= size).map(|(&at, x)| (self.room[&self.piece(at)], x.0, at)).min()?;
+        let (n, used) = self.free.remove(&at)?;
+        *self.room.get_mut(&self.piece(at))? -= size;
         if n > size {
             self.free.insert(at + size, (n - size, used));
         }
@@ -38,16 +47,37 @@ impl Book {
 
     /// Free again, one stretch with its free neighbours of the same piece.
     pub fn give(&mut self, mut at: u64, mut size: u64) {
-        let piece = |a: u64| self.pieces.range(..=a).next_back().map(|p| *p.0);
-        let here = piece(at);
-        let before = self.free.range(..at).next_back().map(|(&a, &(n, _))| (a, n)).filter(|x| x.0 + x.1 == at && piece(x.0) == here);
-        let after = self.free.get(&(at + size)).map(|&(n, _)| (at + size, n)).filter(|x| piece(x.0) == here);
+        let here = self.piece(at);
+        if let Some(r) = self.room.get_mut(&here) {
+            *r += size;
+        }
+        let before = self.free.range(..at).next_back().map(|(&a, &(n, _))| (a, n)).filter(|x| x.0 + x.1 == at && self.piece(x.0) == here);
+        let after = self.free.get(&(at + size)).map(|&(n, _)| (at + size, n)).filter(|x| self.piece(x.0) == here);
         for (a, n) in before.into_iter().chain(after) {
             self.free.remove(&a);
             at = at.min(a);
             size += n;
         }
         self.free.insert(at, (size, true));
+    }
+
+    /// Pieces nothing lies in, taken out, but for `spare` bytes of them for what comes next.
+    pub fn empty(&mut self, mut spare: u64) -> Vec<(u64, u64)> {
+        let whole: Vec<(u64, u64)> = self.pieces.iter().filter(|p| self.room[p.0] == *p.1).map(|(&a, &n)| (a, n)).collect();
+        let gone: Vec<(u64, u64)> = whole
+            .into_iter()
+            .filter(|&(_, n)| {
+                let stays = n <= spare;
+                spare -= if stays { n } else { 0 };
+                !stays
+            })
+            .collect();
+        for (at, _) in &gone {
+            self.pieces.remove(at);
+            self.free.remove(at);
+            self.room.remove(at);
+        }
+        gone
     }
 
     /// How many pieces, and their bytes.
@@ -88,5 +118,23 @@ mod tests {
         b.give(l[2], 0x4_0000);
         assert_eq!(b.free, BTreeMap::from([(0x10_0000, (0x10_0000, true))]));
         assert_eq!((b.pieces(), b.bytes()), (2, 0x14_0000));
+    }
+
+    /// The fullest piece is filled first, and what empties goes, but for a spare one.
+    #[test]
+    fn pieces_that_empty_go() {
+        let mut b = Book::new();
+        (0..4).for_each(|k| b.add(k * 0x10_0000, 0x10_0000, false));
+        let l: Vec<u64> = (0..5).map(|_| b.take(0x5_0000).unwrap().0).collect();
+        assert_eq!(l, [0, 0x5_0000, 0xA_0000, 0x10_0000, 0x15_0000], "one after the other, three fit into each");
+        assert_eq!(b.empty(0x10_0000), [(0x30_0000, 0x10_0000)], "one of the two stays");
+        b.give(l[1], 0x5_0000);
+        // (The second has two of three: 0x6_0000 free against 0x6_0000 of the first; the lower one on a tie.)
+        assert_eq!(b.take(0x5_0000), Some((0x5_0000, true)));
+        b.give(l[3], 0x5_0000);
+        assert_eq!(b.take(0x1_0000).map(|x| x.0), Some(0xF_0000), "the first is the fuller one");
+        b.give(l[4], 0x5_0000);
+        assert_eq!(b.empty(0), [(0x10_0000, 0x10_0000), (0x20_0000, 0x10_0000)]);
+        assert_eq!((b.pieces(), b.bytes(), b.take(0x5_0000)), (1, 0x10_0000, None));
     }
 }

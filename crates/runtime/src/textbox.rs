@@ -6,8 +6,47 @@
 //! shows a keyboard of keys to move over (`Keys`). Drawn with GDI into a bitmap the presenter
 //! puts on the frame (`gpu::vk::present`).
 
+use dsconfig::words::t;
+use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
+
+/// The language the port speaks in its boxes and messages, looked for once (`dsconfig::words::reader`: the game's own texts', where the player could choose theirs).
+pub fn speak() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| dsconfig::words::speak(dsconfig::words::reader(crate::paths())));
+}
+/// The same while the game runs: the player may have chosen another in its options, which it saves then.
+fn speak_as_chosen() {
+    static LAST: parking_lot::Mutex<Option<(Instant, Option<SystemTime>)>> = parking_lot::Mutex::new(None);
+    speak();
+    let mut last = LAST.lock();
+    if last.is_some_and(|l| l.0.elapsed() < Duration::from_secs(2)) {
+        return;
+    }
+    let saved = files::read_text(&crate::paths().save_folder_record()).ok().flatten().and_then(|d| dsconfig::saves::options(std::path::Path::new(d.trim()))).map(|o| o.1);
+    if last.is_some_and(|l| l.1 != saved) {
+        dsconfig::words::speak(dsconfig::words::reader(crate::paths()));
+    }
+    *last = Some((Instant::now(), saved));
+}
+
+/// What a button or a key of the box does. (The keyboard's own Delete has another name in other languages than what is done here.)
+fn said(does: &str) -> String {
+    t(if does == "Delete" { "Erase" } else { does })
+}
+
+/// A line of what the buttons and keys do, in the player's language. (Its parts lie apart by more than two blanks: a button or a key, and what it does.)
+fn hint(line: &str) -> String {
+    let part = |p: &str| {
+        let whole = t(p);
+        match p.split_once(' ') {
+            Some((button, does)) if whole == p => format!("{} {}", t(button), said(does.trim_start())),
+            _ => whole,
+        }
+    };
+    line.split("   ").map(str::trim).filter(|p| !p.is_empty()).map(part).collect::<Vec<_>>().join("    ")
+}
 
 /// What the box shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -103,6 +142,7 @@ pub fn size_for(frame_h: u32, c: &Content) -> (u32, u32) {
 
 /// The box as top-down BGRA pixels (alpha 255) for a frame `frame_h` pixels high.
 pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
+    speak_as_chosen();
     let s = (frame_h as f32 / 1080.0).max(0.5);
     let px = |v: f32| (v * s).round() as i32;
     let (w, h) = size_for(frame_h, c);
@@ -154,7 +194,9 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
         let key_font = font(25.0, "Segoe UI");
         SetBkMode(dc, TRANSPARENT as _);
         let draw = |text: &str, f: HFONT, color: u32, mut r: RECT, flags: DRAW_TEXT_FORMAT| {
-            let mut t: Vec<u16> = text.encode_utf16().collect();
+            // (Arabic is read from the right: what stands beside each other in a line is put in that order, but for numbers and other scripts' words.)
+            let flags = flags | if dsconfig::words::from_the_right(text) { DT_RTLREADING } else { 0 };
+            let mut t: Vec<u16> = dsconfig::words::marked(text).encode_utf16().collect();
             if t.is_empty() {
                 return;
             }
@@ -164,7 +206,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             SelectObject(dc, old);
         };
         let single = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        draw(&c.title, title_font, rgb(226, 216, 194), RECT { left: px(24.0), top: px(14.0), right: wi - px(24.0), bottom: px(60.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
+        draw(&t(&c.title), title_font, rgb(226, 216, 194), RECT { left: px(24.0), top: px(14.0), right: wi - px(24.0), bottom: px(60.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
         if let Some(l) = &c.list {
             // The rows: the selected one bronze with dark ink, the others dark with a thin edge;
             // a heading and a line under it each.
@@ -199,7 +241,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             let hint_top = pos_top + px(LIST_POS);
             for (i, line) in c.hint.lines().take(2).enumerate() {
                 let top = hint_top + px(i as f32 * HINT_LINE);
-                draw(line, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                draw(&hint(line), hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
             }
             DeleteObject(line_font as _);
         } else {
@@ -209,7 +251,10 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             frame(field, rgb(96, 88, 72), 1);
             let count = format!("{} / {}", c.text.encode_utf16().count(), c.max_len);
             let count_r = RECT { left: field.right - px(110.0), top: field.top, right: field.right - px(14.0), bottom: field.bottom };
-            draw(&count, hint_font, rgb(118, 112, 100), count_r, single | DT_RIGHT);
+            // (Where the box only says something nothing is counted.)
+            if c.max_len > 0 {
+                draw(&count, hint_font, rgb(118, 112, 100), count_r, single | DT_RIGHT);
+            }
             let text_r = RECT { left: field.left + px(16.0), top: field.top, right: count_r.left - px(8.0), bottom: field.bottom };
             if c.text.is_empty() {
                 draw(&c.placeholder, text_font, rgb(110, 104, 94), text_r, single | DT_LEFT | DT_END_ELLIPSIS);
@@ -249,16 +294,18 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                         };
                         fill(rect, back);
                         frame(rect, edge, if selected { px(2.0) } else { 1 });
-                        draw(label, key_font, ink, rect, single | DT_CENTER);
+                        // (What a key types stays; what it does is said.)
+                        let label = if label.chars().count() > 3 { said(label) } else { label.clone() };
+                        draw(&label, key_font, ink, rect, single | DT_CENTER);
                     }
                 }
                 let hint_top = px(KEYS_TOP + k.rows.len() as f32 * ROW_PITCH + 12.0);
                 for (i, line) in c.hint.lines().take(2).enumerate() {
                     let top = hint_top + px(i as f32 * HINT_LINE);
-                    draw(line, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                    draw(&hint(line), hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
                 }
             } else {
-                draw(&c.hint, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top: px(140.0), right: wi - px(24.0), bottom: hi - px(12.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                draw(&hint(&c.hint), hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top: px(140.0), right: wi - px(24.0), bottom: hi - px(12.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
             }
         }
         GdiFlush();
@@ -295,6 +342,89 @@ pub fn to_pq(bgra: &mut [u8], nits: f32) {
     for p in bgra.chunks_exact_mut(4) {
         for c in &mut p[..3] {
             *c = lut[*c as usize];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_are_said_part_by_part() {
+        // (English here: every part comes out as it went in, one blank after the button.)
+        assert_eq!(hint("Enter  Confirm      Esc  Cancel"), "Enter Confirm    Esc Cancel");
+        assert_eq!(hint("(X) Delete    (Y) Space"), "(X) Erase    (Y) Space");
+        assert_eq!(hint("Up/Down or wheel Choose    Enter or left click Load"), "Up/Down or wheel Choose    Enter or left click Load");
+        assert_eq!(hint("This takes a few minutes the first time and again after a driver update."), "This takes a few minutes the first time and again after a driver update.");
+    }
+
+    /// The boxes there are: text entry by keyboard and by controller, the save list, the first start.
+    fn boxes() -> [(&'static str, Content); 5] {
+        let c = |title: &str, hint: &str| Content { title: title.into(), text: String::new(), placeholder: String::new(), max_len: 16, caret: true, hint: hint.into(), keys: None, list: None };
+        let key = |l: &str, w: u8| (l.to_string(), w, false);
+        let keys = |shift: &str| Some(Keys { rows: vec!["1234567890".chars().map(|c| key(&c.to_string(), 1)).collect(), vec![key(shift, 2), key("abc", 2), key("Space", 2), key("Delete", 2), key("Done", 2)]], selected: (1, 0) });
+        let row = |n: u32| ("Boletaria".to_string(), format!("2026-12-2{n} 18:0{n}"), "Level 12".to_string());
+        let list = Some(List { rows: vec![row(1), row(2)], selected: 0, above: false, below: true, position: "1 / 6".into() });
+        let ways = "Up/Down or wheel Choose    Enter or left click Load    Esc or right click Back";
+        [
+            ("entry", c("Enter Text", "Enter  Confirm      Esc  Cancel")),
+            ("keys-ps", Content { keys: keys("Shift"), ..c("Enter Text", "Cross Type    Square Delete    Triangle Space    L1 Shift\nOptions Done    Circle Cancel") }),
+            ("keys", Content { keys: keys("Caps"), ..c("Enter Text", "(A) Type    (X) Delete    (Y) Space    (LB) Shift\n(Menu) Done    (B) Cancel") }),
+            ("list", Content { list, ..c("Load Game", &format!("Up/Down Choose    Cross Load    Circle Back\n{ways}")) }),
+            ("first", Content { text: "12%".into(), max_len: 0, caret: false, ..c("Preparing the game for this PC", "This takes a few minutes the first time and again after a driver update.") }),
+        ]
+    }
+
+    /// Nothing in them is cut short in any language: measured in their fonts, at 1080 lines. (One after the other: the language spoken is the whole program's.)
+    #[test]
+    fn every_language_fits() {
+        let measure = |t: &str, height: i32, face: &str| unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let f = CreateFontW(-height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as _, OUT_TT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (VARIABLE_PITCH as u32 | FF_ROMAN as u32) as _, wide(face).as_ptr());
+            let old = SelectObject(dc, f as _);
+            let w: Vec<u16> = t.encode_utf16().collect();
+            let mut size = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut size);
+            SelectObject(dc, old);
+            DeleteObject(f as _);
+            DeleteDC(dc);
+            size.cx
+        };
+        let mut bad = Vec::new();
+        for l in dsconfig::words::languages() {
+            dsconfig::words::speak(l);
+            for (name, c) in boxes() {
+                let mut fits = |t: String, height: i32, face: &str, room: i32| {
+                    let w = measure(&t, height, face);
+                    if w > room {
+                        bad.push(format!("{l} {name}: {w} of {room}: {t}"));
+                    }
+                };
+                fits(t(&c.title), 30, "Georgia", 772);
+                c.hint.lines().for_each(|h| fits(hint(h), 21, "Segoe UI", 772));
+                for (label, w, _) in c.keys.iter().flat_map(|k| k.rows.iter().flatten()).filter(|k| k.0.chars().count() > 3) {
+                    fits(said(label), 25, "Segoe UI", *w as i32 * 74 - 10);
+                }
+            }
+        }
+        dsconfig::words::speak("en");
+        assert!(bad.is_empty(), "{} don't fit:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// Pictures of them: `DS_OUT=<folder> DS_LANGUAGE=<language> cargo test -p dsport -- --ignored pictures_of_the_boxes`.
+    #[test]
+    #[ignore]
+    fn pictures_of_the_boxes() {
+        let to = std::path::PathBuf::from(std::env::var("DS_OUT").expect("DS_OUT"));
+        for (name, c) in boxes() {
+            let (px, w, h) = render(&c, 1080);
+            let mut f = Vec::from(*b"BM");
+            for v in [54 + px.len() as u32, 0, 54, 40, w, (-(h as i32)) as u32, 1 | 32 << 16, 0, px.len() as u32, 0, 0, 0, 0] {
+                f.extend(v.to_le_bytes());
+            }
+            f.extend(px);
+            std::fs::write(to.join(format!("box-{}-{name}.bmp", dsconfig::words::spoken())), f).unwrap();
         }
     }
 }

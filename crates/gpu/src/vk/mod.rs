@@ -436,6 +436,7 @@ impl Gpu {
                 parts: parts && f_parts.graphics_pipeline_library != 0 && p_parts.graphics_pipeline_library_fast_linking != 0 && p_parts.graphics_pipeline_library_independent_interpolation_decoration != 0,
                 dynamic_clamp: dynamic && f_dynamic.extended_dynamic_state3_depth_clamp_enable != 0 && f.depth_clamp != 0,
                 barycentric: f_corners.fragment_shader_barycentric != 0,
+                quads: p_lanes.supported_operations.contains(vk::SubgroupFeatureFlags::QUAD) && p_lanes.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) && !without("quads"),
                 geometry: f.geometry_shader != 0 && !without("geometry"),
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,
@@ -835,6 +836,7 @@ impl Gpu {
     /// The cleaner, a thread of its own: both freeing things and making a recording ready to be used again can take longer than
     /// the threads that draw have.
     fn cleaner(&'static self) {
+        let (mut asked, mut tight) = (std::time::Instant::now(), false);
         loop {
             {
                 let mut g = self.clean.0.lock();
@@ -844,6 +846,12 @@ impl Gpu {
             }
             self.make_ready();
             self.free_garbage();
+            // (How full the card is is asked at most four times a second.)
+            if asked.elapsed() > std::time::Duration::from_millis(250) {
+                asked = std::time::Instant::now();
+                tight = self.memory.rests() && self.memory_share().is_some_and(|(used, may)| used > may / 100 * 70);
+            }
+            self.memory.tidy(&self.dev, tight);
         }
     }
 

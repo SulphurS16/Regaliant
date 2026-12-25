@@ -1770,6 +1770,15 @@ impl MemState {
         bump_gen(addr, addr + size);
         Ok(addr)
     }
+
+    /// Those addresses are free again (`alloc_addresses` without `loose`: nothing lies behind them).
+    pub fn free_addresses(&mut self, addr: u64, size: u64) {
+        if self.vmas.get(&addr).is_some_and(|v| v.size == size && v.kind == VmaKind::Internal) {
+            self.vmas.remove(&addr);
+            self.rg_update(addr, addr + size);
+            bump_gen(addr, addr + size);
+        }
+    }
 }
 
 /// Simple bump allocator over internal guest memory for small HLE-owned objects.

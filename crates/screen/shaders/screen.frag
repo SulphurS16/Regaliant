@@ -13,7 +13,7 @@ layout(push_constant) uniform Constants {
     uint smoothed;    // a sampler: linear, clamped
     uint flags;
     float sharpen;    // how far a point moves away from its neighbours
-    float nits;       // a small picture's white on an HDR display
+    float level;      // a small picture's white on an HDR display, in nits; the power a picture's colours go to the display with (the game's own; 0: as they are)
 };
 const uint SMALL = 1, PQ = 2, LINEAR = 4;
 layout(location = 0) in vec2 at;
@@ -80,7 +80,7 @@ void main() {
     if ((flags & SMALL) != 0) {
         vec4 c = texelFetch(images[picture], clamp(ivec2(gl_FragCoord.xy) - origin, ivec2(0), ivec2(size) - 1), 0);
         if ((flags & (PQ | LINEAR)) != 0) {
-            vec3 n = pow(max(c.rgb, 0.0), vec3(2.2)) * nits;
+            vec3 n = pow(max(c.rgb, 0.0), vec3(2.2)) * level;
             c.rgb = (flags & PQ) != 0 ? to_pq(WIDER * n) : n / 80.0;
         }
         color = c;
@@ -104,6 +104,11 @@ void main() {
             }
         }
         c = clamp(c + sharpen * (c - sum * 0.125), lo, hi);
+    }
+    if (level > 0.0) {
+        // (Half a step of noise, the same in every picture, keeps smooth areas smooth where the window has eight bits a colour.)
+        c = pow(clamp(c, 0.0, 1.0), vec3(level)) + (fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+        c = clamp(c, 0.0, 1.0);
     }
     color = vec4((flags & LINEAR) != 0 ? NARROWER * from_pq(c) / 80.0 : c, 1.0);
 }
