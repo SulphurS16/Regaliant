@@ -81,6 +81,8 @@ pub struct Shader {
     pub in_mask: u32,
     /// It writes memory (buffers or storage images).
     pub writes: bool,
+    /// Where its pipelines' geometry stage puts the corners' values it reads (`Corners::Stage`).
+    pub corners: Option<rdna::translate::gs::BaryIo>,
     /// A number of its own for pipeline keys.
     pub id: u64,
     /// Its resources as the analysis found them (diagnosis: the descriptors it reads are said at its
@@ -262,6 +264,27 @@ pub fn eval_prov(p: &rdna::analysis::Prov, user: &[u32], code: u64, read: &dyn F
         }
         Prov::PtrLo(ptr, bias) => eval_ptr(ptr, user, code, read).map(|a| (a + *bias as u64) as u32),
         Prov::PtrHi(ptr, bias) => eval_ptr(ptr, user, code, read).map(|a| ((a + *bias as u64) >> 32) as u32),
+    }
+}
+
+/// How a pixel program that reads the values of its triangle's three corners gets them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Corners {
+    /// The device gives them (`gpu::Caps::barycentric`).
+    Device,
+    /// A geometry stage of the translator's hands them on (`rdna::translate::gs::bary_gs`): NVIDIA's cards before the GTX 16 have no other way.
+    Stage,
+    /// Neither: the first corner's stand for all three.
+    First,
+}
+
+impl Corners {
+    pub fn of(c: &gpu::Caps) -> Corners {
+        match (c.barycentric, c.geometry) {
+            (true, _) => Corners::Device,
+            (false, true) => Corners::Stage,
+            (false, false) => Corners::First,
+        }
     }
 }
 
@@ -630,9 +653,9 @@ pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, Drawing>, Vec<Gfx
     (l, p)
 }
 
-/// A drawing program in the renderer's form (a pixel program with its facts, a vertex program with its start instance's SGPR): its
-/// module, its decoded words, what they reach.
-pub fn drawing_module(p: &Drawing, windows: bool, barycentric: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+/// A drawing program in the renderer's form (a pixel program with its facts, a vertex program with its start instance's SGPR; `corners`, `quads`: what the device gives
+/// pixel programs of their neighbourhood, `gpu::Caps`): its module, its decoded words, what they reach.
+pub fn drawing_module(p: &Drawing, windows: bool, corners: Corners, quads: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
     let Drawing { code, rsrc2, pixel, start, formats } = p;
     let (rsrc2, pixel, start) = (*rsrc2, pixel.as_ref(), *start);
     let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
@@ -645,7 +668,8 @@ pub fn drawing_module(p: &Drawing, windows: bool, barycentric: bool) -> Result<(
     spec.user_base = user_base;
     spec.wave64 = wave64(&insts);
     spec.resources = resources_for(&insts, &plan);
-    spec.barycentric = barycentric;
+    (spec.barycentric, spec.bary_gs) = (corners == Corners::Device, corners == Corners::Stage);
+    spec.quads = quads;
     if formats.any() {
         spec.fixed = vec![0; plan.resources.len()];
         for (r, w) in typed(&plan.resources).zip(formats.0) {
@@ -764,6 +788,8 @@ pub struct Programs {
     shaders_made: Once<u128, Arc<Shader>>,
     pipelines: Once<GfxKey, Option<Arc<Pipeline>>>,
     rect_stages: Once<(u32, u32), Result<Arc<Module>, String>>,
+    /// Those that hand on the corners' values: by the vertex stage's outputs, and the pixel program.
+    corner_stages: Once<(u32, u64), Result<Arc<Module>, String>>,
     /// Graphics stages' programs by their numbers (`Shader::id`), for the store's pipelines.
     by_id: Mutex<HashMap<u64, Arc<Shader>>>,
     /// Vertex programs made for a draw's formats, by the general one's number (`fixed`).
@@ -816,6 +842,7 @@ impl Programs {
             shaders_made: Once::new(),
             pipelines: Once::new(),
             rect_stages: Once::new(),
+            corner_stages: Once::new(),
             by_id: Mutex::new(HashMap::new()),
             fixed: Mutex::default(),
             asked: Mutex::default(),
@@ -1391,6 +1418,7 @@ impl Programs {
             mrt_mask: f.mrt_mask,
             in_mask: f.in_mask,
             writes: f.writes,
+            corners: f.corners,
             typed: if pixel.is_none() && !p.formats.any() { Typed::of(&f.res) } else { Typed::default() },
             res: f.res,
             times,
@@ -1402,7 +1430,7 @@ impl Programs {
             return with(f, (0, 0));
         }
         let failed = |e: String| Shader { error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), id, ..Default::default() };
-        let (out, insts, plan) = match self.translated(address, code, || drawing_module(p, self.windows, self.gpu.caps.barycentric)) {
+        let (out, insts, plan) = match self.translated(address, code, || drawing_module(p, self.windows, Corners::of(&self.gpu.caps), self.gpu.caps.quads)) {
             Ok(x) => x,
             Err(e) => return failed(e),
         };
@@ -1421,6 +1449,7 @@ impl Programs {
             writes: plan.resources.iter().any(|r| r.written),
             copies: false,
             notes: false,
+            corners: out.bary_gs.clone(),
             res: plan.resources.clone(),
         };
         match module {
@@ -1440,7 +1469,7 @@ impl Programs {
             let mut i = In(&sh.of);
             i.u32()?;
             let p = read_shader(&mut i)?;
-            let (out, ..) = drawing_module(&p, self.windows, self.gpu.caps.barycentric).ok()?;
+            let (out, ..) = drawing_module(&p, self.windows, Corners::of(&self.gpu.caps), self.gpu.caps.quads).ok()?;
             self.gpu.module(&self.declared(out.spirv)).ok()
         };
         sh.module.get_or_init(made).as_ref()
@@ -1488,6 +1517,8 @@ impl Programs {
             alpha_to_coverage: false,
             undrawn: false,
         };
+        let corners = ps.filter(|_| key.rect.is_none() && matches!(topology, gpu::Topology::Triangles | gpu::Topology::TriangleStrip | gpu::Topology::TriangleFan)).and_then(|p| p.corners.as_ref());
+        let stages = [true, key.rect.is_some() || corners.is_some(), ps.is_some()];
         let of = digest(&pipeline_record(key));
         let t = std::time::Instant::now();
         let took = |t: std::time::Instant| {
@@ -1502,7 +1533,7 @@ impl Programs {
             for again in (0..8).rev() {
                 let before = self.compiling.seen(both).0;
                 let beside = |me: &Self| { let (begun, now) = me.compiling.seen(both); now > 0 || begun != before };
-                match self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()], again == 0) {
+                match self.gpu.graphics_known(&e.name, &d, stages, again == 0) {
                     Ok(p) => {
                         self.counts[5].fetch_add(1, Relaxed);
                         took(t);
@@ -1511,7 +1542,7 @@ impl Programs {
                     Err(gpu::Unkept::Nothing) => break,
                     // (Refused for good only where nothing was beside it: asked once more, and forgotten then.)
                     Err(gpu::Unkept::Refused) if !beside(self) => {
-                        if let Ok(p) = self.gpu.graphics_known(&e.name, &d, [true, key.rect.is_some(), ps.is_some()], true) {
+                        if let Ok(p) = self.gpu.graphics_known(&e.name, &d, stages, true) {
                             self.counts[5].fetch_add(1, Relaxed);
                             took(t);
                             return Ok(p);
@@ -1535,7 +1566,10 @@ impl Programs {
                     })
                     .0?,
             ),
-            None => None,
+            None => match (corners, ps) {
+                (Some(io), Some(p)) => Some(self.corner_stages.get((vs.param_mask, key.ps), || self.gpu.module(&rdna::translate::gs::bary_gs(vs.param_mask, p.in_mask, io)).map(Arc::new)).0?),
+                _ => None,
+            },
         };
         let d = gpu::PipelineDesc { vertex: self.module(vs), geometry: gs.as_deref(), pixel: ps.and_then(|p| self.module(p)), ..d };
         if d.vertex.is_none() || d.pixel.is_none() != ps.is_none() {
@@ -1630,7 +1664,7 @@ fn resources_for(insts: &[rdna::Inst], plan: &Plan) -> Vec<ResSpec> {
 /// `native_spec_plain`, then `Spec::numbers_form`, with the lean loads and grouped scalar loads the
 /// checks translated with).
 pub fn plain_spec(stage: Stage) -> Spec {
-    let mut s = Spec {
+    Spec {
         stage,
         user_sgprs: 0,
         user_base: 0,
@@ -1646,7 +1680,6 @@ pub fn plain_spec(stage: Stage) -> Spec {
         resources: Vec::new(),
         binding_base: 0,
         probe: None,
-        dump: None,
         force_dispatcher: false,
         dispatcher_for_loops: false,
         dom_nest: true,
@@ -1654,48 +1687,24 @@ pub fn plain_spec(stage: Stage) -> Spec {
         lane_guards: true,
         mip_views: true,
         lod_stats: true,
-        lod_lean: false,
         early_tests: false,
         early_ok: false,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        quads: false,
         sg_waves: false,
         wave_sg: false,
         sg_appends: false,
         known_active: true,
-        smem_wide: false,
         lean_loads: true,
-        exec_counts: false,
         smem_groups: true,
-        hw_bounds: false,
         base_instance_sgpr: None,
-        sgpr_pc: None,
         addresses: true,
-        batched: false,
-        write_marks: false,
-        marks_untouched: false,
-        touch_test: false,
-        mark_twice: false,
-        touch_twice: false,
-        part_twice: false,
-        dep_loads: false,
-        marks_part: false,
-        marks_held: false,
-        marks_call: false,
-        sgpr_ubo: 0,
-        gpu_loads: 0,
-        gpu_res: 0,
         pt_linear: false,
-        outlier: None,
-        dyn_classes: false,
-        dyn_sampled: false,
-        smem_unchecked: false,
         fixed: Vec::new(),
-        numbers: false,
-    };
-    s.numbers_form();
-    s
+        numbers: true,
+    }
 }
 
 #[cfg(test)]

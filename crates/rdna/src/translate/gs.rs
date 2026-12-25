@@ -140,9 +140,8 @@ impl BaryIo {
 /// zeros where the vertex stage writes none), each per-vertex location's
 /// three values flat at the locations `io` names, and the barycentrics
 /// (1, 0, 0), (0, 1, 0), (0, 0, 1) interpolated perspective-correct and
-/// linear. `batch`: location `BATCH_VARYING` carries a batched draw's
-/// unsigned SGPR data offset, passed through flat.
-pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Vec<u32> {
+/// linear.
+pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Geometry);
@@ -168,12 +167,10 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     let p_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
     let mut iface = vec![gl_in, gl_out];
     let location = |b: &mut Builder, v: u32, l: u32| b.decorate(v, Decoration::Location, [Operand::LiteralBit32(l)]);
-    // The vertex stage's parameters this reads (per location; a batched
-    // draw's varying apart).
+    // The vertex stage's parameters this reads (per location).
     let added = io.added();
     let bases: u32 = io.per_vertex.iter().fold(0, |m, (l, _)| m | 1u32.checked_shl(*l).unwrap_or(0));
-    let b31 = if batch { 1u32 << super::BATCH_VARYING } else { 0 };
-    let wanted = (ps_in_mask & !added & !b31) | bases;
+    let wanted = (ps_in_mask & !added) | bases;
     let mut ins: Vec<(u32, u32)> = Vec::new();
     for l in 0..32 {
         if wanted & param_mask & (1 << l) != 0 {
@@ -187,7 +184,7 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     // fixed vertex's value, None for the emitted vertex's own).
     let mut pass: Vec<(u32, Option<u32>)> = Vec::new();
     for l in 0..32u32 {
-        if ps_in_mask & !added & !bases & !b31 & (1 << l) == 0 {
+        if ps_in_mask & !added & !bases & (1 << l) == 0 {
             continue;
         }
         let ov = global(&mut b, p_out_v4, StorageClass::Output);
@@ -213,21 +210,6 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     b.decorate(bary_l, Decoration::NoPerspective, []);
     iface.push(bary_p);
     iface.push(bary_l);
-    let batch_io = if batch {
-        let arr_u = b.type_array(u32t, three);
-        let p_in_arr_u = b.type_pointer(None, StorageClass::Input, arr_u);
-        let iv = global(&mut b, p_in_arr_u, StorageClass::Input);
-        location(&mut b, iv, super::BATCH_VARYING);
-        let p_out_u = b.type_pointer(None, StorageClass::Output, u32t);
-        let ov = global(&mut b, p_out_u, StorageClass::Output);
-        location(&mut b, ov, super::BATCH_VARYING);
-        b.decorate(ov, Decoration::Flat, []);
-        iface.push(iv);
-        iface.push(ov);
-        Some((iv, ov))
-    } else {
-        None
-    };
     let fn_ty = b.type_function(void, []);
     let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
     b.begin_block(None).unwrap();
@@ -237,7 +219,6 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
     let zero4 = b.constant_composite(v4, [f0, f0, f0, f0]);
     let corners = [b.constant_composite(v4, [f1, f0, f0, f0]), b.constant_composite(v4, [f0, f1, f0, f0]), b.constant_composite(v4, [f0, f0, f1, f0])];
-    let p_in_u = b.type_pointer(None, StorageClass::Input, u32t);
     // Every input loaded once per vertex.
     let pos: Vec<u32> = (0..3)
         .map(|v| {
@@ -254,14 +235,6 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
         }
         vals.insert(*iv, vs);
     }
-    let batch_vals: Option<[u32; 3]> = batch_io.map(|(iv, _)| {
-        let mut vs = [0u32; 3];
-        for (v, i) in idx.iter().enumerate() {
-            let p = b.access_chain(p_in_u, None, iv, [*i]).unwrap();
-            vs[v] = b.load(u32t, None, p, None, []).unwrap();
-        }
-        vs
-    });
     let out_pos = b.access_chain(p_out_v4, None, gl_out, [k0]).unwrap();
     for v in 0..3 {
         b.store(out_pos, pos[v], None, []).unwrap();
@@ -275,9 +248,6 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
         }
         b.store(bary_p, corners[v], None, []).unwrap();
         b.store(bary_l, corners[v], None, []).unwrap();
-        if let (Some((_, ov)), Some(bv)) = (batch_io, batch_vals) {
-            b.store(ov, bv[v], None, []).unwrap();
-        }
         b.emit_vertex().unwrap();
     }
     b.end_primitive().unwrap();
@@ -314,25 +284,14 @@ mod tests {
     fn bary_gs_assembles() {
         // Location 1 read per vertex (vertices 1 and 2 at 4 and 5), 0 and 3
         // passed through (3 not written by the vertex stage), the
-        // barycentrics at 6 and 7; with and without the batched varying.
+        // barycentrics at 6 and 7.
         let io = super::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] };
         assert_eq!(io.added(), 0b1111_0000);
-        let w = super::bary_gs(0b0011, 0b1111_1011, &io, false);
+        let w = super::bary_gs(0b0011, 0b1111_1011, &io);
         assert_eq!(w[0], 0x0723_0203);
         let m = rspirv::dr::load_words(&w).expect("parses");
         let ep = &m.entry_points[0];
         // gl_in, gl_out, 2 inputs, 2 passed, 3 flat, 2 barycentrics.
         assert_eq!(ep.operands.len() - 3, 11);
-        let wb = super::bary_gs(0b0011, 0b1111_1011 | 1 << super::super::BATCH_VARYING, &io, true);
-        assert_ne!(w, wb);
-        assert_eq!(rspirv::dr::load_words(&wb).expect("parses").entry_points[0].operands.len() - 3, 13);
-        // `RDNA_GS_DUMP=<dir>`: both modules written there for spirv-val.
-        if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {
-            let dir = std::path::PathBuf::from(dir);
-            for (name, words) in [("bary_gs.spv", &w), ("bary_gs_batch.spv", &wb)] {
-                let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
-                std::fs::write(dir.join(name), bytes).expect("written");
-            }
-        }
     }
 }

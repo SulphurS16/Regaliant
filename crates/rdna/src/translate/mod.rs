@@ -292,7 +292,7 @@ pub enum ResSpec {
     Global,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Spec {
     pub stage: Stage,
     /// Number of user-data dwords.
@@ -328,16 +328,6 @@ pub struct Spec {
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
     pub probe: Option<(u32, u32)>,
-    /// Debugging (compute): (pc, workgroup id): after each execution of the
-    /// instruction at pc, the invocations of that workgroup write their
-    /// registers to the debug binding (see [`DUMP_STRIDE`]). Vertex stage:
-    /// (pc, [first vertex index, instance index, instances n]): the
-    /// invocations of the n instances from that one with vertex indices from
-    /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
-    /// [`DUMP_POS`] in n, at a position export: only the exported position,
-    /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384).
-    pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
     pub force_dispatcher: bool,
@@ -366,13 +356,6 @@ pub struct Spec {
     /// enables counting record the finest mip they sample and a count in
     /// the T#'s counter bank (`BindingKind::LodStats`, [`LOD_INFO_ENABLED`]).
     pub lod_stats: bool,
-    /// With `lod_stats`: a bank's mip is stored only when it is finer than
-    /// the one the bank holds (read first: banks only get finer between
-    /// resets, so a stale read costs an atomic at most), and counts go to
-    /// the count slot the subgroup's position selects (`LOD_COUNT_SLOTS`):
-    /// the statistics cost the vista 4% of its GPU time as one min and one
-    /// add on one address per bank and subgroup (FINDINGS.md 2026-10-30).
-    pub lod_lean: bool,
     /// Pixel stage: the depth and stencil tests run before the shader
     /// (DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, D3D's [earlydepthstencil]), so
     /// fragments that fail them do not run it and its image and buffer stores
@@ -441,18 +424,6 @@ pub struct Spec {
     /// ([`active::known_active`]), register writes are plain (no select, no
     /// lane guard) and stores unguarded.
     pub known_active: bool,
-    /// Scalar buffer loads (`s_buffer_load`, a dynamic `s_load` through a
-    /// binding) of buffers that only scalar loads read, without a range check
-    /// of each dword (`Output::unchecked_res`): the device reads 0 past a
-    /// binding's range (robustness2's robustBufferAccess2), and the runtime
-    /// binds such a buffer to end where the checks did, and an empty or
-    /// unmapped resource as a null descriptor.
-    pub hw_bounds: bool,
-    /// Scalar buffer loads of two or more dwords read whole (NATIVE-DESIGN.md 10, step 6): where
-    /// the load lies inside its records and its binding's range and its address is aligned to the
-    /// vector, one 8/16-byte read for every two or four dwords with one check for the load,
-    /// uniform (the wave's scalar registers); otherwise dword by dword with each one's checks.
-    pub smem_wide: bool,
     /// The lean loads (NATIVE-DESIGN.md 10, step 6): in a program the translation runs as one
     /// subgroup (`wave_sg`, `Output::wave_sg`) or per lane (`per_lane`, the tiled lighting passes
     /// of main's list), scalar buffer loads of two or more dwords read whole, as `smem_wide`
@@ -462,11 +433,6 @@ pub struct Spec {
     /// heaviest compute programs (NATIVE-FINDINGS.md 2026-12-08). Until 2026-12-08 evening only
     /// the programs run as one subgroup took them, which left the lighting program out.
     pub lean_loads: bool,
-    /// Diagnosis (NATIVE-DESIGN.md 10, step 6): each block of the translation counts the
-    /// subgroup's executions of it and their lanes (`mem::count_blocks`), 64-bit sums by the
-    /// block's place past the LOD statistics (`native::NATIVE_COUNTS_AT`; the native binding
-    /// model only), so a program's machine code by block can be weighed by what runs.
-    pub exec_counts: bool,
     /// Scalar buffer loads in groups (NATIVE-DESIGN.md 10, step 6): where the lean loads read a
     /// program's scalar loads whole, a run of them in one block through one resource with one
     /// offset register is checked once for its whole extent (the records', the binding's range,
@@ -480,13 +446,6 @@ pub struct Spec {
     /// processor writes it into the user SGPR the packet names, and the
     /// instance id VGPR counts from 0.
     pub base_instance_sgpr: Option<u16>,
-    /// The SGPR data binding covers many commands' data and this stage reads
-    /// its own from a dword offset in a push constant at this byte offset
-    /// ([`sgpr_pc_offset`]): the runtime binds its ring once per batch and
-    /// pushes each command's offset, so a command whose resources equal the
-    /// one before pushes no descriptors. None: the binding starts at the
-    /// command's data.
-    pub sgpr_pc: Option<u32>,
     /// Buffer resources are read and written through device addresses
     /// (`PhysicalStorageBuffer64`): each is listed as `BindingKind::Address`
     /// without a descriptor, and the runtime writes its range's address and
@@ -494,98 +453,6 @@ pub struct Spec {
     /// Accesses outside the range read 0 (the block's zero page) and do not
     /// write, as robust buffer access did for descriptors.
     pub addresses: bool,
-    /// Compute, with `addresses`: one dispatch runs consecutive dispatches of
-    /// the program (`BATCH_ENTRY_DWORDS` per workgroup): the push constant
-    /// at byte 0 holds the dword offset of a table in the SGPR data binding
-    /// (the whole ring), and workgroup x's entry gives its command's SGPR
-    /// data offset and its workgroup x within that command.
-    /// Vertex and pixel stages, with `addresses`: one multi-draw runs
-    /// consecutive draws of the programs (`BATCH_DRAW_ENTRY_DWORDS` per
-    /// draw): the vertex stage reads the table's offset from push constant
-    /// byte 0 and its draw's entry by `DrawIndex` (its own SGPR data offset
-    /// and the pixel stage's), and hands the pixel stage its offset in a
-    /// flat varying at `BATCH_VARYING`.
-    pub batched: bool,
-    /// Mirror mode (the runtime's `DS_RESIDENT=2`): every buffer store and
-    /// atomic also sets the bits of the dwords it writes in the written-bit
-    /// map (`BindingKind::Marks`: one bit per dword of the mirror), from its
-    /// resource's first map word in dword 3 of the resource's address-block
-    /// entry (u32::MAX: not marked; a marked binding starts at a multiple of
-    /// 128 bytes of the mirror). Only dwords inside the bound range count.
-    pub write_marks: bool,
-    /// With `write_marks`, timing only (the runtime's `tune mark_touch 0`):
-    /// stores set their dwords' bits but do not enter their pages in the
-    /// touched-page list (`touch_page`), so write-backs find nothing to
-    /// write and GPU writes never reach guest memory.
-    pub marks_untouched: bool,
-    /// With `write_marks` (the runtime's front end 2): a store reads its
-    /// page's touched bit first and sets it (the atomic whose result decides
-    /// the list append) only when it finds it clear, and the mark words one
-    /// store sets in one page touch that page once (`touch_page`).
-    pub touch_test: bool,
-    /// With `write_marks`, an exact ballast (the runtime's `tune tr_ballast`
-    /// bit 0): every store's marking is done twice. The second sets the
-    /// same bits and finds its pages touched, so what reaches guest memory
-    /// is the same and only the marking's cost doubles: what it takes from
-    /// live frames prices a leaner form.
-    pub mark_twice: bool,
-    /// Exact ballast (diagnosis, the runtime's `tune tr_ballast` bit 2):
-    /// each store's page-touch test (`touch_test`: the load of the page's
-    /// touched bit and the branch on it) done twice, both loads volatile.
-    pub touch_twice: bool,
-    /// Exact ballast (diagnosis, `tune tr_ballast` bit 3): each store's
-    /// partitioned reduction and its leader's OR into the map done twice
-    /// (`marks_part`; not the page touch).
-    pub part_twice: bool,
-    /// Exact ballast (diagnosis): two dependent loads of the SGPR data
-    /// before the user SGPRs, whose loads then depend on them (zero offsets
-    /// at run time): what fetching a stage's descriptors from memory at its
-    /// start would cost the GPU.
-    pub dep_loads: bool,
-    /// With `write_marks`, the lanes of a store that mark one map word OR
-    /// their bits by a partitioned reduction (OpGroupNonUniformPartitionEXT:
-    /// the device offers VK_NV_shader_subgroup_partitioned), the
-    /// partition's lowest lane storing them: the same bits and pages as the
-    /// subgroup ORs over up to five words and the per-lane path, in one
-    /// reduction per word.
-    pub marks_part: bool,
-    /// With `write_marks`, stores into pages whose bit is set in the map's
-    /// held region (`kernels::MARK_HELD_AT`: front end 4's held pages) set
-    /// no marks and touch no page (C5: a held page's release copies it
-    /// whole from the mirror, so its words need no marks).
-    pub marks_held: bool,
-    /// With `write_marks` and `marks_part`, the marks in one function of
-    /// the module (`mem::emit_mark_fn`, DontInline), called at every store:
-    /// the marks more than doubled a module's blocks and the driver's time to
-    /// make it (native-gpu compile-time --marked: 213% over 179 programs
-    /// that store), made at every store.
-    pub marks_call: bool,
-    /// How the SGPR data binding is declared: 0 a storage buffer (u32
-    /// array), 1 a uniform buffer (`BindingKind::SgprUniform`: a std140
-    /// array of uvec4 sized to the plan's SGPR data) where the binding is the
-    /// command's own range (not with `sgpr_pc` or `batched`, whose binding is
-    /// the whole ring; at most [`SGPR_UBO_MAX_DWORDS`]), else a storage
-    /// buffer decorated NonWritable; 2 a storage buffer decorated
-    /// NonWritable; 3 as 1, and batched compute translations read a uniform
-    /// buffer of [`SGPR_WINDOW_DWORDS`] (the runtime binds a window of the
-    /// ring holding the run's table and its commands' SGPR data, the table
-    /// offset and the entries relative to it). NVIDIA reads uniform buffers
-    /// through the constant cache (operands and uniform registers instead of
-    /// per-lane loads).
-    pub sgpr_ubo: u8,
-    /// GPU-resolved chains (RENDERER.md "GPU-resolved item passes"; needs
-    /// `addresses`): bit k set, the plan's load k is read by the shader
-    /// itself from the address its base SGPRs hold when it runs, through the
-    /// guest page table (the address block's header dwords 2-3 hold the
-    /// table's device address; [`PT_BASE`]); its words are not taken from
-    /// the SGPR data. Pages the table does not map read 0.
-    pub gpu_loads: u64,
-    /// Bit r set: buffer resource r (read-only) is addressed through the V#
-    /// its instructions' SGPRs hold when they run and the guest page table:
-    /// base, stride and range from the V# (as `Vsharp::extent` and
-    /// `index_limit`), bytes outside the range read 0; its info block and
-    /// address entry are unused.
-    pub gpu_res: u64,
     /// GPU-resolved buffers (`gpu_res`) read one buffer that holds
     /// [PT_BASE, PT_END) at guest offsets (front end 2's mirror) instead of
     /// going through the page table: the device address of guest PT_BASE in
@@ -596,26 +463,6 @@ pub struct Spec {
     /// uncounted (`report_miss`). With `numbers`: every buffer, GLOBAL base and scalar load is looked
     /// up once, in the table of windows ([`NUMBERS_WINDOWS`]), and its accesses add to what that says.
     pub pt_linear: bool,
-    /// Diagnosis (vertex stage): (a threshold as f32 bits, the program's code hash): every
-    /// vertex whose exported position is finite with |x|, |y| or |w| above the threshold counts
-    /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
-    /// hash, a count, the largest magnitude and a sample position.
-    pub outlier: Option<(u32, u64)>,
-    /// The native binding model: the images no instruction samples (`native::dynamic_images`)
-    /// typed by their views' heap indices (`native::class_part`), so one form serves any of
-    /// their classes (NATIVE-DESIGN.md 9: it serves a program's integer images while their
-    /// variant is made, as the general form serves the variants' other entries).
-    pub dyn_classes: bool,
-    /// With `dyn_classes`: its sampled and gathered images typed by their views too
-    /// (`native::dynamic_images`' `sampled`): the executable's own programs, whose images include
-    /// sampled integer ones (the studio logo's, 2026-12-15).
-    pub dyn_sampled: bool,
-    /// With `pt_linear`: the GPU-resolved scalar loads (`gpu_loads`, the pointer chains from the
-    /// user words) read the mirror at the chain's address plus one addition, without the range
-    /// check and the zero page (the pointers come from the game's own descriptions, as the
-    /// Colossus port follows them; only lane-computed addresses keep their checks). The pointer
-    /// form's compute cost with the check: x1.3-1.7 (PLAN.md section 2, 2026-12-17).
-    pub smem_unchecked: bool,
     /// The full-native renderer's binding (docs/native/PLAN.md section 3, DESCRIPTORS.md): with
     /// the native binding model, an image instruction's view is the heap entry its T# names
     /// (word 1 bits 0-19, the texture's first entry, plus the T#'s base level, word 3 bits
@@ -628,6 +475,9 @@ pub struct Spec {
     /// is read ([`FIXED_BITS`], and [`FIXED`]). The program takes them as they are and looks up nothing. 0, or none: read when it runs. (A
     /// vertex program's five to eleven streams; most of what it did was finding out how to read them. The idea is another port of the owner's.)
     pub fixed: Vec<u32>,
+    /// Pixel stage: the program can ask the other three pixels of its block of 2x2 (Vulkan's quad operations). Those that failed a test stay with the others then, as long as
+    /// something behind needs them (`together`).
+    pub quads: bool,
 }
 
 /// `Spec::fixed`: the order of the components and the format, of a V#'s fourth word; and the bit that says it is known.
@@ -645,60 +495,9 @@ pub const PT_PAGE_SHIFT: u32 = 12;
 /// such guest address, low and high).
 pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
 
-/// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
-/// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
-pub const SGPR_UBO_MAX_DWORDS: u32 = 4096;
-/// A batched compute translation's uniform window of the ring
-/// (`Spec::sgpr_ubo` 3; needs maxUniformBufferRange >= 64 KiB).
-pub const SGPR_WINDOW_DWORDS: u32 = 16384;
-
-/// Dwords per workgroup in a batched dispatch's table (`Spec::batched`):
-/// the command's SGPR data offset, the workgroup's x in its command.
-pub const BATCH_ENTRY_DWORDS: u32 = 2;
-/// A batched translation's push constant with this bit set holds the
-/// command's own SGPR data offset (a dispatch of its own, no table).
-pub const BATCH_SINGLE: u32 = 1 << 31;
-/// Dwords per draw in a batched draw's table (`Spec::batched`): the vertex
-/// and the pixel stage's SGPR data offsets.
-pub const BATCH_DRAW_ENTRY_DWORDS: u32 = 2;
-/// The location of the flat varying that carries a batched draw's pixel
-/// stage's SGPR data offset (the vertex stage's parameters must leave it
-/// free: `Output::param_mask` bit 28; a pixel stage reading a parameter
-/// there is not translated batched). 28 keeps the interface within the
-/// 128-component limits with the built-ins (a pixel stage's up to 12:
-/// 28 * 4 + 1 + 12 = 125); at 31 the validation layer reported the batched
-/// stages over maxVertexOutputComponents and maxFragmentInputComponents
-/// (2026-11-18, while the GPU-resolved draws lost the device).
-pub const BATCH_VARYING: u32 = 28;
 /// The locations a stage's interface may use (`bary_gs_io`'s free ones lie
 /// below it).
 pub const VARYING_LOCATIONS: u32 = 31;
-
-/// The byte offset of a stage's SGPR data offset in the push constants
-/// (`Spec::sgpr_pc`): the vertex and pixel stages of a draw push both.
-pub fn sgpr_pc_offset(stage: Stage) -> u32 {
-    match stage {
-        Stage::Fragment => 4,
-        Stage::Vertex | Stage::Compute => 0,
-    }
-}
-
-impl Spec {
-    /// This spec in the full-native renderer's binding (`numbers`): the switches that form leaves
-    /// out cleared (dynamic forms, the SGPR data's own binding and its offsets, batches, marks,
-    /// diagnoses that bind buffers).
-    pub fn numbers_form(&mut self) {
-        self.numbers = true;
-        self.dyn_classes = false;
-        self.dyn_sampled = false;
-        self.sgpr_pc = None;
-        self.sgpr_ubo = 0;
-        self.batched = false;
-        self.write_marks = false;
-        self.dump = None;
-        self.outlier = None;
-    }
-}
 
 /// `Spec::numbers`: the byte offset of a stage's SGPR data address (u64) in the push constants:
 /// the vertex and pixel stages of a draw push both.
@@ -729,150 +528,6 @@ pub const WINDOWS: u32 = ((PT_END - PT_BASE) >> WINDOW_SHIFT) as u32;
 /// The most windows an entry can say lie in one piece.
 pub const WINDOWS_MOST: u64 = 0xFFFF;
 
-/// As derived, except that `base_instance_sgpr`, `sgpr_pc` and the later
-/// switches are hashed only when set: translations and pipelines keyed by
-/// the hash of a spec without them keep their keys (pipeline cache files
-/// are named by them).
-impl std::hash::Hash for Spec {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.stage.hash(state);
-        self.user_sgprs.hash(state);
-        self.user_base.hash(state);
-        self.code_base.hash(state);
-        self.wave64.hash(state);
-        self.ps_input_addr.hash(state);
-        self.ps_inputs.hash(state);
-        self.barycentric.hash(state);
-        self.mrt.hash(state);
-        self.cs_local_size.hash(state);
-        self.cs_rsrc2.hash(state);
-        self.resources.hash(state);
-        self.binding_base.hash(state);
-        self.probe.hash(state);
-        self.dump.hash(state);
-        self.force_dispatcher.hash(state);
-        self.dispatcher_for_loops.hash(state);
-        self.reg_vars.hash(state);
-        self.lane_guards.hash(state);
-        self.mip_views.hash(state);
-        self.lod_stats.hash(state);
-        self.lod_lean.hash(state);
-        self.early_tests.hash(state);
-        if self.early_ok {
-            0x4541_524Cu32.hash(state);
-        }
-        self.per_lane.hash(state);
-        self.lane_votes.hash(state);
-        if self.lockstep_off {
-            0x4C4F_4646u32.hash(state);
-        }
-        if self.sg_waves {
-            0x5347_5756u32.hash(state);
-        }
-        if self.hw_bounds {
-            0x4842_4E44u32.hash(state);
-        }
-        if self.dom_nest {
-            0x444F_4D4Eu32.hash(state);
-        }
-        if let Some(s) = self.base_instance_sgpr {
-            s.hash(state);
-        }
-        if let Some(o) = self.sgpr_pc {
-            0x5350_4330u32.hash(state);
-            o.hash(state);
-        }
-        if self.addresses {
-            0x4144_4452u32.hash(state);
-        }
-        if self.batched {
-            0x4241_5443u32.hash(state);
-        }
-        if self.write_marks {
-            0x4D41_524Bu32.hash(state);
-        }
-        if self.marks_untouched {
-            0x4D55_4E54u32.hash(state);
-        }
-        if self.mark_twice {
-            0x4D32_5458u32.hash(state);
-        }
-        if self.touch_twice {
-            0x5454_5754u32.hash(state);
-        }
-        if self.part_twice {
-            0x5054_5754u32.hash(state);
-        }
-
-        if self.dep_loads {
-            0x4445_504Cu32.hash(state);
-        }
-        if self.marks_part {
-            0x4D50_5254u32.hash(state);
-        }
-        if self.marks_held {
-            0x4D48_4C44u32.hash(state);
-        }
-        if self.marks_call {
-            0x4D43_414Cu32.hash(state);
-        }
-        if self.touch_test {
-            0x5454_5354u32.hash(state);
-        }
-        if self.sgpr_ubo != 0 {
-            (0x5542_4F00u32 | self.sgpr_ubo as u32).hash(state);
-        }
-        if self.gpu_loads != 0 || self.gpu_res != 0 {
-            0x4750_5552u32.hash(state);
-            self.gpu_loads.hash(state);
-            self.gpu_res.hash(state);
-            if self.pt_linear {
-                0x4C49_4E52u32.hash(state);
-            }
-        }
-        if self.sg_appends {
-            0x5347_4150u32.hash(state);
-        }
-        if self.known_active {
-            0x4B41_4354u32.hash(state);
-        }
-        if self.bary_gs {
-            0x4247_5348u32.hash(state);
-        }
-        if let Some((t, tag)) = self.outlier {
-            0x4F55_544Cu32.hash(state);
-            t.hash(state);
-            tag.hash(state);
-        }
-        if self.dyn_classes {
-            0x4459_4E43u32.hash(state);
-        }
-        if self.wave_sg {
-            0x5741_5653u32.hash(state);
-        }
-        if self.smem_wide {
-            0x534D_5744u32.hash(state);
-        }
-        // (A constant of its own since its programs grew by the ones run per lane: translations
-        // keyed under the earlier one are not taken for the new form.)
-        if self.lean_loads {
-            0x4C4E_4C44u32.hash(state);
-        }
-        if self.exec_counts {
-            0x4558_4543u32.hash(state);
-        }
-        if self.smem_groups {
-            0x534D_4752u32.hash(state);
-        }
-        if self.numbers {
-            0x4E55_4D42u32.hash(state);
-            if self.pt_linear {
-                0x5749_4E44u32.hash(state);
-            }
-        }
-    }
-}
-
 /// Spill slots of a stage without LDS (`T::spill_var`): one dword per
 /// 128 bytes of LDS address (a spill slot holds a dword per lane, 128 bytes
 /// for wave32 and 256 for wave64), the first 8 KiB.
@@ -886,16 +541,6 @@ pub const IMAGE_TABLE_LEN: u32 = 64;
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;
 
-/// Count slots per counter bank of the LOD-statistics binding: with
-/// `Spec::lod_lean` a subgroup adds its lanes to the slot its position
-/// selects (one address per bank held every subgroup's atomic in turn), the
-/// CPU sums them.
-pub const LOD_COUNT_SLOTS: u32 = 8;
-/// The LOD-statistics binding (`Spec::lod_stats`): per counter bank the
-/// finest mip sampled (dwords 0..256; 15: none), then LOD_COUNT_SLOTS
-/// counts of sampling lanes (dwords 256 + 256 * slot + bank; slot 0 alone
-/// without `Spec::lod_lean`).
-pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
@@ -908,35 +553,11 @@ pub const PROBE_SGPR: u32 = 1 << 12;
 pub const PROBE_UINT: u32 = 1 << 13;
 pub const PROBE_SINT: u32 = 1 << 14;
 
-/// Dwords per invocation in the debug binding: VGPRs 0..256, SGPRs at 256
-/// (128), SCC at 384, execution count at 385.
-pub const DUMP_STRIDE: u32 = 512;
-/// Size of the debug binding in dwords (up to 8192 invocations: a vertex
-/// of each of thousands of instances).
-pub const DUMP_DWORDS: u32 = 8192 * DUMP_STRIDE;
-/// Flag in a vertex dump's instance count: positions only (see `Spec::dump`).
-pub const DUMP_POS: u32 = 1 << 31;
-/// Vertex slots per instance of a positions-only dump.
-pub const DUMP_POS_VERTICES: u32 = 64;
-
-/// The vertex outlier census (`Spec::outlier`): slots of the debug binding, `OUTLIER_STRIDE`
-/// dwords each: [code hash low, high, vertices counted, the largest magnitude (f32 bits), a
-/// sample position x, y, z, w (f32 bits), the sample's first two user-data SGPRs, 0, 0].
-pub const OUTLIER_SLOTS: u32 = 32768;
-pub const OUTLIER_STRIDE: u32 = 12;
-
-/// The census slot of a program's code hash (`Spec::outlier`).
-pub fn outlier_slot(tag: u64) -> u32 {
-    (tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 49) as u32 & (OUTLIER_SLOTS - 1)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
     /// u32 array: user data, resolved scalar loads, resource info blocks
     /// (see [`SGPR_DATA_USER`], [`load_offsets`], [`res_info_offset`]).
     SgprData,
-    /// The same data as a uniform buffer (`Spec::sgpr_ubo`): uvec4 array.
-    SgprUniform,
     /// Raw u32 storage buffer: a V# range or a global base address.
     Buffer(usize),
     Image(usize),
@@ -959,22 +580,18 @@ pub enum BindingKind {
     CompareSampler(usize),
     /// u32 array: the global data share (GDS_BYTES), shared by all shaders.
     Gds,
-    /// u32 array of DUMP_DWORDS: register dumps (`Spec::dump`).
-    Debug,
     /// u32 array of WATCHDOG_DWORDS: the loop watchdog's record (see [`LOOP_LIMIT`]).
     Watchdog,
     /// u64 array: the table of windows ([`NUMBERS_WINDOWS`]).
     Windows,
     /// uvec4 array, a uniform buffer: [`format_table`].
     Formats,
-    /// u32 array of LOD_STATS_DWORDS: the LOD statistics (`Spec::lod_stats`).
+    /// u32 array: the LOD statistics (`Spec::lod_stats`): per counter bank the finest mip sampled (dwords 0..256; 15: none), then the counts of sampling lanes.
     LodStats,
     /// A buffer resource read through its device address (`Spec::addresses`):
     /// no descriptor (its `binding` is unused); the runtime places it as a
     /// `Buffer` and writes the address block.
     Address(usize),
-    /// u32 array: mirror mode's written-bit map (`Spec::write_marks`).
-    Marks,
 }
 
 /// Size of the global data share.
@@ -1018,16 +635,6 @@ pub struct Binding {
     pub kind: BindingKind,
 }
 
-impl Binding {
-    /// Plan resource index of a resource binding.
-    pub fn kind_resource(&self) -> Option<usize> {
-        match self.kind {
-            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Output {
     pub spirv: Vec<u32>,
@@ -1040,12 +647,6 @@ pub struct Output {
     pub param_mask: u32,
     pub writes_depth: bool,
     pub warnings: Vec<String>,
-    /// The stage reads its SGPR data offset from the push constants at this
-    /// byte offset (`Spec::sgpr_pc`).
-    pub sgpr_pc: Option<u32>,
-    /// `Spec::batched`: the SGPR data binding is the whole ring and the push
-    /// constant at byte 0 the dword offset of the workgroups' table.
-    pub batched: bool,
     /// Lane-dependent branches lockstep mode decided without a vote
     /// (`masked_skip`).
     pub masked_skips: u32,
@@ -1062,11 +663,6 @@ pub struct Output {
     pub sg_appends: u32,
     /// Instructions known active (`Spec::known_active`).
     pub known_active: u32,
-    /// Buffer resources (bit n: resource n) whose scalar loads have no range
-    /// check (`Spec::hw_bounds`): bound with a range ending where the checks
-    /// did, dword (bias + o) / 4 in range exactly when o < size, for any bias
-    /// (the binding's bias rounded down to a dword plus the size rounded up).
-    pub unchecked_res: u64,
     /// The input Locations the stage declares (bit n = Location n; a pixel
     /// stage's: a rect-list draw's geometry shader outputs each of them).
     pub in_mask: u32,
@@ -1122,8 +718,8 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
-/// address of the bound range (low, high dword), its size in bytes, and its
-/// first word in the written-bit map (`Spec::write_marks`).
+/// address of the bound range (low, high dword), its size in bytes, and one
+/// that is free.
 pub const ADDR_INFO_DWORDS: u32 = 4;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
@@ -1196,12 +792,6 @@ pub(crate) struct T<'a> {
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
     pub sgpr_data: Word,
-    /// The SGPR data is a uniform buffer (`Spec::sgpr_ubo`): the pointer
-    /// type of its dwords (Uniform u32).
-    pub sgpr_ub: Option<Word>,
-    /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
-    /// loaded in the entry block.
-    pub sgpr_base: Option<Word>,
     /// `Spec::numbers`: the device address of the command's SGPR data (u64, from the push
     /// constants at [`sgpr_ptr_offset`]), loaded in the entry block; no binding holds it.
     pub sgpr_ptr: Option<Word>,
@@ -1214,11 +804,6 @@ pub(crate) struct T<'a> {
     /// `ImageDim::D3OrD2` resources' 2D variables (`images` holds the 3D
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
-    /// `Spec::dyn_classes`: an image's float, signed and unsigned variables, the one its view's
-    /// heap index names taken at each access (`images` holds the float one).
-    pub image_dyn: HashMap<usize, [ImageRes; 3]>,
-    /// A 3D-or-2D image's 2D variables of each class (`image_dyn` holds its 3D ones).
-    pub image_dyn_alt: HashMap<usize, [ImageRes; 3]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -1261,9 +846,6 @@ pub(crate) struct T<'a> {
     pub spill: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
     pub gds: Option<Word>,
-    /// The written-bit map binding (`Spec::write_marks`, programs with
-    /// written buffers).
-    pub marks: Option<Word>,
     /// Hardware lane index within the wave (compute: from the local index).
     pub lane_id: Option<Word>,
     /// LocalInvocationIndex (compute).
@@ -1301,9 +883,6 @@ pub(crate) struct T<'a> {
     vcache_block: Option<(usize, usize)>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
-    /// `Spec::marks_call`: the marks' function (its id taken at the first
-    /// store's call, the function emitted after the entry point's).
-    pub mark_fn: Option<Word>,
     /// (vgpr, lane) slots written by v_writelane with constant lanes (SGPR
     /// spills): per-invocation copies of those lanes' values.
     pub lane_slots: HashMap<(u32, u32), Word>,
@@ -1330,10 +909,6 @@ pub(crate) struct T<'a> {
     pub code: &'a [Inst],
     pub code_starts: BTreeSet<u32>,
     pub smem_grouped: crate::HashSet<u32>,
-    /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
-    /// loads went unchecked (`Output::unchecked_res`).
-    pub scalar_only: u64,
-    pub unchecked_res: u64,
     /// Input Locations declared (`Output::in_mask`).
     pub in_locs: u32,
     /// Wave-mask mode (see the module documentation).
@@ -1377,8 +952,6 @@ pub(crate) struct T<'a> {
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
     pub loop_ctr: Option<Word>,
-    /// Debug binding (see `Spec::dump`) and WorkgroupId (compute).
-    pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
     /// The native binding model's LOD statistics, by device address past the zero page
@@ -1397,11 +970,6 @@ pub(crate) struct T<'a> {
     /// the high half reads a variable written on every path) and the variables, one per SGPR.
     pub w2_hold_block: Option<usize>,
     pub w2_temps: HashMap<u32, Word>,
-    /// `Spec::dump` with the wave as one subgroup: the invocation's index (`local_index` is
-    /// None there).
-    pub dump_li: Option<Word>,
-    /// VertexIndex and InstanceIndex (vertex stage; register dumps).
-    pub vertex_ids: Option<(Word, Word)>,
     pub sb_struct: Option<Word>,
     /// Binding of each raw buffer variable, and its uvec2/uvec4 views
     /// (aliases of the same binding for aligned 8/16-byte accesses).
@@ -1420,9 +988,6 @@ pub(crate) struct T<'a> {
     /// load and store (the gate ran 35% slower, GPU-bound).
     pub addr_vals: HashMap<usize, (Word, Word)>,
     pub zero_addr: Option<Word>,
-    /// `Spec::batched`: this workgroup's x within its command, and its
-    /// WorkgroupId as loaded (loaded once in the entry block).
-    pub batch_wg: Option<(Word, Word)>,
     /// GPU-resolved chains: the guest page table's device address (loaded
     /// in the entry block), the V# of the buffer instruction being
     /// translated when its resource is GPU-resolved (resource, base u64,
@@ -1742,10 +1307,10 @@ impl<'a> T<'a> {
         let nv = e(self.b.select(self.t.u32, None, act, v, old))?;
         self.set_vreg_raw(idx, nv)
     }
-    /// Whether scalar buffer loads of two or more dwords read whole (`Spec::smem_wide`, or the
-    /// lean loads, `Spec::lean_loads`, in a program run as one subgroup or per lane).
+    /// Whether scalar buffer loads of two or more dwords read whole (the lean loads, `Spec::lean_loads`, in a program run as one subgroup
+    /// or per lane).
     pub fn smem_whole(&self) -> bool {
-        self.spec.smem_wide || (self.spec.lean_loads && (self.w2 || self.spec.per_lane))
+        self.spec.lean_loads && (self.w2 || self.spec.per_lane)
     }
     pub fn active(&mut self) -> R<Word> {
         if self.lane_guard || self.known_active.contains(&self.cur_pc) {
@@ -1999,21 +1564,11 @@ impl<'a> T<'a> {
 
     /// Reads dword `idx` of the SGPR data buffer.
     pub fn sgpr_data(&mut self, idx: u32) -> R<Word> {
-        if let (Some(pt), false) = (self.sgpr_ub, self.spec.batched) {
-            // A command's own uniform buffer (no command base): constant
-            // element and component.
-            let z = self.u(0);
-            let q = self.u(idx / 4);
-            let r = self.u(idx % 4);
-            let p = e(self.b.access_chain(pt, None, self.sgpr_data, [z, q, r]))?;
-            return e(self.b.load(self.t.u32, None, p, None, []));
-        }
         let i = self.u(idx);
-        let i = self.sgpr_index(i)?;
         self.sgpr_raw(i)
     }
 
-    /// Reads dword `i` of the SGPR data binding itself (no command offset).
+    /// Reads dword `i` of the SGPR data buffer.
     pub fn sgpr_raw(&mut self, i: Word) -> R<Word> {
         if let Some(ptr) = self.sgpr_ptr {
             // (`Spec::numbers`: the command's SGPR data by its device address.)
@@ -2026,26 +1581,8 @@ impl<'a> T<'a> {
             return e(self.b.load(self.t.u32, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]));
         }
         let z = self.u(0);
-        if let Some(pt) = self.sgpr_ub {
-            let two = self.u(2);
-            let three = self.u(3);
-            let q = e(self.b.shift_right_logical(self.t.u32, None, i, two))?;
-            let r = e(self.b.bitwise_and(self.t.u32, None, i, three))?;
-            let p = e(self.b.access_chain(pt, None, self.sgpr_data, [z, q, r]))?;
-            return e(self.b.load(self.t.u32, None, p, None, []));
-        }
         let p = e(self.b.access_chain(self.t.sb_u32, None, self.sgpr_data, [z, i]))?;
         e(self.b.load(self.t.u32, None, p, None, []))
-    }
-
-    /// The SGPR data binding's index of dword `i` of the command's data:
-    /// offset by the command's base with `Spec::sgpr_pc`.
-    pub fn sgpr_index(&mut self, i: Word) -> R<Word> {
-        if self.spec.sgpr_pc.is_none() && !self.spec.batched {
-            return Ok(i);
-        }
-        let base = self.sgpr_base.ok_or("SGPR data read before its offset was loaded")?;
-        e(self.b.i_add(self.t.u32, None, base, i))
     }
 
     /// The program's address (low, high dword) from the SGPR data.
@@ -2125,10 +1662,9 @@ impl<'a> T<'a> {
     }
 
     /// Uniform buffer `struct { uvec4 data[n]; }` variable holding `dwords`
-    /// (`Spec::sgpr_ubo`; std140: 16-byte array stride). Its array and
-    /// struct types are its own (layout decorations on shared types would
-    /// reach other uses).
-    fn sgpr_ubo_var(&mut self, dwords: u32) -> Word {
+    /// (std140: 16-byte array stride). Its array and struct types are its own
+    /// (layout decorations on shared types would reach other uses).
+    fn uniform_var(&mut self, dwords: u32) -> Word {
         let n = self.u(dwords.div_ceil(4).max(1));
         let arr = self.b.id();
         self.b.type_array_id(Some(arr), self.t.v4u, n);
@@ -2594,6 +2130,23 @@ impl<'a> T<'a> {
         self.b.capability(Capability::GroupNonUniformVote);
         let sg = self.u(spirv::Scope::Subgroup as u32);
         e(self.b.group_non_uniform_all(self.t.bool_, None, sg, c))
+    }
+
+    /// Whether `c` holds for any of the four pixels of the block of 2x2 this one belongs to. (Those outside the triangle take part. One that isn't running any more gives
+    /// anything; its own answer counts in any case.)
+    pub fn any_of_quad(&mut self, c: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformQuad);
+        let (u, sg) = (self.t.u32, self.u(spirv::Scope::Subgroup as u32));
+        let (zero, one) = (self.u(0), self.u(1));
+        let mine = e(self.b.select(u, None, c, one, zero))?;
+        let mut any = mine;
+        for way in 0..3 {
+            let way = self.u(way);
+            let other = e(self.b.group_non_uniform_quad_swap(u, None, sg, mine, way))?;
+            any = e(self.b.bitwise_or(u, None, any, other))?;
+        }
+        e(self.b.i_not_equal(self.t.bool_, None, any, zero))
     }
 
     /// Emits `f` in a block executed only when `cond` holds.
@@ -3114,10 +2667,9 @@ fn per_vertex_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
 /// Where a pixel stage reading the per-vertex locations `pv` gets them
 /// without fragment barycentrics (`Spec::bary_gs`): each location keeps
 /// vertex 0's value, vertices 1 and 2 and the two barycentrics take free
-/// locations below `VARYING_LOCATIONS` other than `BATCH_VARYING` (None
-/// when too few are free: the stage keeps vertex 0's values, faceted).
+/// locations below `VARYING_LOCATIONS` (None when too few are free: the stage keeps vertex 0's values, faceted).
 fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::BaryIo> {
-    let mut used: u32 = if spec.batched { 1 << BATCH_VARYING } else { 0 };
+    let mut used = 0u32;
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
         if let Some((loc, _)) = attr_location(spec, i.intrp_attr()) {
             used |= 1u32.checked_shl(loc).unwrap_or(0);
@@ -3200,19 +2752,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.gpu_res != 0 || spec.numbers) && !spec.addresses {
-        return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
-    }
-    if spec.numbers && (native.is_none() || spec.dyn_classes) {
-        return Err("`Spec::numbers` is a form of the native binding model, without dynamic forms".into());
-    }
-    if spec.numbers && (spec.batched || spec.sgpr_pc.is_some() || spec.sgpr_ubo != 0 || spec.write_marks || spec.dump.is_some() || spec.outlier.is_some()) {
-        return Err("`Spec::numbers` reads its SGPR data by the pointer in its push constants and binds nothing but the table".into());
-    }
-    // (`Spec::numbers`: every buffer through the V# its instructions hold, written ones too: their
-    // stores outside the V#'s range are dropped by the same check, and nothing else watches them.)
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| !spec.numbers && spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
-        return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
+    if spec.numbers && (native.is_none() || !spec.addresses) {
+        return Err("`Spec::numbers` is a form of the native binding model, with device addresses (`Spec::addresses`)".into());
     }
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -3329,8 +2870,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         consts: HashMap::default(),
         interface: Vec::new(),
         sgpr_data: 0,
-        sgpr_ub: None,
-        sgpr_base: None,
         sgpr_ptr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
@@ -3338,8 +2877,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         buffers: HashMap::default(),
         images: HashMap::default(),
         image_alts: HashMap::default(),
-        image_dyn: HashMap::default(),
-        image_dyn_alt: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -3362,7 +2899,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         lds: None,
         spill: None,
         gds: None,
-        marks: None,
         lane_id: None,
         local_index: None,
         xchg: None,
@@ -3382,7 +2918,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         bitcasts: HashMap::default(),
         vcache_block: None,
         sg_lane_var: None,
-        mark_fn: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
@@ -3396,8 +2931,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         code,
         code_starts: block_starts(code),
         smem_grouped: crate::HashSet::default(),
-        scalar_only: 0,
-        unchecked_res: 0,
         cur_pc: 0,
         in_locs: 0,
         wave_masks,
@@ -3421,7 +2954,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         line_file: None,
         watchdog: None,
         loop_ctr: None,
-        dump_buf: None,
         lod_stats_var: None,
         lod_stats_native: false,
         lod_turn: None,
@@ -3430,8 +2962,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         w2_held: None,
         w2_hold_block: None,
         w2_temps: HashMap::default(),
-        dump_li: None,
-        vertex_ids: None,
         sb_struct: None,
         buffer_binding: HashMap::default(),
         buffer_views: HashMap::default(),
@@ -3440,7 +2970,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         addr_info_at: addr_info_offset(plan),
         addr_vals: HashMap::default(),
         zero_addr: None,
-        batch_wg: None,
         pt_addr: None,
         rt_vsharp: None,
         consts64: HashMap::default(),
@@ -3464,21 +2993,15 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0; `Spec::numbers`: none, read by its device address).
-    let sgpr_dwords = sgpr_data_dwords(plan);
-    let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
-    let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     if !spec.numbers {
-        let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
-        let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
+        let sd = tr.sb_var();
+        let bnd = tr.alloc_binding(BindingKind::SgprData);
         tr.decorate_binding(sd, bnd);
-        if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+        if spec.addresses {
             // Read-only: its loads need not wait for device-pointer stores.
             tr.b.decorate(sd, Decoration::NonWritable, []);
         }
         tr.sgpr_data = sd;
-        if ubo {
-            tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
-        }
     }
     if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
         let v = tr.sb_var();
@@ -3493,29 +3016,17 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.b.decorate(v, Decoration::NonWritable, []);
         tr.windows = Some(v);
         if code.iter().any(|i| i.name().is_some_and(|n| n.contains("buffer_load_format"))) {
-            let v = tr.sgpr_ubo_var(1024);
+            let v = tr.uniform_var(1024);
             let bnd = tr.shared_binding(BindingKind::Formats, NUMBERS_FORMATS);
             tr.decorate_binding(v, bnd);
             tr.formats = Some(v);
         }
-    }
-    if spec.write_marks && plan.resources.iter().any(|r| r.written) {
-        let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::Marks);
-        tr.decorate_binding(v, bnd);
-        tr.marks = Some(v);
     }
     if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
         let bnd = if spec.numbers { tr.shared_binding(BindingKind::Watchdog, NUMBERS_WATCHDOG) } else { tr.alloc_binding(BindingKind::Watchdog) };
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
-    }
-    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)) {
-        let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::Debug);
-        tr.decorate_binding(v, bnd);
-        tr.dump_buf = Some(v);
     }
     if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
         if tr.native.is_some() {
@@ -3712,7 +3223,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, &|i| spec.quads && spec.stage == Stage::Fragment && held_together(code, i));
     }
     if tr.lockstep {
         // (Subgroup waves and the wave as one subgroup vote nowhere: no workgroup memory.)
@@ -3757,8 +3268,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let z = tr.u(0);
         tr.sync_steps = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
-    // The command's SGPR data offset (`Spec::sgpr_pc`), loaded once in the
-    // entry block (after its variables), which dominates every read.
     if spec.numbers {
         // Its device address (`sgpr_ptr_offset`): a struct type of its own, whose member's offset
         // is the stage's.
@@ -3772,91 +3281,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let z = tr.u(0);
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_ptr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
-    } else if spec.batched && spec.stage == Stage::Compute {
-        // The table's offset (push constant byte 0), this workgroup's entry:
-        // its command's SGPR data offset and its x within that command.
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
-        let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        let pc = e(tr.b.load(tr.t.u32, None, p, None, []))?;
-        let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
-        let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
-        let gx = e(tr.b.composite_extract(tr.t.u32, None, w, [0]))?;
-        // [`BATCH_SINGLE`] set: a dispatch of its own, the value its SGPR
-        // data offset (indirect dispatches, ones the runtime does not batch).
-        let flag = tr.u(BATCH_SINGLE);
-        let low = tr.u(!BATCH_SINGLE);
-        let fl = e(tr.b.bitwise_and(tr.t.u32, None, pc, flag))?;
-        let single = e(tr.b.i_not_equal(tr.t.bool_, None, fl, z))?;
-        let own = e(tr.b.bitwise_and(tr.t.u32, None, pc, low))?;
-        let k = tr.u(BATCH_ENTRY_DWORDS);
-        let at = e(tr.b.i_mul(tr.t.u32, None, gx, k))?;
-        let at = e(tr.b.i_add(tr.t.u32, None, at, pc))?;
-        let at = e(tr.b.select(tr.t.u32, None, single, z, at))?;
-        let one = tr.u(1);
-        let at1 = e(tr.b.i_add(tr.t.u32, None, at, one))?;
-        let base = tr.sgpr_raw(at)?;
-        let local = tr.sgpr_raw(at1)?;
-        let base = e(tr.b.select(tr.t.u32, None, single, own, base))?;
-        let local = e(tr.b.select(tr.t.u32, None, single, gx, local))?;
-        tr.sgpr_base = Some(base);
-        tr.batch_wg = Some((local, w));
-    } else if spec.batched && spec.stage == Stage::Vertex {
-        // A batched draw: the table's offset (push constant byte 0), this
-        // draw's entry by its draw index (DrawParameters is core in SPIR-V
-        // 1.3): its SGPR data offset, and the pixel stage's for the varying.
-        tr.b.capability(Capability::DrawParameters);
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
-        let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        let pc = e(tr.b.load(tr.t.u32, None, p, None, []))?;
-        let dv = tr.input(tr.t.u32, Some(BuiltIn::DrawIndex), None);
-        let di = e(tr.b.load(tr.t.u32, None, dv, None, []))?;
-        let k = tr.u(BATCH_DRAW_ENTRY_DWORDS);
-        let at = e(tr.b.i_mul(tr.t.u32, None, di, k))?;
-        let at = e(tr.b.i_add(tr.t.u32, None, at, pc))?;
-        let one = tr.u(1);
-        let at1 = e(tr.b.i_add(tr.t.u32, None, at, one))?;
-        let own = tr.sgpr_raw(at)?;
-        let ps = tr.sgpr_raw(at1)?;
-        tr.sgpr_base = Some(own);
-        let out = tr.output(tr.t.u32, None, Some(BATCH_VARYING));
-        ok(tr.b.store(out, ps, None, []))?;
-    } else if spec.batched && spec.stage == Stage::Fragment {
-        // A batched draw's pixel stage: its SGPR data offset from the
-        // vertex stage (not when one of its own inputs is that location:
-        // the runtime then prepares the pair unbatched).
-        if spec.ps_inputs.iter().any(|i| i.default.is_none() && i.param as u32 == BATCH_VARYING) {
-            return Err(format!("a batched pixel stage reads parameter {BATCH_VARYING}, the batched draw's varying"));
-        }
-        let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
-        tr.b.decorate(v, Decoration::Flat, []);
-        tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
-    } else if let Some(off) = spec.sgpr_pc {
-        // A struct type of its own (rspirv merges identical ones, and
-        // this one's member offset is the stage's).
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(off)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
-        let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
@@ -3883,41 +3307,12 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     };
     tr.set_sreg(crate::OP_EXEC_LO as u32, exec_lo)?;
     tr.set_sreg(crate::OP_EXEC_HI as u32, exec_hi)?;
-    // (`Spec::dep_loads`: the program address's high dword shifted right
-    // by 16, zero for every user-space address (below 2^47), read twice, the
-    // second at an index the first gives, offsets every user SGPR's index.)
-    let dep = if spec.dep_loads {
-        let hi = tr.code_base_at + 1;
-        let eight = tr.u(16);
-        let k1 = tr.u(hi);
-        let k1 = tr.sgpr_index(k1)?;
-        let w1 = tr.sgpr_raw(k1)?;
-        let d1 = e(tr.b.shift_right_logical(tr.t.u32, None, w1, eight))?;
-        let k2 = tr.u(hi);
-        let k2 = e(tr.b.i_add(tr.t.u32, None, k2, d1))?;
-        let k2 = tr.sgpr_index(k2)?;
-        let w2 = tr.sgpr_raw(k2)?;
-        Some(e(tr.b.shift_right_logical(tr.t.u32, None, w2, eight))?)
-    } else {
-        None
-    };
     for i in 0..spec.user_sgprs.min(SGPR_DATA_USER as u16) as u32 {
-        let v = match dep {
-            Some(d) => {
-                let k = tr.u(i);
-                let k = e(tr.b.i_add(tr.t.u32, None, k, d))?;
-                let k = tr.sgpr_index(k)?;
-                tr.sgpr_raw(k)?
-            }
-            None => tr.sgpr_data(i)?,
-        };
+        let v = tr.sgpr_data(i)?;
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
-    }
-    if spec.exec_counts && tr.native.is_some() && tr.zero_addr.is_none() {
-        tr.zero_addr = Some(mem::zero_page_addr(&mut tr)?);
     }
     mem::stage_inputs(&mut tr)?;
     if tr.lod_stats_native && spec.numbers {
@@ -3955,28 +3350,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.workgroup_barrier()?;
     }
 
-    // Buffers only scalar loads read (`Spec::hw_bounds`: their loads go
-    // unchecked; a buffer vector instructions also access keeps its checks,
-    // as one binding's range cannot end where both kinds' checks do when
-    // its base is off a dword boundary).
-    if spec.hw_bounds {
-        let (mut scalar, mut other) = (0u64, 0u64);
-        for ins in code {
-            if let Some(&(r, _)) = plan.inst_res.get(&ins.pc) {
-                if r >= 64 {
-                    continue;
-                }
-                let load = ins.enc == Enc::Smem && ins.name().is_some_and(|n| n.starts_with("s_buffer_load_dword") || n.starts_with("s_load_dword"));
-                if load {
-                    scalar |= 1u64 << r;
-                } else {
-                    other |= 1u64 << r;
-                }
-            }
-        }
-        tr.scalar_only = scalar & !other;
-    }
-
     // Body.
     let starts = block_starts(code);
     if starts.len() == 1 {
@@ -3994,16 +3367,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         }
     }
     ok(tr.b.end_function())?;
-    // (`Spec::exec_counts`: the entry point's blocks count their executions.)
-    if spec.exec_counts && tr.native.is_some() {
-        let f = tr.b.module_ref().functions.iter().position(|f| f.def.as_ref().and_then(|d| d.result_id) == Some(func)).ok_or("the entry point's function")?;
-        mem::count_blocks(&mut tr, f)?;
-    }
-    // (`Spec::marks_call`: the marks' function, after the entry point's.)
-    if let Some(f) = tr.mark_fn {
-        mem::emit_mark_fn(&mut tr, f)?;
-    }
-
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Fragment => ExecutionModel::Fragment,
@@ -4051,11 +3414,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
-    // Batched translations bind the whole ring as their SGPR data (their
-    // offsets come from a table): the runtime takes that from `sgpr_pc`.
-    let batched = spec.batched;
-    let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), bary_gs: tr.bary_io })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -4258,11 +3617,77 @@ fn lockstep_off(addr: u64) -> bool {
     }
 }
 
+/// Whether an instruction of a pixel program needs the other pixels of its block of 2x2: the card finds a texture's level by how the coordinates differ among them, and
+/// programs ask for each other's registers (a quad's swizzle or permutation) to work out slopes themselves.
+fn by_neighbours(i: &Inst) -> bool {
+    let name = i.base_name().unwrap_or("");
+    if i.enc == Enc::Mimg {
+        // (Not with slopes or a level of the program's own, nor from the first level.)
+        return name == "image_get_lod" || name.starts_with("image_sample") && !name.split('_').skip(2).any(|t| matches!(t, "l" | "lz" | "d" | "cd"));
+    }
+    name == "ds_swizzle_b32" && i.ds_offset1() & 0x80 != 0 || matches!(i.ext, crate::Ext::Dpp16(d) if d >> 8 & 0x1FF < 0x100) || matches!(i.ext, crate::Ext::Dpp8(..))
+}
+
+/// Whether the pixels of a block have to go the same way at the branch `i`: something it leaves out, or goes to instead, needs all four.
+fn held_together(code: &[Inst], i: &Inst) -> bool {
+    let Some(to) = i.branch_target().filter(|_| i.name() != Some("s_branch")) else { return false };
+    let from = |pc: u32| code.partition_point(|x| x.pc < pc);
+    let any = |lo: u32, hi: u32| code[from(lo)..from(hi)].iter().any(by_neighbours);
+    if to <= i.pc {
+        return any(to, i.pc);
+    }
+    // (The other way, where there is one: up to where a jump right before it leads.)
+    let k = from(to);
+    let other = code.get(k.wrapping_sub(1)).filter(|x| x.name() == Some("s_branch")).and_then(|x| x.branch_target()).filter(|&t| t > to);
+    any(i.pc + 1, to) || other.is_some_and(|t| any(to, t))
+}
+
+/// The condition of a branch of a pixel program at which the four pixels of a block of 2x2 stay together. The console's lanes branch as one, and its card takes a
+/// texture's level, and a quad's swizzle its numbers, from the registers of all four, those included that failed a test before (`s_wqm` switches them on again). A PC's
+/// card has nothing from a pixel that went another way: whatever comes out, along every line where the one ends and the other begins. So the four go the same way; what
+/// those without the bit find there counts for nothing, as each write asks for its own lane (`T::active`) and the last export lets only the living through. (The owner's
+/// another port port's finding, 2026-12-24: rows of bright dashes along decals' rims.)
+fn together(tr: &mut T, i: &Inst, before: &[Inst]) -> R<Option<Word>> {
+    let bt = tr.t.bool_;
+    let name = i.name().unwrap_or("");
+    // What the four agree on: whether any has its bit; of an equality of masks, whether all have.
+    let (mine, all) = if name.starts_with("s_cbranch_scc") {
+        let w = before.iter().rev().find(|x| crate::uniform::writes_scc(x)).and_then(|x| x.name()).unwrap_or("");
+        (tr.get_scc()?, w.starts_with("s_cmp_eq_") || w.starts_with("s_cmpk_eq_"))
+    } else {
+        let at = if name.contains("vcc") { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
+        let lo = tr.sreg(at)?;
+        let hi = if tr.spec.wave64 { tr.sreg(at + 1)? } else { tr.u(0) };
+        let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
+        let z = tr.u(0);
+        (e(tr.b.i_not_equal(bt, None, o, z))?, false)
+    };
+    let one = if all {
+        let not = e(tr.b.logical_not(bt, None, mine))?;
+        let any_not = tr.any_of_quad(not)?;
+        e(tr.b.logical_not(bt, None, any_not))?
+    } else {
+        tr.any_of_quad(mine)?
+    };
+    Ok(Some(match name {
+        "s_cbranch_scc1" | "s_cbranch_vccnz" | "s_cbranch_execnz" => one,
+        "s_cbranch_scc0" | "s_cbranch_vccz" | "s_cbranch_execz" => e(tr.b.logical_not(bt, None, one))?,
+        _ => {
+            tr.warn(format!("{:#x}: {name} never taken", i.pc));
+            tr.bool_c(false)
+        }
+    }))
+}
+
+
 const PC_EXIT: u32 = 0xFFFF_FFFF;
 
 /// Branch condition of a conditional SOPP branch (None = always taken).
 /// `before` holds the block's instructions before the branch.
 fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
+    if tr.spec.quads && tr.spec.stage == Stage::Fragment && tr.uniformity.divergent_branches.contains(&ins.pc) && held_together(tr.code, ins) {
+        return together(tr, ins, before);
+    }
     let name = ins.name().unwrap_or("");
     let bt = tr.t.bool_;
     if tr.lockstep && !tr.wave_masks && tr.uniformity.divergent_branches.contains(&ins.pc) {
@@ -5184,142 +4609,7 @@ fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
             ok(tr.b.store(var, v, None, []))?;
         }
     }
-    if let Some((pc, g)) = tr.spec.dump {
-        if ins.pc == pc {
-            if g[2] & DUMP_POS != 0 && ins.enc == Enc::Exp {
-                emit_pos_dump(tr, ins, g)?;
-            } else {
-                emit_dump(tr, g)?;
-            }
-        }
-    }
     Ok(())
-}
-
-/// Positions-only vertex dump at a position export (see `Spec::dump`): the
-/// four exported registers of each vertex of the selected instances.
-fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
-    let u = tr.t.u32;
-    let bt = tr.t.bool_;
-    let (Some(buf), Some((vi, ii))) = (tr.dump_buf, tr.vertex_ids) else { return Ok(()) };
-    let count = (g[2] & !DUMP_POS).clamp(1, DUMP_DWORDS / 4 / DUMP_POS_VERTICES);
-    let first = tr.u(g[0]);
-    let v = e(tr.b.i_sub(u, None, vi, first))?;
-    let pn = tr.u(DUMP_POS_VERTICES);
-    let inside = e(tr.b.u_less_than(bt, None, v, pn))?;
-    let inst = tr.u(g[1]);
-    let k = e(tr.b.i_sub(u, None, ii, inst))?;
-    let cn = tr.u(count);
-    let ours = e(tr.b.u_less_than(bt, None, k, cn))?;
-    let cond = e(tr.b.logical_and(bt, None, inside, ours))?;
-    tr.guarded(cond, &mut |tr| {
-        let kp = e(tr.b.i_mul(u, None, k, pn))?;
-        let slot = e(tr.b.i_add(u, None, kp, v))?;
-        let four = tr.u(4);
-        let base = e(tr.b.i_mul(u, None, slot, four))?;
-        let z = tr.u(0);
-        for c in 0..4u32 {
-            let val = tr.vreg(ins.exp_src(c as usize) as u32)?;
-            let kk = tr.u(c);
-            let i = e(tr.b.i_add(u, None, base, kk))?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-            ok(tr.b.store(p, val, None, []))?;
-        }
-        Ok(())
-    })
-}
-
-/// Register dump of the invocations of workgroup `g`, or of a range of
-/// vertices (see `Spec::dump`).
-fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
-    let u = tr.t.u32;
-    let bt = tr.t.bool_;
-    let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index.or(tr.dump_li), tr.vertex_ids) {
-        (Some(buf), Some(wg), Some(li), _) => {
-            let mut cond = tr.bool_c(true);
-            for (k, gk) in g.iter().enumerate() {
-                let c = e(tr.b.composite_extract(u, None, wg, [k as u32]))?;
-                let kk = tr.u(*gk);
-                let eq = e(tr.b.i_equal(bt, None, c, kk))?;
-                cond = e(tr.b.logical_and(bt, None, cond, eq))?;
-            }
-            (buf, li, cond)
-        }
-        (Some(buf), _, _, Some((vi, ii))) => {
-            let count = g[2].clamp(1, DUMP_DWORDS / DUMP_STRIDE);
-            let per = DUMP_DWORDS / DUMP_STRIDE / count;
-            let first = tr.u(g[0]);
-            let v = e(tr.b.i_sub(u, None, vi, first))?;
-            let pn = tr.u(per);
-            let inside = e(tr.b.u_less_than(bt, None, v, pn))?;
-            let inst = tr.u(g[1]);
-            let k = e(tr.b.i_sub(u, None, ii, inst))?;
-            let cn = tr.u(count);
-            let ours = e(tr.b.u_less_than(bt, None, k, cn))?;
-            let cond = e(tr.b.logical_and(bt, None, inside, ours))?;
-            let kp = e(tr.b.i_mul(u, None, k, pn))?;
-            let slot = e(tr.b.i_add(u, None, kp, v))?;
-            (buf, slot, cond)
-        }
-        _ => return Ok(()),
-    };
-    tr.guarded(cond, &mut |tr| {
-        let stride = tr.u(DUMP_STRIDE);
-        let base = e(tr.b.i_mul(u, None, li, stride))?;
-        let z = tr.u(0);
-        let put = |tr: &mut T, k: u32, v: Word| -> R<()> {
-            let kk = tr.u(k);
-            let i = e(tr.b.i_add(u, None, base, kk))?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-            ok(tr.b.store(p, v, None, []))
-        };
-        for k in 0..256 {
-            let v = tr.vreg(k)?;
-            put(tr, k, v)?;
-        }
-        for k in 0..128 {
-            let v = tr.sreg(k)?;
-            put(tr, 256 + k, v)?;
-        }
-        let s = tr.get_scc()?;
-        let s = tr.bool_to_u(s)?;
-        put(tr, 384, s)?;
-        // (The wave as one subgroup: the high half's VGPRs in the slot 32 on, its SGPRs and SCC
-        // the same.)
-        if tr.w2 && tr.halves == 2 && tr.dump_li.is_some() {
-            let hi = tr.u(32 * DUMP_STRIDE);
-            let base2 = e(tr.b.i_add(u, None, base, hi))?;
-            let put2 = |tr: &mut T, k: u32, v: Word| -> R<()> {
-                let kk = tr.u(k);
-                let i = e(tr.b.i_add(u, None, base2, kk))?;
-                let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-                ok(tr.b.store(p, v, None, []))
-            };
-            for k in 0..256 {
-                let v = tr.vreg_of(k, 1)?;
-                put2(tr, k, v)?;
-            }
-            for k in 0..128 {
-                let v = tr.sreg(k)?;
-                put2(tr, 256 + k, v)?;
-            }
-            put2(tr, 384, s)?;
-            let k385 = tr.u(385);
-            let i = e(tr.b.i_add(u, None, base2, k385))?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-            let n = e(tr.b.load(u, None, p, None, []))?;
-            let one = tr.u(1);
-            let n1 = e(tr.b.i_add(u, None, n, one))?;
-            ok(tr.b.store(p, n1, None, []))?;
-        }
-        let k385 = tr.u(385);
-        let i = e(tr.b.i_add(u, None, base, k385))?;
-        let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-        let n = e(tr.b.load(u, None, p, None, []))?;
-        let one = tr.u(1);
-        let n1 = e(tr.b.i_add(u, None, n, one))?;
-        ok(tr.b.store(p, n1, None, []))
-    })
 }
 
 fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
@@ -5343,491 +4633,10 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
     }
 }
 
-/// A spec as one line of words and back (`to_words`, `from_words`): every field in order, the
-/// flags as one mask. The runtime's learned store keeps the exact key spec of each compute
-/// pipeline a session made this way, so that its compute step can make all of them again after a
-/// driver update or a refused store (2026-11-21: the learned specs, five fields, could not name
-/// batched programs' address variants, LOD-statistics variants or every buffer-format mix, and a
-/// store the compute step made again left ~330 compute pipelines to first sessions). Both take
-/// every field by name: a field added to `Spec` fails to compile here until it is written too.
-impl Spec {
-    pub fn to_words(&self) -> String {
-        let Spec {
-            stage,
-            user_sgprs,
-            user_base,
-            code_base,
-            wave64,
-            ps_input_addr,
-            ps_inputs,
-            barycentric,
-            bary_gs,
-            mrt,
-            cs_local_size,
-            cs_rsrc2,
-            resources,
-            binding_base,
-            probe,
-            dump,
-            force_dispatcher,
-            dispatcher_for_loops,
-            dom_nest,
-            reg_vars,
-            lane_guards,
-            mip_views,
-            lod_stats,
-            lod_lean,
-            early_tests,
-            early_ok,
-            per_lane,
-            lane_votes,
-            lockstep_off,
-            sg_waves,
-            wave_sg,
-            sg_appends,
-            known_active,
-            hw_bounds,
-            base_instance_sgpr,
-            sgpr_pc,
-            addresses,
-            batched,
-            write_marks,
-            marks_untouched,
-            touch_test,
-            mark_twice,
-            touch_twice,
-            part_twice,
-            dep_loads,
-            marks_part,
-            marks_held,
-            marks_call,
-            sgpr_ubo,
-            gpu_loads,
-            gpu_res,
-            pt_linear,
-            outlier,
-            dyn_classes,
-            smem_wide,
-            lean_loads,
-            exec_counts,
-            smem_groups,
-            dyn_sampled,
-            smem_unchecked,
-            numbers,
-            // (Never of the programs that are kept so: `Spec::numbers`' alone have it.)
-            fixed: _,
-        } = self;
-        let flags = [
-            *wave64,
-            *barycentric,
-            *bary_gs,
-            *force_dispatcher,
-            *dispatcher_for_loops,
-            *dom_nest,
-            *reg_vars,
-            *lane_guards,
-            *mip_views,
-            *lod_stats,
-            *lod_lean,
-            *early_tests,
-            *early_ok,
-            *per_lane,
-            *lane_votes,
-            *lockstep_off,
-            *sg_waves,
-            *sg_appends,
-            *known_active,
-            *hw_bounds,
-            *addresses,
-            *batched,
-            *write_marks,
-            *marks_untouched,
-            *touch_test,
-            *mark_twice,
-            *touch_twice,
-            *part_twice,
-            *dep_loads,
-            *marks_part,
-            *marks_held,
-            *pt_linear,
-            *marks_call,
-            *dyn_classes,
-            *wave_sg,
-            *smem_wide,
-            *lean_loads,
-            *exec_counts,
-            *smem_groups,
-            *dyn_sampled,
-            *smem_unchecked,
-            *numbers,
-        ];
-        let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
-        let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
-        let mut w: Vec<String> = vec![
-            "s1".into(),
-            match stage {
-                Stage::Vertex => "v",
-                Stage::Fragment => "f",
-                Stage::Compute => "c",
-            }
-            .into(),
-            user_sgprs.to_string(),
-            user_base.to_string(),
-            format!("{code_base:x}"),
-            ps_input_addr.to_string(),
-            format!("{mask:x}"),
-            format!("{},{},{}", cs_local_size[0], cs_local_size[1], cs_local_size[2]),
-            cs_rsrc2.to_string(),
-            binding_base.to_string(),
-            opt(probe.map(|(a, b)| format!("{a},{b}"))),
-            opt(dump.map(|(a, b)| format!("{a},{},{},{}", b[0], b[1], b[2]))),
-            opt(base_instance_sgpr.map(|v| v.to_string())),
-            opt(sgpr_pc.map(|v| v.to_string())),
-            sgpr_ubo.to_string(),
-            format!("{gpu_loads:x}"),
-            format!("{gpu_res:x}"),
-            opt(outlier.map(|(a, b)| format!("{a},{b:x}"))),
-        ];
-        w.push(mrt.iter().map(|m| format!("{}.{}", m.export_format, m.class)).collect::<Vec<_>>().join(","));
-        w.push(if ps_inputs.is_empty() {
-            "-".into()
-        } else {
-            ps_inputs.iter().map(|i| format!("{}.{}.{}", i.param, i.flat as u8, i.default.map_or("-".into(), |d| d.to_string()))).collect::<Vec<_>>().join(",")
-        });
-        let dim = |d: ImageDim| match d {
-            ImageDim::D1 => 0,
-            ImageDim::D2 => 1,
-            ImageDim::D3 => 2,
-            ImageDim::Cube => 3,
-            ImageDim::D1Array => 4,
-            ImageDim::D2Array => 5,
-            ImageDim::D2Msaa => 6,
-            ImageDim::D2MsaaArray => 7,
-            ImageDim::CubeArray => 8,
-            ImageDim::D3OrD2 => 9,
-            ImageDim::CubeOr2D => 10,
-        };
-        let class = |c: NumClass| match c {
-            NumClass::Float => 0,
-            NumClass::Sint => 1,
-            NumClass::Uint => 2,
-        };
-        w.push(if resources.is_empty() {
-            "-".into()
-        } else {
-            resources
-                .iter()
-                .map(|r| match r {
-                    ResSpec::Buffer { format, dst_sel } => format!("b{format}.{dst_sel}"),
-                    ResSpec::Image { dim: d, class: c, depth } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
-                    ResSpec::Sampler => "s".into(),
-                    ResSpec::Global => "g".into(),
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        w.join(" ")
-    }
-
-    pub fn from_words(line: &str) -> Option<Spec> {
-        let mut t = line.split_whitespace();
-        if t.next()? != "s1" {
-            return None;
-        }
-        let stage = match t.next()? {
-            "v" => Stage::Vertex,
-            "f" => Stage::Fragment,
-            "c" => Stage::Compute,
-            _ => return None,
-        };
-        let user_sgprs: u16 = t.next()?.parse().ok()?;
-        let user_base: u16 = t.next()?.parse().ok()?;
-        let code_base = u64::from_str_radix(t.next()?, 16).ok()?;
-        let ps_input_addr: u32 = t.next()?.parse().ok()?;
-        let mask = u64::from_str_radix(t.next()?, 16).ok()?;
-        let f = |i: u32| mask >> i & 1 == 1;
-        let ls: Vec<u32> = t.next()?.split(',').map(|v| v.parse().ok()).collect::<Option<Vec<u32>>>()?;
-        if ls.len() != 3 {
-            return None;
-        }
-        let cs_rsrc2: u32 = t.next()?.parse().ok()?;
-        let binding_base: u32 = t.next()?.parse().ok()?;
-        let opt = |w: &str| if w == "-" { None } else { Some(w.to_string()) };
-        let nums = |w: &str| w.split(',').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>();
-        let probe = match opt(t.next()?) {
-            None => None,
-            Some(v) => {
-                let n = nums(&v)?;
-                if n.len() != 2 {
-                    return None;
-                }
-                Some((n[0], n[1]))
-            }
-        };
-        let dump = match opt(t.next()?) {
-            None => None,
-            Some(v) => {
-                let n = nums(&v)?;
-                if n.len() != 4 {
-                    return None;
-                }
-                Some((n[0], [n[1], n[2], n[3]]))
-            }
-        };
-        let base_instance_sgpr = match opt(t.next()?) {
-            None => None,
-            Some(v) => Some(v.parse::<u16>().ok()?),
-        };
-        let sgpr_pc = match opt(t.next()?) {
-            None => None,
-            Some(v) => Some(v.parse::<u32>().ok()?),
-        };
-        let sgpr_ubo: u8 = t.next()?.parse().ok()?;
-        let gpu_loads = u64::from_str_radix(t.next()?, 16).ok()?;
-        let gpu_res = u64::from_str_radix(t.next()?, 16).ok()?;
-        let outlier = match opt(t.next()?) {
-            None => None,
-            Some(v) => {
-                let (a, b) = v.split_once(',')?;
-                Some((a.parse::<u32>().ok()?, u64::from_str_radix(b, 16).ok()?))
-            }
-        };
-        let mrt_w: Vec<&str> = t.next()?.split(',').collect();
-        if mrt_w.len() != 8 {
-            return None;
-        }
-        let mut mrt = [MrtSpec::default(); 8];
-        for (m, w) in mrt.iter_mut().zip(mrt_w) {
-            let (a, b) = w.split_once('.')?;
-            *m = MrtSpec { export_format: a.parse().ok()?, class: b.parse().ok()? };
-        }
-        let ps_w = t.next()?;
-        let ps_inputs = if ps_w == "-" {
-            Vec::new()
-        } else {
-            ps_w.split(',')
-                .map(|w| {
-                    let mut p = w.split('.');
-                    let param: u8 = p.next()?.parse().ok()?;
-                    let flat = p.next()? == "1";
-                    let d = p.next()?;
-                    let default = if d == "-" { None } else { Some(d.parse::<u8>().ok()?) };
-                    Some(PsInput { param, flat, default })
-                })
-                .collect::<Option<Vec<_>>>()?
-        };
-        let res_w = t.next()?;
-        let dim = |v: u32| {
-            Some(match v {
-                0 => ImageDim::D1,
-                1 => ImageDim::D2,
-                2 => ImageDim::D3,
-                3 => ImageDim::Cube,
-                4 => ImageDim::D1Array,
-                5 => ImageDim::D2Array,
-                6 => ImageDim::D2Msaa,
-                7 => ImageDim::D2MsaaArray,
-                8 => ImageDim::CubeArray,
-                9 => ImageDim::D3OrD2,
-                10 => ImageDim::CubeOr2D,
-                _ => return None,
-            })
-        };
-        let class = |v: u32| {
-            Some(match v {
-                0 => NumClass::Float,
-                1 => NumClass::Sint,
-                2 => NumClass::Uint,
-                _ => return None,
-            })
-        };
-        let resources = if res_w == "-" {
-            Vec::new()
-        } else {
-            res_w
-                .split(',')
-                .map(|w| {
-                    if w == "s" {
-                        return Some(ResSpec::Sampler);
-                    }
-                    if w == "g" {
-                        return Some(ResSpec::Global);
-                    }
-                    if let Some(b) = w.strip_prefix('b') {
-                        let (a, d) = b.split_once('.')?;
-                        return Some(ResSpec::Buffer { format: a.parse().ok()?, dst_sel: d.parse().ok()? });
-                    }
-                    let i = w.strip_prefix('i')?;
-                    let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
-                    if n.len() != 3 {
-                        return None;
-                    }
-                    Some(ResSpec::Image { dim: dim(n[0])?, class: class(n[1])?, depth: n[2] == 1 })
-                })
-                .collect::<Option<Vec<_>>>()?
-        };
-        if t.next().is_some() {
-            return None;
-        }
-        Some(Spec {
-            stage,
-            user_sgprs,
-            user_base,
-            code_base,
-            wave64: f(0),
-            ps_input_addr,
-            ps_inputs,
-            barycentric: f(1),
-            bary_gs: f(2),
-            mrt,
-            cs_local_size: [ls[0], ls[1], ls[2]],
-            cs_rsrc2,
-            resources,
-            binding_base,
-            probe,
-            dump,
-            force_dispatcher: f(3),
-            dispatcher_for_loops: f(4),
-            dom_nest: f(5),
-            reg_vars: f(6),
-            lane_guards: f(7),
-            mip_views: f(8),
-            lod_stats: f(9),
-            lod_lean: f(10),
-            early_tests: f(11),
-            early_ok: f(12),
-            per_lane: f(13),
-            lane_votes: f(14),
-            lockstep_off: f(15),
-            sg_waves: f(16),
-            sg_appends: f(17),
-            known_active: f(18),
-            hw_bounds: f(19),
-            base_instance_sgpr,
-            sgpr_pc,
-            addresses: f(20),
-            batched: f(21),
-            write_marks: f(22),
-            marks_untouched: f(23),
-            touch_test: f(24),
-            mark_twice: f(25),
-            touch_twice: f(26),
-            part_twice: f(27),
-            dep_loads: f(28),
-            marks_part: f(29),
-            marks_held: f(30),
-            marks_call: f(32),
-            sgpr_ubo,
-            gpu_loads,
-            gpu_res,
-            pt_linear: f(31),
-            outlier,
-            dyn_classes: f(33),
-            wave_sg: f(34),
-            smem_wide: f(35),
-            lean_loads: f(36),
-            exec_counts: f(37),
-            smem_groups: f(38),
-            dyn_sampled: f(39),
-            smem_unchecked: f(40),
-            numbers: f(41),
-            fixed: Vec::new(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `Spec::to_words` and `from_words`: every field away from its default comes back.
-    #[test]
-    fn spec_words_round_trip() {
-        let mut s = cs_spec([16, 4, 2]);
-        let mut flip = 0u32;
-        let mut b = || {
-            flip += 1;
-            flip % 3 != 0
-        };
-        s.stage = Stage::Compute;
-        s.user_sgprs = 12;
-        s.user_base = 3;
-        s.code_base = 0x10_0889_a200;
-        s.wave64 = b();
-        s.ps_input_addr = 0x7f;
-        s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }, PsInput { param: 7, flat: false, default: Some(2) }];
-        s.barycentric = b();
-        s.bary_gs = b();
-        s.mrt[0] = MrtSpec { export_format: 4, class: 2 };
-        s.mrt[7] = MrtSpec { export_format: 9, class: 1 };
-        s.cs_rsrc2 = 0x8984;
-        s.resources = vec![
-            ResSpec::Buffer { format: 20, dst_sel: 4 },
-            ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true },
-            ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false },
-            ResSpec::Sampler,
-            ResSpec::Global,
-        ];
-        s.binding_base = 5;
-        s.probe = Some((3, 9));
-        s.dump = Some((1, [2, 3, 4]));
-        s.force_dispatcher = b();
-        s.dispatcher_for_loops = b();
-        s.dom_nest = b();
-        s.reg_vars = b();
-        s.lane_guards = b();
-        s.mip_views = b();
-        s.lod_stats = b();
-        s.lod_lean = b();
-        s.early_tests = b();
-        s.early_ok = b();
-        s.per_lane = b();
-        s.lane_votes = b();
-        s.lockstep_off = b();
-        s.sg_waves = b();
-        s.sg_appends = b();
-        s.known_active = b();
-        s.hw_bounds = b();
-        s.base_instance_sgpr = Some(6);
-        s.sgpr_pc = Some(0x140);
-        s.addresses = b();
-        s.batched = b();
-        s.write_marks = b();
-        s.marks_untouched = b();
-        s.touch_test = b();
-        s.mark_twice = b();
-        s.touch_twice = b();
-        s.part_twice = b();
-        s.dep_loads = b();
-        s.marks_part = b();
-        s.marks_held = b();
-        s.marks_call = b();
-        s.sgpr_ubo = 7;
-        s.gpu_loads = 0xdead_beef_0000_1234;
-        s.gpu_res = 0x55;
-        s.pt_linear = b();
-        s.outlier = Some((11, 0xabc));
-        s.dyn_classes = b();
-        s.wave_sg = b();
-        s.smem_wide = b();
-        s.lean_loads = b();
-        s.exec_counts = b();
-        s.smem_groups = b();
-        s.dyn_sampled = b();
-        s.smem_unchecked = b();
-        s.numbers = b();
-        let w = s.to_words();
-        assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
-        // The defaults too, and every flag on in turn (the mask's bits stay apart).
-        let d = cs_spec([8, 8, 1]);
-        assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
-        assert!(Spec::from_words("s1 c 2").is_none());
-        assert!(Spec::from_words(&format!("{w} extra")).is_none());
-    }
-
-    /// V_MED3_F32 with the fog's operands, med3(71.0, v0, 0) (assembled here: VOP3 0x157, a
-    /// literal, v0, the inline 0): translated with the hardware's NaN rule, bit tests and a
-    /// select, no `OpIsNan`. `RDNA_GS_DUMP=<dir>` writes the module there for spirv-val.
     #[test]
     fn med3_takes_the_hardware_nan_rule() {
         let words = [0xd557_0000, 0x0202_00ff, 0x428e_0000, 0xbf81_0000];
@@ -5869,7 +4678,6 @@ mod tests {
             resources: Vec::new(),
             binding_base: 0,
             probe: None,
-            dump: None,
             force_dispatcher: false,
             dispatcher_for_loops: false,
             dom_nest: false,
@@ -5877,7 +4685,6 @@ mod tests {
             lane_guards: true,
             mip_views: true,
             lod_stats: false,
-            lod_lean: false,
             early_tests: false,
             early_ok: false,
             per_lane: false,
@@ -5886,36 +4693,15 @@ mod tests {
             sg_waves: false,
             sg_appends: false,
             known_active: false,
-            hw_bounds: false,
             base_instance_sgpr: None,
-            sgpr_pc: None,
             addresses: false,
-            batched: false,
-            write_marks: false,
-            marks_untouched: false,
-            touch_test: false,
-            mark_twice: false,
-            touch_twice: false,
-            part_twice: false,
-            dep_loads: false,
-            marks_part: false,
-            marks_held: false,
-            marks_call: false,
-            sgpr_ubo: 0,
-            gpu_loads: 0,
-            gpu_res: 0,
             pt_linear: false,
-            outlier: None,
-            dyn_classes: false,
             wave_sg: false,
-            smem_wide: false,
             lean_loads: false,
-            exec_counts: false,
             smem_groups: false,
-            dyn_sampled: false,
-            smem_unchecked: false,
             fixed: Vec::new(),
             numbers: false,
+            quads: false,
         }
     }
 
@@ -6033,55 +4819,6 @@ mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
-    }
-
-    /// `Spec::write_marks`: a program with buffer stores gets the marks
-    /// binding (and nothing else changes: the same bindings otherwise).
-    /// RDNA_MARKS_DUMP=<dir> writes the module for spvval.
-    #[test]
-    fn write_marks_binding() {
-        let Some(words) = crate::title_words("append_kernel") else { return };
-        let code = crate::decode_program(&words).unwrap();
-        let plan = crate::analysis::analyze(&code, 2, 0);
-        assert!(plan.resources.iter().any(|r| r.written));
-        let mut spec = cs_spec([8, 8, 1]);
-        spec.resources = plan
-            .resources
-            .iter()
-            .map(|r| match r.kind {
-                ResKind::Global => ResSpec::Global,
-                _ => ResSpec::Buffer { format: 0, dst_sel: 0xFAC },
-            })
-            .collect();
-        let a = translate(&code, &plan, &spec).unwrap();
-        spec.write_marks = true;
-        let b = translate(&code, &plan, &spec).unwrap();
-        let marks = |o: &Output| o.bindings.iter().filter(|x| x.kind == BindingKind::Marks).count();
-        assert_eq!(marks(&a), 0);
-        assert_eq!(marks(&b), 1);
-        assert_eq!(a.bindings.len() + 1, b.bindings.len());
-        assert_eq!(a.warnings, b.warnings);
-        if let Ok(dir) = std::env::var("RDNA_MARKS_DUMP") {
-            let bytes: Vec<u8> = b.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(std::path::Path::new(&dir).join("write_marks.spv"), bytes).unwrap();
-        }
-        // C5 (`Spec::marks_held`), with the ballot and the partitioned forms:
-        // the same bindings and warnings, a longer module.
-        for (part, name) in [(false, "write_marks_held.spv"), (true, "write_marks_held_part.spv")] {
-            spec.marks_part = part;
-            spec.marks_held = false;
-            let plain = translate(&code, &plan, &spec).unwrap();
-            spec.marks_held = true;
-            let held = translate(&code, &plan, &spec).unwrap();
-            assert_eq!(plain.bindings.len(), held.bindings.len());
-            assert_eq!(marks(&held), 1);
-            assert_eq!(plain.warnings, held.warnings);
-            assert!(held.spirv.len() > plain.spirv.len());
-            if let Ok(dir) = std::env::var("RDNA_MARKS_DUMP") {
-                let bytes: Vec<u8> = held.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
-                std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
-            }
-        }
     }
 
     /// `rt_format_entry`: component widths from the least significant
@@ -6409,7 +5146,7 @@ mod tests {
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), flat(1), flat(2), flat(3), flat(4), flat(5), flat(6), (7, false, false), (8, false, false)]);
         assert!(!out.spirv.windows(2).any(|w| w[0] & 0xFFFF == 17 && w[1] == 5284), "no FragmentBarycentricKHR capability");
         // The geometry shader for it, with a vertex stage writing 0..=2.
-        let g = gs::bary_gs(0b111, out.in_mask, &io, false);
+        let g = gs::bary_gs(0b111, out.in_mask, &io);
         assert_eq!(rspirv::dr::load_words(&g).expect("parses").entry_points[0].operands.len() - 3, 2 + 3 + 1 + 6 + 2);
         // `RDNA_GS_DUMP=<dir>`: both stages written there for spirv-val.
         if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {

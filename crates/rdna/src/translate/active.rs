@@ -309,7 +309,7 @@ fn exec_zero(st: &mut State) {
 /// known set (per-invocation translations only: not lockstep, not
 /// wave-mask mode, not lane votes). Empty where the program uses relative
 /// SGPR addressing or computed jumps.
-pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::HashSet<u32> {
+pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends, quads: &dyn Fn(&Inst) -> bool) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -357,10 +357,14 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
                     "s_branch" => falls = false,
                     "s_cbranch_execz" => {
                         exec_zero(&mut taken);
-                        exec_nonzero(&mut not, wave64);
+                        if !quads(ins) {
+                            exec_nonzero(&mut not, wave64);
+                        }
                     }
                     "s_cbranch_execnz" => {
-                        exec_nonzero(&mut taken, wave64);
+                        if !quads(ins) {
+                            exec_nonzero(&mut taken, wave64);
+                        }
                         exec_zero(&mut not);
                     }
                     _ => {}
@@ -411,7 +415,9 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
             if ins.branch_target().is_some() || ins.is_endpgm() {
                 // (The not-taken edge's state continues in the block.)
                 if ins.name() == Some("s_cbranch_execz") {
-                    exec_nonzero(&mut st, wave64);
+                    if !quads(ins) {
+                        exec_nonzero(&mut st, wave64);
+                    }
                 } else if ins.name() == Some("s_cbranch_execnz") {
                     exec_zero(&mut st);
                 }
@@ -431,7 +437,7 @@ mod tests {
 
     fn known(words: &[u32]) -> Vec<u32> {
         let code = crate::decode_program(words).unwrap();
-        let mut v: Vec<u32> = known_active(&code, true, &Appends::default()).into_iter().collect();
+        let mut v: Vec<u32> = known_active(&code, true, &Appends::default(), &|_| false).into_iter().collect();
         v.sort();
         v
     }

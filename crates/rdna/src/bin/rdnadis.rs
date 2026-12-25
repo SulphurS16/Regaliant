@@ -5,15 +5,6 @@ use std::collections::BTreeMap;
 
 fn main() {
     let mut files: Vec<String> = std::env::args().skip(1).collect();
-    // --translate <capture.txt> <out dir>: translates every shader of a frame
-    // capture (stage and register state from the capture) to SPIR-V.
-    if files.first().is_some_and(|f| f == "--translate") {
-        if files.len() != 3 {
-            eprintln!("usage: rdnadis --translate <capture.txt> <out dir>");
-            std::process::exit(2);
-        }
-        std::process::exit(translate_capture(&files[1], &files[2]));
-    }
     // --spvdis <file.spv>: SPIR-V disassembly (rspirv).
     if files.first().is_some_and(|f| f == "--spvdis") && files.len() == 2 {
         use rspirv::binary::Disassemble;
@@ -25,15 +16,13 @@ fn main() {
         return;
     }
     // --plan <file> [user sgprs] [user base]: resources and scalar loads with provenance
-    // (--plan-gpu: with data-only loads read on the GPU, see analysis::analyze_opts).
-    if files.first().is_some_and(|f| f == "--plan" || f == "--plan-gpu") && files.len() >= 2 {
-        let gpu = files[0] == "--plan-gpu";
+    if files.first().is_some_and(|f| f == "--plan") && files.len() >= 2 {
         let bytes = std::fs::read(&files[1]).expect("read shader");
         let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let insts = rdna::decode_program(&code).expect("decode");
         let users: u16 = files.get(2).and_then(|x| x.parse().ok()).unwrap_or(32);
         let base: u16 = files.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu);
+        let plan = rdna::analysis::analyze(&insts, users, base);
         for (i, r) in plan.resources.iter().enumerate() {
             println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
             for (k, d) in r.dwords.iter().enumerate() {
@@ -51,54 +40,6 @@ fn main() {
         for e in &plan.errors {
             println!("error: {e}");
         }
-        return;
-    }
-    // --record-size <file>...: the native preparation's kept programs (`native-prep/programs`):
-    // each one's record (SGPR data) dwords, those of its scalar loads, and of its data-only loads
-    // (read on the GPU with `Spec::gpu_loads`, their record slots then unused): what shrinking the
-    // records to the loads the CPU fills would save.
-    if files.first().is_some_and(|f| f == "--record-size") {
-        let (mut n, mut total, mut loads, mut data) = (0u64, 0u64, 0u64, 0u64);
-        for f in &files[1..] {
-            let bytes = std::fs::read(f).expect("read shader");
-            let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            if w.first() != Some(&u32::from_le_bytes(*b"NPR1")) || w.len() < 4 {
-                continue;
-            }
-            let (kind, users) = (w[1], w[2] as u16);
-            let Ok(insts) = rdna::decode_program(&w[4..]) else { continue };
-            let base = if kind >= 2 { 8 } else { 0 };
-            let plan = rdna::analysis::analyze(&insts, users, base);
-            n += 1;
-            total += rdna::translate::sgpr_data_dwords(&plan) as u64;
-            loads += plan.loads.iter().map(|l| l.dwords as u64).sum::<u64>();
-            data += plan.loads.iter().zip(&plan.load_data).filter(|&(_, &d)| d).map(|(l, _)| l.dwords as u64).sum::<u64>();
-        }
-        let avg = |x: u64| x as f64 / n.max(1) as f64;
-        println!("{n} programs: a record {:.0} dwords on average, its scalar loads {:.0}, the data-only loads {:.0} ({:.0}% of the record)", avg(total), avg(loads), avg(data), 100.0 * data as f64 / total.max(1) as f64);
-        return;
-    }
-    // --tfe <file>...: per program, its image instructions that ask for the texture's residency
-    // (TFE, the first word's bit 16, or LWE, bit 17): partially resident textures' fallbacks, which
-    // the translation does not give. Files of the native preparation's store (`native-prep/programs`,
-    // a 4-word header) or raw code.
-    if files.first().is_some_and(|f| f == "--tfe") {
-        let (mut progs, mut with) = (0u32, 0u32);
-        for f in &files[1..] {
-            let bytes = std::fs::read(f).expect("read shader");
-            let mut code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            if code.first() == Some(&u32::from_le_bytes(*b"NPR1")) && code.len() >= 4 {
-                code.drain(..4);
-            }
-            let Ok(insts) = rdna::decode_program(&code) else { continue };
-            progs += 1;
-            let hits: Vec<String> = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg && (i.w0 >> 16) & 3 != 0).map(|i| format!("{:#x} {} tfe {} lwe {}", i.pc, i.name().unwrap_or("?"), (i.w0 >> 16) & 1, (i.w0 >> 17) & 1)).collect();
-            if !hits.is_empty() {
-                with += 1;
-                println!("{f}: {}", hits.join("; "));
-            }
-        }
-        println!("{with} of {progs} programs with TFE or LWE image instructions");
         return;
     }
     // --masks <file.bin>...: per program, whether it uses LDS and whether a
@@ -200,59 +141,4 @@ fn main() {
             println!("  {n:6}  {k}");
         }
     }
-}
-
-/// Translates every shader of a capture; returns the process exit code.
-fn translate_capture(capture: &str, out_dir: &str) -> i32 {
-    let items = match rdna::capture::translate_all(capture) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
-    let _ = std::fs::create_dir_all(out_dir);
-    let (mut ok, mut failed) = (0, 0);
-    let mut warn_kinds: BTreeMap<String, u32> = BTreeMap::new();
-    for it in &items {
-        match &it.out {
-            Ok(out) => {
-                ok += 1;
-                let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(std::path::Path::new(out_dir).join(format!("{:012x}.spv", it.addr)), bytes);
-                if it.stage == rdna::translate::Stage::Vertex {
-                    // The rect-list expansion stage for this vertex shader's outputs.
-                    let gs: Vec<u8> = rdna::translate::gs::rect_list_gs(out.param_mask, out.param_mask).iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let _ = std::fs::write(std::path::Path::new(out_dir).join(format!("{:012x}-rect-gs.spv", it.addr)), gs);
-                }
-                for w in &out.warnings {
-                    // Group warnings by message (without the pc prefix).
-                    let k = match w.split_once(": ") {
-                        Some((a, b)) if a.starts_with("0x") => b.to_string(),
-                        _ => w.clone(),
-                    };
-                    *warn_kinds.entry(k).or_default() += 1;
-                }
-                let model = if out.sg_waves { ", wave-mask mode per subgroup" } else if out.wave_masks { ", wave-mask mode" } else if out.lockstep { ", lockstep" } else { "" };
-                let sg = if out.sg_appends > 0 { format!(", {} append(s) per subgroup", out.sg_appends) } else { String::new() };
-                let ka = if out.known_active > 0 { format!(", {} instruction(s) known active", out.known_active) } else { String::new() };
-                println!("{:#x} {:?}: {} words, {} binding(s), {} warning(s){model}{sg}{ka}", it.addr, it.stage, out.spirv.len(), out.bindings.len(), out.warnings.len());
-                for w in &out.warnings {
-                    println!("    {w}");
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                println!("{:#x} {:?}: FAILED {e}", it.addr, it.stage);
-            }
-        }
-    }
-    println!("{ok} translated, {failed} failed");
-    if !warn_kinds.is_empty() {
-        println!("warnings:");
-        for (k, n) in &warn_kinds {
-            println!("  {n:4}  {k}");
-        }
-    }
-    if failed > 0 { 1 } else { 0 }
 }

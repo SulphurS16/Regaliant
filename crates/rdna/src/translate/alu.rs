@@ -449,6 +449,18 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             tr.set_scc(nz)?;
             set_s64(tr, d, rl, rh)?;
         }
+        // (A pixel by itself: on as long as one of its block of 2x2 is. At a program's start, where nearly all have this, all are.)
+        "s_wqm_b32" | "s_wqm_b64" if tr.spec.quads && tr.spec.stage == super::Stage::Fragment && !(s == crate::OP_EXEC_LO && tr.sreg_writes[crate::OP_EXEC_LO as usize] <= 1 && tr.code_starts.range(..=ins.pc).nth(1).is_none()) => {
+            let (lo, _) = s64(tr, ins, s)?;
+            let one = tr.u(1);
+            let mine = e(tr.b.bitwise_and(u, None, lo, one))?;
+            let mine = nonzero(tr, mine)?;
+            let any = tr.any_of_quad(mine)?;
+            let (all, none) = (tr.u(0xF), tr.u(0));
+            let r = e(tr.b.select(u, None, any, all, none))?;
+            tr.set_scc(any)?;
+            if name.ends_with("b64") { set_s64(tr, d, r, none)? } else { tr.set_sreg(d as u32, r)? }
+        }
         "s_wqm_b32" | "s_wqm_b64" => {
             let (lo, hi) = s64(tr, ins, s)?;
             let rl = wqm32(tr, lo)?;

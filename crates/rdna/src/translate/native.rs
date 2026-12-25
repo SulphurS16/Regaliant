@@ -234,22 +234,6 @@ pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool
     Ok(true)
 }
 
-/// Whether a program writes into EXEC a constant other than 0 and all lanes
-/// (`s_mov_b64 exec, 1`: lane 0 alone after a wave's reduction): the
-/// programs [`exec_constant_slice`] changes per lane (12 of the engine's
-/// compute programs, 7 of them translated per lane; the survey's and the
-/// inspection's name for the pattern). Forcing such single waves into
-/// lockstep and wave-mask mode instead was tried and hung the translated
-/// renderer's queues (NATIVE-TRIED.md 2026-11-26 night).
-pub fn writes_exec_constant(code: &[Inst]) -> bool {
-    code.iter().any(|i| {
-        i.enc == crate::Enc::Sop1
-            && matches!(i.name(), Some("s_mov_b64" | "s_mov_b32"))
-            && matches!(i.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI)
-            && (matches!(i.ssrc0(), 129..=192 | 194..=208) || (i.ssrc0() == crate::OP_LITERAL && i.lit.is_some_and(|l| l != 0 && l != u32::MAX)))
-    })
-}
-
 /// The heap's descriptor set (`Spec::numbers`: [`super::NUMBERS_SET`], the `gpu` layer's table, whose
 /// bindings are the same).
 pub const HEAP_SET: u32 = 1;
@@ -324,70 +308,6 @@ pub const NUMBERS_DEPTH_FROM: u32 = NUMBERS_IMAGE_ENTRIES - 4096;
 /// the slots past main's 64 with entry 63, as main's clamp reads, unless
 /// `DS_NATIVE_TABLE_LONG=1`.
 pub const NATIVE_TABLE_LEN: u32 = 256;
-
-/// The heaps' parts by class (NATIVE-DESIGN.md 9): float views below `SAMPLED_FLOAT` and
-/// `STORAGE_FLOAT`, then signed and then unsigned integer views, `SAMPLED_INT` and `STORAGE_INT`
-/// indices each. The runtime gives every view an index in its class's part, so a program's
-/// dynamic form (`Spec::dyn_classes`) tells an image's class from its view's index.
-pub const SAMPLED_FLOAT: u32 = 1 << 16;
-pub const SAMPLED_INT: u32 = 4096;
-pub const STORAGE_FLOAT: u32 = 1 << 14;
-pub const STORAGE_INT: u32 = 2048;
-
-/// The first index and the length of a heap's (`storage`) part for views of `class`.
-pub fn class_part(storage: bool, class: NumClass) -> (u32, u32) {
-    let (fl, int) = if storage { (STORAGE_FLOAT, STORAGE_INT) } else { (SAMPLED_FLOAT, SAMPLED_INT) };
-    match class {
-        NumClass::Float => (0, fl),
-        NumClass::Sint => (fl, int),
-        NumClass::Uint => (fl + int, int),
-    }
-}
-
-/// The images a program's dynamic form types by their views' indices (`Spec::dyn_classes`), as a
-/// mask of resources below 64: images of one view (sampled without depth comparison, storage,
-/// storage per level) that no instruction samples (image_sample, image_gather4, image_get_lod),
-/// where a view's class is all the module's type depends on, and read-only 3D-or-2D images (both
-/// views of the image's own class: the 3D view's index tells it). In the library 191 of 8,921
-/// compute and 562 of 7,074 pixel programs have one, no vertex program, before the 3D-or-2D ones
-/// (native-survey --unsampled, 2026-12-06): the check's kept variants still without a dynamic form
-/// then were nearly all on 3D-or-2D images (158 of 162 compute images, 98 of 103 pixel).
-/// `RDNA_DYN_SAMPLED=1` (a test, 2026-12-15): sampled images typed by their views in every
-/// program's dynamic form (`Spec::dyn_sampled` asks it for one). For all, 3,596 compute programs
-/// had a dynamic form (191 without), and the preparation, which makes each, went from ~640 s to
-/// past 1,100 s for its first 800 programs: by default the executable's own programs alone.
-pub fn sampled_dynamic() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RDNA_DYN_SAMPLED").ok().as_deref() == Some("1"))
-}
-
-pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout, sampled_too: bool) -> u64 {
-    // (`sampled_dynamic`: sampled and gathered images typed by their views too, so a program
-    // sampling an integer image has a form to serve it while its variant is made (the studio
-    // logo's ~2 s wait at a new player's first start). `image_get_lod` has no integer form.)
-    let too = sampled_too || sampled_dynamic();
-    let (mut sampled, mut lod) = (0u64, 0u64);
-    for i in code {
-        let n = i.name().unwrap_or("");
-        let bit = plan.inst_res.get(&i.pc).map(|&(ri, _)| ri).filter(|&ri| ri < 64).map_or(0, |ri| 1u64 << ri);
-        if n.starts_with("image_sample") || n.starts_with("image_gather") {
-            sampled |= bit;
-        } else if n == "image_get_lod" {
-            lod |= bit;
-        }
-    }
-    // (No multisampled image, sampled or storage: the dynamic form's variables of one need
-    // `StorageImageMultisample`, which that path does not declare: 4 of the executable's
-    // programs' forms were invalid, storage ones among them, before sampled images came in.)
-    let msaa = |h: &&Handle| matches!(h.kind, HandleKind::Sampled { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. } | HandleKind::Storage { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. });
-    layout
-        .handles
-        .iter()
-        .filter(|h| h.resource < 64 && lod >> h.resource & 1 == 0 && !msaa(h) && (sampled >> h.resource & 1 == 0 || too))
-        .filter(|h| plan.resources.get(h.resource).is_some_and(|r| r.kind == ResKind::Image))
-        .filter(|h| matches!(h.kind, HandleKind::Sampled { depth: false, .. } | HandleKind::Sampled3dOr2d { depth: false, .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }))
-        .fold(0, |m, h| m | 1 << h.resource)
-}
 
 /// What a handle names (the view or sampler its index must be).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,8 +447,7 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
     Ok(Layout { handles, dwords: at })
 }
 
-/// The native binding model's LOD statistics (`Spec::lod_stats`): their dwords (as
-/// `LOD_STATS_DWORDS`) this many bytes past the zero page, whose device address the address
+/// The native binding model's LOD statistics (`Spec::lod_stats`): their dwords this many bytes past the zero page, whose device address the address
 /// block's header holds; the executor keeps them there (the zero page's buffer is that much
 /// larger), copies them out at the title's GetLodStats and starts them again.
 pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
@@ -539,28 +458,6 @@ pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
 /// (`kernels::lod_report`). Measured by every lane they were 144 of the 157 machine instructions of a texture's sample.
 pub const LOD_PHASES: u32 = 8;
 pub const LOD_PHASE_DWORDS: u32 = 512;
-
-/// `Spec::exec_counts` (diagnosis): the execution counts past the LOD statistics, four dwords a
-/// slot (the subgroup's executions of a block and their lanes, each a 64-bit sum, low dword
-/// first), in `COUNT_REGIONS` regions of `REGION_SLOTS`: a translation's region by its spec
-/// (`count_region`), its blocks' slots by their place in the entry point's function.
-pub const NATIVE_COUNTS_AT: u32 = NATIVE_LOD_STATS_AT + super::LOD_STATS_DWORDS * 4;
-pub const COUNT_REGIONS: u32 = 8;
-/// Blocks past a region's slots are not counted.
-pub const REGION_SLOTS: u32 = 4096;
-pub const COUNT_SLOTS: u32 = COUNT_REGIONS * REGION_SLOTS;
-
-/// The count region of a translation with `spec` (`Spec::exec_counts`): by its words, so that
-/// the runtime finds each counted spec's region (two specs in one region add to the same slots:
-/// the runtime warns).
-pub fn count_region(spec: &super::Spec) -> u32 {
-    use std::hash::{Hash, Hasher};
-    let mut s = spec.clone();
-    s.exec_counts = true;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.to_words().hash(&mut h);
-    (h.finish() % COUNT_REGIONS as u64) as u32
-}
 
 /// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
 /// left without the statistics as their tests run after them] (diagnosis).
@@ -573,8 +470,7 @@ pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, L
         return Err("the native binding model reads buffers through device addresses (`Spec::addresses`)".into());
     }
     let lay = layout(code, plan, spec)?;
-    let dyn_mask = if spec.dyn_classes { dynamic_images(code, plan, &lay, spec.dyn_sampled) } else { 0 };
-    let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone(), dyn_mask)))?;
+    let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone())))?;
     Ok((out, lay))
 }
 
@@ -589,8 +485,6 @@ pub(crate) struct Heap {
     images: crate::HashMap<Word, (Word, u32)>,
     /// A sampler's placeholder -> its handle's dword (plain or compare).
     sampler_handles: crate::HashMap<Word, u32>,
-    /// `Spec::dyn_classes`: the images typed by their views' indices (`dynamic_images`).
-    dyn_mask: u64,
     /// `Spec::numbers`: a sampler placeholder's variant (0 plain, 1 compare, 2 unbiased).
     sampler_variants: crate::HashMap<Word, u32>,
     /// `Spec::numbers`: the first SGPRs of the T# and the S# of the instruction being translated,
@@ -600,8 +494,8 @@ pub(crate) struct Heap {
 }
 
 impl Heap {
-    pub(crate) fn new(layout: Layout, dyn_mask: u64) -> Heap {
-        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask, sampler_variants: Default::default(), sharps: (0, 0), short_tsharp: false }
+    pub(crate) fn new(layout: Layout) -> Heap {
+        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), sampler_variants: Default::default(), sharps: (0, 0), short_tsharp: false }
     }
     fn handle(&self, r: usize) -> R<Handle> {
         self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))
@@ -677,7 +571,6 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
     }
     let h = heap(tr)?.handle(i)?;
     match h.kind {
-        HandleKind::Sampled3dOr2d { depth: false, cube, .. } if dynamic(tr, i)? => declare_dynamic_3d(tr, i, h.at, cube)?,
         HandleKind::Sampled3dOr2d { class, depth, cube } => {
             for (alt, dim) in [(false, if cube { ImageDim::CubeArray } else { ImageDim::D3 }), (true, ImageDim::D2)] {
                 let img_ty = image_type(tr, dim, class, false);
@@ -690,7 +583,6 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
                 }
             }
         }
-        HandleKind::Sampled { dim, depth: false, .. } if dynamic(tr, i)? => declare_dynamic(tr, i, h.at, dim, false, false)?,
         HandleKind::Sampled { dim, class, depth } => {
             let img_ty = image_type(tr, dim, class, false);
             let ph = placeholder(tr, img_ty, false, h.at)?;
@@ -703,13 +595,9 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
             }
-            if dynamic(tr, i)? {
-                declare_dynamic(tr, i, h.at, dim, true, mips)?;
-            } else {
-                let img_ty = image_type(tr, dim, class, true);
-                let ph = placeholder(tr, img_ty, true, h.at)?;
-                tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: true, depth: false, mips });
-            }
+            let img_ty = image_type(tr, dim, class, true);
+            let ph = placeholder(tr, img_ty, true, h.at)?;
+            tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: true, depth: false, mips });
         }
         HandleKind::Table { dim, class } => {
             tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -733,60 +621,6 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
     Ok(true)
 }
 
-/// Whether resource `i` is typed by its view's index (`Spec::dyn_classes`, `dynamic_images`).
-fn dynamic(tr: &mut T, i: usize) -> R<bool> {
-    Ok(i < 64 && heap(tr)?.dyn_mask >> i & 1 != 0)
-}
-
-/// An image of `Spec::dyn_classes`: its float, signed and unsigned variables on one handle
-/// (`T::image_dyn`; `images` holds the float one).
-fn declare_dynamic(tr: &mut T, i: usize, at: u32, dim: ImageDim, storage: bool, mips: bool) -> R<()> {
-    let mut v = Vec::with_capacity(3);
-    for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
-        let img_ty = image_type(tr, dim, class, storage);
-        let ph = placeholder(tr, img_ty, storage, at)?;
-        v.push(ImageRes { var: ph, img_ty, dim, class, storage, depth: false, mips });
-    }
-    tr.images.insert(i, v[0]);
-    tr.image_dyn.insert(i, [v[0], v[1], v[2]]);
-    Ok(())
-}
-
-/// A 3D-or-2D image of `Spec::dyn_classes`: its 3D (cube) and 2D variables of each class
-/// (`T::image_dyn`, `T::image_dyn_alt`; `images` and `image_alts` hold the float ones). Both views
-/// are of the image's own class, so the 3D view's index tells the class (`dyn_class`).
-fn declare_dynamic_3d(tr: &mut T, i: usize, at: u32, cube: bool) -> R<()> {
-    let (mut v, mut a) = (Vec::with_capacity(3), Vec::with_capacity(3));
-    for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
-        for (alt, dim) in [(false, if cube { ImageDim::CubeArray } else { ImageDim::D3 }), (true, ImageDim::D2)] {
-            let img_ty = image_type(tr, dim, class, false);
-            let ph = placeholder(tr, img_ty, false, at + alt as u32)?;
-            let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth: false, mips: false };
-            if alt {
-                a.push(res);
-            } else {
-                v.push(res);
-            }
-        }
-    }
-    tr.images.insert(i, v[0]);
-    tr.image_alts.insert(i, a[0]);
-    tr.image_dyn.insert(i, [v[0], v[1], v[2]]);
-    tr.image_dyn_alt.insert(i, [a[0], a[1], a[2]]);
-    Ok(())
-}
-
-/// `Spec::dyn_classes`: the class the view of a placeholder's handle has, from its index's part
-/// of the heap (`class_part`): whether it is an integer view, and whether an unsigned one.
-pub(crate) fn dyn_class(tr: &mut T, ph: Word, storage: bool) -> R<(Word, Word)> {
-    let at = heap(tr)?.images.get(&ph).ok_or("image without its heap placeholder")?.1;
-    let idx = tr.sgpr_data(at)?;
-    let (bt, ks, ku) = (tr.t.bool_, tr.u(class_part(storage, NumClass::Sint).0), tr.u(class_part(storage, NumClass::Uint).0));
-    let int = e(tr.b.u_greater_than_equal(bt, None, idx, ks))?;
-    let uns = e(tr.b.u_greater_than_equal(bt, None, idx, ku))?;
-    Ok((int, uns))
-}
-
 /// The image a resource's handle names: `entry` selects a table's entry
 /// (per invocation), `mip` a storage image's level view (per invocation).
 fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Option<Word>) -> R<Word> {
@@ -800,7 +634,6 @@ fn heap_image(tr: &mut T, ph: Word, img_ty: Word, entry: Option<Word>, mip: Opti
         Some(k) => {
             let base = tr.u(at);
             let i = e(tr.b.i_add(u, None, base, k))?;
-            let i = tr.sgpr_index(i)?;
             tr.sgpr_raw(i)?
         }
         None => tr.sgpr_data(at)?,

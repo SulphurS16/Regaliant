@@ -40,7 +40,6 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 i = e(tr.b.i_sub(tr.t.u32, None, i, b))?;
             }
             tr.set_vreg_raw(8, i)?;
-            tr.vertex_ids = Some((v, i));
         }
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
@@ -127,9 +126,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
         }
         Stage::Compute => {
             let lid = tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None);
-            // Batched dispatches loaded WorkgroupId in the entry block (one
-            // variable per built-in).
-            let wid = if tr.batch_wg.is_none() { Some(tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None)) } else { None };
+            let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
             let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
@@ -187,12 +184,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     tr.set_vreg_raw(k, c)?;
                 }
             }
-            // Batched dispatches: x within the workgroup's own command.
-            let w = match (tr.batch_wg, wid) {
-                (Some((local, w0)), _) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
-                (None, Some(wid)) => e(tr.b.load(tr.t.v3u, None, wid, None, []))?,
-                (None, None) => return Err("no workgroup id".into()),
-            };
+            let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
             tr.wg_id = Some(w);
             let mut s = tr.spec.user_base as u32 + tr.spec.user_sgprs as u32;
             for k in 0..3 {
@@ -211,11 +203,6 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             // (The wave as one subgroup: no workgroup exchanges, lanes set above.)
             tr.local_index = if tr.w2 { None } else { Some(idx) };
-            // (`Spec::dump` with the wave as one subgroup: the invocation's slot, its high half's
-            // registers 32 slots on.)
-            if tr.w2 && tr.spec.dump.is_some() {
-                tr.dump_li = Some(idx);
-            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves && !tr.w2 {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
@@ -301,12 +288,6 @@ fn addr_base_range(tr: &mut T, r: usize) -> R<(Word, Word)> {
     Ok((u64_of(tr, lo, hi)?, range))
 }
 
-/// The zero page's device address (u64), loaded here unless the entry block loaded it
-/// (`Spec::exec_counts`: the counts' address, loaded in the entry block).
-pub(super) fn zero_page_addr(tr: &mut T) -> R<Word> {
-    zero_page(tr)
-}
-
 /// The zero page's device address (loaded once in the entry block).
 fn zero_page(tr: &mut T) -> R<Word> {
     match tr.zero_addr {
@@ -376,7 +357,7 @@ fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
     Ok((dev, ok_))
 }
 
-/// `addr_ref` for a GPU-resolved resource (`Spec::gpu_res`): byte `off` of
+/// `addr_ref` for a buffer whose V# the program reads when it runs (`gpu_resolved`): byte `off` of
 /// the V#'s range at guest address base + off, through the page table.
 fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<(Word, Word)> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
@@ -915,7 +896,7 @@ fn window_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     Ok(())
 }
 
-/// A GPU-resolved resource's V# from the four SGPRs at `sr` (`Spec::gpu_res`).
+/// The V# in the four SGPRs at `sr`, for a buffer the program finds when it runs (`gpu_resolved`).
 fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     if let Some(v) = known(tr, (0, sr, 0), 4) {
         return Ok(super::RtVsharp { r, ..v });
@@ -1058,13 +1039,13 @@ fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
     report_miss(tr, miss, v.base)
 }
 
-/// Whether resource `r` is GPU-resolved (`Spec::gpu_res`): with `Spec::numbers` every V#, and GLOBAL
-/// instructions' bases by `rt_global`.
+/// Whether the program reads the V# of resource `r` from its SGPRs when it runs: with `Spec::numbers` every one (GLOBAL
+/// instructions' bases by `rt_global`).
 fn gpu_resolved(tr: &T, r: usize) -> bool {
-    (tr.spec.numbers && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer)) || (r < 64 && tr.spec.gpu_res & (1u64 << r) != 0)
+    tr.spec.numbers && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer)
 }
 
-/// A GPU-resolved s_load (`Spec::gpu_loads`): `n` dwords from the address
+/// An s_load done when the program runs (`Spec::numbers`): `n` dwords from the address
 /// its base SGPRs hold (plus its offsets) through the guest page table;
 /// dwords on pages the table does not map read 0. A load spans at most two
 /// pages.
@@ -1094,20 +1075,7 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         // zeros. One range check a load instead of the page table's choice between two pages for
         // every dword: each such load had ~8 more instructions a dword, the GPU 1-3 ms a flip
         // busier with the native loads on, run -074235.)
-        let base = if tr.spec.smem_unchecked {
-            // (`Spec::smem_unchecked`: the chain's address in the mirror by one addition.)
-            let pt = match tr.pt_addr {
-                Some(p) => p,
-                None => {
-                    let lo = tr.addr_header(2)?;
-                    let hi = tr.addr_header(3)?;
-                    u64_of(tr, lo, hi)?
-                }
-            };
-            let lo_c = tr.u64c(super::PT_BASE);
-            let rel = e(tr.b.i_sub(u64t, None, a, lo_c))?;
-            e(tr.b.i_add(u64t, None, pt, rel))?
-        } else {
+        let base = {
             let (dev0, ok0) = pt_translate(tr, a, None)?;
             let ok = if n > 1 {
                 let last = tr.u64c(4 * (n as u64 - 1));
@@ -1202,7 +1170,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         zhi = e(tr.b.bitwise_and(tr.t.u32, None, zhi, m))?;
     }
     tr.zero_addr = Some(u64_of(tr, zlo, zhi)?);
-    if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 || tr.spec.numbers {
+    if tr.spec.numbers {
         let lo = tr.addr_header(2)?;
         let hi = tr.addr_header(3)?;
         tr.pt_addr = Some(u64_of(tr, lo, hi)?);
@@ -1482,10 +1450,9 @@ fn smem_dwords(name: &str) -> u32 {
 
 /// A scalar buffer load's `n` dwords one by one, from byte `addr` of its binding (`off` into its
 /// records): each read through `load_dword` (in address mode with its own check of the binding's
-/// range) and, unless unchecked (`size` none), read as 0 from `off + 4j` past the records. With
-/// `dst` each is written to its SGPR as it is read (the translation as before `smem_wide`, so
-/// pipelines made from it stay as they were), else they are returned.
-fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n: u32, dst: Option<u32>) -> R<Vec<Word>> {
+/// range), and as 0 from `off + 4j` past the records. With
+/// `dst` each is written to its SGPR as it is read, else they are returned.
+fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32, dst: Option<u32>) -> R<Vec<Word>> {
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -1494,16 +1461,11 @@ fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n
         let kj = tr.u(j);
         let idx = e(tr.b.i_add(u, None, idx0, kj))?;
         let v = load_dword(tr, var, idx)?;
-        let v = match size {
-            Some(size) => {
-                let kb = tr.u(4 * j);
-                let o = e(tr.b.i_add(u, None, off, kb))?;
-                let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
-                let z = tr.u(0);
-                e(tr.b.select(u, None, inr, v, z))?
-            }
-            None => v,
-        };
+        let kb = tr.u(4 * j);
+        let o = e(tr.b.i_add(u, None, off, kb))?;
+        let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+        let z = tr.u(0);
+        let v = e(tr.b.select(u, None, inr, v, z))?;
         match dst {
             Some(d) => tr.set_sreg(d + j, v)?,
             None => out.push(v),
@@ -1529,7 +1491,7 @@ fn smem_group(tr: &mut T, ins: &Inst) -> R<bool> {
         }
         let &(r, _) = tr.plan.inst_res.get(&i.pc)?;
         let imm = i.smem_offset();
-        if imm < 0 || imm % 4 != 0 || gpu_resolved(tr, r) || (tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0) {
+        if imm < 0 || imm % 4 != 0 || gpu_resolved(tr, r) {
             return None;
         }
         let var = *tr.buffers.get(&r)?;
@@ -1645,7 +1607,7 @@ fn smem_group(tr: &mut T, ins: &Inst) -> R<bool> {
         let ki = tr.u(imm);
         let off = e(tr.b.i_add(u, None, s, ki))?;
         let addr = e(tr.b.i_add(u, None, off, bias))?;
-        slow.push(if n >= 2 { smem_wide(tr, var, off, addr, size, n)? } else { smem_each(tr, var, off, addr, Some(size), n, None)? });
+        slow.push(if n >= 2 { smem_wide(tr, var, off, addr, size, n)? } else { smem_each(tr, var, off, addr, size, n, None)? });
     }
     // (The phis name the block the dword-by-dword path ends in, as `smem_wide`'s do.)
     let else_end = tr.current_label()?;
@@ -1669,7 +1631,7 @@ fn smem_group(tr: &mut T, ins: &Inst) -> R<bool> {
     Ok(true)
 }
 
-/// A scalar buffer load of `n` >= 2 dwords read whole (`Spec::smem_wide`): where all of it lies
+/// A scalar buffer load of `n` >= 2 dwords read whole (`T::smem_whole`): where all of it lies
 /// inside the records (`off + 4n <= size`) and, in address mode, the binding's range, and its
 /// address is aligned to the vector (8 bytes for two dwords, else 16), one 8/16-byte read for
 /// every two or four dwords and no check of each; otherwise `smem_each`, so every dword reads
@@ -1683,11 +1645,11 @@ fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -
     let mut base_range = None;
     let mut view = None;
     match addressed(tr, var) {
-        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, Some(size), n, None),
+        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, size, n, None),
         Some(r) => base_range = Some(addr_base_range(tr, r)?),
         None => match tr.vec_view(var, w) {
             Some(v) => view = Some(v),
-            None => return smem_each(tr, var, off, addr, Some(size), n, None),
+            None => return smem_each(tr, var, off, addr, size, n, None),
         },
     }
     // off + 4n <= size without wrapping: size >= 4n and off <= size - 4n (each dword's own
@@ -1749,7 +1711,7 @@ fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -
     }
     ok(tr.b.branch(merge))?;
     e(tr.b.begin_block(Some(else_b)))?;
-    let vs = smem_each(tr, var, off, addr, Some(size), n, None)?;
+    let vs = smem_each(tr, var, off, addr, size, n, None)?;
     // (The phi names the block the dword-by-dword path ends in, as `load_dwords`'s does.)
     let else_end = tr.current_label()?;
     ok(tr.b.branch(merge))?;
@@ -1782,9 +1744,6 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             }
             return Ok(());
         };
-        if k < 64 && tr.spec.gpu_loads & (1u64 << k) != 0 {
-            return gpu_smem(tr, ins, d, n);
-        }
         let base = tr.load_offsets[k];
         for j in 0..n {
             let v = tr.sgpr_data(base + j)?;
@@ -1855,27 +1814,17 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             return Ok(());
         }
         let bias = tr.res_info(r, 0)?;
-        // Out-of-range dwords read 0: checked here, or by the device past the
-        // binding's range (`Spec::hw_bounds`, a buffer only scalar loads
-        // read: the runtime binds it to end where these checks would,
-        // `Output::unchecked_res`).
-        let unchecked = tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0;
-        if unchecked {
-            tr.unchecked_res |= 1u64 << r;
-        }
-        let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
+        // (Out-of-range dwords read 0.)
+        let size = tr.res_info(r, 2)?;
         let addr = e(tr.b.i_add(u, None, off, bias))?;
-        match size {
-            Some(size) if tr.smem_whole() && n >= 2 => {
-                // (Every dword read before any is written: the operands were read first.)
-                let vals = smem_wide(tr, var, off, addr, size, n)?;
-                for (j, v) in (0..n).zip(vals) {
-                    tr.set_sreg(d + j, v)?;
-                }
+        if tr.smem_whole() && n >= 2 {
+            // (Every dword read before any is written: the operands were read first.)
+            let vals = smem_wide(tr, var, off, addr, size, n)?;
+            for (j, v) in (0..n).zip(vals) {
+                tr.set_sreg(d + j, v)?;
             }
-            _ => {
-                smem_each(tr, var, off, addr, size, n, Some(d))?;
-            }
+        } else {
+            smem_each(tr, var, off, addr, size, n, Some(d))?;
         }
         return Ok(());
     }
@@ -2254,10 +2203,9 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16) -
 /// runs (`rt_format_entry`'s table, as `load_formatted_rt` reads it: each
 /// component converted by the format's class to its width, placed at its
 /// offset) and stores the element in the size the table gives (1, 2, 4, 8,
-/// 12 or 16 bytes), marking those bytes for resource `r`. A format outside
-/// the table stores nothing, as FORMAT_INVALID does. Call inside the
+/// 12 or 16 bytes). A format outside the table stores nothing, as FORMAT_INVALID does. Call inside the
 /// store's active-lanes block.
-fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize) -> R<()> {
+fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
     let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format store without its V# or table".into()) };
     let (u, f, bt, i32t) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.i32);
     let c = |tr: &mut T, v: u32| tr.u(v);
@@ -2350,8 +2298,6 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
             *dw = e(tr.b.bitwise_or(u, None, *dw, add))?;
         }
     }
-    let two = tr.u(2);
-    let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
     for size in [1u32, 2, 4, 8, 12, 16] {
         let ks = tr.u(size);
         let at = e(tr.b.i_equal(bt, None, bytes, ks))?;
@@ -2359,11 +2305,9 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
         let dw = dws;
         tr.guarded(at, &mut |tr| {
             if size >= 4 {
-                store_dwords(tr, var, addr, &dw[..(size / 4) as usize])?;
-                mark_dwords(tr, r, d0, size / 4)
+                store_dwords(tr, var, addr, &dw[..(size / 4) as usize])
             } else {
-                store_bytes(tr, var, addr, dw[0], size)?;
-                mark_bytes(tr, r, addr, size)
+                store_bytes(tr, var, addr, dw[0], size)
             }
         })?;
     }
@@ -2648,482 +2592,6 @@ pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
     mem_access(tr, ins, &name, r, var, addr, 0, 0xFAC)
 }
 
-/// `Spec::write_marks`: sets the bits of `n` dwords (1..=4, a constant)
-/// from dword `d0` of resource `r`'s binding in the written-bit map, when
-/// the resource is marked and the dwords lie inside its bound bytes. Run it
-/// where the store happens (active lanes). (`Spec::mark_twice`: twice.)
-fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
-    mark_dwords_once(tr, r, d0, n)?;
-    if tr.spec.mark_twice {
-        mark_dwords_once(tr, r, d0, n)?;
-    }
-    Ok(())
-}
-
-fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
-    let Some(marks) = tr.marks else { return Ok(()) };
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let base = tr.addr_info(r, 3)?;
-    let none = tr.u(u32::MAX);
-    let marked = e(tr.b.i_not_equal(b, None, base, none))?;
-    // The binding's dwords end at bias + bound bytes (rounded up: robust
-    // access takes the last dword whole): d0 + n <= that, without wrapping.
-    let bias = tr.res_info(r, 0)?;
-    let bound = tr.res_info(r, 2)?;
-    let k3 = tr.u(3);
-    let end = e(tr.b.i_add(u, None, bound, bias))?;
-    let end = e(tr.b.i_add(u, None, end, k3))?;
-    let two = tr.u(2);
-    let bdw = e(tr.b.shift_right_logical(u, None, end, two))?;
-    let nn = tr.u(n);
-    let fits = e(tr.b.u_greater_than_equal(b, None, bdw, nn))?;
-    let lim = e(tr.b.i_sub(u, None, bdw, nn))?;
-    let le = e(tr.b.u_less_than_equal(b, None, d0, lim))?;
-    let inr = e(tr.b.logical_and(b, None, fits, le))?;
-    let cond = e(tr.b.logical_and(b, None, marked, inr))?;
-    if tr.spec.marks_call && tr.spec.marks_part && !tr.spec.part_twice {
-        // (`Spec::marks_call`: the marks in one function of the module, called here.)
-        let f = match tr.mark_fn {
-            Some(f) => f,
-            None => {
-                let f = tr.b.id();
-                tr.mark_fn = Some(f);
-                f
-            }
-        };
-        let void = tr.b.type_void();
-        let nn = tr.u(n);
-        e(tr.b.function_call(void, None, f, [cond, base, d0, nn]))?;
-        return Ok(());
-    }
-    tr.guarded(cond, &mut |tr| {
-        let (five, k31, k32) = (tr.u(5), tr.u(31), tr.u(32));
-        let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
-        let w = e(tr.b.i_add(u, None, base, w))?;
-        let lo = e(tr.b.bitwise_and(u, None, d0, k31))?;
-        let bits = tr.u((1u32 << n) - 1);
-        let z = tr.u(0);
-        // The bits in its word, and those past the word's end in the next.
-        let m0 = e(tr.b.shift_left_logical(u, None, bits, lo))?;
-        let m1 = if n > 1 {
-            let end = e(tr.b.i_add(u, None, lo, nn))?;
-            let spill = e(tr.b.u_greater_than(b, None, end, k32))?;
-            let sh = e(tr.b.i_sub(u, None, k32, lo))?;
-            let hi = e(tr.b.shift_right_logical(u, None, bits, sh))?;
-            e(tr.b.select(u, None, spill, hi, z))?
-        } else {
-            z
-        };
-        // C5 (`Spec::marks_held`): no bits for words in held pages (the
-        // spill's word is in the next page when `w` is its page's last).
-        let (m0, m1) = if tr.spec.marks_held {
-            let m0 = held_cleared(tr, marks, w, m0)?;
-            let m1 = if n > 1 {
-                let one = tr.u(1);
-                let w1 = e(tr.b.i_add(u, None, w, one))?;
-                held_cleared(tr, marks, w1, m1)?
-            } else {
-                m1
-            };
-            (m0, m1)
-        } else {
-            (m0, m1)
-        };
-        if tr.spec.marks_part {
-            return mark_partitioned(tr, marks, w, m0, m1, n);
-        }
-        // Lanes whose words lie within four of the first active lane's
-        // (consecutive stores: usually all) combine their bits: one lane
-        // stores at most five words for them. The others store their own.
-        tr.b.capability(spirv::Capability::GroupNonUniform);
-        tr.b.capability(spirv::Capability::GroupNonUniformBallot);
-        tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-        let sg = tr.u(spirv::Scope::Subgroup as u32);
-        let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, w))?;
-        let dl = e(tr.b.i_sub(u, None, w, first))?;
-        let k4 = tr.u(4);
-        let near = e(tr.b.u_less_than(b, None, dl, k4))?;
-        let (merge, near_b, far_b) = (tr.b.id(), tr.b.id(), tr.b.id());
-        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-        ok(tr.b.branch_conditional(near, near_b, far_b, []))?;
-        e(tr.b.begin_block(Some(near_b)))?;
-        let words = if n > 1 { 5 } else { 4 };
-        let mut ors = Vec::with_capacity(words);
-        for k in 0..words as u32 {
-            let kk = tr.u(k);
-            let at0 = e(tr.b.i_equal(b, None, dl, kk))?;
-            let mut c = e(tr.b.select(u, None, at0, m0, z))?;
-            if n > 1 && k > 0 {
-                let km = tr.u(k - 1);
-                let at1 = e(tr.b.i_equal(b, None, dl, km))?;
-                let c1 = e(tr.b.select(u, None, at1, m1, z))?;
-                c = e(tr.b.bitwise_or(u, None, c, c1))?;
-            }
-            ors.push(e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, c, None))?);
-        }
-        let el = e(tr.b.group_non_uniform_elect(b, None, sg))?;
-        let once = tr.spec.touch_test;
-        tr.guarded(el, &mut |tr| {
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            for (k, &o) in ors.iter().enumerate() {
-                let z = tr.u(0);
-                let any = e(tr.b.i_not_equal(tr.t.bool_, None, o, z))?;
-                tr.guarded(any, &mut |tr| {
-                    let kk = tr.u(k as u32);
-                    let wk = e(tr.b.i_add(u, None, first, kk))?;
-                    let z = tr.u(0);
-                    let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, wk]))?;
-                    let scope = tr.u(spirv::Scope::Device as u32);
-                    let sem = tr.u(0);
-                    e(tr.b.atomic_or(u, None, p, scope, sem, o))?;
-                    if once {
-                        return Ok(());
-                    }
-                    touch_page(tr, marks, wk)
-                })?;
-            }
-            if once {
-                // (`Spec::touch_test`: the words lie in the first word's page
-                // or the next; each page with a set word touched once.)
-                let (z, k31, k32) = (tr.u(0), tr.u(31), tr.u(32));
-                let lo = e(tr.b.bitwise_and(u, None, first, k31))?;
-                let (mut in_lo, mut in_hi) = (z, z);
-                for (k, &o) in ors.iter().enumerate() {
-                    let kk = tr.u(k as u32);
-                    let at = e(tr.b.i_add(u, None, lo, kk))?;
-                    let same = e(tr.b.u_less_than(tr.t.bool_, None, at, k32))?;
-                    let a = e(tr.b.select(u, None, same, o, z))?;
-                    let c = e(tr.b.select(u, None, same, z, o))?;
-                    in_lo = e(tr.b.bitwise_or(u, None, in_lo, a))?;
-                    in_hi = e(tr.b.bitwise_or(u, None, in_hi, c))?;
-                }
-                let any_lo = e(tr.b.i_not_equal(tr.t.bool_, None, in_lo, z))?;
-                tr.guarded(any_lo, &mut |tr| touch_page(tr, marks, first))?;
-                let any_hi = e(tr.b.i_not_equal(tr.t.bool_, None, in_hi, z))?;
-                tr.guarded(any_hi, &mut |tr| {
-                    let last = tr.u(ors.len() as u32 - 1);
-                    let wl = e(tr.b.i_add(tr.t.u32, None, first, last))?;
-                    touch_page(tr, marks, wl)
-                })?;
-            }
-            let _ = (scope, sem);
-            Ok(())
-        })?;
-        ok(tr.b.branch(merge))?;
-        e(tr.b.begin_block(Some(far_b)))?;
-        if tr.spec.marks_held {
-            let any0 = e(tr.b.i_not_equal(b, None, m0, z))?;
-            tr.guarded(any0, &mut |tr| {
-                let (u, z) = (tr.t.u32, tr.u(0));
-                let scope = tr.u(spirv::Scope::Device as u32);
-                let sem = tr.u(0);
-                let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-                e(tr.b.atomic_or(u, None, p0, scope, sem, m0))?;
-                touch_page(tr, marks, w)
-            })?;
-        } else {
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-            e(tr.b.atomic_or(u, None, p0, scope, sem, m0))?;
-            touch_page(tr, marks, w)?;
-        }
-        if n > 1 {
-            let any = e(tr.b.i_not_equal(b, None, m1, z))?;
-            tr.guarded(any, &mut |tr| {
-                let one = tr.u(1);
-                let w1 = e(tr.b.i_add(u, None, w, one))?;
-                let z = tr.u(0);
-                let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w1]))?;
-                let scope = tr.u(spirv::Scope::Device as u32);
-                let sem = tr.u(0);
-                e(tr.b.atomic_or(u, None, p1, scope, sem, m1))?;
-                if !tr.spec.touch_test {
-                    return touch_page(tr, marks, w1);
-                }
-                // (`Spec::touch_test`: its page only when it is the next.)
-                let k31 = tr.u(31);
-                let lo = e(tr.b.bitwise_and(u, None, w, k31))?;
-                let next = e(tr.b.i_equal(tr.t.bool_, None, lo, k31))?;
-                tr.guarded(next, &mut |tr| touch_page(tr, marks, w1))
-            })?;
-        }
-        ok(tr.b.branch(merge))?;
-        e(tr.b.begin_block(Some(merge)))?;
-        Ok(())
-    })
-}
-
-/// C5 (`Spec::marks_held`): `bits` for map word `w`, or 0 when the word's
-/// page is held (bit `w / 32` of the map's held region, MARK_HELD_AT). The
-/// region changes only between batches (the runtime's copies), so a plain
-/// load.
-fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
-    use crate::kernels::MARK_HELD_AT;
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (five, k10, k31, one, z) = (tr.u(5), tr.u(10), tr.u(31), tr.u(1), tr.u(0));
-    let hw = e(tr.b.shift_right_logical(u, None, w, k10))?;
-    let at = tr.u(MARK_HELD_AT);
-    let hw = e(tr.b.i_add(u, None, at, hw))?;
-    let hp = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, hw]))?;
-    let hv = e(tr.b.load(u, None, hp, None, []))?;
-    let page = e(tr.b.shift_right_logical(u, None, w, five))?;
-    let pbit = e(tr.b.bitwise_and(u, None, page, k31))?;
-    let hb = e(tr.b.shift_right_logical(u, None, hv, pbit))?;
-    let hb = e(tr.b.bitwise_and(u, None, hb, one))?;
-    let held = e(tr.b.i_not_equal(b, None, hb, z))?;
-    e(tr.b.select(u, None, held, z, bits))
-}
-
-/// `Spec::marks_call`: the marks' function, `mark_dwords_once`'s partitioned form once a module,
-/// called at every store with its test (marked and inside its binding), its map base, its first
-/// dword and its count (the spill into the next word always there). The driver makes it once
-/// instead of at every store, as long as it keeps it a function (DontInline is a hint).
-pub(super) fn emit_mark_fn(tr: &mut T, f: Word) -> R<()> {
-    let Some(marks) = tr.marks else { return Ok(()) };
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let void = tr.b.type_void();
-    let fn_ty = tr.b.type_function(void, [b, u, u, u]);
-    e(tr.b.begin_function(void, Some(f), spirv::FunctionControl::DONT_INLINE, fn_ty))?;
-    let cond = e(tr.b.function_parameter(b))?;
-    let base = e(tr.b.function_parameter(u))?;
-    let d0 = e(tr.b.function_parameter(u))?;
-    let n = e(tr.b.function_parameter(u))?;
-    e(tr.b.begin_block(None))?;
-    tr.guarded(cond, &mut |tr| {
-        let (u, b) = (tr.t.u32, tr.t.bool_);
-        let (five, k31, k32, one, z) = (tr.u(5), tr.u(31), tr.u(32), tr.u(1), tr.u(0));
-        let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
-        let w = e(tr.b.i_add(u, None, base, w))?;
-        let lo = e(tr.b.bitwise_and(u, None, d0, k31))?;
-        let bits = e(tr.b.shift_left_logical(u, None, one, n))?;
-        let bits = e(tr.b.i_sub(u, None, bits, one))?;
-        // The bits in its word, and those past the word's end in the next.
-        let m0 = e(tr.b.shift_left_logical(u, None, bits, lo))?;
-        let end = e(tr.b.i_add(u, None, lo, n))?;
-        let spill = e(tr.b.u_greater_than(b, None, end, k32))?;
-        let sh = e(tr.b.i_sub(u, None, k32, lo))?;
-        let hi = e(tr.b.shift_right_logical(u, None, bits, sh))?;
-        let m1 = e(tr.b.select(u, None, spill, hi, z))?;
-        // (C5, `Spec::marks_held`: no bits for words in held pages.)
-        let (m0, m1) = if tr.spec.marks_held {
-            let m0 = held_cleared(tr, marks, w, m0)?;
-            let w1 = e(tr.b.i_add(u, None, w, one))?;
-            (m0, held_cleared(tr, marks, w1, m1)?)
-        } else {
-            (m0, m1)
-        };
-        mark_partitioned(tr, marks, w, m0, m1, 2)
-    })?;
-    ok(tr.b.ret())?;
-    ok(tr.b.end_function())
-}
-
-/// `Spec::marks_part`: the active lanes marking map word `w` (bits `m0`,
-/// and `m1` in the next word for a store spilling past it; `n` dwords) form
-/// a partition by `w`; its lowest lane ORs the partition's bits into the
-/// word (and the next) and touches their pages as the other paths do.
-fn mark_partitioned(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
-    tr.b.capability(spirv::Capability::GroupNonUniform);
-    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
-    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-    tr.b.capability(spirv::Capability::GroupNonUniformPartitionedEXT);
-    tr.b.extension("SPV_NV_shader_subgroup_partitioned");
-    if tr.spec.part_twice {
-        // (Ballast: the same reduction and OR once more, the page left
-        // alone; the bits are set already, the map ends the same.)
-        mark_partitioned_or(tr, marks, w, m0, m1, n)?;
-    }
-    mark_part_lanes(tr, marks, w, m0, m1, n)
-}
-
-/// `mark_partitioned` without the page touch (`Spec::part_twice`).
-fn mark_partitioned_or(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let sg = tr.u(spirv::Scope::Subgroup as u32);
-    let part = e(tr.b.group_non_uniform_partition_ext(tr.t.v4u, None, w))?;
-    let or0 = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m0, Some(part)))?;
-    let or1 = if n > 1 { Some(e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m1, Some(part)))?) } else { None };
-    let lead = e(tr.b.group_non_uniform_ballot_find_lsb(u, None, sg, part))?;
-    let me = tr.subgroup_lane()?;
-    let is_lead = e(tr.b.i_equal(b, None, me, lead))?;
-    tr.guarded(is_lead, &mut |tr| {
-        let u = tr.t.u32;
-        let z = tr.u(0);
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-        e(tr.b.atomic_or(u, None, p0, scope, sem, or0))?;
-        if let Some(o1) = or1 {
-            let one = tr.u(1);
-            let w1 = e(tr.b.i_add(u, None, w, one))?;
-            let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w1]))?;
-            e(tr.b.atomic_or(u, None, p1, scope, sem, o1))?;
-        }
-        Ok(())
-    })
-}
-
-/// The partitioned reduction over the active lanes by map word `w`, its
-/// lowest lane the leader (`mark_lead`).
-fn mark_part_lanes(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let sg = tr.u(spirv::Scope::Subgroup as u32);
-    let part = e(tr.b.group_non_uniform_partition_ext(tr.t.v4u, None, w))?;
-    let or0 = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m0, Some(part)))?;
-    let or1 = if n > 1 { Some(e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m1, Some(part)))?) } else { None };
-    let lead = e(tr.b.group_non_uniform_ballot_find_lsb(u, None, sg, part))?;
-    let me = tr.subgroup_lane()?;
-    let is_lead = e(tr.b.i_equal(b, None, me, lead))?;
-    tr.guarded(is_lead, &mut |tr| mark_lead(tr, marks, w, or0, or1))
-}
-
-/// The leader's part of a mark: the OR of the lanes' bits into map word
-/// `w` (and the next for `or1`), and the pages touched.
-fn mark_lead(tr: &mut T, marks: Word, w: Word, or0: Word, or1: Option<Word>) -> R<()> {
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let z = tr.u(0);
-    if tr.spec.marks_held {
-        // (C5: a held page's word has no bits; nothing stored or touched.)
-        let any0 = e(tr.b.i_not_equal(b, None, or0, z))?;
-        tr.guarded(any0, &mut |tr| {
-            let (u, z) = (tr.t.u32, tr.u(0));
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-            e(tr.b.atomic_or(u, None, p0, scope, sem, or0))?;
-            touch_page(tr, marks, w)
-        })?;
-    } else {
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-        e(tr.b.atomic_or(u, None, p0, scope, sem, or0))?;
-        touch_page(tr, marks, w)?;
-    }
-    if let Some(o1) = or1 {
-        let any = e(tr.b.i_not_equal(b, None, o1, z))?;
-        tr.guarded(any, &mut |tr| {
-            let u = tr.t.u32;
-            let one = tr.u(1);
-            let w1 = e(tr.b.i_add(u, None, w, one))?;
-            let z = tr.u(0);
-            let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w1]))?;
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            e(tr.b.atomic_or(u, None, p1, scope, sem, o1))?;
-            if !tr.spec.touch_test {
-                return touch_page(tr, marks, w1);
-            }
-            // (`Spec::touch_test`: its page only when it is the next.)
-            let k31 = tr.u(31);
-            let lo = e(tr.b.bitwise_and(u, None, w, k31))?;
-            let next = e(tr.b.i_equal(tr.t.bool_, None, lo, k31))?;
-            tr.guarded(next, &mut |tr| touch_page(tr, marks, w1))
-        })?;
-    }
-    Ok(())
-}
-
-/// After marking map word `w`: its page's touched bit, and on the page's
-/// first touch in the batch its index appended to the touched-page list
-/// (`kernels::MARK_LIST_AT`; past MARK_LIST_CAP entries only counted: a
-/// range gather takes the rest).
-fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
-    use crate::kernels::MARK_PAGE_BITS_AT;
-    if tr.spec.marks_untouched {
-        return Ok(());
-    }
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (five, k31, one, z) = (tr.u(5), tr.u(31), tr.u(1), tr.u(0));
-    let page = e(tr.b.shift_right_logical(u, None, w, five))?;
-    let pw = e(tr.b.shift_right_logical(u, None, page, five))?;
-    let at = tr.u(MARK_PAGE_BITS_AT);
-    let pw = e(tr.b.i_add(u, None, at, pw))?;
-    let pbit = e(tr.b.bitwise_and(u, None, page, k31))?;
-    let pb = e(tr.b.shift_left_logical(u, None, one, pbit))?;
-    let pp = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, pw]))?;
-    if tr.spec.touch_test {
-        // (`Spec::touch_test`: a bit found set was set in this batch, its
-        // page listed by the store whose atomic found it clear; bits are
-        // cleared only by the write-back, between barriers. A stale clear
-        // read only costs the atomic. `Spec::touch_twice`, ballast: the
-        // test twice, its loads volatile so neither is merged away.)
-        let access = tr.spec.touch_twice.then_some(spirv::MemoryAccess::VOLATILE);
-        for _ in 0..(1 + tr.spec.touch_twice as u32) {
-            let cur = e(tr.b.load(u, None, pp, access, []))?;
-            let set = e(tr.b.bitwise_and(u, None, cur, pb))?;
-            let clear = e(tr.b.i_equal(b, None, set, z))?;
-            tr.guarded(clear, &mut |tr| touch_set(tr, marks, pp, page, pb))?;
-        }
-        return Ok(());
-    }
-    touch_set(tr, marks, pp, page, pb)
-}
-
-/// `touch_page`'s atomic on the page-bits word `pp` setting bit `pb` of page
-/// `page`, and the list append when it found the bit clear.
-fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word) -> R<()> {
-    use crate::kernels::{MARK_LIST_AT, MARK_LIST_CAP};
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let z = tr.u(0);
-    let scope = tr.u(spirv::Scope::Device as u32);
-    let sem = tr.u(0);
-    let old = e(tr.b.atomic_or(u, None, pp, scope, sem, pb))?;
-    let had = e(tr.b.bitwise_and(u, None, old, pb))?;
-    let first = e(tr.b.i_equal(b, None, had, z))?;
-    tr.guarded(first, &mut |tr| {
-        let (u, b) = (tr.t.u32, tr.t.bool_);
-        let z = tr.u(0);
-        let one = tr.u(1);
-        let la = tr.u(MARK_LIST_AT);
-        let pc = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, la]))?;
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let idx = e(tr.b.atomic_i_add(u, None, pc, scope, sem, one))?;
-        let capc = tr.u(MARK_LIST_CAP);
-        let room = e(tr.b.u_less_than(b, None, idx, capc))?;
-        tr.guarded(room, &mut |tr| {
-            let u = tr.t.u32;
-            let z = tr.u(0);
-            let l0 = tr.u(MARK_LIST_AT + 4);
-            let li = e(tr.b.i_add(u, None, l0, idx))?;
-            let pl = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, li]))?;
-            ok(tr.b.store(pl, page, None, []))
-        })
-    })
-}
-
-/// `mark_dwords` for a store of `nbytes` (1 or 2) at byte `addr`: the one or
-/// two dwords holding them.
-fn mark_bytes(tr: &mut T, r: usize, addr: Word, nbytes: u32) -> R<()> {
-    if tr.marks.is_none() {
-        return Ok(());
-    }
-    let u = tr.t.u32;
-    let two = tr.u(2);
-    let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
-    if nbytes == 1 {
-        return mark_dwords(tr, r, d0, 1);
-    }
-    // A short at byte 3 of a dword spans two.
-    let k3 = tr.u(3);
-    let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
-    let spans = e(tr.b.i_equal(tr.t.bool_, None, sub, k3))?;
-    let (merge, two_b, one_b) = (tr.b.id(), tr.b.id(), tr.b.id());
-    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-    ok(tr.b.branch_conditional(spans, two_b, one_b, []))?;
-    e(tr.b.begin_block(Some(two_b)))?;
-    mark_dwords(tr, r, d0, 2)?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(one_b)))?;
-    mark_dwords(tr, r, d0, 1)?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(merge)))?;
-    Ok(())
-}
-
 /// Shared MUBUF/GLOBAL semantics on a raw storage buffer at byte `addr`
 /// (resource `r`).
 #[allow(clippy::too_many_arguments)]
@@ -3185,21 +2653,9 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
         // formats in the spec and every format a dispatch bound took a
         // translation of its own.)
         if fmt == super::FORMAT_RT as u16 {
-            return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals, r));
+            return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals));
         }
-        let size = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0).map(|f| f.bytes());
-        return tr.guarded(act, &mut |tr| {
-            store_formatted(tr, var, addr, &vals, fmt)?;
-            match size {
-                Some(sz) if sz >= 4 => {
-                    let two = tr.u(2);
-                    let d0 = e(tr.b.shift_right_logical(tr.t.u32, None, addr, two))?;
-                    mark_dwords(tr, r, d0, sz.div_ceil(4))
-                }
-                Some(sz) => mark_bytes(tr, r, addr, sz),
-                None => Ok(()),
-            }
-        });
+        return tr.guarded(act, &mut |tr| store_formatted(tr, var, addr, &vals, fmt));
     }
     if let Some(kind) = name.strip_prefix("buffer_load_") {
         match kind {
@@ -3278,12 +2734,7 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
                     for k in 0..n {
                         vals.push(tr.store_vreg(vd + k)?);
                     }
-                    // (The dword index before the store: the order of the
-                    // modules the pipeline store holds since 2026-11-04.)
-                    let two = tr.u(2);
-                    let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
                     store_dwords(tr, var, addr, &vals)?;
-                    mark_dwords(tr, r, d0, n)?;
                 }
                 "byte" | "short" | "byte_d16_hi" | "short_d16_hi" => {
                     let nb = if kind.starts_with("byte") { 1 } else { 2 };
@@ -3293,7 +2744,6 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
                         v = e(tr.b.shift_right_logical(u, None, v, k16))?;
                     }
                     store_bytes(tr, var, addr, v, nb)?;
-                    mark_bytes(tr, r, addr, nb)?;
                 }
                 _ => unsupported = true,
             }
@@ -3330,7 +2780,7 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
                     tr.set_vreg_raw(ret, old)?;
                 }
             }
-            mark_dwords(tr, r, idx, 1)
+            Ok(())
         })?;
         return Ok(());
     }
@@ -3544,41 +2994,6 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     // (word 3 bits 28-31) is 3D (10), else its 2D one; `ImageDim::CubeOr2D`: the
     // cube variable when it is a cube (11).
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
-        // (`Spec::dyn_classes`: the variable of the class its view's heap index names, the
-        // float one, else the signed or the unsigned one.)
-        if let Some(v) = tr.image_dyn.get(&ri).copied() {
-            // (A 3D-or-2D image's: each class's own pair, the 3D-or-2D choice within.)
-            let alts = tr.image_dyn_alt.get(&ri).copied();
-            let (int, uns) = super::native::dyn_class(tr, v[0].var, v[0].storage)?;
-            let (merge, fb, ib) = (tr.b.id(), tr.b.id(), tr.b.id());
-            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.branch_conditional(int, ib, fb, []))?;
-            e(tr.b.begin_block(Some(fb)))?;
-            image_alt(tr, ins, ri)?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(ib)))?;
-            let (m2, sb, ub) = (tr.b.id(), tr.b.id(), tr.b.id());
-            ok(tr.b.selection_merge(m2, spirv::SelectionControl::NONE))?;
-            ok(tr.b.branch_conditional(uns, ub, sb, []))?;
-            for (blk, k) in [(sb, 1), (ub, 2)] {
-                e(tr.b.begin_block(Some(blk)))?;
-                tr.images.insert(ri, v[k]);
-                if let Some(a) = alts {
-                    tr.image_alts.insert(ri, a[k]);
-                }
-                let r = image_alt(tr, ins, ri);
-                tr.images.insert(ri, v[0]);
-                if let Some(a) = alts {
-                    tr.image_alts.insert(ri, a[0]);
-                }
-                r?;
-                ok(tr.b.branch(m2))?;
-            }
-            e(tr.b.begin_block(Some(m2)))?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(merge)))?;
-            return Ok(());
-        }
         return image_alt(tr, ins, ri);
     }
     image_with(tr, ins)
@@ -4025,7 +3440,6 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler):
             let idx = table_index(tr, ins, pc)?;
             let base = tr.u(super::lod_info_offset(&tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(&tr.plan, r));
             let i = e(tr.b.i_add(u, None, base, idx))?;
-            let i = tr.sgpr_index(i)?;
             tr.sgpr_raw(i)?
         }
         None => tr.res_info(r, 0)?,
@@ -4110,9 +3524,6 @@ fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, h
         let nh = e(tr.b.logical_not(bt, None, h))?;
         cond = e(tr.b.logical_and(bt, None, cond, nh))?;
     }
-    // `Spec::lod_lean`: this invocation's count slot, by its position.
-    // (Not under the native binding model: its load of a bank's mip would need an alignment.)
-    let slot = if tr.spec.lod_lean && stats.is_some() { Some(lod_count_slot(tr)?) } else { None };
     tr.guarded(cond, &mut |tr| {
         tr.b.capability(spirv::Capability::GroupNonUniform);
         tr.b.capability(spirv::Capability::GroupNonUniformBallot);
@@ -4124,27 +3535,6 @@ fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, h
         let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
         let same = e(tr.b.i_equal(bt, None, bank, first))?;
         let count_at = e(tr.b.i_add(u, None, bank, k256))?;
-        let count_at = match slot {
-            Some(s) => {
-                let off = e(tr.b.i_mul(u, None, s, k256))?;
-                e(tr.b.i_add(u, None, count_at, off))?
-            }
-            None => count_at,
-        };
-        // The bank's finest mip; under `lod_lean` only when finer than the
-        // one it holds.
-        let store_min = |tr: &mut T, p: Word, m: Word| -> R<()> {
-            if slot.is_none() {
-                e(tr.b.atomic_u_min(u, None, p, scope, sem, m))?;
-                return Ok(());
-            }
-            let held = e(tr.b.load(u, None, p, None, []))?;
-            let finer = e(tr.b.u_greater_than(bt, None, held, m))?;
-            tr.guarded(finer, &mut |tr| {
-                e(tr.b.atomic_u_min(u, None, p, scope, sem, m))?;
-                Ok(())
-            })
-        };
         // Lanes sampling the subgroup's first bank (usually all): one lane
         // adds for them.
         tr.guarded(same, &mut |tr| {
@@ -4154,7 +3544,7 @@ fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, h
             let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
             tr.guarded(el, &mut |tr| {
                 let p = lod_stats_ptr(tr, stats, bank)?;
-                store_min(tr, p, mm)?;
+                e(tr.b.atomic_u_min(u, None, p, scope, sem, mm))?;
                 let p = lod_stats_ptr(tr, stats, count_at)?;
                 e(tr.b.atomic_i_add(u, None, p, scope, sem, n))?;
                 Ok(())
@@ -4164,7 +3554,7 @@ fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, h
         tr.guarded(other, &mut |tr| {
             let one = tr.u(1);
             let p = lod_stats_ptr(tr, stats, bank)?;
-            store_min(tr, p, mip)?;
+            e(tr.b.atomic_u_min(u, None, p, scope, sem, mip))?;
             let p = lod_stats_ptr(tr, stats, count_at)?;
             e(tr.b.atomic_i_add(u, None, p, scope, sem, one))?;
             Ok(())
@@ -4199,148 +3589,6 @@ fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
     let a = e(tr.b.i_add(u64t, None, z, off))?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     e(tr.b.convert_u_to_ptr(pt, None, a))
-}
-
-/// `Spec::exec_counts` (diagnosis): every block of function `f` (the entry point's) counts the
-/// subgroup's executions of it and their lanes, 64-bit sums in four dwords a slot by the block's
-/// place in the function, in the spec's region past the LOD statistics
-/// (`native::NATIVE_COUNTS_AT`, `native::count_region`): after the block's
-/// phis the subgroup's elected invocation adds them in a selection of its own, the block's other
-/// instructions in a block after it (its successors' phis renamed to that one). A loop header
-/// (its merge instruction must stay with its back edge's target) adds them without a selection,
-/// every invocation adding zero but the elected one, and without the high dwords' carry.
-pub(super) fn count_blocks(tr: &mut T, f: usize) -> R<()> {
-    use rspirv::dr::{Block, Instruction};
-    use spirv::Op;
-    let z = tr.zero_addr.ok_or("the block counts without the zero page's address")?;
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    tr.b.capability(spirv::Capability::GroupNonUniform);
-    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-    let sg = tr.u(spirv::Scope::Subgroup as u32);
-    let dev = tr.u(spirv::Scope::Device as u32);
-    let (one, zero, sem) = (tr.u(1), tr.u(0), tr.u(0));
-    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-    let n = (tr.b.module_ref().functions[f].blocks.len() as u32).min(super::native::REGION_SLOTS) as usize;
-    let at = super::native::NATIVE_COUNTS_AT as u64 + 16 * (super::native::count_region(tr.spec) * super::native::REGION_SLOTS) as u64;
-    let offs: Vec<Vec<Word>> = (0..n).map(|k| (0..4).map(|j| tr.u64c(at + 16 * k as u64 + 4 * j)).collect()).collect();
-    let id = |tr: &mut T| tr.b.id();
-    let ins = |op: Op, ty: Option<Word>, r: Option<Word>, ops: Vec<Operand>| Instruction::new(op, ty, r, ops);
-    let blocks = std::mem::take(&mut tr.b.module_mut().functions[f].blocks);
-    let mut out: Vec<Block> = Vec::with_capacity(blocks.len() * 3);
-    let mut moved: crate::HashMap<Word, Word> = crate::HashMap::default();
-    for (k, mut blk) in blocks.into_iter().enumerate() {
-        if k >= n {
-            out.push(blk);
-            continue;
-        }
-        // (The entry block counts after the zero page's address is loaded.)
-        let at = match blk.instructions.iter().position(|i| i.result_id == Some(z)) {
-            Some(p) => p + 1,
-            None => blk.instructions.iter().position(|i| !matches!(i.class.opcode, Op::Phi | Op::Variable)).unwrap_or(blk.instructions.len()),
-        };
-        let (lanes, el) = (id(tr), id(tr));
-        let mut head = vec![
-            ins(Op::GroupNonUniformIAdd, Some(u), Some(lanes), vec![Operand::IdScope(sg), Operand::GroupOperation(spirv::GroupOperation::Reduce), Operand::IdRef(one)]),
-            ins(Op::GroupNonUniformElect, Some(bt), Some(el), vec![Operand::IdScope(sg)]),
-        ];
-        // The adds: (dword, value, the dword its carry goes to).
-        let adds = |tr: &mut T, v: &mut Vec<Instruction>, carry: bool, vals: [Word; 2]| {
-            for (j, val) in vals.into_iter().enumerate() {
-                let (a, p, o) = (id(tr), id(tr), id(tr));
-                v.push(ins(Op::IAdd, Some(u64t), Some(a), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j])]));
-                v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p), vec![Operand::IdRef(a)]));
-                v.push(ins(Op::AtomicIAdd, Some(u), Some(o), vec![Operand::IdRef(p), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(val)]));
-                if carry {
-                    let (s, c, w, a2, p2, o2) = (id(tr), id(tr), id(tr), id(tr), id(tr), id(tr));
-                    v.push(ins(Op::IAdd, Some(u), Some(s), vec![Operand::IdRef(o), Operand::IdRef(val)]));
-                    v.push(ins(Op::ULessThan, Some(bt), Some(c), vec![Operand::IdRef(s), Operand::IdRef(o)]));
-                    v.push(ins(Op::Select, Some(u), Some(w), vec![Operand::IdRef(c), Operand::IdRef(one), Operand::IdRef(zero)]));
-                    v.push(ins(Op::IAdd, Some(u64t), Some(a2), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j + 1])]));
-                    v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p2), vec![Operand::IdRef(a2)]));
-                    v.push(ins(Op::AtomicIAdd, Some(u), Some(o2), vec![Operand::IdRef(p2), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(w)]));
-                }
-            }
-        };
-        let rest: Vec<Instruction> = blk.instructions.split_off(at);
-        if rest.iter().any(|i| i.class.opcode == Op::LoopMerge) {
-            let (a, b) = (id(tr), id(tr));
-            head.push(ins(Op::Select, Some(u), Some(a), vec![Operand::IdRef(el), Operand::IdRef(one), Operand::IdRef(zero)]));
-            head.push(ins(Op::Select, Some(u), Some(b), vec![Operand::IdRef(el), Operand::IdRef(lanes), Operand::IdRef(zero)]));
-            adds(tr, &mut head, false, [a, b]);
-            blk.instructions.extend(head);
-            blk.instructions.extend(rest);
-            out.push(blk);
-            continue;
-        }
-        let (d, c) = (id(tr), id(tr));
-        let label = blk.label.as_ref().and_then(|l| l.result_id).ok_or("a block without its label")?;
-        moved.insert(label, c);
-        head.push(ins(Op::SelectionMerge, None, None, vec![Operand::IdRef(c), Operand::SelectionControl(spirv::SelectionControl::NONE)]));
-        head.push(ins(Op::BranchConditional, None, None, vec![Operand::IdRef(el), Operand::IdRef(d), Operand::IdRef(c)]));
-        blk.instructions.extend(head);
-        let mut body = Vec::new();
-        adds(tr, &mut body, true, [one, lanes]);
-        body.push(ins(Op::Branch, None, None, vec![Operand::IdRef(c)]));
-        out.push(blk);
-        out.push(Block { label: Some(ins(Op::Label, None, Some(d), vec![])), instructions: body });
-        out.push(Block { label: Some(ins(Op::Label, None, Some(c), vec![])), instructions: rest });
-    }
-    for blk in out.iter_mut() {
-        for i in blk.instructions.iter_mut().filter(|i| i.class.opcode == Op::Phi) {
-            for o in i.operands.iter_mut().skip(1).step_by(2) {
-                if let Operand::IdRef(p) = o {
-                    if let Some(&c) = moved.get(p) {
-                        *p = c;
-                    }
-                }
-            }
-        }
-    }
-    tr.b.module_mut().functions[f].blocks = out;
-    Ok(())
-}
-
-/// The LOD-statistics count slot of this invocation (`Spec::lod_lean`):
-/// from its position, 8-pixel tiles (pixel stage), its workgroup and wave
-/// (compute), its vertex (vertex stage), so that neighbouring subgroups add
-/// to different slots.
-fn lod_count_slot(tr: &mut T) -> R<Word> {
-    let u = tr.t.u32;
-    let k3 = tr.u(3);
-    let k5 = tr.u(5);
-    let km = tr.u(super::LOD_COUNT_SLOTS - 1);
-    let h = match tr.spec.stage {
-        Stage::Fragment if tr.frag_coord.is_some() => {
-            let fc = e(tr.b.load(tr.t.v4f, None, tr.frag_coord.unwrap(), None, []))?;
-            let x = e(tr.b.composite_extract(tr.t.f32, None, fc, [0]))?;
-            let y = e(tr.b.composite_extract(tr.t.f32, None, fc, [1]))?;
-            let x = e(tr.b.convert_f_to_u(u, None, x))?;
-            let y = e(tr.b.convert_f_to_u(u, None, y))?;
-            let x = e(tr.b.shift_right_logical(u, None, x, k3))?;
-            let y = e(tr.b.shift_right_logical(u, None, y, k3))?;
-            let y = e(tr.b.shift_left_logical(u, None, y, k3))?;
-            e(tr.b.bitwise_xor(u, None, x, y))?
-        }
-        Stage::Compute if tr.wg_id.is_some() => {
-            let w = tr.wg_id.unwrap();
-            let x = e(tr.b.composite_extract(u, None, w, [0]))?;
-            let y = e(tr.b.composite_extract(u, None, w, [1]))?;
-            let y = e(tr.b.shift_left_logical(u, None, y, k3))?;
-            let h = e(tr.b.bitwise_xor(u, None, x, y))?;
-            match tr.local_index {
-                Some(li) => {
-                    let wave = e(tr.b.shift_right_logical(u, None, li, k5))?;
-                    e(tr.b.i_add(u, None, h, wave))?
-                }
-                None => h,
-            }
-        }
-        _ => match tr.vertex_ids {
-            Some((v, _)) => e(tr.b.shift_right_logical(u, None, v, k5))?,
-            None => tr.u(0),
-        },
-    };
-    e(tr.b.bitwise_and(u, None, h, km))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4913,63 +4161,6 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             for &c in &cs {
                 let ni = super::alu::nonfinite_bits(tr, c)?;
                 bad = e(tr.b.logical_or(bt, None, bad, ni))?;
-            }
-            // Diagnosis (`Spec::outlier`): finite positions counted in the program's census
-            // slots: beyond the threshold (|x|, |y| or |w|) under the code hash, and with |w|
-            // under 1e-4 (points at or near infinity, all-zero ones too) under the hash with its
-            // lowest bit flipped.
-            if let (Some((tbits, tag)), Some(buf)) = (tr.spec.outlier, tr.dump_buf) {
-                let f = tr.t.f32;
-                let u = tr.t.u32;
-                let ax = tr.glsl1(f, GLOp::FAbs, cs[0])?;
-                let ay = tr.glsl1(f, GLOp::FAbs, cs[1])?;
-                let aw = tr.glsl1(f, GLOp::FAbs, cs[3])?;
-                let m1 = tr.glsl2(f, GLOp::FMax, ax, ay)?;
-                let m = tr.glsl2(f, GLOp::FMax, m1, aw)?;
-                let t = tr.f(f32::from_bits(tbits));
-                let over = e(tr.b.f_ord_greater_than(bt, None, m, t))?;
-                let tiny = tr.f(1.0e-4);
-                let wz = e(tr.b.f_ord_less_than(bt, None, aw, tiny))?;
-                let fin = e(tr.b.logical_not(bt, None, bad))?;
-                let live = e(tr.b.logical_and(bt, None, fin, act))?;
-                let mu = tr.to_u(m)?;
-                let mut raw = Vec::with_capacity(6);
-                for &c in &cs {
-                    raw.push(tr.to_u(c)?);
-                }
-                // (The first two user-data SGPRs: which draw, e.g. its vertex buffer's address.)
-                let ub = tr.spec.user_base as u32;
-                raw.push(tr.sreg(ub)?);
-                raw.push(tr.sreg(ub + 1)?);
-                for (class_tag, c) in [(tag, over), (tag ^ 1, wz)] {
-                    let cond = e(tr.b.logical_and(bt, None, c, live))?;
-                    let base = super::outlier_slot(class_tag) * super::OUTLIER_STRIDE;
-                    tr.guarded(cond, &mut |tr| {
-                        let z = tr.u(0);
-                        let at = |tr: &mut T, k: u32| -> R<Word> {
-                            let i = tr.u(base + k);
-                            e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))
-                        };
-                        let p0 = at(tr, 0)?;
-                        let lo = tr.u(class_tag as u32);
-                        ok(tr.b.store(p0, lo, None, []))?;
-                        let p1 = at(tr, 1)?;
-                        let hi = tr.u((class_tag >> 32) as u32);
-                        ok(tr.b.store(p1, hi, None, []))?;
-                        let scope = tr.u(spirv::Scope::Device as u32);
-                        let sem = tr.u(0);
-                        let one = tr.u(1);
-                        let p2 = at(tr, 2)?;
-                        e(tr.b.atomic_i_add(u, None, p2, scope, sem, one))?;
-                        let p3 = at(tr, 3)?;
-                        e(tr.b.atomic_u_max(u, None, p3, scope, sem, mu))?;
-                        for (k, &v) in raw.iter().enumerate() {
-                            let p = at(tr, 4 + k as u32)?;
-                            ok(tr.b.store(p, v, None, []))?;
-                        }
-                        Ok(())
-                    })?;
-                }
             }
             for (k, c) in cs.iter_mut().enumerate() {
                 let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
