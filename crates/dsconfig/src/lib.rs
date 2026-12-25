@@ -1,12 +1,19 @@
 //! What the port's runtime (`dsport`) and its launcher share: where the port keeps its files
-//! (`paths`), the game folder's checks (`game`), the import of saves made elsewhere (`saves`).
+//! (`paths`), the game folder's checks (`game`), the import of saves made elsewhere (`saves`),
+//! the PC settings (`table`, `settings`), the keys and buttons (`bindings`), how the game ends
+//! (`exit`) and the port's texts in the game's languages (`words`).
 
+pub mod bindings;
 pub mod display;
+pub mod exit;
 pub mod game;
 pub mod paths;
 pub mod saves;
 pub mod self_file;
+pub mod settings;
 pub mod sha;
+pub mod table;
+pub mod words;
 pub mod zar;
 
 // (The release version is each program's own: the launcher's package version, the runtime's

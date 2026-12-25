@@ -32,7 +32,8 @@ Getting started
    "More info", then "Run anyway". The programs are not code-signed.
 3. Choose the game folder on the Game page. The launcher checks it and says what is missing.
 4. Click Play. The first start makes the game's shaders for your PC. This takes a few minutes
-   and happens again after a graphics driver update. The Shaders page can do it before you play.
+   and happens again after a graphics driver update. Make Now on the Game page can do it before
+   you play.
 
 
 Controls
@@ -71,20 +72,23 @@ controller the box shows a keyboard.
 Settings
 --------
 The game's own Settings screen has a PC tab. Each setting has a short help text, and most take
-effect at once.
+effect at once. The launcher has the same settings, and both speak the game's languages.
 
-DLSS needs one more file from NVIDIA. The Display page of the launcher can download it once you
+DLSS needs one more file from NVIDIA. The Image page of the launcher can download it once you
 accept NVIDIA's license. FSR and XeSS come with Regaliant.
 
 
 The launcher
 ------------
-- Game chooses the game folder or archive and can pack the folder into one .zar archive, about
-  two thirds of its size. It also has a safe mode for the next start.
-- Display sets the window, the monitor, the resolution and the frame rate limit before you play.
-- Shaders makes the game's shaders ahead.
-- Saves backs up, restores and imports saves.
-- Reset settings brings back the defaults. Open logs shows the logs.
+- Game chooses the game folder or archive, makes the shaders ahead and can pack the folder into
+  one .zar archive, about two thirds of its size. It also has a safe mode for the next start and
+  makes shortcuts.
+- Display, Graphics, Image, Effects, Controls and General have every setting of the game's PC tab.
+- Keys and Buttons changes keys, mouse buttons and controller buttons.
+- Saves backs up, restores and imports saves, and chooses their folder.
+- Update appears when a new version is out. Undo Update brings the last one back.
+- Reset Settings brings back the defaults. Open Logs shows the logs of the last session.
+- Mouse, keyboard and controller each work for all of it.
 
 
 Settings, saves and logs
@@ -92,7 +96,8 @@ Settings, saves and logs
 - Settings, key bindings and saves are in %APPDATA%\Regaliant.
 - Logs and shaders are in %LOCALAPPDATA%\Regaliant.
 - With an empty file named portable.txt next to regaliant.exe everything stays in a "user"
-  folder beside it.
+  folder beside it. A new version unpacked beside a portable one takes its settings, saves and
+  shaders over at its first start. The old one stays as it is.
 - Logs leave out your user name, your computer's name and your profile folder.
 
 

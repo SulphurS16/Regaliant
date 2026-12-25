@@ -1,48 +1,22 @@
-//! Moves the folder of prepared shaders, logs and the game's working folders to another drive or
-//! folder (issues #41 and #19, a full C: drive): the Shaders page's "Move to another folder...".
-//! Within one drive the folder is renamed. To another drive its files are copied on a thread of
-//! their own, each checked by its size, and only then does the settings folder's
-//! `cache-folder.txt` name the new folder (removed when the default is chosen again), the
-//! processes the launcher starts are handed it (`DSPORT_CACHE`) and the old folder goes. A failed
-//! or stopped copy removes what it made and leaves the files where they were. A chosen folder
-//! that already holds Regaliant's files can be used as it is (Windows reinstalled, a drive moved
-//! by hand). Only the installed layout: a portable copy keeps its files beside it.
+//! Moves the folder of prepared shaders, logs and the game's working folders to another drive or folder (issues #41 and #19, a full C: drive): the General page's Move. Within one drive the
+//! folder is renamed. To another drive its files are copied, each checked by its size, and only then does the settings folder's `cache-folder.txt` name the new folder (removed when the default
+//! is chosen again), the programs the launcher starts are handed it (`DSPORT_CACHE`) and the old folder goes. A failed or stopped copy removes what it made and leaves the files where they were.
+//! A chosen folder that already holds Regaliant's files is used as it is (the system installed anew, a drive moved by hand). Only the installed layout: a portable copy keeps its files beside it.
 
-use crate::{App, TITLE, sys, ui};
-use dsconfig::paths::{self, Layout, Paths};
+use crate::log::Failed;
+use dsconfig::paths::{self, Paths};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::thread::JoinHandle;
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// The Shaders page's button.
-pub const ID_MOVE: i32 = 205;
-/// The move's progress, every 250 ms while it runs.
-pub const TIMER: usize = 31;
-/// Room left on the new drive beyond the files (logs grow while the game runs).
+/// Room left on the new drive beyond the files (logs and shaders grow while the game runs).
 const MARGIN: u64 = 512 << 20;
-/// What prepared shaders can grow to (the Shaders page says so).
-const STORE_MAX: u64 = 5 << 30;
 
-/// A move under way.
-pub struct Job {
-    from: PathBuf,
-    to: PathBuf,
-    total: u64,
-    copied: Arc<AtomicU64>,
-    cancel: Arc<AtomicBool>,
-    /// The copy and the new folder's record, then (`removing`) the old folder's removal: the
-    /// lines of what could not be removed.
-    thread: Option<JoinHandle<Result<Vec<String>, String>>>,
-    removing: bool,
-}
-
-/// Whether a move runs (Play, the preparation, the game folder's choice, updates and Uninstall
-/// wait for it).
-pub fn moving(app: &App) -> bool {
-    app.cachemove.is_some()
+/// What came of a move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    pub to: PathBuf,
+    /// The old folder couldn't go.
+    pub left: Option<PathBuf>,
 }
 
 /// The folder the processes the launcher starts use (they inherit its environment): one answer
@@ -52,59 +26,6 @@ pub fn hand_over(dir: &Path) {
     // functions call SetEnvironmentVariableW and GetEnvironmentVariableW and take std's lock as
     // well), and nothing in the launcher reads the environment through the C runtime.
     unsafe { std::env::set_var(paths::CACHE_ENV, dir) };
-}
-
-/// At the launcher's start (installed layout): a chosen folder that is not there (a drive
-/// unplugged or renamed) or a record that names none is said, with Retry once it is back or
-/// Cancel for the default folder from now on, then the folder is handed over (`hand_over`).
-/// `ask` false (layout shots): no question, the default stands in.
-pub fn startup(mut p: Paths, ask: bool) -> Paths {
-    if p.layout != Layout::Installed {
-        return p;
-    }
-    while let Some(why) = p.cache_problem() {
-        let text = format!(
-            "{why}\n\nPress Retry once it is back, or Cancel to keep prepared shaders and logs in {} from now on.",
-            Paths::default_cache().display()
-        );
-        if ask && unsafe { ui::message(std::ptr::null_mut(), &text, TITLE, MB_ICONWARNING | MB_RETRYCANCEL) } == IDRETRY {
-            p = Paths::current();
-            continue;
-        }
-        if ask {
-            if let Err(e) = paths::clear_cache_pointer(&p.user) {
-                unsafe { ui::message(std::ptr::null_mut(), &format!("{} could not be changed ({e}).", p.user.join(paths::CACHE_POINTER).display()), TITLE, MB_ICONERROR | MB_OK) };
-            }
-        }
-        // (`Paths::installed` takes the default for a named folder that is not there.)
-        p = Paths::current();
-        break;
-    }
-    if ask {
-        hand_over(&p.cache);
-    }
-    p
-}
-
-/// Why the folder cannot be moved now, if it cannot.
-fn busy(app: &App) -> Option<&'static str> {
-    let own = sys::job_processes();
-    if app.running.is_some() || sys::processes_in(&app.paths.exe_dir).iter().any(|(pid, n)| n.eq_ignore_ascii_case(paths::GAME_EXE) && !own.contains(pid)) {
-        return Some("Close the game first.");
-    }
-    if crate::shaders::running(app) {
-        return Some("The shaders are being prepared. Stop preparing them first.");
-    }
-    if crate::shaders::checking() {
-        return Some("The launcher is still checking the game. Try again in a minute.");
-    }
-    if crate::game::compressing(app) {
-        return Some("The game folder is being compressed. Wait until it is done.");
-    }
-    if crate::update::downloading(app) {
-        return Some("An update is being downloaded. Wait until it is done.");
-    }
-    None
 }
 
 /// The folder Regaliant's files go to for a picked folder, and the folder the record names: a
@@ -145,23 +66,12 @@ fn inside(a: &Path, b: &Path) -> bool {
 }
 
 /// Why Regaliant's files cannot go to `to` (from `from`), if they cannot.
-fn refuse(from: &Path, to: &Path, game: Option<&Path>, user: &Path) -> Option<String> {
+fn refuse(from: &Path, to: &Path, game: Option<&Path>, user: &Path) -> Option<&'static str> {
     if norm(to) == norm(from) {
-        return Some(format!("Prepared shaders and logs are already kept in {}.", from.display()));
+        return Some("They are in that folder already.");
     }
-    if inside(to, from) || inside(from, to) {
-        return Some(format!("{} and the current folder {} lie inside one another. Choose another folder.", to.display(), from.display()));
-    }
-    if inside(to, user) || inside(user, to) {
-        return Some(format!("{} is the settings folder or lies around it. Choose another folder.", to.display()));
-    }
-    if let Some(g) = game {
-        if inside(to, g) {
-            return Some(format!("{} is inside the game folder. Choose a folder outside it.", to.display()));
-        }
-        if inside(g, from) {
-            return Some(format!("The game folder is inside {}, so that folder cannot be moved.", from.display()));
-        }
+    if inside(to, from) || inside(from, to) || inside(to, user) || inside(user, to) || game.is_some_and(|g| inside(to, g) || inside(g, from)) {
+        return Some("That folder can't be used. Choose one apart from the game and the port.");
     }
     None
 }
@@ -229,59 +139,12 @@ fn record(user: &Path, chosen: &Path, to: &Path) -> Result<(), String> {
     r.map_err(|e| format!("{}, {e}", user.join(paths::CACHE_POINTER).display()))
 }
 
-/// Removes the old folder (only a folder named Regaliant): what could not be removed.
-fn remove_old(from: &Path) -> Vec<String> {
+/// Removes the old folder (only a folder named Regaliant). What couldn't go.
+fn remove_old(from: &Path) -> Option<PathBuf> {
     if !from.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(paths::APP_FOLDER)) {
-        return vec![format!("{} was left in place", from.display())];
+        return Some(from.to_path_buf());
     }
-    match std::fs::remove_dir_all(from) {
-        Err(e) if from.exists() => vec![format!("{}, {e}", from.display())],
-        _ => Vec::new(),
-    }
-}
-
-/// The launcher's folders after a change of the record.
-fn switched(app: &mut App, to: &Path) {
-    hand_over(to);
-    app.paths = Paths::current();
-    crate::shaders::show_folder(app);
-}
-
-/// The move's whole sequence without a window (`--test-move-cache <folder>`, a test of the
-/// launcher's package with its own APPDATA and LOCALAPPDATA): what the button does after its
-/// questions, the answers yes. The outcome as text.
-pub fn test_move(picked: &Path) -> Result<String, String> {
-    let p = Paths::current();
-    if p.layout != Layout::Installed {
-        return Err("not the installed layout".into());
-    }
-    let (chosen, to) = target(picked);
-    if let Some(why) = refuse(&p.cache, &to, p.chosen_game().as_deref(), &p.user) {
-        return Err(why);
-    }
-    if non_empty(&to) {
-        if !is_regaliant(&to) {
-            return Err(format!("{} holds other files", to.display()));
-        }
-        record(&p.user, &chosen, &to)?;
-        return Ok(format!("{} used as it is", to.display()));
-    }
-    let renamed = rename(&p.cache, &to);
-    if !renamed {
-        copy_tree(&p.cache, &to, &AtomicU64::new(0), &AtomicBool::new(false)).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&to);
-        })?;
-    }
-    if let Err(e) = record(&p.user, &chosen, &to) {
-        if renamed {
-            let _ = std::fs::rename(&to, &p.cache);
-        } else {
-            let _ = std::fs::remove_dir_all(&to);
-        }
-        return Err(e);
-    }
-    let left = if renamed { Vec::new() } else { remove_old(&p.cache) };
-    Ok(format!("{} to {}{}", if renamed { "renamed" } else { "copied" }, to.display(), if left.is_empty() { String::new() } else { format!(", not removed {}", left.join(", ")) }))
+    (std::fs::remove_dir_all(from).is_err() && from.exists()).then(|| from.to_path_buf())
 }
 
 /// Within one drive: the folder renamed to `to` (an empty `to` taken out first). False when
@@ -296,181 +159,55 @@ fn rename(from: &Path, to: &Path) -> bool {
     std::fs::rename(from, to).is_ok()
 }
 
-/// The Shaders page's "Move to another folder...".
-pub fn start(app: &mut App) {
-    if moving(app) || app.paths.layout != Layout::Installed {
-        return;
+/// The move to a folder the player picked, from its start to its end. `far` is told how far it is; it stops before the next file once `stop` says so.
+pub fn go(p: &Paths, picked: &Path, far: &(dyn Fn(f32) + Sync), stop: &AtomicBool) -> Result<Moved, Failed> {
+    let from = &p.cache;
+    let (chosen, to) = target(picked);
+    if let Some(why) = refuse(from, &to, p.chosen_game().as_deref(), &p.user) {
+        return Err(Failed(why, format!("{} was picked", to.display())));
     }
-    let say = |hwnd: HWND, t: &str, icon: MESSAGEBOX_STYLE| unsafe { ui::message(hwnd, t, TITLE, icon | MB_OK) };
-    if let Some(why) = busy(app) {
-        say(app.hwnd, why, MB_ICONINFORMATION);
-        return;
-    }
-    let Some(picked) = ui::pick_folder(app.hwnd, "Choose where to keep prepared shaders and logs") else { return };
-    let from = app.paths.cache.clone();
-    let (chosen, to) = target(&picked);
-    if let Some(why) = refuse(&from, &to, app.paths.chosen_game().as_deref(), &app.paths.user) {
-        say(app.hwnd, &why, MB_ICONWARNING);
-        return;
-    }
+    let noted = |e: String| Failed("The folder can't be changed. The disk may be full.", e);
     // (A Regaliant folder with files there already: used as it is, or left alone.)
     if non_empty(&to) {
         if !is_regaliant(&to) {
-            say(app.hwnd, &format!("{} already holds other files. Choose another folder.", to.display()), MB_ICONWARNING);
-            return;
+            return Err(Failed("That folder holds other files. Choose another one.", format!("{} was picked", to.display())));
         }
-        let t = format!("{} already holds Regaliant's prepared shaders or logs.\n\nUse that folder as it is? The files in {} stay where they are.", to.display(), from.display());
-        if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
-            return;
-        }
-        match record(&app.paths.user, &chosen, &to) {
-            Ok(()) => {
-                switched(app, &to);
-                crate::log(app, &format!("the folder for prepared shaders and logs is now {} (used as it was)", to.display()));
-                app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
-                crate::shaders::refresh(app);
-            }
-            Err(e) => {
-                say(app.hwnd, &format!("The folder could not be noted ({e})."), MB_ICONERROR);
-            }
-        }
-        return;
-    }
-    let total = tree_size(&from);
-    let free = sys::free_space(&chosen);
-    let mut t = format!("Move the prepared shaders and logs ({}) from {} to {}?", sys::gb(total), from.display(), to.display());
-    if let Some(f) = free.filter(|&f| f < STORE_MAX + MARGIN) {
-        t.push_str(&format!("\n\nThat drive has {} free, and prepared shaders can take up to 2 GB.", sys::gb(f)));
-    }
-    if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
-        return;
+        record(&p.user, &chosen, &to).map_err(noted)?;
+        return Ok(Moved { to, left: Some(from.clone()).filter(|f| non_empty(f)) });
     }
     // Within one drive: at once.
-    if rename(&from, &to) {
-        if let Err(e) = record(&app.paths.user, &chosen, &to) {
-            let back = std::fs::rename(&to, &from).is_ok();
-            let where_ = if back { from.display().to_string() } else { to.display().to_string() };
-            say(app.hwnd, &format!("The new folder could not be noted ({e}).\n\nThe prepared shaders and logs are in {where_}."), MB_ICONERROR);
-            return;
-        }
-        switched(app, &to);
-        crate::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (renamed)", from.display(), to.display()));
-        app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
-        crate::shaders::refresh(app);
-        return;
-    }
-    if free.is_some_and(|f| f < total + MARGIN) {
-        say(app.hwnd, &format!("That drive has {} free, and the files need {}. Free some space there or choose another drive.", sys::gb(free.unwrap_or(0)), sys::gb(total + MARGIN)), MB_ICONWARNING);
-        return;
-    }
-    // To another drive: copied, checked and recorded on a thread, then the old folder goes.
-    let copied = Arc::new(AtomicU64::new(0));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (f, t2, c, x, user, ch) = (from.clone(), to.clone(), copied.clone(), cancel.clone(), app.paths.user.clone(), chosen.clone());
-    let thread = std::thread::spawn(move || {
-        let r = copy_tree(&f, &t2, &c, &x).and_then(|_| if x.load(Relaxed) { Err("stopped".into()) } else { record(&user, &ch, &t2) });
-        if r.is_err() {
-            // (What it made goes: `to` was not there or empty.)
-            let _ = std::fs::remove_dir_all(&t2);
-        }
-        r.map(|_| Vec::new())
-    });
-    crate::log(app, &format!("moving the folder for prepared shaders and logs from {} to {} ({})", from.display(), to.display(), sys::gb(total)));
-    app.cachemove = Some(Job { from, to, total, copied, cancel, thread: Some(thread), removing: false });
-    unsafe { SetTimer(app.hwnd, TIMER, 250, None) };
-    app.update_play();
-    tick(app);
-}
-
-/// Stop (the Shaders page's button): the copy stops before its next file and removes what it
-/// made. The old folder's removal, once begun, goes to its end.
-pub fn stop(app: &mut App) {
-    if let Some(job) = app.cachemove.as_ref().filter(|j| !j.removing) {
-        job.cancel.store(true, Relaxed);
-        app.set_status("Stopping the move.");
-    }
-}
-
-/// Closing the launcher during a move: asked, then the move stopped and waited for. False when
-/// the player keeps the launcher open.
-pub fn end_for_close(app: &mut App) -> bool {
-    let Some(job) = app.cachemove.as_mut() else { return true };
-    if !job.removing {
-        let t = "Prepared shaders and logs are being moved. Stop and close?\n\nThey stay where they were.";
-        if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
-            return false;
-        }
-        job.cancel.store(true, Relaxed);
-    }
-    if let Some(t) = job.thread.take() {
-        let _ = t.join();
-    }
-    app.cachemove = None;
-    true
-}
-
-/// The move's progress, and its end (`TIMER`).
-pub fn tick(app: &mut App) {
-    let Some(job) = app.cachemove.as_mut() else {
-        unsafe { KillTimer(app.hwnd, TIMER) };
-        return;
-    };
-    if !job.thread.as_ref().is_some_and(|t| t.is_finished()) {
-        let (text, permille) = if job.removing {
-            (format!("Removing the old folder {}.", job.from.display()), 1000)
-        } else if job.cancel.load(Relaxed) {
-            ("Stopping the move.".to_string(), 0)
-        } else {
-            let c = job.copied.load(Relaxed);
-            (format!("Moving the prepared shaders and logs to {}, {} of {} copied.", job.to.display(), sys::gb(c), sys::gb(job.total)), (c.saturating_mul(1000) / job.total.max(1)) as u32)
-        };
-        crate::shaders::show_move(app, &text, permille);
-        return;
-    }
-    let r = job.thread.take().and_then(|t| t.join().ok()).unwrap_or_else(|| Err("the copy ended unexpectedly".into()));
-    let (from, to, stopped) = (job.from.clone(), job.to.clone(), job.cancel.load(Relaxed));
-    if !job.removing {
-        match r {
-            Ok(_) => {
-                // Copied, checked and recorded: the new folder from now on, then the old one goes.
-                switched(app, &to);
-                crate::log(app, &format!("the folder for prepared shaders and logs moved from {} to {} (copied)", from.display(), to.display()));
-                if let Some(job) = app.cachemove.as_mut() {
-                    let f = from.clone();
-                    job.removing = true;
-                    job.thread = Some(std::thread::spawn(move || Ok(remove_old(&f))));
-                }
-                tick(app);
-            }
+    if rename(from, &to) {
+        return match record(&p.user, &chosen, &to) {
+            Ok(()) => Ok(Moved { to, left: None }),
             Err(e) => {
-                finish(app);
-                if stopped {
-                    app.set_status(&format!("The move was stopped. Prepared shaders and logs stay in {}.", from.display()));
-                } else {
-                    crate::log(app, &format!("moving the folder for prepared shaders and logs to {} failed: {e}", to.display()));
-                    app.set_status("The move did not finish.");
-                    unsafe { ui::message(app.hwnd, &format!("The move did not finish ({e}).\n\nPrepared shaders and logs stay in {}.", from.display()), TITLE, MB_ICONERROR | MB_OK) };
-                }
+                let _ = std::fs::rename(&to, from);
+                Err(noted(e))
             }
-        }
-        return;
+        };
     }
-    let left = r.unwrap_or_default();
-    finish(app);
-    app.set_status(&format!("Prepared shaders and logs are now kept in {}.", to.display()));
-    if !left.is_empty() {
-        crate::log(app, &format!("the old folder could not be removed completely: {}", left.join("; ")));
-        let t = format!("Prepared shaders and logs are now kept in {}.\n\nSome files of the old folder could not be removed. You can delete {} yourself.", to.display(), from.display());
-        unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONWARNING | MB_OK) };
+    let total = tree_size(from);
+    if crate::sys::free_space(&chosen).is_some_and(|f| f < total + MARGIN) {
+        return Err(Failed("There isn't enough room there.", format!("{} has too little room for {}", chosen.display(), crate::sys::gb(total))));
     }
-}
-
-/// The move's end: the page as it was.
-fn finish(app: &mut App) {
-    unsafe { KillTimer(app.hwnd, TIMER) };
-    app.cachemove = None;
-    crate::shaders::refresh(app);
-    app.update_play();
+    // To another drive: copied, checked and recorded, then the old folder goes.
+    let (copied, done) = (AtomicU64::new(0), AtomicBool::new(false));
+    let r = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Relaxed) {
+                far(copied.load(Relaxed) as f32 / total.max(1) as f32);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        let r = copy_tree(from, &to, &copied, stop).and_then(|_| if stop.load(Relaxed) { Err("stopped".into()) } else { record(&p.user, &chosen, &to) });
+        done.store(true, Relaxed);
+        r
+    });
+    if let Err(e) = r {
+        // (What it made goes: `to` was not there or empty.)
+        let _ = std::fs::remove_dir_all(&to);
+        return Err(Failed(if stop.load(Relaxed) { "Stopped. Everything is where it was." } else { "The folder can't be moved. Everything is where it was." }, e));
+    }
+    Ok(Moved { left: remove_old(from), to })
 }
 
 #[cfg(test)]
@@ -528,8 +265,33 @@ mod tests {
         assert!(is_regaliant(&to) && !is_regaliant(&from.join("logs")));
         let stopped = d.join("stopped");
         assert_eq!(copy_tree(&from, &stopped, &AtomicU64::new(0), &AtomicBool::new(true)), Err("stopped".into()));
-        assert_eq!(remove_old(&d.join("from")), vec![format!("{} was left in place", d.join("from").display())]);
-        assert!(remove_old(&to).is_empty() && !to.exists());
+        assert_eq!(remove_old(&d.join("from")), Some(d.join("from")));
+        assert!(remove_old(&to).is_none() && !to.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_move_is_written_down_and_a_filled_folder_is_used_as_it_is() {
+        let d = tmp("go");
+        let p = Paths { layout: paths::Layout::Installed, exe_dir: d.join("port"), user: d.join("Roaming").join("Regaliant"), cache: d.join("Local").join("Regaliant"), root: None };
+        std::fs::create_dir_all(p.cache.join("shaders")).unwrap();
+        std::fs::write(p.cache.join("shaders").join("a.bin"), "x").unwrap();
+        let (none, stop) = (|_: f32| {}, AtomicBool::new(false));
+        let new = d.join("Other");
+        std::fs::create_dir_all(&new).unwrap();
+        let m = go(&p, &new, &none, &stop).unwrap();
+        assert_eq!(m, Moved { to: new.join("Regaliant"), left: None });
+        assert!(!p.cache.exists() && m.to.join("shaders").join("a.bin").is_file());
+        assert_eq!(paths::read_cache_pointer(&p.user).unwrap(), Some(m.to.clone()));
+        // The new one is this copy's from now on; back to a folder that holds other things: refused.
+        let q = Paths { cache: m.to.clone(), ..p.clone() };
+        assert_eq!(go(&q, &new, &none, &stop).unwrap_err().0, "They are in that folder already.");
+        std::fs::create_dir_all(d.join("Full").join("Regaliant")).unwrap();
+        std::fs::write(d.join("Full").join("Regaliant").join("mine.txt"), "x").unwrap();
+        assert!(go(&q, &d.join("Full"), &none, &stop).unwrap_err().0.contains("other files"));
+        // One that holds Regaliant's own files is taken as it is, and the old one stays.
+        std::fs::create_dir_all(d.join("Before").join("Regaliant").join("logs")).unwrap();
+        let m = go(&q, &d.join("Before"), &none, &stop).unwrap();
+        assert_eq!((m.left, q.cache.join("shaders").join("a.bin").is_file()), (Some(q.cache.clone()), true));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

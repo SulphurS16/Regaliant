@@ -1,0 +1,434 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, and tools/words.py looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a time, a folder.
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode
+Alt+Enter switches between a window and the whole screen.
+Render Scale
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.
+Anti-Aliasing
+Smooths edges. DLSS, FSR and XeSS also upscale.
+Upscaling
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.
+Frame Rate Limit
+The most frames per second.
+Custom Frame Rate
+The limit when Frame Rate Limit is set to Custom.
+Mouse Sensitivity
+How fast the mouse turns the camera.
+Quality Preset
+Sets detail, shadows, filtering and scale together. High is as on the PS5.
+Geometry Detail
+How finely stone and walls are shaped.
+Shadow Distance
+How far away the sun's shadows reach.
+Texture Filtering
+Keeps textures sharp at an angle.
+Texture Detail
+How much video memory textures may use.
+Sharpening
+Makes the picture crisper.
+DLSS Model
+The model DLSS works with. Default leaves the choice to NVIDIA.
+Frame Generation
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.
+Frames In Between
+Draws more frames for smoother motion when the card has time.
+Motion Blur Fix
+No Blur keeps everything sharp while the camera moves.
+Bloom
+A glow around bright lights.
+Vignette
+Darker corners of the picture.
+Needs HDR turned on in the system.
+Aspect Ratio
+The shape of the picture, from the next start.
+Monitor
+The screen the game is on.
+Resolution
+The screen's resolution in fullscreen.
+Refresh Rate
+The screen's rate in fullscreen.
+Performance Overlay
+Shows the frame rate and more in the corner.
+Invert Mouse Y
+Moving the mouse forward looks down.
+Menu & HUD Size
+The size of the menus and the HUD.
+HUD Edge Distance
+How far the HUD stays from the screen's edges.
+HUD Width
+Where the HUD sits on wide screens, from the next start.
+Button Prompts
+The buttons the menus show. Automatic follows the last device used.
+Audio Output
+Automatic follows the audio device.
+Audio Device
+The device that plays the sound.
+Controller Speaker
+Plays what the controller's speaker would say with the other sound.
+Mute in Background
+Mutes the game while another window is in front.
+Pause in Background
+Pauses the game while another window is in front.
+Skip Intro Logos
+Starts at the title screen.
+Language Region
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.
+Save Folder
+Where your saves are kept, from the next start.
+Import PS5 Saves
+Takes the saves in the PS5 Saves folder at the next start.
+# What they can be set to
+Off
+Windowed
+Borderless
+Fullscreen
+Visual Mode
+Quality
+Balanced
+Performance
+Ultra Performance
+Display Rate
+Unlimited
+Custom
+Low
+Medium
+Standard
+High
+Very High
+Ultra
+Full
+Automatic
+Reduced
+Default
+Game's Blur
+Reduced Blur
+No Blur
+Small
+Full Width
+Keyboard & Mouse
+Headphones
+Stereo
+{} Surround
+Game's Own
+Americas
+Europe
+Japan
+Asia
+Documents
+Saved Games
+Desktop
+# The other rows of the game's pages
+Settings of the PC version.
+Graphics & Display
+Quality, effects, HDR, aspect ratio and monitor.
+Controls, Sound & Saves
+Mouse, HUD, prompts, sound and saves.
+Save and Quit to Desktop
+Saves the game and returns to the desktop.
+Key Bindings
+The keys and mouse buttons for each action.
+Controller Bindings
+The controller buttons for each action.
+Press Enter, then the new key or mouse button. Esc cancels.
+Press A or Cross, then the new button. Esc cancels.
+Press a key...
+Press a button...
+Trophies
+The trophies you have and those to come.
+All Trophies
+Every trophy and what it asks for.
+How many of these you have.
+Platinum Trophies
+Gold Trophies
+Silver Trophies
+Bronze Trophies
+Platinum
+Gold
+Silver
+Bronze
+Locked
+Unlocked
+Hidden Trophy
+Its name shows once you earn it.
+Trophy Earned
+{} can't be used here.
+Frame Generation can't be used here.
+The game's own filter takes its place.
+It stays off for now.
+# Keys, buttons and what they do
+Move Forward
+Move Back
+Move Left
+Move Right
+Walk
+Roll, Dash
+Attack
+Strong Attack
+Guard
+Parry
+Two-Handed
+Use Item
+Interact
+Lock On
+Tool Belt
+Touch Pad Right
+Menu
+Next Spell
+Next Item
+Right Weapon
+Left Weapon
+Camera Up
+Camera Down
+Camera Left
+Camera Right
+Left Stick Press
+Cross
+Circle
+Square
+Triangle
+Touch Pad
+Options
+View
+D-pad Up
+D-pad Down
+D-pad Left
+D-pad Right
+Left Mouse
+Right Mouse
+Middle Mouse
+Mouse {}
+Wheel Up
+Wheel Down
+Space
+Enter
+Esc
+Tab
+Backspace
+Up Arrow
+Down Arrow
+Left Arrow
+Right Arrow
+Shift
+Left Shift
+Right Shift
+Ctrl
+Left Ctrl
+Right Ctrl
+Alt
+Left Alt
+Right Alt
+Caps Lock
+Insert
+Delete
+Home
+End
+Page Up
+Page Down
+# Boxes in the game's picture
+Enter Text
+Load Game
+Confirm
+Cancel
+Done
+Type
+Erase
+Caps
+Load
+Back
+Up/Down Choose
+Up/Down or wheel Choose
+Enter or left click Load
+Esc or right click Back
+Preparing the game for this PC
+This takes a few minutes the first time and again after a driver update.
+# The player's copy of the game
+The game's files are fine.
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.
+The game isn't in this archive. It must hold eboot.bin and sce_sys.
+The archive can't be read. It may be damaged.
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.
+This is version {}. The port needs {}.
+{} is missing.
+{} is still encrypted. The port needs decrypted files.
+{} can't be read. Copy it again.
+The folder {} is missing. The game's files aren't complete.
+The game's files are incomplete. {} is missing.
+# How the game ended
+The game was ended from outside.
+The game was started in a way it doesn't know.
+The game's files aren't right.
+The graphics card stopped answering. A current driver may help.
+The PC ran out of memory. Close other programs and try again.
+This PC's processor is too old for the game.
+The game is already running.
+Another program is in the way of the game. Close overlays and try again.
+The graphics card can't be used. Restart the PC or update its driver.
+The game couldn't start. The logs show why.
+The game stopped because of a fault. The logs show what happened.
+The port can't write to its folder. The disk may be full.
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.
+The folder for shaders and logs can't be found. Choose another one in the launcher.
+# The launcher
+Game
+Display
+Graphics
+Image
+Effects
+Controls
+Keys and Buttons
+General
+Saves
+Play
+Reset Settings
+Open Logs
+Uninstall
+Update
+Undo Update
+Join the Discord
+Game Folder
+Choose...
+Open
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.
+Choose the game on the Game page first.
+Choose the game in the launcher first.
+{} is missing. Unzip the whole download again.
+The port wasn't tested with this release, {}.
+The game's program isn't the tested one. It may not work.
+Shaders
+Make Now
+Stop
+Checking...
+The shaders are ready.
+The game makes them at its start, or do it now.
+The game's program is version {}, the launcher {}. Unzip the new version again.
+Making the shaders, {} %
+Making the shaders, {} %, {} min left
+Stopping...
+Stopped. The next time it goes on from there.
+Not all shaders could be made. The game makes the rest at its start.
+Press Play. The first start takes a few minutes.
+Archive
+Compress...
+A .zar file of the game takes a third less room.
+Choose a place outside the game's folder.
+Make an archive of the game? It needs about {}, and the folder stays as it is.
+Making the archive, {} %
+The archive is ready, {} instead of {}. Play from it from now on?
+Stopped. No archive was kept.
+The archive can't be made. The disk may be full.
+There isn't enough room there.
+Safe Mode
+Starts once with default settings, in a window.
+Check for Updates
+Looks for a new version at every start.
+Desktop Shortcut
+Start Menu Shortcut
+Menu Entry
+The shortcut can't be made.
+Graphics Card
+Graphics Driver
+Memory
+The graphics driver is too old for the game. Please update it.
+This graphics card lacks something the game needs. Surfaces will look faceted.
+The game needs a graphics card with at least 4 GB.
+This graphics card has little memory. The Low preset helps.
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.
+The game needs 16 GB of memory.
+With this much memory, keep 30 GB free on the system drive.
+This processor may be slow for the game.
+Enter a number from {} to {}.
+Download DLSS
+Download
+License
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.
+Downloading DLSS, {} %
+DLSS is ready.
+DLSS can't be put in the port's folder. Move the port to another folder.
+Shaders and Logs
+Move...
+Moving shaders and logs, {} %
+They are in the new folder now.
+They are in the new folder now. Delete the old one by hand, {}.
+They are in that folder already.
+That folder can't be used. Choose one apart from the game and the port.
+That folder holds other files. Choose another one.
+The folder can't be changed. The disk may be full.
+The folder can't be moved. Everything is where it was.
+Stopped. Everything is where it was.
+Action
+Controller
+No Key
+Reset
+Press the new key for {}. Escape keeps {}.
+Press the new button for {}. Escape keeps {}.
+All keys and buttons are back to default.
+Where your saves are kept.
+Backup
+Made
+Why
+Restore
+Back Up Now
+Import Saves
+Open Backups
+PS5 Saves
+Characters
+While Playing
+By Hand
+Before an Import
+Before a Restore
+Restore {} from {}? What it replaces is backed up first.
+The backup is back. What it replaced was backed up.
+The backup can't be put back. Nothing was changed.
+All saves are backed up.
+There are no saves yet.
+The saves can't be backed up. The disk may be full.
+The saves are there already.
+The saves were copied there.
+The saves in that folder are used from now on.
+The saves can't be copied there.
+There is no save in that folder.
+Not all saves could be imported.
+The saves are imported.
+The saves are imported. The ones they replaced are backed up.
+Put all settings and keys back to default?
+All settings are back to default.
+The settings can't be read now.
+The settings can't be written. The disk may be full.
+There are no logs yet.
+Report It
+Close
+OK
+Yes
+No
+Start
+Try Again
+The game is running.
+The game can't be started.
+Close the game first.
+The game didn't end properly last time. Safe Mode may help.
+The launcher isn't done yet. Stop and close?
+The launcher can't open its window. Unzip the whole download again.
+The settings and saves of the earlier version are here.
+Not all of the earlier version could be taken over. It is still there.
+Taking over the shaders, {} %
+Remove the port from this PC? The game's files stay.
+Delete saves too
+The port is removed.
+The port is removed. Delete what is left by hand. {}
+# Updates
+Version {} is out.
+Downloading version {}, {} %
+Installing...
+Version {} is installed.
+The download stopped. Try again later.
+The download isn't right. Nothing was changed.
+The update can't be written. The disk may be full.
+The update can't be installed. Close other programs and try again.
+The port's folder can't be changed. Get the new version from its page.
+The new version didn't start. The old one is back.
+The new version didn't start. Get it from its page and unzip it here.
+The old version can't be put back. Close other programs and try again.
+The old version isn't there any more.
+The update was interrupted. The old version is back.
+The update was interrupted. Close other programs and start the launcher again.

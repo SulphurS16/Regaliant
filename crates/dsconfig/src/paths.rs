@@ -66,7 +66,7 @@ pub fn read_cache_pointer(user: &Path) -> Result<Option<PathBuf>, String> {
 pub fn write_cache_pointer(user: &Path, folder: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(user)?;
     let text = format!(
-        "# Where Regaliant keeps its prepared shaders, logs and the game's runtime folders\r\n# (the launcher's Move on the Shaders page; its files are in a Regaliant folder there).\r\nfolder = {}\r\n",
+        "# Where Regaliant keeps its prepared shaders, logs and the game's runtime folders\r\n# (the launcher's Move on its General page; its files are in a Regaliant folder there).\r\nfolder = {}\r\n",
         folder.display()
     );
     std::fs::write(user.join(CACHE_POINTER), text)
@@ -180,12 +180,16 @@ impl Paths {
     /// Why the folder `CACHE_POINTER` names cannot be used (installed layout, not handed over by the
     /// launcher): the default would otherwise take its place without a word.
     pub fn cache_problem(&self) -> Option<String> {
+        self.cache_fault().map(|f| f.0)
+    }
+    /// The same, with what the file itself has wrong for a log.
+    pub fn cache_fault(&self) -> Option<(String, String)> {
         if self.layout != Layout::Installed || std::env::var_os(CACHE_ENV).is_some_and(|v| !v.is_empty()) {
             return None;
         }
         match read_cache_pointer(&self.user) {
-            Ok(Some(d)) if !d.is_dir() => Some(format!("The folder for prepared shaders and logs, {}, is not there. Its drive may be unplugged or renamed.", d.display())),
-            Err(e) => Some(e),
+            Ok(Some(d)) if !d.is_dir() => Some((format!("The folder {} isn't there. Connect its drive, or choose another one in the launcher.", d.display()), "it is not there".into())),
+            Err(e) => Some(("The folder for shaders and logs can't be found. Choose another one in the launcher.".into(), e)),
             _ => None,
         }
     }
@@ -433,11 +437,11 @@ mod tests {
             let p = Paths { layout: Layout::Installed, exe_dir: tmp.clone(), user: tmp.clone(), cache: Paths::default_cache(), root: None };
             assert!(p.cache_problem().is_some_and(|w| w.contains("E:\\Data\\Regaliant") && w.ends_with('.')));
             write_cache_pointer(&tmp, &tmp).unwrap();
-            assert_eq!(p.cache_problem(), Some(format!("The folder for prepared shaders and logs, {}, is not there. Its drive may be unplugged or renamed.", tmp.join(APP_FOLDER).display())));
+            assert_eq!(p.cache_problem(), Some(format!("The folder {} isn't there. Connect its drive, or choose another one in the launcher.", tmp.join(APP_FOLDER).display())));
             std::fs::create_dir_all(tmp.join(APP_FOLDER)).unwrap();
             assert_eq!(p.cache_problem(), None);
             std::fs::write(&f, "folder = Games\r\n").unwrap();
-            assert!(p.cache_problem().is_some_and(|w| w.contains("not a full path")));
+            assert!(p.cache_fault().is_some_and(|w| w.0.contains("can't be found") && w.1.contains("not a full path")));
         }
         clear_cache_pointer(&tmp).unwrap();
         clear_cache_pointer(&tmp).unwrap();

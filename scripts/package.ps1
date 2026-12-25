@@ -1,7 +1,8 @@
 # Builds the player package:
-#   dist\Regaliant-<version>\     regaliant.exe, regaliant-launcher.exe, README.txt, upscalers\
+#   dist\Regaliant-<version>\     regaliant.exe, regaliant-launcher.exe, SDL3.dll, README.txt, upscalers\
 #   dist\Regaliant-<version>.zip  (the same files, no top folder)
-# (regaliant.exe is the runtime the build names dsport.exe.)
+# (regaliant.exe is the runtime the build names dsport.exe. SDL3.dll, which the launcher's window needs, is SDL's own release
+# built by tools\sdl\build.sh into local-data\sdl3\out.)
 # README.txt is the player README (with the port's copyright and license notice), then the
 # third-party notices of the two programs (THIRD_PARTY_NOTICES.txt, made by scripts\notices.py
 # from what was just built), then the text of the port's license, the GNU GPL version 3.
@@ -22,6 +23,8 @@
 param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY)
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
+# (A launcher that takes a test's updates, or says another version, is for no player: crates\launcher\build.rs.)
+foreach ($v in 'REGALIANT_TEST_UPDATE_KEY', 'REGALIANT_TEST_VERSION') { if (Test-Path "Env:$v") { Write-Host "$v is set: no package with it"; exit 1 } }
 $ver = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 # The project-local Cargo cache when there is one (scripts\cargo.ps1), else the user's.
 $cargoHome = Join-Path $root '.cargo-home'
@@ -85,10 +88,12 @@ foreach ($f in $programs.Keys) {
   Copy-Item $src (Join-Path $out $f) -ErrorAction Stop
   if ((Get-FileHash $src).Hash -ne (Get-FileHash (Join-Path $out $f)).Hash) { Write-Host "$f was not copied whole"; exit 1 }
 }
+$sdl = Join-Path $root 'local-data\sdl3\out\SDL3.dll'
+if (-not (Test-Path $sdl)) { Write-Host "missing $sdl (run tools/sdl/build.sh)"; exit 1 }
+Copy-Item $sdl $out -ErrorAction Stop
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
-# nvngx_dlss.dll, its frame generation, nvngx_dlssg.dll, and Reflex's Vulkan library,
-# NvLowLatencyVk.dll, are not among them: they are under NVIDIA's own licenses, so players add
-# their own (the launcher downloads them on consent).
+# nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
+# NVIDIA's own license, so players add their own (the launcher downloads them on consent).
 $upNames = @(
   'libxess.dll', 'libxess.license.txt', 'libxess.third-party-programs.txt',
   'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll', 'fidelityfx.license.md'
@@ -111,7 +116,7 @@ if (-not $NoUpscalers) {
 $needles = @($root, $root.Replace('\', '/'), $cargoHome, $env:USERPROFILE) | Where-Object { $_ }
 if ($env:USERNAME -and $env:USERNAME.Length -ge 4) { $needles += "\$($env:USERNAME)\" }
 $words = @($env:COMPUTERNAME) | Where-Object { $_ }
-foreach ($f in $programs.Keys) {
+foreach ($f in @($programs.Keys) + 'SDL3.dll') {
   $bytes = [IO.File]::ReadAllBytes((Join-Path $out $f))
   $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes).ToLowerInvariant()
   $wide = [Text.Encoding]::Unicode.GetString($bytes).ToLowerInvariant()
@@ -160,9 +165,13 @@ $player[1] = '=' * $player[0].Length
 $readme = ($player -join "`n") + "`n`n`n$rule`nThird-party notices`n$rule`n`n" + (& $read (Join-Path $root 'THIRD_PARTY_NOTICES.txt')) + "`n`n`n$rule`nLicense: GNU General Public License, version 3`n$rule`n`n" + (& $read $license) + "`n"
 [IO.File]::WriteAllText((Join-Path $out 'README.txt'), $readme.Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
 # Allowlist: nothing else may be in the package.
-$allowed = @($programs.Keys) + @('README.txt') + @($upNames | ForEach-Object { "upscalers\$_" })
+$allowed = @($programs.Keys) + @('SDL3.dll', 'README.txt') + @($upNames | ForEach-Object { "upscalers\$_" })
 $extra = @(Get-ChildItem -Recurse -File $out | Where-Object { $allowed -notcontains $_.FullName.Substring($out.Length + 1) })
 if ($extra.Count -gt 0) { Write-Host "unexpected files in the package: $($extra.FullName -join ', ')"; exit 1 }
+# (And each of them is one the launcher knows as its package's: it takes those out for an update, for Undo Update and to uninstall.)
+$known = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'crates\launcher\src\uninstall.rs')), 'PACKAGE_FILES: &\[&str\] = &\[(.*?)\];', 'Singleline').Groups[1].Value.Replace('\\', '\')
+$strange = @($allowed | Where-Object { $_ -ne 'regaliant-launcher.exe' -and -not $known.Contains("`"$_`"") })
+if ($strange.Count -gt 0) { Write-Host "the launcher doesn't know these as the package's (uninstall.rs, PACKAGE_FILES): $($strange -join ', ')"; exit 1 }
 # The symbols: the programs as built and their PDBs, beside the package (tools\symbolize.ps1 reads
 # a player's log's stacks with them), named by the build id the game's log gives (its PDB's GUID
 # and age, from the program's debug directory).

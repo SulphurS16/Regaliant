@@ -1,0 +1,433 @@
+# Thai words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode	โหมดหน้าต่าง
+Alt+Enter switches between a window and the whole screen.	กด Alt+Enter เพื่อสลับระหว่างหน้าต่างกับเต็มจอ
+Render Scale	สเกลการเรนเดอร์
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	ยิ่งต่ำยิ่งเร็ว ยิ่งสูงยิ่งคมชัด เมื่อใช้ DLSS, FSR หรือ XeSS จะใช้ค่าการอัปสเกลแทน
+Anti-Aliasing	การลดรอยหยัก
+Smooths edges. DLSS, FSR and XeSS also upscale.	ทำให้ขอบเรียบเนียน DLSS, FSR และ XeSS ช่วยอัปสเกลด้วย
+Upscaling	การอัปสเกล
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	ขนาดที่ DLSS, FSR และ XeSS ใช้วาดภาพ ประสิทธิภาพเร็วกว่า คุณภาพคมชัดกว่า
+Frame Rate Limit	จำกัดเฟรมเรต
+The most frames per second.	จำนวนเฟรมต่อวินาทีสูงสุด
+Custom Frame Rate	เฟรมเรตกำหนดเอง
+The limit when Frame Rate Limit is set to Custom.	ขีดจำกัดเมื่อจำกัดเฟรมเรตตั้งเป็นกำหนดเอง
+Mouse Sensitivity	ความไวของเมาส์
+How fast the mouse turns the camera.	ความเร็วในการหมุนมุมกล้องด้วยเมาส์
+Quality Preset	พรีเซ็ตคุณภาพ
+Sets detail, shadows, filtering and scale together. High is as on the PS5.	ตั้งรายละเอียด เงา การกรอง และสเกลพร้อมกัน สูงเท่ากับบน PS5
+Geometry Detail	รายละเอียดรูปทรง
+How finely stone and walls are shaped.	ความละเอียดของรูปทรงหินและกำแพง
+Shadow Distance	ระยะแสดงเงา
+How far away the sun's shadows reach.	ระยะไกลสุดที่แสดงเงาจากแสงอาทิตย์
+Texture Filtering	การกรองพื้นผิว
+Keeps textures sharp at an angle.	ทำให้พื้นผิวที่มองจากมุมเอียงยังคงคมชัด
+Texture Detail	รายละเอียดพื้นผิว
+How much video memory textures may use.	ปริมาณหน่วยความจำวิดีโอที่พื้นผิวใช้ได้
+Sharpening	เพิ่มความคมชัด
+Makes the picture crisper.	ทำให้ภาพคมชัดยิ่งขึ้น
+DLSS Model	โมเดล DLSS
+The model DLSS works with. Default leaves the choice to NVIDIA.	โมเดลที่ DLSS ใช้ ค่าเริ่มต้นให้ NVIDIA เป็นผู้เลือก
+Frame Generation	การสร้างเฟรม
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	แสดงเฟรมที่สร้างขึ้นระหว่างเฟรมของเกม 3x และ 4x ต้องใช้การ์ด RTX 50
+Frames In Between	แทรกเฟรม
+Draws more frames for smoother motion when the card has time.	สร้างเฟรมเพิ่มเพื่อให้ภาพลื่นไหลขึ้น เมื่อการ์ดจอมีเวลาเหลือ
+Motion Blur Fix	แก้ไขโมชันเบลอ
+No Blur keeps everything sharp while the camera moves.	ไม่มีเบลอช่วยให้ทุกอย่างคมชัดขณะกล้องเคลื่อนไหว
+Bloom	แสงฟุ้ง
+A glow around bright lights.	แสงเรืองรอบบริเวณที่สว่างจ้า
+Vignette	วิกเนต
+Darker corners of the picture.	ทำให้มุมภาพมืดลง
+Needs HDR turned on in the system.	ต้องเปิดใช้ HDR ในระบบก่อน
+Aspect Ratio	อัตราส่วนภาพ
+The shape of the picture, from the next start.	รูปทรงของภาพ มีผลเมื่อเปิดครั้งถัดไป
+Monitor	จอภาพ
+The screen the game is on.	จอที่ใช้แสดงเกม
+Resolution	ความละเอียด
+The screen's resolution in fullscreen.	ความละเอียดของจอเมื่อเต็มจอ
+Refresh Rate	อัตราการรีเฟรช
+The screen's rate in fullscreen.	อัตราการรีเฟรชของจอเมื่อเล่นแบบเต็มจอ
+Performance Overlay	แสดงข้อมูลประสิทธิภาพ
+Shows the frame rate and more in the corner.	แสดงเฟรมเรตและข้อมูลอื่นๆ ที่มุมจอ
+Invert Mouse Y	กลับด้านเมาส์แกน Y
+Moving the mouse forward looks down.	เลื่อนเมาส์ไปข้างหน้าแล้วกล้องจะก้มลง
+Menu & HUD Size	ขนาดเมนูและ HUD
+The size of the menus and the HUD.	ขนาดของเมนูและ HUD
+HUD Edge Distance	ระยะห่างของ HUD จากขอบจอ
+How far the HUD stays from the screen's edges.	HUD อยู่ห่างจากขอบจอมากแค่ไหน
+HUD Width	ความกว้างของ HUD
+Where the HUD sits on wide screens, from the next start.	ตำแหน่งของ HUD บนจอกว้าง มีผลเมื่อเปิดครั้งถัดไป
+Button Prompts	สัญลักษณ์ปุ่ม
+The buttons the menus show. Automatic follows the last device used.	ปุ่มที่แสดงในเมนู โหมดอัตโนมัติจะแสดงตามอุปกรณ์ที่ใช้ล่าสุด
+Audio Output	เอาต์พุตเสียง
+Automatic follows the audio device.	โหมดอัตโนมัติจะปรับตามอุปกรณ์เสียง
+Audio Device	อุปกรณ์เสียง
+The device that plays the sound.	อุปกรณ์ที่ใช้เล่นเสียง
+Controller Speaker	ลำโพงของคอนโทรลเลอร์
+Plays what the controller's speaker would say with the other sound.	เล่นเสียงจากลำโพงของคอนโทรลเลอร์รวมกับเสียงอื่น
+Mute in Background	ปิดเสียงเมื่ออยู่เบื้องหลัง
+Mutes the game while another window is in front.	ปิดเสียงเกมขณะที่หน้าต่างอื่นอยู่ด้านหน้า
+Pause in Background	หยุดชั่วคราวเมื่ออยู่เบื้องหลัง
+Pauses the game while another window is in front.	หยุดเกมชั่วคราวขณะที่หน้าต่างอื่นอยู่ด้านหน้า
+Skip Intro Logos	ข้ามโลโก้เปิดเกม
+Starts at the title screen.	เริ่มที่หน้าจอไตเติลทันที
+Language Region	ภูมิภาคของภาษา
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	ภาษาที่เกมมีให้เลือก มีผลเมื่อเปิดครั้งถัดไป เอเชียมีภาษาไทย เกาหลี และจีน
+Save Folder	โฟลเดอร์เซฟ
+Where your saves are kept, from the next start.	ที่เก็บไฟล์เซฟ มีผลเมื่อเปิดครั้งถัดไป
+Import PS5 Saves	นำเข้าเซฟ PS5
+Takes the saves in the PS5 Saves folder at the next start.	นำเข้าไฟล์เซฟจากโฟลเดอร์ PS5 Saves เมื่อเปิดครั้งถัดไป
+# What they can be set to
+Off	ปิด
+Windowed	หน้าต่าง
+Borderless	หน้าต่างไร้ขอบ
+Fullscreen	เต็มจอ
+Visual Mode	โหมดของภาพ
+Quality	คุณภาพ
+Balanced	สมดุล
+Performance	ประสิทธิภาพ
+Ultra Performance	ประสิทธิภาพสูงสุด
+Display Rate	ตามอัตราของจอ
+Unlimited	ไม่จำกัด
+Custom	กำหนดเอง
+Low	ต่ำ
+Medium	ปานกลาง
+Standard	มาตรฐาน
+High	สูง
+Very High	สูงมาก
+Ultra	สูงสุด
+Full	เต็ม
+Automatic	อัตโนมัติ
+Reduced	ลดลง
+Default	ค่าเริ่มต้น
+Game's Blur	เบลอของเกม
+Reduced Blur	ลดเบลอ
+No Blur	ไม่มีเบลอ
+Small	เล็ก
+Full Width	เต็มความกว้าง
+Keyboard & Mouse	คีย์บอร์ดและเมาส์
+Headphones	หูฟัง
+Stereo	สเตอริโอ
+{} Surround	เซอร์ราวด์ {}
+Game's Own	ตามเกม
+Americas	อเมริกา
+Europe	ยุโรป
+Japan	ญี่ปุ่น
+Asia	เอเชีย
+Documents	เอกสาร
+Saved Games	เกมที่บันทึกไว้
+Desktop	เดสก์ท็อป
+# The other rows of the game's pages
+Settings of the PC version.	การตั้งค่าของเวอร์ชัน PC
+Graphics & Display	กราฟิกและการแสดงผล
+Quality, effects, HDR, aspect ratio and monitor.	คุณภาพ เอฟเฟกต์ HDR อัตราส่วนภาพ และจอภาพ
+Controls, Sound & Saves	การควบคุม เสียง และเซฟ
+Mouse, HUD, prompts, sound and saves.	เมาส์ HUD สัญลักษณ์ปุ่ม เสียง และเซฟ
+Save and Quit to Desktop	บันทึกและออกไปเดสก์ท็อป
+Saves the game and returns to the desktop.	บันทึกเกมและกลับไปที่เดสก์ท็อป
+Key Bindings	การตั้งค่าปุ่ม
+The keys and mouse buttons for each action.	ปุ่มคีย์บอร์ดและเมาส์ของแต่ละการกระทำ
+Controller Bindings	ปุ่มคอนโทรลเลอร์
+The controller buttons for each action.	ปุ่มคอนโทรลเลอร์ของแต่ละการกระทำ
+Press Enter, then the new key or mouse button. Esc cancels.	กด Enter แล้วกดปุ่มใหม่หรือปุ่มเมาส์ใหม่ กด Esc เพื่อยกเลิก
+Press A or Cross, then the new button. Esc cancels.	กด A หรือปุ่มกากบาท แล้วกดปุ่มใหม่ กด Esc เพื่อยกเลิก
+Press a key...	กดคีย์ที่ต้องการ...
+Press a button...	กดปุ่มที่ต้องการ...
+Trophies	ถ้วยรางวัล
+The trophies you have and those to come.	ถ้วยรางวัลที่ได้รับแล้วและที่ยังไม่ได้รับ
+All Trophies	ถ้วยรางวัลทั้งหมด
+Every trophy and what it asks for.	ถ้วยรางวัลทุกใบและเงื่อนไข
+How many of these you have.	จำนวนที่คุณได้รับแล้ว
+Platinum Trophies	ถ้วยรางวัลแพลทินัม
+Gold Trophies	ถ้วยรางวัลทอง
+Silver Trophies	ถ้วยรางวัลเงิน
+Bronze Trophies	ถ้วยรางวัลทองแดง
+Platinum	แพลทินัม
+Gold	ทอง
+Silver	เงิน
+Bronze	ทองแดง
+Locked	ยังไม่ได้รับ
+Unlocked	ได้รับแล้ว
+Hidden Trophy	ถ้วยรางวัลที่ซ่อนอยู่
+Its name shows once you earn it.	ชื่อจะแสดงเมื่อคุณได้รับถ้วยรางวัลนี้
+Trophy Earned	ได้รับถ้วยรางวัล
+{} can't be used here.	ใช้ {} บนเครื่องนี้ไม่ได้
+Frame Generation can't be used here.	ใช้การสร้างเฟรมที่นี่ไม่ได้
+The game's own filter takes its place.	จะใช้ฟิลเตอร์ของเกมแทน
+It stays off for now.	ยังคงปิดไว้ก่อน
+# Keys, buttons and what they do
+Move Forward	เคลื่อนที่ไปข้างหน้า
+Move Back	เคลื่อนที่ไปข้างหลัง
+Move Left	เคลื่อนที่ไปทางซ้าย
+Move Right	เคลื่อนที่ไปทางขวา
+Walk	เดิน
+Roll, Dash	กลิ้ง วิ่ง
+Attack	โจมตี
+Strong Attack	โจมตีรุนแรง
+Guard	ป้องกัน
+Parry	ปัดป้อง
+Two-Handed	โหมดสองมือ
+Use Item	ใช้ไอเท็ม
+Interact	โต้ตอบ
+Lock On	ล็อกเป้าหมาย
+Tool Belt	เข็มขัดอุปกรณ์
+Touch Pad Right	ทัชแพดขวา
+Menu	เมนู
+Next Spell	เวทมนตร์ถัดไป
+Next Item	ไอเท็มถัดไป
+Right Weapon	อาวุธมือขวา
+Left Weapon	อาวุธมือซ้าย
+Camera Up	หมุนกล้องขึ้น
+Camera Down	หมุนกล้องลง
+Camera Left	หมุนกล้องไปทางซ้าย
+Camera Right	หมุนกล้องไปทางขวา
+Left Stick Press	กดก้านซ้าย
+Cross	ปุ่มกากบาท
+Circle	ปุ่มวงกลม
+Square	ปุ่มสี่เหลี่ยม
+Triangle	ปุ่มสามเหลี่ยม
+Touch Pad	ทัชแพด
+Options	Options
+View	View
+D-pad Up	ปุ่มทิศทางขึ้น
+D-pad Down	ปุ่มทิศทางลง
+D-pad Left	ปุ่มทิศทางซ้าย
+D-pad Right	ปุ่มทิศทางขวา
+Left Mouse	เมาส์ซ้าย
+Right Mouse	เมาส์ขวา
+Middle Mouse	เมาส์กลาง
+Mouse {}	เมาส์ {}
+Wheel Up	เลื่อนล้อเมาส์ขึ้น
+Wheel Down	เลื่อนล้อเมาส์ลง
+Space	สเปซบาร์
+Enter	Enter
+Esc	Esc
+Tab	Tab
+Backspace	Backspace
+Up Arrow	ลูกศรขึ้น
+Down Arrow	ลูกศรลง
+Left Arrow	ลูกศรซ้าย
+Right Arrow	ลูกศรขวา
+Shift	Shift
+Left Shift	Shift ซ้าย
+Right Shift	Shift ขวา
+Ctrl	Ctrl
+Left Ctrl	Ctrl ซ้าย
+Right Ctrl	Ctrl ขวา
+Alt	Alt
+Left Alt	Alt ซ้าย
+Right Alt	Alt ขวา
+Caps Lock	Caps Lock
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+# Boxes in the game's picture
+Enter Text	ป้อนข้อความ
+Load Game	โหลดเกม
+Confirm	ยืนยัน
+Cancel	ยกเลิก
+Done	เสร็จสิ้น
+Type	พิมพ์
+Erase	ลบ
+Caps	Caps
+Load	โหลด
+Back	กลับ
+Up/Down Choose	ขึ้น/ลง เลือก
+Up/Down or wheel Choose	ขึ้น/ลง หรือลูกกลิ้ง เลือก
+Enter or left click Load	Enter หรือคลิกซ้าย โหลด
+Esc or right click Back	Esc หรือคลิกขวา กลับ
+Preparing the game for this PC	กำลังเตรียมเกมสำหรับ PC นี้
+This takes a few minutes the first time and again after a driver update.	ใช้เวลาสองสามนาทีในครั้งแรกและหลังอัปเดตไดรเวอร์
+# The player's copy of the game
+The game's files are fine.	ไฟล์เกมปกติดี
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	ไม่มีเกมในโฟลเดอร์นี้ เลือกโฟลเดอร์ที่มี eboot.bin และ sce_sys
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	ไม่มีเกมในไฟล์บีบอัดนี้ ต้องมี eboot.bin และ sce_sys
+The archive can't be read. It may be damaged.	อ่านไฟล์บีบอัดไม่ได้ ไฟล์อาจเสียหาย
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	นี่เป็นเกมอื่น {} เวอร์ชัน PC ต้องใช้ Demon's Souls รหัส PPSA01341 หรือ PPSA01342
+This is version {}. The port needs {}.	นี่คือเกมเวอร์ชัน {} แต่เวอร์ชัน PC ต้องใช้ {}
+{} is missing.	ไม่พบไฟล์ {}
+{} is still encrypted. The port needs decrypted files.	ไฟล์ {} ยังเข้ารหัสอยู่ เวอร์ชัน PC ต้องใช้ไฟล์ที่ถอดรหัสแล้ว
+{} can't be read. Copy it again.	อ่าน {} ไม่ได้ โปรดคัดลอกใหม่
+The folder {} is missing. The game's files aren't complete.	ไม่พบโฟลเดอร์ {} ไฟล์ของเกมไม่ครบ
+The game's files are incomplete. {} is missing.	ไฟล์ของเกมไม่ครบ ไม่พบ {}
+# How the game ended
+The game was ended from outside.	เกมถูกปิดจากภายนอก
+The game was started in a way it doesn't know.	เกมถูกเปิดด้วยวิธีที่ไม่รู้จัก
+The game's files aren't right.	ไฟล์เกมไม่ถูกต้อง
+The graphics card stopped answering. A current driver may help.	การ์ดจอหยุดตอบสนอง การอัปเดตไดรเวอร์อาจช่วยได้
+The PC ran out of memory. Close other programs and try again.	หน่วยความจำของ PC ไม่พอ ปิดโปรแกรมอื่นแล้วลองอีกครั้ง
+This PC's processor is too old for the game.	ซีพียูของ PC นี้เก่าเกินไปสำหรับเกมนี้
+The game is already running.	เกมกำลังทำงานอยู่แล้ว
+Another program is in the way of the game. Close overlays and try again.	มีโปรแกรมอื่นรบกวนเกม ปิดโอเวอร์เลย์แล้วลองอีกครั้ง
+The graphics card can't be used. Restart the PC or update its driver.	ใช้การ์ดจอไม่ได้ รีสตาร์ต PC หรืออัปเดตไดรเวอร์
+The game couldn't start. The logs show why.	เปิดเกมไม่ได้ ดูสาเหตุได้ในไฟล์ log
+The game stopped because of a fault. The logs show what happened.	เกมหยุดเพราะข้อผิดพลาด บันทึกแสดงสิ่งที่เกิดขึ้น
+The port can't write to its folder. The disk may be full.	เวอร์ชัน PC เขียนไฟล์ลงโฟลเดอร์ของตัวเองไม่ได้ ดิสก์อาจเต็ม
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	ไม่พบโฟลเดอร์ {} เชื่อมต่อไดรฟ์ หรือเลือกโฟลเดอร์อื่นในตัวเปิดเกม
+The folder for shaders and logs can't be found. Choose another one in the launcher.	ไม่พบโฟลเดอร์ของเชเดอร์และบันทึก เลือกโฟลเดอร์อื่นในตัวเปิดเกม
+# The launcher
+Game	เกม
+Display	การแสดงผล
+Graphics	กราฟิก
+Image	ภาพ
+Effects	เอฟเฟกต์
+Controls	การควบคุม
+Keys and Buttons	คีย์และปุ่ม
+General	ทั่วไป
+Saves	ไฟล์เซฟ
+Play	เล่น
+Reset Settings	รีเซ็ตการตั้งค่า
+Open Logs	เปิดบันทึก
+Uninstall	ถอนการติดตั้ง
+Update	อัปเดต
+Undo Update	ย้อนการอัปเดต
+Join the Discord	เข้าร่วม Discord
+Game Folder	โฟลเดอร์เกม
+Choose...	เลือก...
+Open	เปิด
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	เลือกโฟลเดอร์หรือไฟล์ .zar ของเกมที่เป็นของคุณ เวอร์ชัน {} ที่ถอดรหัสแล้ว
+Choose the game on the Game page first.	เลือกเกมในหน้าเกมก่อน
+Choose the game in the launcher first.	เลือกเกมในตัวเปิดเกมก่อน
+{} is missing. Unzip the whole download again.	ไม่พบ {} แตกไฟล์ที่ดาวน์โหลดทั้งหมดใหม่
+The port wasn't tested with this release, {}.	เวอร์ชัน PC ยังไม่ได้ทดสอบกับรุ่นนี้ {}
+The game's program isn't the tested one. It may not work.	โปรแกรมของเกมไม่ใช่ตัวที่ทดสอบไว้ อาจใช้งานไม่ได้
+Shaders	เชเดอร์
+Make Now	สร้างตอนนี้
+Stop	หยุด
+Checking...	กำลังตรวจสอบ...
+The shaders are ready.	เชเดอร์พร้อมแล้ว
+The game makes them at its start, or do it now.	เกมจะสร้างเมื่อเปิด หรือสร้างตอนนี้ก็ได้
+The game's program is version {}, the launcher {}. Unzip the new version again.	โปรแกรมของเกมเป็นเวอร์ชัน {} ตัวเปิดเกมเป็น {} แตกไฟล์เวอร์ชันใหม่อีกครั้ง
+Making the shaders, {} %	กำลังสร้างเชเดอร์ {} %
+Making the shaders, {} %, {} min left	กำลังสร้างเชเดอร์ {} % เหลือ {} นาที
+Stopping...	กำลังหยุด...
+Stopped. The next time it goes on from there.	หยุดแล้ว ครั้งหน้าจะทำต่อจากตรงนี้
+Not all shaders could be made. The game makes the rest at its start.	สร้างเชเดอร์บางส่วนไม่ได้ เกมจะสร้างส่วนที่เหลือเมื่อเปิด
+Press Play. The first start takes a few minutes.	กดเล่น การเปิดครั้งแรกใช้เวลาสองสามนาที
+Archive	ไฟล์บีบอัด
+Compress...	บีบอัด...
+A .zar file of the game takes a third less room.	ไฟล์ .zar ของเกมใช้พื้นที่น้อยลงหนึ่งในสาม
+Choose a place outside the game's folder.	เลือกตำแหน่งนอกโฟลเดอร์ของเกม
+Make an archive of the game? It needs about {}, and the folder stays as it is.	ต้องการบีบอัดเกมหรือไม่ ต้องใช้พื้นที่ราว {} และโฟลเดอร์เดิมจะยังอยู่
+Making the archive, {} %	กำลังบีบอัดเกม {} %
+The archive is ready, {} instead of {}. Play from it from now on?	ไฟล์บีบอัดพร้อมแล้ว {} จากเดิม {} จะเล่นจากไฟล์นี้ต่อไปหรือไม่
+Stopped. No archive was kept.	หยุดแล้ว ไม่ได้เก็บไฟล์บีบอัดไว้
+The archive can't be made. The disk may be full.	สร้างไฟล์บีบอัดไม่ได้ ดิสก์อาจเต็ม
+There isn't enough room there.	ที่นั่นมีพื้นที่ไม่พอ
+Safe Mode	โหมดปลอดภัย
+Starts once with default settings, in a window.	เปิดหนึ่งครั้งด้วยค่าเริ่มต้นในหน้าต่าง
+Check for Updates	ตรวจหาการอัปเดต
+Looks for a new version at every start.	ค้นหาเวอร์ชันใหม่ทุกครั้งที่เปิด
+Desktop Shortcut	ทางลัดบนเดสก์ท็อป
+Start Menu Shortcut	ทางลัดในเมนูเริ่มต้น
+Menu Entry	ทางลัดในเมนูแอป
+The shortcut can't be made.	สร้างทางลัดไม่ได้
+Graphics Card	การ์ดจอ
+Graphics Driver	ไดรเวอร์การ์ดจอ
+Memory	หน่วยความจำ
+The graphics driver is too old for the game. Please update it.	ไดรเวอร์การ์ดจอเก่าเกินไปสำหรับเกม โปรดอัปเดต
+This graphics card lacks something the game needs. Surfaces will look faceted.	การ์ดจอนี้ขาดสิ่งที่เกมต้องใช้ พื้นผิวจะดูเป็นเหลี่ยม
+The game needs a graphics card with at least 4 GB.	เกมต้องใช้การ์ดจอที่มีอย่างน้อย 4 GB
+This graphics card has little memory. The Low preset helps.	การ์ดจอนี้มีหน่วยความจำน้อย พรีเซ็ตต่ำช่วยได้
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	เวอร์ชัน PC ยังไม่ได้ทดสอบบนการ์ด AMD และ Intel โปรดบอกเราว่าทำงานอย่างไร
+The game needs 16 GB of memory.	เกมต้องใช้หน่วยความจำ 16 GB
+With this much memory, keep 30 GB free on the system drive.	ด้วยหน่วยความจำเท่านี้ โปรดเหลือพื้นที่ 30 GB ในไดรฟ์ระบบ
+This processor may be slow for the game.	โปรเซสเซอร์นี้อาจช้าสำหรับเกม
+Enter a number from {} to {}.	ป้อนตัวเลขตั้งแต่ {} ถึง {}
+Download DLSS	ดาวน์โหลด DLSS
+Download	ดาวน์โหลด
+License	สัญญาอนุญาต
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	ดาวน์โหลด DLSS จาก NVIDIA หรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
+Downloading DLSS, {} %	กำลังดาวน์โหลด DLSS, {} %
+DLSS is ready.	DLSS พร้อมใช้งานแล้ว
+DLSS can't be put in the port's folder. Move the port to another folder.	วาง DLSS ในโฟลเดอร์ของเวอร์ชัน PC ไม่ได้ ย้ายไปโฟลเดอร์อื่น
+Shaders and Logs	เชเดอร์และบันทึก
+Move...	ย้าย...
+Moving shaders and logs, {} %	กำลังย้ายเชเดอร์และบันทึก {} %
+They are in the new folder now.	อยู่ในโฟลเดอร์ใหม่แล้ว
+They are in the new folder now. Delete the old one by hand, {}.	อยู่ในโฟลเดอร์ใหม่แล้ว ลบโฟลเดอร์เก่าด้วยตัวเอง {}
+They are in that folder already.	อยู่ในโฟลเดอร์นั้นอยู่แล้ว
+That folder can't be used. Choose one apart from the game and the port.	ใช้โฟลเดอร์นั้นไม่ได้ เลือกโฟลเดอร์ที่แยกจากเกมและเวอร์ชัน PC
+That folder holds other files. Choose another one.	โฟลเดอร์นั้นมีไฟล์อื่นอยู่ เลือกโฟลเดอร์อื่น
+The folder can't be changed. The disk may be full.	เปลี่ยนโฟลเดอร์ไม่ได้ ดิสก์อาจเต็ม
+The folder can't be moved. Everything is where it was.	ย้ายโฟลเดอร์ไม่ได้ ทุกอย่างอยู่ที่เดิม
+Stopped. Everything is where it was.	หยุดแล้ว ทุกอย่างอยู่ที่เดิม
+Action	คำสั่ง
+Controller	คอนโทรลเลอร์
+No Key	ไม่มีปุ่ม
+Reset	รีเซ็ต
+Press the new key for {}. Escape keeps {}.	กดปุ่มใหม่สำหรับ {} กด Esc เพื่อคง {} ไว้
+Press the new button for {}. Escape keeps {}.	กดปุ่มคอนโทรลเลอร์ใหม่สำหรับ {} กด Esc เพื่อคง {} ไว้
+All keys and buttons are back to default.	รีเซ็ตคีย์และปุ่มทั้งหมดเป็นค่าเริ่มต้นแล้ว
+Where your saves are kept.	ที่เก็บไฟล์เซฟ
+Backup	ข้อมูลสำรอง
+Made	สร้างเมื่อ
+Why	เหตุผล
+Restore	กู้คืน
+Back Up Now	สำรองข้อมูลตอนนี้
+Import Saves	นำเข้าไฟล์เซฟ
+Open Backups	เปิดข้อมูลสำรอง
+PS5 Saves	PS5 Saves
+Characters	ตัวละคร
+While Playing	ระหว่างเล่น
+By Hand	สำรองเอง
+Before an Import	ก่อนนำเข้า
+Before a Restore	ก่อนกู้คืน
+Restore {} from {}? What it replaces is backed up first.	กู้คืน {} จาก {} หรือไม่ ข้อมูลที่ถูกแทนที่จะสำรองไว้ก่อน
+The backup is back. What it replaced was backed up.	กู้คืนข้อมูลสำรองแล้ว และสำรองไฟล์ที่ถูกแทนที่ไว้ด้วย
+The backup can't be put back. Nothing was changed.	กู้คืนข้อมูลสำรองไม่ได้ ไม่มีการเปลี่ยนแปลงใดๆ
+All saves are backed up.	สำรองไฟล์เซฟทั้งหมดแล้ว
+There are no saves yet.	ยังไม่มีไฟล์เซฟ
+The saves can't be backed up. The disk may be full.	สำรองไฟล์เซฟไม่ได้ ดิสก์อาจเต็ม
+The saves are there already.	ไฟล์เซฟอยู่ที่นั่นแล้ว
+The saves were copied there.	คัดลอกไฟล์เซฟไปที่นั่นแล้ว
+The saves in that folder are used from now on.	จะใช้ไฟล์เซฟในโฟลเดอร์นั้นตั้งแต่ตอนนี้เป็นต้นไป
+The saves can't be copied there.	คัดลอกไฟล์เซฟไปที่นั่นไม่ได้
+There is no save in that folder.	ไม่มีไฟล์เซฟในโฟลเดอร์นั้น
+Not all saves could be imported.	นำเข้าไฟล์เซฟได้ไม่ครบ
+The saves are imported.	นำเข้าไฟล์เซฟแล้ว
+The saves are imported. The ones they replaced are backed up.	นำเข้าไฟล์เซฟแล้ว ไฟล์ที่ถูกแทนที่สำรองไว้แล้ว
+Put all settings and keys back to default?	ต้องการรีเซ็ตการตั้งค่าและคีย์ทั้งหมดเป็นค่าเริ่มต้นหรือไม่
+All settings are back to default.	รีเซ็ตการตั้งค่าทั้งหมดเป็นค่าเริ่มต้นแล้ว
+The settings can't be read now.	ตอนนี้อ่านการตั้งค่าไม่ได้
+The settings can't be written. The disk may be full.	เขียนการตั้งค่าไม่ได้ ดิสก์อาจเต็ม
+There are no logs yet.	ยังไม่มีไฟล์ log
+Report It	รายงาน
+Close	ปิด
+OK	ตกลง
+Yes	ใช่
+No	ไม่
+Start	เริ่ม
+Try Again	ลองอีกครั้ง
+The game is running.	เกมกำลังทำงานอยู่
+The game can't be started.	เปิดเกมไม่ได้
+Close the game first.	โปรดปิดเกมก่อน
+The game didn't end properly last time. Safe Mode may help.	ครั้งก่อนเกมปิดไม่สมบูรณ์ โหมดปลอดภัยอาจช่วยได้
+The launcher isn't done yet. Stop and close?	ตัวเปิดเกมยังทำงานไม่เสร็จ หยุดและปิดหรือไม่
+The launcher can't open its window. Unzip the whole download again.	เปิดหน้าต่างตัวเปิดเกมไม่ได้ แตกไฟล์ที่ดาวน์โหลดทั้งหมดใหม่
+The settings and saves of the earlier version are here.	นำการตั้งค่าและไฟล์เซฟจากเวอร์ชันก่อนมาใช้แล้ว
+Not all of the earlier version could be taken over. It is still there.	นำข้อมูลจากเวอร์ชันก่อนมาได้ไม่ครบ เวอร์ชันก่อนยังอยู่ที่เดิม
+Taking over the shaders, {} %	กำลังรับเชเดอร์มา {} %
+Remove the port from this PC? The game's files stay.	ต้องการลบเวอร์ชัน PC ออกจากเครื่องนี้หรือไม่ ไฟล์เกมจะยังอยู่
+Delete saves too	ลบไฟล์เซฟด้วย
+The port is removed.	ลบเวอร์ชัน PC แล้ว
+The port is removed. Delete what is left by hand. {}	ลบแล้ว โปรดลบส่วนที่เหลือเอง {}
+# Updates
+Version {} is out.	เวอร์ชัน {} ออกแล้ว
+Downloading version {}, {} %	กำลังดาวน์โหลดเวอร์ชัน {}, {} %
+Installing...	กำลังติดตั้ง...
+Version {} is installed.	ติดตั้งเวอร์ชัน {} แล้ว
+The download stopped. Try again later.	การดาวน์โหลดหยุดลง โปรดลองใหม่ภายหลัง
+The download isn't right. Nothing was changed.	ไฟล์ที่ดาวน์โหลดไม่ถูกต้อง ไม่มีการเปลี่ยนแปลงใดๆ
+The update can't be written. The disk may be full.	เขียนการอัปเดตไม่ได้ ดิสก์อาจเต็ม
+The update can't be installed. Close other programs and try again.	ติดตั้งการอัปเดตไม่ได้ ปิดโปรแกรมอื่นแล้วลองอีกครั้ง
+The port's folder can't be changed. Get the new version from its page.	เปลี่ยนแปลงโฟลเดอร์ของเวอร์ชัน PC ไม่ได้ ดาวน์โหลดเวอร์ชันใหม่จากหน้าของมัน
+The new version didn't start. The old one is back.	เปิดเวอร์ชันใหม่ไม่ได้ กลับไปใช้เวอร์ชันเก่าแล้ว
+The new version didn't start. Get it from its page and unzip it here.	เวอร์ชันใหม่ไม่เปิด ดาวน์โหลดจากหน้าของมันแล้วแตกไฟล์ที่นี่
+The old version can't be put back. Close other programs and try again.	กลับไปใช้เวอร์ชันเก่าไม่ได้ ปิดโปรแกรมอื่นแล้วลองอีกครั้ง
+The old version isn't there any more.	ไม่มีเวอร์ชันเก่าแล้ว
+The update was interrupted. The old version is back.	การอัปเดตถูกขัดจังหวะ กลับไปใช้เวอร์ชันเก่าแล้ว
+The update was interrupted. Close other programs and start the launcher again.	การอัปเดตถูกขัดจังหวะ ปิดโปรแกรมอื่นแล้วเปิดตัวเปิดเกมใหม่

@@ -52,6 +52,25 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The options the game saved last, of whichever release's (their file's own time tells).
+pub fn options(saves: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let titles = std::fs::read_dir(saves.join(USER)).ok()?.flatten().map(|e| e.path().join("SAVEDATA0OptionsProfile0").join("USR-DATA"));
+    titles.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max().map(|(t, f)| (f, t))
+}
+/// The language the game's own texts are in, by the name of its text file (`de`, `pt-br`, `en-gb`), from those options. None: it saved none yet.
+pub fn language(saves: &Path) -> Option<String> {
+    options_language(&std::fs::read(options(saves)?.0).ok()?)
+}
+/// Each option there is its name as a number, what kind of value it has, and the value: of a text its length and its letters. (The menus' language has this name; the subtitles' and the
+/// voices' have others.)
+fn options_language(d: &[u8]) -> Option<String> {
+    const TEXT_LANGUAGE: [u8; 5] = [0xF9, 0x01, 0x5F, 0xB1, 0x0D];
+    let at = d.windows(5).position(|w| w == TEXT_LANGUAGE)? + 5;
+    let n = *d.get(at)? as usize;
+    let t = std::str::from_utf8(d.get(at + 1..at + 1 + n)?).ok()?;
+    ((2..=8).contains(&n) && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then(|| t.to_ascii_lowercase())
+}
+
 /// One import's outcome.
 #[derive(Default, Debug)]
 pub struct Report {
@@ -242,6 +261,13 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_language_is_read() {
+        let of = |t: &str| [&[7, 0, 0, 0, 1, 2, 0xF9, 0x01, 0x5F, 0xB1, 0x0D, t.len() as u8][..], t.as_bytes(), &[0xB0, 0x80, 0xBB, 0x5D, 0x0D, 2, b'f', b'r']].concat();
+        assert_eq!((options_language(&of("pt-BR")).as_deref(), options_language(&of("de")).as_deref()), (Some("pt-br"), Some("de")));
+        assert_eq!((options_language(&of("")), options_language(&of("not a language")), options_language(&of("de")[..12]), options_language(b"")), (None, None, None, None));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("dsconfig-saves-{name}-{}", std::process::id()));

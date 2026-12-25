@@ -327,7 +327,7 @@ pub fn write_choice(path: &Path, c: &Choice) -> std::io::Result<()> {
 
 /// The game's frame rate limits, as its settings number them: the name, and the frames a second (0: as many as the display shows; `u32::MAX`: no limit at all).
 pub const LIMITS: [(&str, u32); 10] =
-    [("30 FPS", 30), ("60 FPS", 60), ("90 FPS", 90), ("120 FPS", 120), ("144 FPS", 144), ("165 FPS", 165), ("240 FPS", 240), ("Display Rate", 0), ("Uncapped", u32::MAX), ("Custom", CUSTOM)];
+    [("30 FPS", 30), ("60 FPS", 60), ("90 FPS", 90), ("120 FPS", 120), ("144 FPS", 144), ("165 FPS", 165), ("240 FPS", 240), ("Display Rate", 0), ("Unlimited", u32::MAX), ("Custom", CUSTOM)];
 /// The entry for a number of the player's own (`Setting_PC_FrameLimitNumber`: from, to, and what it is until it is chosen).
 pub const CUSTOM: u32 = u32::MAX - 1;
 pub const NUMBERS: (u32, u32, u32) = (30, 500, 100);

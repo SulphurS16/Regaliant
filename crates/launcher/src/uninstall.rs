@@ -1,29 +1,27 @@
-//! Uninstall: removes what Regaliant added to this PC, asking first, and the saves only when the
-//! player says so (issue #19 and the user's request of 2026-11-25).
+//! Uninstall: removes what Regaliant added to this PC, at the player's word, and the saves only when that says so too (issue #19 and the owner's request of 2026-11-25).
 //!
 //! - Removed: the program files the package holds, by name only (`PACKAGE_FILES`: a player may
 //!   have put the package in a folder with other files, even the game's), the prepared shaders,
-//!   logs and the game's runtime folders (the cache folder), and the settings (the user folder).
+//!   logs and the game's runtime folders (the cache folder), the settings (the user folder), and
+//!   the shortcuts it made.
 //! - Kept always: the game's folder and its .zar archive (Regaliant only reads them), add-on
 //!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll`,
 //!   `nvngx_dlssg.dll` and `NvLowLatencyVk.dll`.
 //! - Saves (each Save Folder's saves, the save backups, the PS5 Saves import folder, the trophy
 //!   progress): kept unless the player chooses to delete them.
 //!
-//! The launcher's own program file cannot be deleted while it runs: the player is shown its folder
-//! to delete. Until 0.1.9 a hidden command deleted it after the launcher closed (`cmd /c ping ... &
-//! del ...`), the pattern antivirus programs flag as self-deleting malware: Kaspersky reported
-//! 0.1.8's launcher as "selfdel" (issue #11's comments, 2026-11-26).
+//! The launcher's own program file can't be deleted while it runs, only moved: it goes to the folder for things that go by themselves, as in the owner's other ports (on another drive it
+//! can't, and the player is told what to delete). Until 0.1.9 a hidden command deleted it after the launcher closed, the pattern antivirus programs flag as self-deleting malware: Kaspersky
+//! reported 0.1.8's launcher as "selfdel" (issue #11's comments, 2026-11-26).
 
-use crate::{App, TITLE};
-use dsconfig::paths::{Layout, Paths};
+use dsconfig::paths::{LAUNCHER_EXE, Layout, Paths};
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// The files a package holds besides the launcher itself (`scripts\package.ps1`'s allowlist), and
 /// the portable layout's marker.
 pub(crate) const PACKAGE_FILES: &[&str] = &[
     "regaliant.exe",
+    "SDL3.dll",
     "README.txt",
     "portable.txt",
     "upscalers\\libxess.dll",
@@ -52,57 +50,29 @@ const SAVE_HOLDERS: &[&str] = &["saves", "save-backups", "PS5 Saves"];
 /// Add-on packages: the player's own, always kept.
 const ADDONS: &str = "Add-ons";
 
-fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-        let s = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        s.map(PathBuf::from)
-    }
-}
-
 /// The saves folders of the Save Folder's other two choices (Documents, Saved Games) that this
 /// install used: the one its save-folder.txt names. Another install may keep its saves in the
 /// other one, and a folder this install never used is never touched.
-fn other_save_folders(paths: &Paths) -> Vec<PathBuf> {
-    use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_SavedGames};
+pub fn other_save_folders(paths: &Paths) -> Vec<PathBuf> {
     let used = std::fs::read_to_string(paths.save_folder_record()).unwrap_or_default();
     let used = used.trim().trim_end_matches(['\\', '/']).to_lowercase();
-    let mut v = Vec::new();
-    if let Some(d) = known_folder(&FOLDERID_Documents) {
-        v.push(d.join("My Games").join("Demon's Souls").join("saves"));
-    }
-    if let Some(d) = known_folder(&FOLDERID_SavedGames) {
-        v.push(d.join("Demon's Souls").join("saves"));
-    }
+    let mut v: Vec<PathBuf> = [1, 2].iter().filter_map(|k| crate::saves::chosen_folder(*k)).collect();
     v.retain(|f| !used.is_empty() && f.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == used);
     v
 }
 
-/// Bytes under `p` (files only).
-fn size_of(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return std::fs::metadata(p).map_or(0, |m| m.len()) };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => size_of(&e.path()),
-            Ok(_) => e.metadata().map_or(0, |m| m.len()),
-            Err(_) => 0,
-        })
-        .sum()
-}
-
-fn human(b: u64) -> String {
-    if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{} MB", (b >> 20).max(1)) }
-}
-
-/// Removes `p` (a file or a folder with all it holds); failures are collected.
+/// Removes `p` (a file or a folder with all it holds); what stays is named.
 fn remove(p: &Path, failed: &mut Vec<String>) {
     let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-    if let Err(e) = r {
-        if p.exists() {
-            failed.push(format!("{} ({e})", p.display()));
-        }
+    if r.is_err() && p.exists() {
+        failed.push(p.display().to_string());
+    }
+}
+/// The same for a file that may be in use by this very program.
+fn remove_running(p: &Path, failed: &mut Vec<String>) {
+    let aside = std::env::temp_dir().join(format!("{}-{}", std::process::id(), p.file_name().unwrap_or_default().to_string_lossy()));
+    if std::fs::remove_file(p).is_err() && p.exists() && std::fs::rename(p, aside).is_err() {
+        failed.push(p.display().to_string());
     }
 }
 
@@ -114,7 +84,7 @@ fn kept_name(name: &str, keep: &[&str]) -> bool {
 /// Whether `p` must stay whatever folder it is in: a game archive (.zar), or the game folder the
 /// launcher uses or a folder holding it (a player may have put the game inside Regaliant's own
 /// folders; the review of 2026-11-25 night).
-fn protected(p: &Path, game: Option<&Path>) -> bool {
+pub fn protected(p: &Path, game: Option<&Path>) -> bool {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar")) {
         return true;
     }
@@ -162,7 +132,7 @@ fn clear_folder(dir: &Path, keep: &[&str], game: Option<&Path>, failed: &mut Vec
 }
 
 /// Whether any of `places` (folders) holds anything.
-fn saves_found(places: &[PathBuf]) -> bool {
+pub fn saves_found(places: &[PathBuf]) -> bool {
     places.iter().any(|p| std::fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_some()))
 }
 
@@ -178,7 +148,7 @@ fn ours(paths: &Paths, p: &Path) -> bool {
 
 /// The folders that hold saves: the settings folder's (the PS5 import folder by its prefix) and
 /// `others` (`other_save_folders`).
-fn save_places(paths: &Paths, others: &[PathBuf]) -> Vec<PathBuf> {
+pub fn save_places(paths: &Paths, others: &[PathBuf]) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&paths.user) {
         for e in rd.flatten() {
@@ -192,64 +162,14 @@ fn save_places(paths: &Paths, others: &[PathBuf]) -> Vec<PathBuf> {
     v
 }
 
-/// The Uninstall button.
-pub fn run(app: &mut App) {
-    let paths = app.paths.clone();
-    if paths.layout == Layout::Dev {
-        unsafe { crate::ui::message(app.hwnd, "This copy runs from a development checkout. Uninstall is for installed copies.", TITLE, MB_ICONINFORMATION | MB_OK) };
-        return;
-    }
-    if app.running.is_some() {
-        app.set_status("Close the game first.");
-        return;
-    }
-    if crate::cachemove::moving(app) {
-        app.set_status("Prepared shaders and logs are being moved. Wait until it is done.");
-        return;
-    }
-    if crate::shaders::running(app) || crate::game::compressing(app) {
-        app.set_status("Stop the shader preparation or the compression first.");
-        return;
-    }
-    if crate::update::downloading(app) {
-        app.set_status("An update is being downloaded. Uninstall when it is done.");
-        return;
-    }
-    let data = human(size_of(&paths.cache) + if paths.user != paths.cache { size_of(&paths.user) } else { 0 });
-    let text = format!("Uninstall Regaliant from this PC?\n\nThis removes its program files, its prepared shaders, logs and settings ({data}).\n\nYour game files and add-ons are not touched.");
-    if unsafe { crate::ui::message(app.hwnd, &text, TITLE, MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2) } != IDOK {
-        return;
-    }
-    let others = other_save_folders(&paths);
-    let mut delete_saves = false;
-    if saves_found(&save_places(&paths, &others)) {
-        let text = "Delete your saves too?\n\nYes deletes them for good.\nNo keeps them, so a later install continues where you left off.";
-        match unsafe { crate::ui::message(app.hwnd, text, TITLE, MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON2) } {
-            IDYES => delete_saves = true,
-            IDNO => {}
-            _ => return,
-        }
-    }
-    let (failed, kept) = perform(&paths, &others, delete_saves);
-    let mut text = if failed.is_empty() { "Regaliant was removed.".to_string() } else { format!("Some files could not be removed.\n{}", failed.join("\n")) };
-    text.push_str(&format!("\n\nTo finish, delete the folder it ran from once this window has closed.\n{}\nThe launcher cannot delete its own file while it runs.", paths.exe_dir.display()));
-    if !kept.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&kept.join("\n"));
-    }
-    unsafe { crate::ui::message(app.hwnd, &text, TITLE, if failed.is_empty() { MB_ICONINFORMATION | MB_OK } else { MB_ICONWARNING | MB_OK }) };
-    show_folder(&paths.exe_dir);
-    unsafe { PostMessageW(app.hwnd, WM_CLOSE, 0, 0) };
-}
-
-/// The removal itself (`run` asked first; `others`: `other_save_folders`): what failed and what
-/// was kept, as lines for the player.
-fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool) -> (Vec<String>, Vec<String>) {
+/// The removal itself, once the player has said so (`others`: `other_save_folders`): what couldn't go.
+pub fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool) -> Vec<String> {
     let (user, cache) = (&paths.user, &paths.cache);
     let mut failed = Vec::new();
     // (The game folder the launcher uses, read before its record goes: never removed.)
     let game = paths.chosen_game();
     let game = game.as_deref();
+    crate::shortcuts::remove_all(&shortcuts(paths));
     // Prepared shaders, logs, the runtime folders (add-ons kept).
     if ours(paths, cache) && cache != user {
         clear_folder(cache, &[ADDONS], game, &mut failed);
@@ -279,39 +199,26 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool) -> (Vec<String
         }
     }
     // The program files, by name.
-    for f in PACKAGE_FILES {
-        let p = paths.exe_dir.join(f);
+    let up = paths.exe_dir.join("upscalers");
+    for f in PACKAGE_FILES.iter().copied().chain([LAUNCHER_EXE]) {
+        let p = paths.exe_dir.join(f.replace('\\', std::path::MAIN_SEPARATOR_STR));
         if p.is_file() {
-            remove(&p, &mut failed);
+            remove_running(&p, &mut failed);
         }
     }
     // The update's own folders (earlier versions' backups, unfinished updates) and its journal.
     for p in crate::update::own_files(&paths.exe_dir) {
         remove(&p, &mut failed);
     }
-    let up = paths.exe_dir.join("upscalers");
+    // (The folders only when nothing else is in them.)
     let _ = std::fs::remove_dir(&up);
-    let mut kept = Vec::new();
-    if !delete_saves {
-        let places: Vec<PathBuf> = save_places(paths, others).into_iter().filter(|p| saves_found(std::slice::from_ref(p))).collect();
-        if let Some(p) = places.iter().find(|p| others.contains(p)).or(places.first()) {
-            kept.push(format!("Your saves are kept in {}.", p.display()));
-        }
-    }
-    let own = ["nvngx_dlss.dll", "nvngx_dlssg.dll", "NvLowLatencyVk.dll"].iter().filter(|f| up.join(f).is_file()).count();
-    if own == 1 {
-        kept.push(format!("Your own DLSS file is kept in {}.", up.display()));
-    } else if own > 1 {
-        kept.push(format!("Your own DLSS files are kept in {}.", up.display()));
-    }
-    (failed, kept)
+    let _ = std::fs::remove_dir(&paths.exe_dir);
+    failed
 }
 
-/// The package's folder in File Explorer, selected in its parent, for the player to delete once
-/// the launcher has closed.
-fn show_folder(exe_dir: &Path) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", exe_dir.display())).spawn();
+/// Where the shortcuts made are listed.
+pub fn shortcuts(paths: &Paths) -> PathBuf {
+    paths.user.join("shortcuts.txt")
 }
 
 #[cfg(test)]
@@ -330,7 +237,7 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, b"x").unwrap();
         };
-        let programs = ["regaliant.exe", "regaliant-launcher.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/sl.dlss.dll"];
+        let programs = ["regaliant.exe", "regaliant-launcher.exe", "SDL3.dll", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/sl.dlss.dll"];
         // (Inside the settings folder too: the renamed PS5 import folder, an archive and the game
         // folder the launcher uses, which a player may have put there.)
         let data = [
@@ -357,20 +264,19 @@ mod tests {
         put("docs/My Games/Demon's Souls/save-backups/b");
         let others = vec![root.join("docs/My Games/Demon's Souls/saves")];
         assert!(saves_found(&save_places(&paths, &others)));
-        let (failed, kept) = perform(&paths, &others, false);
+        let failed = perform(&paths, &others, false);
         assert!(failed.is_empty(), "{failed:?}");
-        for gone in ["regaliant.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/sl.dlss.dll", "user/pcsettings.txt", "user/shaders", "user/logs", "user/game.txt"] {
+        for gone in ["regaliant.exe", "regaliant-launcher.exe", "SDL3.dll", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/sl.dlss.dll", "user/pcsettings.txt", "user/shaders", "user/logs", "user/game.txt"] {
             assert!(!root.join(gone).exists(), "{gone} left");
         }
-        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/mygame.zar", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt", "regaliant-launcher.exe"];
+        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/mygame.zar", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt"];
         for stays in always.iter().chain(&["user/saves/u/SAVEDATA0PlayerProfile0/USR-DATA", "user/save-backups/b", "user/PS5 Saves (imported 20261125-120000)/SAVEDATA0PlayerProfile0/USR-DATA"]) {
             assert!(root.join(stays).exists(), "{stays} removed");
         }
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert!(kept[0].contains("docs"), "the note names the Save Folder in use: {kept:?}");
         // Then the saves too; add-ons, archives and the game's files still stay.
         assert!(root.join("docs/My Games/Demon's Souls/saves/u/SAVEDATA0PlayerProfile0/USR-DATA").exists());
-        let (failed, _) = perform(&paths, &others, true);
+        // (Portable: its marker went with the programs, so its folders are told apart from here on.)
+        let failed = perform(&paths, &others, true);
         assert!(failed.is_empty(), "{failed:?}");
         for gone in ["user/saves", "user/save-backups", "user/PS5 Saves (imported 20261125-120000)", "docs/My Games/Demon's Souls"] {
             assert!(!root.join(gone).exists(), "{gone} left");

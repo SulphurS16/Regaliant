@@ -3,7 +3,7 @@ name = "dsconfig"
 # Fixed, as the runtime's (crates/runtime/Cargo.toml says why): cargo mixes this crate's version
 # into the runtime's symbol hashes. Never change it with a release.
 version = "0.1.7"
-description = "Shared by Regaliant's runtime and launcher: where its files are kept, the game folder's checks"
+description = "Shared by Regaliant's runtime and launcher: where its files are kept, the game folder's checks, the settings, the texts in every language"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,7 @@ sha2 = "0.10"
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_System_LibraryLoader",

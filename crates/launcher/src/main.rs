@@ -1,678 +1,563 @@
-//! regaliant-launcher: sets up and starts Regaliant, the Demon's Souls PC port, for players.
+//! regaliant-launcher: sets up and starts Regaliant, the Demon's Souls PC port, for players. The player's own copy of the game and what may be wrong with it, every PC setting, keys and buttons,
+//! saves and their backups, updates, links, and help when the game ended other than it should. A plain window drawn by the processor, so that it opens where the game itself can't; mouse,
+//! keyboard or controller each do for all of it. (Laid out, and in large parts made, as the launcher of the owner's other ports: docs/PROVENANCE.md.)
 //!
-//! - Game: the game folder, checked when chosen (title, version 01.007.000, the decrypted
-//!   executable and libraries, the data folders); what this PC brings; safe mode for one start.
-//! - Shaders: the game's shaders prepared ahead, with progress (the first Play prepares them
-//!   unless that is turned off).
-//! - Saves: the save folder, the backups the game makes and their restore, the PS5 import folder.
-//! - Play / Reset settings / Open logs / Join the Discord (the community's invite in the
-//!   browser). When the game stops with an error, its last error lines and its log folder are
-//!   shown.
+//!   regaliant-launcher                     the window
+//!   regaliant-launcher --after-update PID  the same, started by an update: the launcher of that process waits until the window is there
+//!   regaliant-launcher --script FILE       for tests, without a window: see `script`
 //!
-//! The settings are the files the game reads (`dsconfig::paths`); the game's own settings are
-//! in its menus (SETTINGS > PC).
+//! `DS_WINDOW_BEHIND=1` (tests on a PC somebody is using, as the game's): the window stays behind all others, and nobody's controllers are read. `DS_LAUNCHER_ENDS=<seconds>`: it closes by
+//! itself. `DS_LANGUAGE=<name of the game's text file>`: its language.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod app;
 mod cachemove;
-mod display;
+mod carry;
 mod dlss;
+mod font;
 mod game;
+mod http;
+mod icon;
+mod log;
 mod saves;
 mod shaders;
-mod shot;
+mod shortcuts;
 mod sys;
 mod ui;
 mod uninstall;
 mod update;
+mod work;
+mod zip;
 
-use dsconfig::paths::{Launch, Paths};
-use std::cell::RefCell;
-use std::path::PathBuf;
-use ui::{Builder, Scale, wide};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use app::{Act, App};
+use dsconfig::bindings::{self, Input as Given};
+use dsconfig::paths::Paths;
+use dsconfig::words::t;
+use font::Words;
+use letters::paper::Paper;
+use sdl::pads::{Pads, State, button};
+use sdl::window::{Event, Options, Pick, Window, keys};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use ui::{Input, Key, Stay, Ui};
+use work::{For, Told, Work};
 
 pub const TITLE: &str = "Regaliant";
-/// The release version (the workspace's, this package's own).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const CLIENT: (i32, i32) = (780, 600);
-
-/// Posted when the game exits (WPARAM: its exit code).
-const WM_GAME_EXIT: u32 = WM_APP + 2;
-/// Retries a game exit that arrived while a dialog held the app.
-const TIMER_RETRY: usize = 2;
-
-const ID_TABS: i32 = 10;
-const ID_PLAY: i32 = 901;
-const ID_RESET: i32 = 903;
-const ID_LOGS: i32 = 904;
-const ID_DISCORD: i32 = 905;
-const ID_STATUS_BAR: i32 = 906;
-const ID_UNINSTALL: i32 = 907;
-
-/// The community's Discord invite (the button "Join the Discord").
-const DISCORD: &str = "https://discord.gg/rSr5JhxxtZ";
-
-/// The game's exit codes when it told the player itself: its files cannot be used, the GPU
-/// device was lost, the processor lacks what the game needs (and 0xD5xx, errors it caught).
-const EXIT_GAME_FILES: i32 = 3;
-const EXIT_DEVICE_LOST: i32 = 5;
-const EXIT_CPU: i32 = 8;
-const EXIT_RUNNING: i32 = 9;
-const EXIT_EARLY: i32 = 10;
-const EXIT_MEMORY: i32 = 7;
-const EXIT_NO_GPU: i32 = 11;
-
-pub struct App {
-    pub hwnd: HWND,
-    pub scale: Scale,
-    pub font: HFONT,
-    pub bold: HFONT,
-    /// Every control with its 1/96-inch rectangle (laid out again when the DPI changes).
-    pub layout: Vec<(HWND, (i32, i32, i32, i32))>,
-    pub paths: Paths,
-    pub launch: Launch,
-    pub tabs: HWND,
-    /// The controls of each page.
-    pub pages: Vec<Vec<HWND>>,
-    pub page: usize,
-    pub status: HWND,
-    pub play: HWND,
-    pub game: game::Page,
-    pub display: display::Page,
-    pub shaders: shaders::Page,
-    pub saves: saves::Page,
-    /// NVIDIA's DLSS file's row on the Display page (`dlss`).
-    pub dlss: dlss::Row,
-    pub update: update::Page,
-    /// The game's process id while it runs.
-    pub running: Option<u32>,
-    /// The folder of prepared shaders and logs being moved (the Shaders page's Move).
-    pub cachemove: Option<cachemove::Job>,
-}
-
-thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    /// Game exits that could not be handled yet (a dialog was open): their exit codes.
-    static PENDING: RefCell<Vec<WPARAM>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` on the app unless it is already borrowed (a message inside a dialog's loop).
-pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
-}
-
-impl App {
-    pub fn builder(&self) -> Builder {
-        Builder { parent: self.hwnd, scale: self.scale, font: self.font }
-    }
-
-    /// Records a control of page `page` (usize::MAX: on every page).
-    pub fn put(&mut self, page: usize, h: HWND, r: (i32, i32, i32, i32)) -> HWND {
-        self.layout.push((h, r));
-        if page < self.pages.len() {
-            self.pages[page].push(h);
-        }
-        h
-    }
-
-    pub fn save_launch(&mut self) {
-        if let Err(e) = self.launch.save(&self.paths) {
-            self.set_status(&format!("{} could not be saved ({e}).", self.paths.launch_file().display()));
-        }
-    }
-
-    pub fn set_status(&self, s: &str) {
-        unsafe { ui::set_text(self.status, s) };
-    }
-
-    fn show_page(&mut self, n: usize) {
-        self.page = n;
-        for (i, p) in self.pages.iter().enumerate() {
-            for &h in p {
-                unsafe { ui::show(h, i == n) };
-            }
-        }
-        // (The Shaders page's progress bar shows only while preparing: showing the page showed
-        // it empty, hidden again only by the start-up check's refresh.)
-        if n == 2 {
-            shaders::refresh(self);
-        }
-        unsafe { ui::redraw(self.hwnd) };
-    }
-
-    pub fn update_play(&self) {
-        // (Not while the game folder is being compressed: the game would read it meanwhile.)
-        unsafe { ui::enable(self.play, self.game.ok && self.running.is_none() && !game::compressing(self)) };
-        game::update(self);
-        saves::update(self);
-        display::update(self);
-    }
-
-    fn relayout(&mut self, dpi: u32) {
-        self.scale = Scale(dpi);
-        unsafe {
-            DeleteObject(self.font as _);
-            DeleteObject(self.bold as _);
-            self.font = ui::message_font(dpi, false, 100);
-            self.bold = ui::message_font(dpi, true, 110);
-            for &(h, r) in &self.layout {
-                let s = self.scale;
-                SetWindowPos(h, std::ptr::null_mut(), s.px(r.0), s.px(r.1), s.px(r.2), s.px(r.3), SWP_NOZORDER | SWP_NOACTIVATE);
-                SendMessageW(h, WM_SETFONT, if h == self.play { self.bold } else { self.font } as WPARAM, 1);
-            }
-        }
-    }
-}
-
-/// Play. (The game makes its shaders itself at its start, where they aren't made yet.)
-pub fn play(app: &mut App) {
-    if app.running.is_some() || !app.game.ok || game::compressing(app) {
-        return;
-    }
-    if update::downloading(app) {
-        app.set_status("An update is being downloaded. Press Play when it is done.");
-        return;
-    }
-    if cachemove::moving(app) {
-        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
-        return;
-    }
-    if shaders::running(app) {
-        shaders::play_after(app);
-        return;
-    }
-    start_game(app);
-}
-
-/// Open logs: Explorer at the logs folder with the newest session's folder selected (the
-/// player's or a shader preparation step's; run folders are named by their time, the launcher's
-/// quick checks log in `checks`), else the folder.
-fn open_logs(app: &App) {
-    match newest_log(&app.paths) {
-        Some(p) => ui::select_path(&p),
-        None => ui::open_path(&app.paths.logs()),
-    }
-}
-
-/// The launcher's own log (`<logs>\launcher.log`): what it did and decided, for a player's report. Kept under a megabyte (the older
-/// half goes). No names of folders or people.
-pub fn log(app: &App, line: &str) {
-    use std::io::Write;
-    let p = app.paths.logs().join("launcher.log");
-    let _ = std::fs::create_dir_all(app.paths.logs());
-    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20)
-        && let Ok(b) = std::fs::read(&p)
-    {
-        let _ = std::fs::write(&p, &b[b.len() / 2..]);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{} {line}", dsconfig::utc_stamp());
-    }
-}
-
-/// Starts the game (the launcher minimized while it runs; it comes back when the game exits).
-pub fn start_game(app: &mut App) {
-    if app.running.is_some() {
-        return;
-    }
-    // (Not while the game folder is being compressed: also when a preparation that ends now
-    // would start the game.)
-    if game::compressing(app) {
-        app.set_status("The game folder is being compressed. Press Play when it is done.");
-        return;
-    }
-    if cachemove::moving(app) {
-        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
-        return;
-    }
-    let exe = dsconfig::paths::game_exe_in(&app.paths.exe_dir);
-    if !exe.is_file() {
-        unsafe { ui::message(app.hwnd, &format!("{} was not found next to the launcher.", dsconfig::paths::GAME_EXE), TITLE, MB_ICONERROR) };
-        return;
-    }
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.current_dir(&app.paths.exe_dir);
-    let safe = game::safe_mode(app);
-    if safe {
-        cmd.arg("--safe-mode");
-    }
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if safe {
-                game::clear_safe_mode(app);
-            }
-            app.running = Some(child.id());
-            app.update_play();
-            let hwnd = app.hwnd as usize;
-            std::thread::spawn(move || {
-                let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                unsafe { PostMessageW(hwnd as HWND, WM_GAME_EXIT, code as u32 as WPARAM, 0) };
-            });
-            app.set_status(if safe { "The game runs in safe mode." } else { "The game runs." });
-            unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
-        }
-        Err(e) => unsafe {
-            ui::message(app.hwnd, &format!("{} could not be started ({e}).", exe.display()), TITLE, MB_ICONERROR);
-        },
-    }
-}
-
-/// The newest run folder in the logs (a session's log): folders named by their time (the
-/// launcher's quick checks log in `checks`, `Paths::check_logs`).
-fn newest_log(paths: &Paths) -> Option<PathBuf> {
-    let dated = |p: &PathBuf| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-    let mut v: Vec<PathBuf> = std::fs::read_dir(paths.logs()).ok()?.flatten().map(|e| e.path()).filter(dated).collect();
-    v.sort();
-    v.pop()
-}
-
-/// The last error lines of a session's log (the time stamps left out).
-fn last_errors(dir: &std::path::Path) -> Vec<String> {
-    let Ok(b) = std::fs::read(dir.join("dsport.log")) else { return Vec::new() };
-    let t = String::from_utf8_lossy(&b);
-    let errs: Vec<String> = t.lines().filter_map(|l| l.split_once("] E: ").map(|(_, m)| m.chars().take(300).collect())).collect();
-    errs[errs.len().saturating_sub(5)..].to_vec()
-}
-
-fn handle_exit(hwnd: HWND, wp: WPARAM) {
-    if with_app(|app| game_exited(app, wp as u32 as i32)).is_none() {
-        PENDING.with(|p| p.borrow_mut().push(wp));
-        unsafe { SetTimer(hwnd, TIMER_RETRY, 250, None) };
-    }
-}
-
-fn game_exited(app: &mut App, code: i32) {
-    app.running = None;
-    // (This exit is reported here: its marker would tell the next start of a session that did
-    // not end normally.)
-    let _ = std::fs::remove_file(app.paths.running_marker());
-    app.update_play();
-    saves::refresh(app);
-    // (The game may have changed its display settings.)
-    display::refresh(app);
-    unsafe {
-        ShowWindow(app.hwnd, SW_RESTORE);
-        SetForegroundWindow(app.hwnd);
-        ui::redraw(app.hwnd);
-    }
-    // (It makes the shaders at its start where they weren't.)
-    shaders::start_check(app);
-    match code {
-        0 => {
-            app.set_status("");
-            // (The update's backup is no longer needed once a session of the new version ended
-            // normally.)
-            update::session_ok(app);
-        }
-        EXIT_GAME_FILES => app.set_status("The game could not use its game files. The Game page shows why."),
-        EXIT_NO_GPU => app.set_status("The game could not start the graphics card. Restart Windows, or update the graphics driver."),
-        EXIT_CPU | EXIT_DEVICE_LOST | EXIT_MEMORY | EXIT_RUNNING | EXIT_EARLY | 0xD500..=0xD5FF => app.set_status(&format!("The game stopped with an error (code {code:#x}). Open logs shows its log.")),
-        _ => {
-            let log = newest_log(&app.paths);
-            let errs = log.as_deref().map(last_errors).unwrap_or_default();
-            app.set_status(&format!("The game stopped with an error (code {code:#x})."));
-            let text = format!(
-                "The game stopped with an error (code {code:#x}).\n\n{}\n\nIts log is in this folder.\n{}\n\nPlease attach that log when you report the problem. Open the folder now?",
-                if errs.is_empty() { "No error was recorded.".to_string() } else { errs.join("\n") },
-                log.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| app.paths.logs().display().to_string())
-            );
-            if unsafe { ui::message(app.hwnd, &text, TITLE, MB_ICONERROR | MB_YESNO) } == IDYES {
-                ui::open_path(&log.unwrap_or_else(|| app.paths.logs()));
-            }
-        }
-    }
-}
-
-/// Reset settings: the PC settings, display choices, key bindings and audio device back to
-/// their defaults (the files kept as .bak); the game folder, saves and shaders stay.
-fn reset_settings(app: &mut App) {
-    if app.running.is_some() {
-        app.set_status("Close the game first.");
-        return;
-    }
-    let text = "Reset the game's PC settings, display choices and key bindings to their defaults?\n\nThe current files are kept as .bak files. Saves are not touched.";
-    if unsafe { ui::message(app.hwnd, text, TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
-        return;
-    }
-    let files = [app.paths.settings_file(), app.paths.display_file(), app.paths.controls_file(), app.paths.user.join("audio-device.txt")];
-    let mut failed = Vec::new();
-    for f in files.iter().filter(|f| f.exists()) {
-        let mut b = f.clone().into_os_string();
-        b.push(".bak");
-        if let Err(e) = std::fs::rename(f, PathBuf::from(b)) {
-            failed.push(format!("{}, {e}", f.display()));
-        }
-    }
-    // (The Display page shows the defaults now.)
-    display::refresh(app);
-    if failed.is_empty() {
-        app.set_status("Settings reset. The game starts with its defaults.");
-    } else {
-        unsafe { ui::message(app.hwnd, &format!("Some settings could not be reset.\n{}", failed.join("\n")), TITLE, MB_ICONERROR | MB_OK) };
-    }
-}
-
-/// Closing while the shaders are prepared: they stop after their current ones.
-fn close(app: &mut App) -> bool {
-    if !cachemove::end_for_close(app) {
-        return false;
-    }
-    if game::compressing(app) {
-        let t = "The game is still being compressed. Stop and close?\n\nThe unfinished archive is removed.";
-        if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
-            // (The launcher closes once the compressing thread has removed it.)
-            game::stop_then_close(app);
-        }
-        return false;
-    }
-    if shaders::running(app) {
-        let t = "The shaders are still being made. Stop and close?\n\nThe next time it goes on from there.";
-        if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
-            return false;
-        }
-        shaders::end_for_close(app);
-    }
-    true
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let handled = match msg {
-        WM_COMMAND => {
-            let (id, code) = ((wp & 0xFFFF) as i32, ((wp >> 16) & 0xFFFF) as u32);
-            with_app(|app| match id {
-                ID_PLAY => play(app),
-                ID_RESET => reset_settings(app),
-                ID_LOGS => open_logs(app),
-                ID_DISCORD => ui::open_url(DISCORD),
-                ID_UNINSTALL => uninstall::run(app),
-                update::ID_UPDATE | update::ID_CHECK_UPDATES => update::command(app, id),
-                dlss::ID_GET | dlss::ID_LICENSE => dlss::command(app, id),
-                100..=199 => game::command(app, id, code),
-                200..=299 => shaders::command(app, id, code),
-                300..=399 => saves::command(app, id, code),
-                400..=499 => display::command(app, id, code),
-                _ => {}
-            })
-            .is_some()
-        }
-        WM_NOTIFY => {
-            let h = unsafe { &*(lp as *const NMHDR) };
-            with_app(|app| {
-                if h.idFrom == ID_TABS as usize && h.code == TCN_SELCHANGE {
-                    let n = unsafe { SendMessageW(app.tabs, TCM_GETCURSEL, 0, 0) }.max(0) as usize;
-                    app.show_page(n);
-                } else if h.idFrom / 100 == 3 && h.code == LVN_ITEMCHANGED {
-                    saves::notify(app);
-                }
-            })
-            .is_some()
-        }
-        WM_TIMER if wp == TIMER_RETRY => {
-            unsafe { KillTimer(hwnd, TIMER_RETRY) };
-            let pending: Vec<WPARAM> = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-            for w in pending {
-                handle_exit(hwnd, w);
-            }
-            true
-        }
-        WM_TIMER if wp == shaders::TIMER => with_app(shaders::tick).is_some(),
-        WM_TIMER if wp == shaders::CHECK_TIMER => with_app(shaders::check_tick).is_some(),
-        WM_TIMER if wp == game::TIMER => with_app(game::tick).is_some(),
-        WM_TIMER if wp == update::TIMER => with_app(update::tick).is_some(),
-        WM_TIMER if wp == dlss::TIMER => with_app(dlss::tick).is_some(),
-        WM_TIMER if wp == cachemove::TIMER => with_app(cachemove::tick).is_some(),
-        WM_TIMER if wp == update::RETRY_TIMER => {
-            update::retry_now(hwnd);
-            true
-        }
-        // (Came while a dialog held the app: posted again shortly, not lost.)
-        update::WM_CHECKED | update::WM_STARTED => {
-            if with_app(|app| update::message(app, msg, wp)).is_none() {
-                update::retry_later(hwnd, msg, wp);
-            }
-            true
-        }
-        WM_GAME_EXIT => {
-            handle_exit(hwnd, wp);
-            true
-        }
-        WM_DPICHANGED => {
-            let r = unsafe { &*(lp as *const RECT) };
-            unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
-            let dpi = (wp & 0xFFFF) as u32;
-            with_app(|app| app.relayout(dpi));
-            true
-        }
-        WM_CLOSE => {
-            if with_app(close).unwrap_or(true) {
-                unsafe { DestroyWindow(hwnd) };
-            }
-            true
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            true
-        }
-        _ => false,
-    };
-    if handled {
-        return 0;
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-/// The opening status line: a game still running, or a session that did not end normally.
-fn startup_status(app: &mut App) {
-    let marker = app.paths.running_marker();
-    let Ok(t) = std::fs::read_to_string(&marker) else {
-        return;
-    };
-    let pid = t.lines().find_map(|l| l.strip_prefix("pid ")).and_then(|p| p.trim().parse::<u32>().ok());
-    if let Some(pid) = pid.filter(|&p| sys::process_alive(p)) {
-        app.running = Some(pid);
-        app.update_play();
-        app.set_status("The game is running.");
-        // (Its end posted as a game started here would post it: Play comes back then, the
-        // review of 2026-11-20.)
-        sys::watch_process(pid, app.hwnd as usize, WM_GAME_EXIT);
-    } else {
-        let _ = std::fs::remove_file(&marker);
-        app.set_status("The last session did not end normally. Open logs shows its log.");
-    }
-}
+/// The release version (the workspace's, this package's own; `build.rs`).
+pub const VERSION: &str = env!("LAUNCHER_VERSION");
+/// The window's size, in ninety-sixths of an inch.
+const SIZE: (f32, f32) = (780.0, 600.0);
+/// What Windows calls the class of the launcher's window: every version's, so that they find each other.
+const CLASS: &str = "regaliant_launcher";
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    // Tests: `--test-fetch-dlss <folder>` fetches and checks NVIDIA's DLSS files missing in that
-    // folder as the Display page does (no window), the result in <folder>\fetch-result.txt and the
-    // exit code.
-    if let Some(dir) = arg("--test-fetch-dlss") {
-        let dir = std::path::PathBuf::from(dir);
-        let r = dlss::fetch(&dir, &std::sync::atomic::AtomicU64::new(0));
-        let _ = std::fs::write(dir.join("fetch-result.txt"), format!("{r:?}\n"));
-        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    let own = std::env::current_exe().unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let after = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    if let Some(file) = after("--script") {
+        return script(own, Path::new(file));
     }
-    // Tests: `--test-move-cache <folder>` moves the folder of prepared shaders and logs there as
-    // the Shaders page's Move does after its questions (no window; the installed layout, a test
-    // giving its own APPDATA and LOCALAPPDATA), the outcome in move-result.txt beside the
-    // launcher and the exit code.
-    if let Some(dir) = arg("--test-move-cache") {
-        let r = cachemove::test_move(std::path::Path::new(&dir));
-        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
-        let _ = std::fs::write(exe_dir.join("move-result.txt"), format!("{r:?}\n"));
-        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    let quiet = std::env::var("DS_WINDOW_BEHIND").is_ok_and(|v| v.trim() == "1");
+    let update = after("--after-update").and_then(|p| p.parse().ok());
+    // (One launcher at a time: a second start brings the first one to the front. One that an update started comes up beside the one that started it.)
+    if update.is_none() && !quiet && sys::show_other(CLASS) {
+        return;
     }
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
-        InitCommonControlsEx(&icc);
-        let hinst = GetModuleHandleW(std::ptr::null());
-        let class = wide("regaliant_launcher");
-        // (Started by an update: the launcher that started it waits, hidden, until this one says it
-        // is up, and puts the earlier version back otherwise.)
-        let after_update = arg("--after-update").and_then(|p| p.parse::<u32>().ok());
-        // One launcher at a time (two could prepare the shaders twice): a second start brings
-        // the first one to the front. (`--shot` runs are layout checks: they may run beside one;
-        // so does a launcher an update started, beside the hidden one that started it.)
-        if arg("--shot").is_none() && after_update.is_none() {
-            let other = FindWindowW(class.as_ptr(), std::ptr::null());
-            if !other.is_null() {
-                ShowWindow(other, SW_RESTORE);
-                SetForegroundWindow(other);
-                return;
+    // (What a version unzipped into a new folder takes over from the one before it, before anything of its own is written.)
+    let (paths, carried) = carry::here(Paths::current(), update.is_some());
+    dsconfig::words::speak(dsconfig::words::reader(&paths));
+    match window(&own, &paths, carried, quiet, update) {
+        Ok(true) => update::start_again(&paths),
+        Ok(false) => {}
+        Err(e) => {
+            log::log(&paths, &format!("no window: {e}"));
+            if !quiet {
+                tell_without_window(&t("The launcher can't open its window. Unzip the whole download again."));
             }
+            std::process::exit(1);
         }
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: LoadIconW(hinst, 1 as _),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_BTNFACE + 1) as usize as _,
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class.as_ptr(),
-            // (The title bar's small icon: picked from the same icon's sizes.)
-            hIconSm: std::ptr::null_mut(),
-        };
-        RegisterClassExW(&wc);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let title = wide(&format!("{TITLE} {}", VERSION));
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, 800, 640, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
-        if hwnd.is_null() {
-            return;
-        }
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let scale = Scale(dpi);
-        let mut r = RECT { left: 0, top: 0, right: scale.px(CLIENT.0), bottom: scale.px(CLIENT.1) };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+    }
+}
 
-        // (A chosen folder for prepared shaders and logs that is not there is asked about first.)
-        let paths = cachemove::startup(Paths::current(), arg("--shot").is_none());
-        let launch = Launch::load(&paths);
-        let font = ui::message_font(dpi, false, 100);
-        let bold = ui::message_font(dpi, true, 110);
-        let mut app = App {
-            hwnd,
-            scale,
-            font,
-            bold,
-            layout: Vec::new(),
-            paths,
-            launch,
-            tabs: std::ptr::null_mut(),
-            pages: vec![Vec::new(); 4],
-            page: 0,
-            status: std::ptr::null_mut(),
-            play: std::ptr::null_mut(),
-            game: game::Page::default(),
-            display: display::Page::default(),
-            shaders: shaders::Page::default(),
-            saves: saves::Page::default(),
-            dlss: dlss::Row::default(),
-            update: update::Page::default(),
-            running: None,
-            cachemove: None,
+/// A box of the system's own, for when the launcher has no window.
+fn tell_without_window(text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        // SAFETY: two texts ending in 0, no window.
+        unsafe { MessageBoxW(std::ptr::null_mut(), sys::wide(text).as_ptr(), sys::wide(TITLE).as_ptr(), MB_ICONERROR | MB_OK) };
+    }
+    #[cfg(not(windows))]
+    if !sdl::get().is_some_and(|s| s.say(TITLE, text, true)) {
+        eprintln!("{text}");
+    }
+}
+
+/// The window's frame is as light as what is in it, whatever the system's own colours are.
+fn light_frame(w: &Window) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        let dark = 0i32;
+        // SAFETY: the program's own window; a number as large as it is said to be.
+        unsafe { DwmSetWindowAttribute(w.raw() as _, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as *const _, 4) };
+    }
+    #[cfg(not(windows))]
+    let _ = w;
+}
+
+/// Shows the window behind all others, for tests on a PC somebody is using.
+fn show_behind(w: &Window) {
+    w.show();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        // SAFETY: the program's own window, on its thread.
+        unsafe { SetWindowPos(w.raw() as _, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+}
+
+/// What a key is to the game: a letter or digit by what it types on this keyboard, any other by where it sits (USB's numbers, which SDL gives). None: one the game has no name for.
+fn game_key(key: u16, letter: Option<char>) -> Option<u8> {
+    if let (4..=39, Some(c)) = (key, letter) {
+        return Some(c.to_ascii_uppercase() as u8);
+    }
+    Some(match key {
+        keys::ENTER | keys::ENTER2 => 0x0D,
+        keys::ESCAPE => 0x1B,
+        keys::BACKSPACE => 0x08,
+        keys::TAB => 0x09,
+        keys::SPACE => 0x20,
+        57 => 0x14,
+        58..=69 => 0x70 + (key - 58) as u8,
+        73 => 0x2D,
+        keys::HOME => 0x24,
+        75 => 0x21,
+        keys::DELETE => 0x2E,
+        keys::END => 0x23,
+        78 => 0x22,
+        keys::RIGHT => 0x27,
+        keys::LEFT => 0x25,
+        keys::DOWN => 0x28,
+        keys::UP => 0x26,
+        _ => return None,
+    })
+}
+
+/// Waits for the input an action is to have, as the game's own page does.
+#[derive(Default)]
+struct Catch {
+    /// Shift, Ctrl and Alt held, and one of them (its own side) pressed and nothing after it.
+    mods: [bool; 3],
+    alone: Option<u8>,
+    /// What the controller held when it began.
+    held: Option<(u32, [bool; 2])>,
+}
+impl Catch {
+    fn with(&self, i: Given) -> (Given, u8) {
+        (i, [bindings::SHIFT, bindings::CTRL, bindings::ALT].iter().zip(self.mods).filter(|m| m.1).fold(0, |a, m| a | m.0))
+    }
+    /// A key's way down or up. Some: that is it (None in it: left as it was).
+    fn key(&mut self, key: u16, letter: Option<char>, down: bool, again: bool) -> Option<Option<(Given, u8)>> {
+        const MODS: [[(u16, u8); 2]; 3] = [[(225, 0xA0), (229, 0xA1)], [(224, 0xA2), (228, 0xA3)], [(226, 0xA4), (230, 0xA5)]];
+        if let Some((i, vk)) = MODS.iter().enumerate().find_map(|(i, m)| m.iter().find(|s| s.0 == key).map(|s| (i, s.1))) {
+            self.mods[i] = down;
+            if down {
+                self.alone = Some(vk);
+                return None;
+            }
+            return self.alone.take().map(|vk| Some((Given::Key(vk), 0)));
+        }
+        if !down || again {
+            return None;
+        }
+        self.alone = None;
+        if key == keys::ESCAPE {
+            return Some(None);
+        }
+        game_key(key, letter).map(|k| Some(self.with(Given::Key(k))))
+    }
+    /// The controller's button that is new, by its place in the game's list.
+    fn pad(&mut self, s: &State) -> Option<usize> {
+        let now = (s.buttons, s.triggers.map(|t| t > 16000));
+        let Some(held) = self.held else {
+            self.held = Some(now);
+            return None;
         };
-        let b = app.builder();
-        let rt = (12, 10, 756, 30);
-        let tabs = b.add("SysTabControl32", "", WS_TABSTOP | WS_CLIPSIBLINGS, 0, rt, ID_TABS);
-        app.tabs = app.put(usize::MAX, tabs, rt);
-        for (i, t) in ["Game", "Display", "Shaders", "Saves"].iter().enumerate() {
-            let mut w = wide(t);
-            let item = TCITEMW { mask: TCIF_TEXT, pszText: w.as_mut_ptr(), ..Default::default() };
-            SendMessageW(tabs, TCM_INSERTITEMW, i, &item as *const _ as LPARAM);
+        // (In the order of `bindings::PAD_BUTTONS`, the triggers in their places.)
+        const BITS: [u32; 16] = [button::A, button::B, button::X, button::Y, button::LB, button::RB, 0, 0, button::LS, button::RS, button::BACK | button::TOUCHPAD, button::START, button::UP, button::DOWN, button::LEFT, button::RIGHT];
+        let new = now.0 & !held.0;
+        let hit = BITS.iter().position(|b| new & b != 0).or_else(|| (0..2).find(|&i| now.1[i] && !held.1[i]).map(|i| 6 + i));
+        self.held = Some((held.0 & now.0, [held.1[0] && now.1[0], held.1[1] && now.1[1]]));
+        hit
+    }
+}
+
+/// The launcher's window, until it is closed. Whether the launcher that is in place now is to be started again.
+fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, update: Option<u32>) -> Result<bool, String> {
+    let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut folders = vec![beside.clone()];
+    folders.extend(beside.ancestors().skip(1).take(3).map(|d| d.join("local-data").join("sdl3").join("out")));
+    let s = sdl::load(&folders)?;
+    s.class(CLASS);
+    s.hint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
+    let w = Window::open(s, &Options { title: &format!("{TITLE} {VERSION}"), size: (SIZE.0 as u32, SIZE.1 as u32), quiet, on_top: false, plain: true }, |_, _| {})?;
+    // (Never larger than the screen.)
+    let fitting = |k: f32| {
+        let most = s.displays().iter().find(|d| d.id == w.display()).map_or((1920, 1080), |d| d.size);
+        k.min(most.0 as f32 * 0.95 / SIZE.0).min(most.1 as f32 * 0.88 / SIZE.1).max(0.7)
+    };
+    let mut k = fitting(w.scale());
+    let sized = |k: f32, first: bool| {
+        w.at_least((SIZE.0 * k) as u32, (SIZE.1 * k) as u32);
+        w.resize((SIZE.0 * k) as u32, (SIZE.1 * k) as u32, first);
+    };
+    sized(k, true);
+    #[cfg(not(windows))]
+    if let Some((px, n)) = icon::picture() {
+        w.icon(&px, n, n);
+    }
+    light_frame(&w);
+    let waker = w.waker();
+    let mut app = App::new(paths.clone(), carried, own.to_path_buf(), Work::new(Arc::new(move || waker.wake())));
+    let mut pads = if quiet { None } else { Pads::start(s, true, None).ok() };
+    let fonts = font::best(dsconfig::words::spoken());
+    let mut paper = Paper::new(1, 1);
+    let mut stay = Stay::default();
+    let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
+    let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
+    let mut before = State::default();
+    // When a direction held on a controller goes on.
+    let mut goes = Instant::now();
+    let mut dirty = true;
+    // (A test's window closes by itself.)
+    let ends = std::env::var("DS_LAUNCHER_ENDS").ok().and_then(|v| v.parse().ok()).map(|s| Instant::now() + Duration::from_secs_f32(s));
+    loop {
+        if ends.is_some_and(|e| Instant::now() > e) {
+            return Ok(false);
         }
-        let r = (16, 520, 748, 20);
-        app.status = app.put(usize::MAX, b.label("", r, ID_STATUS_BAR), r);
-        let r = (16, 548, 120, 36);
-        app.play = app.put(usize::MAX, b.add("BUTTON", "Play", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, r, ID_PLAY), r);
-        SendMessageW(app.play, WM_SETFONT, app.bold as WPARAM, 1);
-        let r = (144, 548, 130, 36);
-        app.put(usize::MAX, b.button("Reset settings...", r, ID_RESET), r);
-        let r = (282, 548, 110, 36);
-        app.put(usize::MAX, b.button("Open logs", r, ID_LOGS), r);
-        let r = (400, 548, 110, 36);
-        app.put(usize::MAX, b.button("Uninstall...", r, ID_UNINSTALL), r);
-        // (At the row's right end.)
-        let r = (614, 548, 150, 36);
-        app.put(usize::MAX, b.button("Join the Discord", r, ID_DISCORD), r);
-        // (Saves first: the Game page's check refreshes them.)
-        saves::build(&mut app);
-        game::build(&mut app);
-        display::build(&mut app);
-        shaders::build(&mut app);
-        update::build(&mut app);
-        let first = arg("--page").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(3);
-        SendMessageW(app.tabs, TCM_SETCURSEL, first, 0);
-        app.show_page(first);
-        app.update_play();
-        startup_status(&mut app);
-        // (Whether its shaders are made: asked of the game's program.)
-        if arg("--shot").is_none() {
-            shaders::start_check(&app);
-        }
-        // (A newer release asked for at every start, the player's check box allowing.)
-        if arg("--shot").is_none() {
-            update::start_check(&app);
-        }
-        // `--shot <file>`: each page as <file>-<page>.png, then exit (layout checks).
-        let shot = arg("--shot").map(PathBuf::from);
-        APP.with(|a| *a.borrow_mut() = Some(app));
-        // (`DS_WINDOW_BEHIND=1`, tests on a shared desktop, as the game's: shown without taking
-        // the focus, below the other windows.)
-        if std::env::var("DS_WINDOW_BEHIND").is_ok_and(|v| v.trim() == "1") {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        } else {
-            ShowWindow(hwnd, SW_SHOW);
-        }
-        ui::redraw(hwnd);
-        // (Up: the launcher that started this one may close. Then what the update changed, once,
-        // over the shown window.)
-        if let Some(pid) = after_update {
-            update::signal_ready(pid);
-            with_app(update::after_start);
-        }
-        if let Some(file) = shot {
-            for n in 0..4 {
-                with_app(|app| {
-                    SendMessageW(app.tabs, TCM_SETCURSEL, n, 0);
-                    app.show_page(n);
-                });
-                use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
-                RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-                for _ in 0..5 {
-                    let mut msg: MSG = std::mem::zeroed();
-                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+        let mut inputs = Vec::new();
+        let mut next = w.next(if dirty { 0 } else if hidden { 500 } else if pads.as_ref().is_some_and(|p| p.each().next().is_some()) { 16 } else { 250 });
+        while let Some(e) = next {
+            dirty = true;
+            let mut i = Input::default();
+            match e {
+                Event::Close => {
+                    if app.closing() {
+                        return Ok(false);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                let f = file.with_file_name(format!("{}-{n}.png", file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
-                let _ = shot::window(hwnd, &f);
+                Event::Key { key, down, again } if catch.is_some() => {
+                    if let Some(c) = catch.as_mut().and_then(|c| c.key(key, s.letter(key), down, again)) {
+                        app.caught(c);
+                        catch = None;
+                    }
+                }
+                Event::Key { key, down, .. } if matches!(key, 224 | 225 | 228 | 229) => *(if matches!(key, 225 | 229) { &mut shift } else { &mut ctrl }) = down,
+                Event::Key { key, down: true, .. } => {
+                    i.key = match key {
+                        keys::ENTER | keys::ENTER2 => Some(Key::Ok),
+                        keys::SPACE if !stay.writing() => Some(Key::Ok),
+                        keys::ESCAPE => Some(Key::Back),
+                        keys::BACKSPACE => Some(Key::Erase),
+                        keys::UP => Some(Key::Up),
+                        keys::DOWN => Some(Key::Down),
+                        keys::LEFT => Some(Key::Left),
+                        keys::RIGHT => Some(Key::Right),
+                        keys::TAB if ctrl => Some(if shift { Key::PreviousTab } else { Key::NextTab }),
+                        keys::TAB => Some(if shift { Key::Previous } else { Key::Next }),
+                        75 => Some(Key::PreviousTab),
+                        78 => Some(Key::NextTab),
+                        // (Ctrl and V.)
+                        25 if ctrl && stay.writing() => {
+                            i.text = s.clipboard();
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                Event::Text(t) => i.text = t,
+                Event::Pointer { x, y } => (pointer, i.moved) = (Some((x / k, y / k)), true),
+                Event::Button { button, down: true, .. } if catch.is_some() => {
+                    // (A controller's button is waited for: a click leaves everything as it was, as Escape does.)
+                    let c = catch.take().unwrap();
+                    app.caught((app.catching() == Some(false)).then(|| c.with(Given::Mouse(match button { 2 => 2, 3 => 1, b => b.clamp(1, 5) - 1 }))));
+                }
+                Event::Button { button: 1, down, x, y } => {
+                    (pointer, held, i.click) = (Some((x / k, y / k)), down, down);
+                }
+                Event::Wheel { y, .. } if catch.is_some() => {
+                    if y != 0 && app.catching() == Some(false) {
+                        let c = catch.take().unwrap();
+                        app.caught(Some(c.with(if y > 0 { Given::WheelUp } else { Given::WheelDown })));
+                    }
+                }
+                Event::Wheel { y, .. } => i.wheel = y as f32,
+                Event::Displays => {
+                    app.screens();
+                    let now = fitting(w.scale());
+                    if now != k {
+                        k = now;
+                        sized(k, false);
+                    }
+                }
+                // (The game may have changed its settings meanwhile.)
+                Event::Focus(true) => {
+                    app.read_again();
+                    light_frame(&w);
+                }
+                Event::Focus(false) => (shift, ctrl) = (false, false),
+                // (Another start of the launcher has shown it.)
+                Event::Shown => hidden = false,
+                _ => {}
             }
-            DestroyWindow(hwnd);
-            return;
+            inputs.push(i);
+            next = w.next(0);
         }
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if let Some(p) = pads.as_mut().filter(|_| !hidden) {
+            p.poll();
+            let mut now = State::default();
+            for (_, st) in p.each() {
+                now.buttons |= st.buttons;
+                for (a, b) in now.sticks.iter_mut().zip(st.sticks) {
+                    if b.unsigned_abs() > a.unsigned_abs() { *a = b }
+                }
+                for (a, b) in now.triggers.iter_mut().zip(st.triggers) {
+                    *a = (*a).max(b);
+                }
+            }
+            if let Some(c) = catch.as_mut() {
+                if app.catching() == Some(true) && let Some(b) = c.pad(&now) {
+                    app.caught_button(b);
+                    catch = None;
+                    dirty = true;
+                }
+            } else {
+                let far = 18000;
+                for (n, b) in [(1, button::DOWN), (0, button::RIGHT)] {
+                    if now.sticks[n] > far { now.buttons |= b }
+                }
+                for (n, b) in [(1, button::UP), (0, button::LEFT)] {
+                    if now.sticks[n] < -far { now.buttons |= b }
+                }
+                let new = now.buttons & !before.buttons;
+                let ways = [(button::UP, Key::Up), (button::DOWN, Key::Down), (button::LEFT, Key::Left), (button::RIGHT, Key::Right)];
+                let goes_on = now.buttons & ways.iter().fold(0, |m, w| m | w.0) != 0 && Instant::now() >= goes;
+                if new != 0 {
+                    goes = Instant::now() + Duration::from_millis(400);
+                } else if goes_on {
+                    goes = Instant::now() + Duration::from_millis(90);
+                }
+                for (b, key) in ways.into_iter().chain([(button::A, Key::Ok), (button::START, Key::Ok), (button::B, Key::Back), (button::LB, Key::PreviousTab), (button::RB, Key::NextTab)]) {
+                    if new & b != 0 || goes_on && ways.iter().any(|w| w.0 == b) && now.buttons & b != 0 {
+                        inputs.push(Input { key: Some(key), ..Input::default() });
+                        dirty = true;
+                    }
+                }
+            }
+            before = now;
+        }
+        while let Some(t) = app.work.next() {
+            app.told(t);
+            dirty = true;
+        }
+        if !dirty && !hidden {
+            continue;
+        }
+        // (Each input has a picture of its own: what one of them opens, the next one is for.)
+        if inputs.is_empty() {
+            inputs.push(Input::default());
+        }
+        if !hidden {
+            let (pw, ph) = w.pixels();
+            for mut i in inputs {
+                (i.pointer, i.held) = (pointer, held);
+                dirty = picture(&mut app, &mut paper, &*fonts, (pw, ph), k, i, &mut stay);
+            }
+            if pw > 0 && ph > 0 {
+                w.picture(&paper.pixels, pw, ph);
+            }
+            if app.catching().is_some() && catch.is_none() {
+                catch = Some(Catch::default());
+            }
+            if stay.writing() != writing {
+                writing = !writing;
+                w.text(writing.then_some((0, 0, 10, 10)));
             }
         }
+        if !std::mem::replace(&mut shown, true) {
+            if quiet { show_behind(&w) } else { w.show() }
+            light_frame(&w);
+            // (Shown it wants its picture once more.)
+            dirty = true;
+            if let Some(pid) = update {
+                update::say_up(app.paths(), pid);
+                app.updated();
+            }
+        }
+        for a in std::mem::take(&mut app.acts) {
+            match a {
+                Act::Close => return Ok(false),
+                Act::StartAgain => {
+                    // (Its window is gone first: the one that is started looks for one that is open.)
+                    w.close();
+                    return Ok(true);
+                }
+                Act::Hide => {
+                    hidden = true;
+                    w.hide();
+                }
+                Act::Show if hidden => {
+                    (hidden, dirty) = (false, true);
+                    if quiet { show_behind(&w) } else { w.raise() }
+                }
+                Act::Show => {}
+                Act::Open(to) => {
+                    s.open(&to);
+                }
+                Act::Pick(what, from) => {
+                    let tell = app.work.tell.clone();
+                    let how = match what { For::Archive => Pick::File("zar"), For::Compress => Pick::Save("zar"), _ => Pick::Folder };
+                    w.pick(how, from.as_deref(), move |p| tell.tell(Told::Picked(what, p)));
+                }
+            }
+        }
+    }
+}
+
+/// One picture of the window, after one input. Whether another has to follow.
+fn picture(app: &mut App, paper: &mut Paper, fonts: &dyn Words, (w, h): (u32, u32), k: f32, i: Input, stay: &mut Stay) -> bool {
+    if (paper.width, paper.height) != (w.max(1), h.max(1)) {
+        *paper = Paper::new(w.max(1), h.max(1));
+    }
+    let again = app.draw(Ui::new(paper, fonts, k, i, stay));
+    let turned = std::mem::take(&mut app.turned);
+    if turned {
+        stay.turn();
+    }
+    again || turned
+}
+
+/// The same without a window, by a file's lines, for tests: `size W H SCALE`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`, `page NAME`, `catch KEY` (an input given to the action that
+/// waits: `Shift+Mouse1`, `PadY`, `none`), `picked game|archive|compress|import|cache PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value SETTING`,
+/// `said`, `updated` (as after an update), `close` (the window's own cross), `shot FILE`. What it finds goes to `FILE.out`; a launcher that is to start again does so at the end. (`DS_LANGUAGE`: the language; the folder is the launcher's own, as ever.)
+fn script(own: PathBuf, file: &Path) {
+    let text = files::read_text(file).ok().flatten().unwrap_or_default();
+    let (paths, carried) = carry::here(Paths::current(), false);
+    dsconfig::words::speak(dsconfig::words::reader(&paths));
+    let mut app = App::new(paths, carried, own, Work::new(Arc::new(|| {})));
+    let fonts = font::best(dsconfig::words::spoken());
+    let (mut paper, mut stay) = (Paper::new(1, 1), Stay::default());
+    let (mut size, mut k, mut pointer) = ((SIZE.0 as u32, SIZE.1 as u32), 1.0f32, None);
+    let (mut out, mut starts_again) = (String::new(), false);
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (what, rest) = l.split_once(' ').unwrap_or((l, ""));
+        let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        let mut i = Input::default();
+        match what {
+            "size" if n.len() == 3 => (size, k) = (((n[0] * n[2]) as u32, (n[1] * n[2]) as u32), n[2]),
+            "at" | "click" if n.len() == 2 => (pointer, i.moved, i.click) = (Some((n[0], n[1])), true, what == "click"),
+            "wheel" => i.wheel = n.first().copied().unwrap_or(1.0),
+            "key" => {
+                i.key = Some(match rest { "up" => Key::Up, "down" => Key::Down, "left" => Key::Left, "right" => Key::Right, "ok" => Key::Ok, "back" => Key::Back, "next" => Key::Next, "previous" => Key::Previous, "tab" => Key::NextTab, _ => Key::Erase });
+            }
+            "text" => i.text = rest.to_string(),
+            "page" => app.turn_to(rest),
+            "catch" => match bindings::PAD_BUTTONS.iter().position(|b| b.0 == rest) {
+                Some(b) => app.caught_button(b),
+                None => app.caught(bindings::input(rest)),
+            },
+            "picked" => {
+                let (w, p) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.told(Told::Picked(match w { "archive" => For::Archive, "compress" => For::Compress, "import" => For::Import, "cache" => For::Cache, _ => For::Game }, Some(p.into())));
+            }
+            "ended" => app.told(Told::Ended(rest.strip_prefix("0x").map_or_else(|| rest.parse().ok(), |h| u32::from_str_radix(h, 16).ok()).unwrap_or(1))),
+            "updated" => app.updated(),
+            "close" => out += &format!("closes: {}\n", app.closing()),
+            "wait" => {
+                let (ms, names) = rest.split_once(' ').unwrap_or((rest, "-"));
+                let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
+                while let Some(t) = app.work.wait(end.saturating_duration_since(Instant::now()).as_millis() as u64) {
+                    let said = format!("{t:?}");
+                    if !matches!(t, Told::Far(..)) {
+                        out += &format!("told: {}\n", said.chars().take(200).collect::<String>());
+                    }
+                    app.told(t);
+                    if names.split(' ').any(|n| said.starts_with(n)) {
+                        break;
+                    }
+                }
+            }
+            "value" => out += &format!("{rest} = {}\n", app.value(rest)),
+            "said" => out += &format!("said: {}\n", app.said()),
+            "shot" => {
+                // (What came of the line before is seen.)
+                while picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay) {}
+                let _ = std::fs::write(rest, icon::png(paper.width as usize, &paper.pixels));
+                continue;
+            }
+            o => out += &format!("?? {o}\n"),
+        }
+        i.pointer = pointer;
+        let mut again = picture(&mut app, &mut paper, &*fonts, size, k, i, &mut stay);
+        for _ in 0..3 {
+            if again {
+                again = picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay);
+            }
+        }
+        for a in app.acts.drain(..) {
+            starts_again |= a == Act::StartAgain;
+            out += &format!("-> {a:?}\n");
+        }
+    }
+    let mut to = file.as_os_str().to_os_string();
+    to.push(".out");
+    let _ = std::fs::write(to, out);
+    if starts_again {
+        update::start_again(app.paths());
+    }
+    sys::end_quiet();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_input_an_action_gets_is_the_games() {
+        let mut c = Catch::default();
+        let key = |k: u8, m: u8| Some(Some((Given::Key(k), m)));
+        assert_eq!(c.key(26, Some('w'), true, false), key(b'W', 0));
+        assert_eq!(c.key(225, None, true, false), None);
+        assert_eq!(c.key(26, Some('w'), true, false), key(b'W', bindings::SHIFT));
+        assert_eq!(c.with(Given::Mouse(0)), (Given::Mouse(0), bindings::SHIFT));
+        assert_eq!(c.key(225, None, false, false), None);
+        // A key like Shift alone, once it is let go: its own side, as the game takes it.
+        assert_eq!((c.key(228, None, true, false), c.key(228, None, false, false)), (None, key(0xA3, 0)));
+        assert_eq!(c.key(keys::ESCAPE, None, true, false), Some(None));
+        // What a French keyboard types where a US one has Q; keys the game has no name for are waited past.
+        assert_eq!((game_key(20, Some('a')), game_key(30, Some('1')), game_key(58, None), game_key(51, None)), (Some(b'A'), Some(b'1'), Some(0x70), None));
+        assert_eq!(c.key(51, None, true, false), None);
+        // Every key the game's file can hold is one that can be given here, but for Shift, Ctrl and Alt of either side.
+        let all: Vec<u8> = (4..=100).filter_map(|k| game_key(k, match k { 4..=29 => Some((b'a' + k as u8 - 4) as char), 30..=38 => Some((b'1' + k as u8 - 30) as char), 39 => Some('0'), _ => None })).chain(0xA0..=0xA5).collect();
+        assert!(bindings::keys().filter(|k| !matches!(k, 0x10..=0x12)).all(|k| all.contains(&k)));
+    }
+
+    #[test]
+    fn a_controllers_button_has_its_place() {
+        // What was held already doesn't count.
+        let mut c = Catch::default();
+        let s = |b: u32, r: i16| State { buttons: b, triggers: [0, r], ..State::default() };
+        assert_eq!((c.pad(&s(button::A, 0)), c.pad(&s(button::A, 0)), c.pad(&s(0, 0))), (None, None, None));
+        let name = |c: &mut Catch, s: &State| c.pad(s).map(|i| bindings::PAD_BUTTONS[i].0);
+        assert_eq!(name(&mut c, &s(button::A, 0)), Some("PadA"));
+        for (b, n) in [(button::START, "PadMenu"), (button::TOUCHPAD, "PadView"), (button::RIGHT, "PadRight"), (button::RS, "PadRS")] {
+            let mut c = Catch::default();
+            assert_eq!((name(&mut c, &s(0, 0)), name(&mut c, &s(b, 0))), (None, Some(n)));
+        }
+        let mut c = Catch::default();
+        assert_eq!((name(&mut c, &s(0, 0)), name(&mut c, &s(0, 30000))), (None, Some("PadRT")));
     }
 }

@@ -1,0 +1,433 @@
+# Chinese (traditional) words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode	顯示模式
+Alt+Enter switches between a window and the whole screen.	Alt+Enter 可切換全螢幕。
+Render Scale	繪製比例
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	數值越低越快，越高越清晰。使用 DLSS、FSR 或 XeSS 時由升頻設定決定。
+Anti-Aliasing	邊緣平滑
+Smooths edges. DLSS, FSR and XeSS also upscale.	讓邊緣平滑。DLSS、FSR 和 XeSS 也會升頻。
+Upscaling	升頻
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS、FSR 和 XeSS 的繪製大小。效能較快，品質較清晰。
+Frame Rate Limit	FPS 上限
+The most frames per second.	每秒最多畫面數（FPS）。
+Custom Frame Rate	自訂 FPS
+The limit when Frame Rate Limit is set to Custom.	FPS 上限設為自訂時的上限。
+Mouse Sensitivity	滑鼠靈敏度
+How fast the mouse turns the camera.	滑鼠轉動視角的速度。
+Quality Preset	畫質預設
+Sets detail, shadows, filtering and scale together. High is as on the PS5.	一併設定細節、陰影、過濾和比例。高與 PS5 相同。
+Geometry Detail	幾何細節
+How finely stone and walls are shaped.	石頭和牆面形狀的精細程度。
+Shadow Distance	陰影距離
+How far away the sun's shadows reach.	日光陰影的延伸距離。
+Texture Filtering	紋理過濾
+Keeps textures sharp at an angle.	讓斜視角的紋理保持清晰。
+Texture Detail	紋理細節
+How much video memory textures may use.	紋理可使用的顯示記憶體容量。
+Sharpening	銳化
+Makes the picture crisper.	讓畫面更清晰。
+DLSS Model	DLSS 模型
+The model DLSS works with. Default leaves the choice to NVIDIA.	DLSS 使用的模型。預設由 NVIDIA 決定。
+Frame Generation	畫面生成
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	在遊戲畫面之間顯示生成的畫面。3x 和 4x 需要 RTX 50 顯示卡。
+Frames In Between	中間畫面
+Draws more frames for smoother motion when the card has time.	顯示卡有餘力時補充畫面，動作更順。
+Motion Blur Fix	動態模糊修正
+No Blur keeps everything sharp while the camera moves.	無模糊可在視角移動時保持一切清晰。
+Bloom	泛光
+A glow around bright lights.	明亮光源周圍的光暈。
+Vignette	暗角
+Darker corners of the picture.	讓畫面四角變暗。
+Needs HDR turned on in the system.	需在系統中開啟 HDR。
+Aspect Ratio	長寬比
+The shape of the picture, from the next start.	畫面的形狀，下次啟動時生效。
+Monitor	顯示器
+The screen the game is on.	顯示遊戲的螢幕。
+Resolution	解析度
+The screen's resolution in fullscreen.	全螢幕時的螢幕解析度。
+Refresh Rate	更新率
+The screen's rate in fullscreen.	全螢幕時的螢幕更新率。
+Performance Overlay	效能顯示
+Shows the frame rate and more in the corner.	在角落顯示 FPS 等資訊。
+Invert Mouse Y	滑鼠上下反轉
+Moving the mouse forward looks down.	滑鼠前移時向下看。
+Menu & HUD Size	選單與 HUD 大小
+The size of the menus and the HUD.	選單與 HUD 的大小。
+HUD Edge Distance	HUD 邊距
+How far the HUD stays from the screen's edges.	HUD 與螢幕邊緣的距離。
+HUD Width	HUD 寬度
+Where the HUD sits on wide screens, from the next start.	HUD 在寬螢幕上的位置，下次啟動時生效。
+Button Prompts	按鈕提示
+The buttons the menus show. Automatic follows the last device used.	選單按鈕。自動依最後使用的裝置。
+Audio Output	音訊輸出
+Automatic follows the audio device.	自動依音訊裝置決定。
+Audio Device	音訊裝置
+The device that plays the sound.	輸出聲音的裝置。
+Controller Speaker	控制器喇叭
+Plays what the controller's speaker would say with the other sound.	將控制器喇叭的聲音與其他聲音一起輸出。
+Mute in Background	背景時靜音
+Mutes the game while another window is in front.	使用其他程式時靜音。
+Pause in Background	背景時暫停
+Pauses the game while another window is in front.	使用其他程式時暫停。
+Skip Intro Logos	略過開場標誌
+Starts at the title screen.	從標題畫面開始。
+Language Region	語言地區
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	遊戲提供的語言，下次啟動時生效。亞洲包含泰文、韓文和中文。
+Save Folder	存檔資料夾
+Where your saves are kept, from the next start.	存檔的位置，下次啟動時生效。
+Import PS5 Saves	匯入 PS5 存檔
+Takes the saves in the PS5 Saves folder at the next start.	下次啟動時匯入 PS5 Saves 資料夾中的存檔。
+# What they can be set to
+Off	關閉
+Windowed	非全螢幕
+Borderless	無邊全螢幕
+Fullscreen	全螢幕
+Visual Mode	視覺模式
+Quality	品質
+Balanced	平衡
+Performance	效能
+Ultra Performance	最高效能
+Display Rate	螢幕更新率
+Unlimited	無限制
+Custom	自訂
+Low	低
+Medium	中
+Standard	標準
+High	高
+Very High	非常高
+Ultra	超高
+Full	完整
+Automatic	自動
+Reduced	降低
+Default	預設
+Game's Blur	遊戲的模糊
+Reduced Blur	減少模糊
+No Blur	無模糊
+Small	小
+Full Width	全寬
+Keyboard & Mouse	鍵盤與滑鼠
+Headphones	耳機
+Stereo	立體聲
+{} Surround	{} 聲道環繞音效
+Game's Own	遊戲設定
+Americas	美洲
+Europe	歐洲
+Japan	日本
+Asia	亞洲
+Documents	文件
+Saved Games	已儲存的遊戲
+Desktop	系統解析度
+# The other rows of the game's pages
+Settings of the PC version.	PC 版的設定。
+Graphics & Display	畫面與顯示
+Quality, effects, HDR, aspect ratio and monitor.	品質、效果、HDR、長寬比和顯示器。
+Controls, Sound & Saves	操作、聲音與存檔
+Mouse, HUD, prompts, sound and saves.	滑鼠、HUD、按鈕提示、聲音和存檔。
+Save and Quit to Desktop	儲存並結束遊戲
+Saves the game and returns to the desktop.	儲存遊戲並結束。
+Key Bindings	按鍵設定
+The keys and mouse buttons for each action.	每個動作的按鍵和滑鼠按鈕。
+Controller Bindings	控制器設定
+The controller buttons for each action.	每個動作的控制器按鈕。
+Press Enter, then the new key or mouse button. Esc cancels.	按 Enter，再按新的按鍵或滑鼠按鈕。Esc 取消。
+Press A or Cross, then the new button. Esc cancels.	按 A 或 ×，再按新的按鈕。Esc 取消。
+Press a key...	請按下按鍵...
+Press a button...	請按下按鈕...
+Trophies	獎盃
+The trophies you have and those to come.	已獲得與尚未獲得的獎盃。
+All Trophies	所有獎盃
+Every trophy and what it asks for.	每個獎盃及其條件。
+How many of these you have.	其中已獲得的數量。
+Platinum Trophies	白金獎盃
+Gold Trophies	金獎盃
+Silver Trophies	銀獎盃
+Bronze Trophies	銅獎盃
+Platinum	白金獎盃
+Gold	金獎盃
+Silver	銀獎盃
+Bronze	銅獎盃
+Locked	未獲得
+Unlocked	已獲得
+Hidden Trophy	隱藏獎盃
+Its name shows once you earn it.	獲得後顯示名稱。
+Trophy Earned	獲得獎盃
+{} can't be used here.	此電腦無法使用 {}。
+Frame Generation can't be used here.	這裡無法使用畫面生成。
+The game's own filter takes its place.	將改用遊戲預設過濾。
+It stays off for now.	目前保持關閉。
+# Keys, buttons and what they do
+Move Forward	向前移動
+Move Back	向後移動
+Move Left	向左移動
+Move Right	向右移動
+Walk	行走
+Roll, Dash	翻滾、衝刺
+Attack	攻擊
+Strong Attack	重攻擊
+Guard	防禦
+Parry	反彈
+Two-Handed	雙持模式
+Use Item	使用道具
+Interact	互動
+Lock On	鎖定
+Tool Belt	道具箱
+Touch Pad Right	觸控板右側
+Menu	選單
+Next Spell	下一個魔法
+Next Item	下一個道具
+Right Weapon	右手武器
+Left Weapon	左手武器
+Camera Up	視角向上
+Camera Down	視角向下
+Camera Left	視角向左
+Camera Right	視角向右
+Left Stick Press	按下左搖桿
+Cross	× 按鈕
+Circle	圓形按鈕
+Square	方形按鈕
+Triangle	三角按鈕
+Touch Pad	觸控板
+Options	OPTIONS 按鈕
+View	View
+D-pad Up	方向鍵上
+D-pad Down	方向鍵下
+D-pad Left	方向鍵左
+D-pad Right	方向鍵右
+Left Mouse	滑鼠左鍵
+Right Mouse	滑鼠右鍵
+Middle Mouse	滑鼠中鍵
+Mouse {}	滑鼠 {}
+Wheel Up	滾輪向上
+Wheel Down	滾輪向下
+Space	空白鍵
+Enter	Enter
+Esc	Esc
+Tab	Tab
+Backspace	Backspace
+Up Arrow	向上鍵
+Down Arrow	向下鍵
+Left Arrow	向左鍵
+Right Arrow	向右鍵
+Shift	Shift
+Left Shift	左 Shift
+Right Shift	右 Shift
+Ctrl	Ctrl
+Left Ctrl	左 Ctrl
+Right Ctrl	右 Ctrl
+Alt	Alt
+Left Alt	左 Alt
+Right Alt	右 Alt
+Caps Lock	Caps Lock
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+# Boxes in the game's picture
+Enter Text	輸入文字
+Load Game	載入遊戲
+Confirm	確認
+Cancel	取消
+Done	完成
+Type	輸入
+Erase	刪除
+Caps	Caps
+Load	載入
+Back	返回
+Up/Down Choose	上/下 選擇
+Up/Down or wheel Choose	上/下或滾輪 選擇
+Enter or left click Load	Enter 或左鍵 載入
+Esc or right click Back	Esc 或右鍵 返回
+Preparing the game for this PC	正在為此電腦準備遊戲
+This takes a few minutes the first time and again after a driver update.	第一次以及更新驅動程式後需要幾分鐘。
+# The player's copy of the game
+The game's files are fine.	遊戲檔案完好。
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	此資料夾中沒有遊戲。請選取含有 eboot.bin 和 sce_sys 的資料夾。
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	此封存檔中沒有遊戲。其中必須有 eboot.bin 和 sce_sys。
+The archive can't be read. It may be damaged.	無法讀取封存檔，可能已損壞。
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	這是另一款遊戲，{}。移植版需要 Demon's Souls，PPSA01341 或 PPSA01342。
+This is version {}. The port needs {}.	這是 {} 版。移植版需要 {} 版。
+{} is missing.	缺少 {}。
+{} is still encrypted. The port needs decrypted files.	{} 仍處於加密狀態。移植版需要解密後的檔案。
+{} can't be read. Copy it again.	無法讀取 {}。請重新複製。
+The folder {} is missing. The game's files aren't complete.	缺少資料夾 {}。遊戲檔案不完整。
+The game's files are incomplete. {} is missing.	遊戲檔案不完整。缺少 {}。
+# How the game ended
+The game was ended from outside.	遊戲遭外部強制結束。
+The game was started in a way it doesn't know.	遊戲以無法辨識的方式啟動。
+The game's files aren't right.	遊戲檔案不正確。
+The graphics card stopped answering. A current driver may help.	顯示卡停止回應。更新驅動程式可能有幫助。
+The PC ran out of memory. Close other programs and try again.	電腦記憶體不足。請關閉其他程式後重試。
+This PC's processor is too old for the game.	此電腦的處理器過舊，無法執行遊戲。
+The game is already running.	遊戲已在執行。
+Another program is in the way of the game. Close overlays and try again.	有其他程式妨礙遊戲。請關閉覆疊後重試。
+The graphics card can't be used. Restart the PC or update its driver.	無法使用顯示卡。請重新啟動電腦或更新驅動程式。
+The game couldn't start. The logs show why.	遊戲無法啟動。原因請見記錄檔。
+The game stopped because of a fault. The logs show what happened.	遊戲因故障停止。記錄檔中記載了發生的情況。
+The port can't write to its folder. The disk may be full.	移植版無法寫入其資料夾。磁碟可能已滿。
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	找不到資料夾 {}。請連接其磁碟機，或在啟動器中選取其他資料夾。
+The folder for shaders and logs can't be found. Choose another one in the launcher.	找不到著色器與記錄檔的資料夾。請在啟動器中選取其他資料夾。
+# The launcher
+Game	遊戲
+Display	顯示
+Graphics	圖像
+Image	畫面
+Effects	特效
+Controls	操作
+Keys and Buttons	按鍵設定
+General	一般
+Saves	存檔
+Play	開始遊戲
+Reset Settings	重設設定
+Open Logs	開啟記錄檔
+Uninstall	解除安裝
+Update	更新
+Undo Update	復原更新
+Join the Discord	加入 Discord
+Game Folder	遊戲資料夾
+Choose...	選取...
+Open	開啟
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	請選取自己已解密的遊戲資料夾或 .zar 檔，版本 {}。
+Choose the game on the Game page first.	請先在遊戲頁面選取遊戲。
+Choose the game in the launcher first.	請先在啟動器中選取遊戲。
+{} is missing. Unzip the whole download again.	缺少 {}。請重新解壓縮整個下載檔。
+The port wasn't tested with this release, {}.	移植版未在此版本上測試過，{}。
+The game's program isn't the tested one. It may not work.	遊戲程式不是測試過的版本，可能無法運作。
+Shaders	著色器
+Make Now	立即製作
+Stop	停止
+Checking...	檢查中...
+The shaders are ready.	著色器已就緒。
+The game makes them at its start, or do it now.	遊戲會在啟動時製作，也可以現在製作。
+The game's program is version {}, the launcher {}. Unzip the new version again.	遊戲程式的版本是 {}，啟動器是 {}。請重新解壓縮新版本。
+Making the shaders, {} %	正在製作著色器，{} %
+Making the shaders, {} %, {} min left	正在製作著色器，{} %，剩餘 {} 分鐘
+Stopping...	正在停止...
+Stopped. The next time it goes on from there.	已停止。下次會從這裡繼續。
+Not all shaders could be made. The game makes the rest at its start.	部分著色器無法製作。其餘的會由遊戲在啟動時製作。
+Press Play. The first start takes a few minutes.	請按開始遊戲。第一次啟動需要幾分鐘。
+Archive	封存檔
+Compress...	壓縮...
+A .zar file of the game takes a third less room.	遊戲的 .zar 檔可少占三分之一的空間。
+Choose a place outside the game's folder.	請選取遊戲資料夾以外的位置。
+Make an archive of the game? It needs about {}, and the folder stays as it is.	要製作遊戲的封存檔嗎？約需 {}，原資料夾保持不變。
+Making the archive, {} %	正在製作封存檔，{} %
+The archive is ready, {} instead of {}. Play from it from now on?	封存檔已完成，{}，原為 {}。今後改用它來遊玩嗎？
+Stopped. No archive was kept.	已停止。未保留封存檔。
+The archive can't be made. The disk may be full.	無法製作封存檔。磁碟可能已滿。
+There isn't enough room there.	該位置空間不足。
+Safe Mode	安全模式
+Starts once with default settings, in a window.	以預設設定和視窗啟動一次。
+Check for Updates	檢查更新
+Looks for a new version at every start.	每次啟動時尋找新版本。
+Desktop Shortcut	桌面捷徑
+Start Menu Shortcut	開始選單捷徑
+Menu Entry	選單項目
+The shortcut can't be made.	無法建立捷徑。
+Graphics Card	顯示卡
+Graphics Driver	顯示卡驅動程式
+Memory	記憶體
+The graphics driver is too old for the game. Please update it.	顯示卡驅動程式對遊戲而言太舊。請更新。
+This graphics card lacks something the game needs. Surfaces will look faceted.	此顯示卡缺少遊戲需要的功能。表面會顯得有稜角。
+The game needs a graphics card with at least 4 GB.	遊戲需要至少 4 GB 的顯示卡。
+This graphics card has little memory. The Low preset helps.	此顯示卡記憶體較少。畫質預設選低會有幫助。
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	移植版尚未在 AMD 和 Intel 顯示卡上測試。請告訴我們執行情況。
+The game needs 16 GB of memory.	遊戲需要 16 GB 記憶體。
+With this much memory, keep 30 GB free on the system drive.	以此記憶體容量，請在系統磁碟保留 30 GB 可用空間。
+This processor may be slow for the game.	此處理器執行遊戲可能較慢。
+Enter a number from {} to {}.	請輸入 {} 到 {} 之間的數字。
+Download DLSS	下載 DLSS
+Download	下載
+License	许可协议
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	从 NVIDIA 下载 DLSS？下载即表示接受 NVIDIA 的许可协议。
+Downloading DLSS, {} %	正在下載 DLSS，{} %
+DLSS is ready.	DLSS 已就绪。
+DLSS can't be put in the port's folder. Move the port to another folder.	無法將 DLSS 放入移植版的資料夾。請將移植版移到其他資料夾。
+Shaders and Logs	著色器與記錄檔
+Move...	移動...
+Moving shaders and logs, {} %	正在移動著色器與記錄檔，{} %
+They are in the new folder now.	已移到新資料夾。
+They are in the new folder now. Delete the old one by hand, {}.	已移到新資料夾。請自行刪除舊資料夾，{}。
+They are in that folder already.	已經在該資料夾中。
+That folder can't be used. Choose one apart from the game and the port.	無法使用該資料夾。請選取遊戲和移植版以外的資料夾。
+That folder holds other files. Choose another one.	該資料夾含有其他檔案。請選取其他資料夾。
+The folder can't be changed. The disk may be full.	無法變更資料夾。磁碟可能已滿。
+The folder can't be moved. Everything is where it was.	無法移動資料夾。一切都在原處。
+Stopped. Everything is where it was.	已停止。一切都在原處。
+Action	操作
+Controller	控制器
+No Key	無按鍵
+Reset	重設
+Press the new key for {}. Escape keeps {}.	按下{}的新按鍵。Esc 保留 {}。
+Press the new button for {}. Escape keeps {}.	按下{}的新按鈕。Esc 保留 {}。
+All keys and buttons are back to default.	所有按鍵已恢復為預設值。
+Where your saves are kept.	存檔的位置。
+Backup	備份
+Made	建立時間
+Why	原因
+Restore	還原
+Back Up Now	立即備份
+Import Saves	匯入存檔
+Open Backups	開啟備份
+PS5 Saves	PS5 Saves
+Characters	角色
+While Playing	遊戲進行中
+By Hand	手動
+Before an Import	匯入前
+Before a Restore	還原前
+Restore {} from {}? What it replaces is backed up first.	要將 {} 還原到 {} 的備份嗎？被取代的內容會先備份。
+The backup is back. What it replaced was backed up.	備份已還原。被取代的存檔也已備份。
+The backup can't be put back. Nothing was changed.	無法還原備份。未做任何變更。
+All saves are backed up.	所有存檔已備份。
+There are no saves yet.	尚無存檔。
+The saves can't be backed up. The disk may be full.	無法備份存檔。磁碟可能已滿。
+The saves are there already.	存檔已在該資料夾中。
+The saves were copied there.	存檔已複製到該資料夾。
+The saves in that folder are used from now on.	今後將使用該資料夾中的存檔。
+The saves can't be copied there.	無法將存檔複製到該資料夾。
+There is no save in that folder.	該資料夾中沒有存檔。
+Not all saves could be imported.	部分存檔無法匯入。
+The saves are imported.	存檔已匯入。
+The saves are imported. The ones they replaced are backed up.	存檔已匯入。被取代的存檔已備份。
+Put all settings and keys back to default?	是否要將所有設定與按鍵恢復為預設值？
+All settings are back to default.	所有設定已恢復為預設值。
+The settings can't be read now.	目前無法讀取設定。
+The settings can't be written. The disk may be full.	無法寫入設定。磁碟可能已滿。
+There are no logs yet.	尚無記錄檔。
+Report It	回報
+Close	關閉
+OK	確定
+Yes	是
+No	否
+Start	開始
+Try Again	再試一次
+The game is running.	遊戲正在執行。
+The game can't be started.	無法啟動遊戲。
+Close the game first.	請先關閉遊戲。
+The game didn't end properly last time. Safe Mode may help.	遊戲上次未正常結束。可嘗試安全模式。
+The launcher isn't done yet. Stop and close?	啟動器尚未完成。要停止並關閉嗎？
+The launcher can't open its window. Unzip the whole download again.	啟動器無法開啟視窗。請重新解壓縮整個下載檔。
+The settings and saves of the earlier version are here.	已沿用舊版本的設定與存檔。
+Not all of the earlier version could be taken over. It is still there.	舊版本的部分內容未能沿用。舊版本仍保留在原處。
+Taking over the shaders, {} %	正在接收著色器，{} %
+Remove the port from this PC? The game's files stay.	是否要從此電腦移除移植版？遊戲檔案會保留。
+Delete saves too	一併刪除存檔
+The port is removed.	移植版已移除。
+The port is removed. Delete what is left by hand. {}	移植版已移除。請手動刪除剩餘內容。{}
+# Updates
+Version {} is out.	版本 {} 已發布。
+Downloading version {}, {} %	正在下載版本 {}，{} %
+Installing...	正在安裝...
+Version {} is installed.	版本 {} 已安裝。
+The download stopped. Try again later.	下載已中斷。請稍後再試。
+The download isn't right. Nothing was changed.	下載內容不正確。未做任何變更。
+The update can't be written. The disk may be full.	無法寫入更新。磁碟可能已滿。
+The update can't be installed. Close other programs and try again.	無法安裝更新。請關閉其他程式後再試。
+The port's folder can't be changed. Get the new version from its page.	無法變更移植版的資料夾。請從新版本的頁面下載。
+The new version didn't start. The old one is back.	新版本未能啟動。已恢復舊版本。
+The new version didn't start. Get it from its page and unzip it here.	新版本沒有啟動。請從其頁面下載並在此解壓縮。
+The old version can't be put back. Close other programs and try again.	無法恢復舊版本。請關閉其他程式後再試。
+The old version isn't there any more.	舊版本已不存在。
+The update was interrupted. The old version is back.	更新遭中斷。已恢復舊版本。
+The update was interrupted. Close other programs and start the launcher again.	更新已中斷。請關閉其他程式，然後重新啟動啟動器。

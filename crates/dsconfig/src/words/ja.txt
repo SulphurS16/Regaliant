@@ -1,0 +1,433 @@
+# Japanese words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode	ウィンドウモード
+Alt+Enter switches between a window and the whole screen.	Alt+Enterでウィンドウと全画面を切り替えます。
+Render Scale	レンダースケール
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	低いほど速く、高いほど鮮明です。DLSS、FSR、XeSSではアップスケーリングの設定に従います。
+Anti-Aliasing	アンチエイリアス
+Smooths edges. DLSS, FSR and XeSS also upscale.	輪郭のギザギザを抑えます。DLSS、FSR、XeSSは拡大も行います。
+Upscaling	アップスケーリング
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS、FSR、XeSSの描画サイズ。パフォーマンスは速く、画質優先は鮮明です。
+Frame Rate Limit	フレームレート上限
+The most frames per second.	毎秒の最大フレーム数。
+Custom Frame Rate	カスタムフレームレート
+The limit when Frame Rate Limit is set to Custom.	フレームレート上限がカスタムのときの上限です。
+Mouse Sensitivity	マウス感度
+How fast the mouse turns the camera.	マウスでカメラが回る速さ。
+Quality Preset	画質プリセット
+Sets detail, shadows, filtering and scale together. High is as on the PS5.	細部、影、フィルタリング、スケールをまとめて設定します。高はPS5と同じです。
+Geometry Detail	ジオメトリの細かさ
+How finely stone and walls are shaped.	石や壁の形の細かさ。
+Shadow Distance	影の描画距離
+How far away the sun's shadows reach.	太陽の影が届く距離。
+Texture Filtering	テクスチャフィルタリング
+Keeps textures sharp at an angle.	斜めのテクスチャも鮮明に保ちます。
+Texture Detail	テクスチャの細かさ
+How much video memory textures may use.	テクスチャに使えるビデオメモリの量。
+Sharpening	シャープネス
+Makes the picture crisper.	映像をくっきりさせます。
+DLSS Model	DLSSモデル
+The model DLSS works with. Default leaves the choice to NVIDIA.	DLSSが使うモデル。標準ではNVIDIAが選びます。
+Frame Generation	フレーム生成
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	ゲームのフレームの間に生成したフレームを表示します。3xと4xはRTX 50が必要です。
+Frames In Between	中間フレーム
+Draws more frames for smoother motion when the card has time.	GPUに余裕があるとき、追加のフレームを描画して動きをなめらかにします。
+Motion Blur Fix	モーションブラー調整
+No Blur keeps everything sharp while the camera moves.	ブラーなしでは、カメラが動いても鮮明なままです。
+Bloom	ブルーム
+A glow around bright lights.	明るい光のまわりの輝き。
+Vignette	ビネット
+Darker corners of the picture.	画面の端を暗くします。
+Needs HDR turned on in the system.	システム側でHDRをONにしてください。
+Aspect Ratio	アスペクト比
+The shape of the picture, from the next start.	画面の形。次の起動から有効です。
+Monitor	モニター
+The screen the game is on.	ゲームを表示する画面。
+Resolution	解像度
+The screen's resolution in fullscreen.	フルスクリーン時の画面の解像度。
+Refresh Rate	リフレッシュレート
+The screen's rate in fullscreen.	フルスクリーン時の画面の周波数。
+Performance Overlay	パフォーマンス表示
+Shows the frame rate and more in the corner.	画面の端にフレームレートなどを表示します。
+Invert Mouse Y	マウス上下反転
+Moving the mouse forward looks down.	マウスを前に動かすと下を向きます。
+Menu & HUD Size	メニューとHUDの大きさ
+The size of the menus and the HUD.	メニューとHUDの大きさ。
+HUD Edge Distance	HUDの端からの距離
+How far the HUD stays from the screen's edges.	HUDを画面の端から離す量。
+HUD Width	HUDの幅
+Where the HUD sits on wide screens, from the next start.	ワイド画面でのHUDの位置。次の起動から有効です。
+Button Prompts	ボタン表示
+The buttons the menus show. Automatic follows the last device used.	メニューに表示するボタン。自動は最後に使った機器に合わせます。
+Audio Output	音声出力
+Automatic follows the audio device.	自動は音声機器の設定に合わせます。
+Audio Device	音声デバイス
+The device that plays the sound.	音を出力する機器。
+Controller Speaker	コントローラースピーカー
+Plays what the controller's speaker would say with the other sound.	コントローラーのスピーカーの音を、ほかの音と一緒に再生します。
+Mute in Background	非アクティブ時に消音
+Mutes the game while another window is in front.	別のウィンドウが前面にある間はゲームを消音します。
+Pause in Background	非アクティブ時に一時停止
+Pauses the game while another window is in front.	別のウィンドウが前面にある間はゲームを一時停止します。
+Skip Intro Logos	起動ロゴをスキップ
+Starts at the title screen.	タイトル画面から始めます。
+Language Region	言語の地域
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	ゲームで選べる言語。次の起動から有効です。アジアにはタイ語、韓国語、中国語があります。
+Save Folder	セーブ先フォルダ
+Where your saves are kept, from the next start.	セーブの保存先。次の起動から有効です。
+Import PS5 Saves	PS5のセーブを取り込む
+Takes the saves in the PS5 Saves folder at the next start.	次の起動時に、PS5 Savesフォルダのセーブを取り込みます。
+# What they can be set to
+Off	OFF
+Windowed	ウィンドウ
+Borderless	ボーダーレス
+Fullscreen	フルスクリーン
+Visual Mode	ビジュアルモード
+Quality	画質優先
+Balanced	バランス
+Performance	パフォーマンス
+Ultra Performance	最高パフォーマンス
+Display Rate	画面に合わせる
+Unlimited	無制限
+Custom	カスタム
+Low	低
+Medium	中
+Standard	標準
+High	高
+Very High	とても高い
+Ultra	最高
+Full	フル
+Automatic	自動
+Reduced	低め
+Default	標準
+Game's Blur	ゲームのブラー
+Reduced Blur	ブラー弱め
+No Blur	ブラーなし
+Small	小
+Full Width	画面全幅
+Keyboard & Mouse	キーボードとマウス
+Headphones	ヘッドホン
+Stereo	ステレオ
+{} Surround	{}chサラウンド
+Game's Own	ゲームの設定
+Americas	アメリカ
+Europe	ヨーロッパ
+Japan	日本
+Asia	アジア
+Documents	ドキュメント
+Saved Games	保存したゲーム
+Desktop	デスクトップ
+# The other rows of the game's pages
+Settings of the PC version.	PC版の設定。
+Graphics & Display	グラフィックと画面
+Quality, effects, HDR, aspect ratio and monitor.	画質、効果、HDR、アスペクト比、モニター。
+Controls, Sound & Saves	操作、音声、セーブ
+Mouse, HUD, prompts, sound and saves.	マウス、HUD、ボタン表示、音声、セーブ。
+Save and Quit to Desktop	セーブしてデスクトップに戻る
+Saves the game and returns to the desktop.	ゲームをセーブしてデスクトップに戻ります。
+Key Bindings	キー設定
+The keys and mouse buttons for each action.	各アクションのキーとマウスボタン。
+Controller Bindings	コントローラー設定
+The controller buttons for each action.	各アクションのコントローラーのボタン。
+Press Enter, then the new key or mouse button. Esc cancels.	Enterを押してから、新しいキーかマウスボタンを押します。Escで取り消します。
+Press A or Cross, then the new button. Esc cancels.	Aか×を押してから、新しいボタンを押します。Escで取り消します。
+Press a key...	キーを押す...
+Press a button...	ボタンを押す...
+Trophies	トロフィー
+The trophies you have and those to come.	獲得済みと未獲得のトロフィー。
+All Trophies	すべてのトロフィー
+Every trophy and what it asks for.	各トロフィーとその条件。
+How many of these you have.	このうち獲得した数。
+Platinum Trophies	プラチナトロフィー
+Gold Trophies	ゴールドトロフィー
+Silver Trophies	シルバートロフィー
+Bronze Trophies	ブロンズトロフィー
+Platinum	プラチナ
+Gold	ゴールド
+Silver	シルバー
+Bronze	ブロンズ
+Locked	未獲得
+Unlocked	獲得済み
+Hidden Trophy	隠しトロフィー
+Its name shows once you earn it.	獲得すると名前が表示されます。
+Trophy Earned	トロフィー獲得
+{} can't be used here.	このPCでは{}を使えません。
+Frame Generation can't be used here.	ここではフレーム生成を使えません。
+The game's own filter takes its place.	代わりにゲーム標準フィルターを使います。
+It stays off for now.	今はオフのままです。
+# Keys, buttons and what they do
+Move Forward	前進
+Move Back	後退
+Move Left	左移動
+Move Right	右移動
+Walk	歩く
+Roll, Dash	回避、ダッシュ
+Attack	攻撃
+Strong Attack	強攻撃
+Guard	ガード
+Parry	パリィ
+Two-Handed	両手持ち
+Use Item	アイテム使用
+Interact	アクション
+Lock On	ロックオン
+Tool Belt	道具箱
+Touch Pad Right	タッチパッド右
+Menu	メニュー
+Next Spell	次の魔法
+Next Item	次のアイテム
+Right Weapon	右手武器
+Left Weapon	左手武器
+Camera Up	カメラ上
+Camera Down	カメラ下
+Camera Left	カメラ左
+Camera Right	カメラ右
+Left Stick Press	左スティック押し込み
+Cross	×ボタン
+Circle	まるボタン
+Square	しかくボタン
+Triangle	さんかくボタン
+Touch Pad	タッチパッド
+Options	OPTIONSボタン
+View	ビュー
+D-pad Up	方向キー上
+D-pad Down	方向キー下
+D-pad Left	方向キー左
+D-pad Right	方向キー右
+Left Mouse	マウス左
+Right Mouse	マウス右
+Middle Mouse	マウス中央
+Mouse {}	マウス{}
+Wheel Up	ホイール上
+Wheel Down	ホイール下
+Space	スペース
+Enter	Enter
+Esc	Esc
+Tab	Tab
+Backspace	Backspace
+Up Arrow	上矢印キー
+Down Arrow	下矢印キー
+Left Arrow	左矢印キー
+Right Arrow	右矢印キー
+Shift	Shift
+Left Shift	左Shift
+Right Shift	右Shift
+Ctrl	Ctrl
+Left Ctrl	左Ctrl
+Right Ctrl	右Ctrl
+Alt	Alt
+Left Alt	左Alt
+Right Alt	右Alt
+Caps Lock	Caps Lock
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+# Boxes in the game's picture
+Enter Text	文字を入力
+Load Game	ゲームをロード
+Confirm	決定
+Cancel	キャンセル
+Done	完了
+Type	入力
+Erase	削除
+Caps	Caps
+Load	ロード
+Back	戻る
+Up/Down Choose	上下で選ぶ
+Up/Down or wheel Choose	上下かホイールで選ぶ
+Enter or left click Load	Enterか左クリックでロード
+Esc or right click Back	Escか右クリックで戻る
+Preparing the game for this PC	このPC向けにゲームを準備しています
+This takes a few minutes the first time and again after a driver update.	初回とドライバー更新後は数分かかります。
+# The player's copy of the game
+The game's files are fine.	ゲームのファイルは正常です。
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	このフォルダにゲームがありません。eboot.binとsce_sysのあるフォルダを選んでください。
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	このアーカイブにゲームがありません。eboot.binとsce_sysが必要です。
+The archive can't be read. It may be damaged.	アーカイブを読み込めません。壊れている可能性があります。
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	これは別のゲームです、{}。移植版にはDemon's SoulsのPPSA01341かPPSA01342が必要です。
+This is version {}. The port needs {}.	これはバージョン{}です。移植版には{}が必要です。
+{} is missing.	{}がありません。
+{} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。移植版には復号済みファイルが必要です。
+{} can't be read. Copy it again.	{}を読み込めません。もう一度コピーしてください。
+The folder {} is missing. The game's files aren't complete.	フォルダ{}がありません。ゲームのファイルがそろっていません。
+The game's files are incomplete. {} is missing.	ゲームのファイルがそろっていません。{}がありません。
+# How the game ended
+The game was ended from outside.	ゲームが外部から強制終了されました。
+The game was started in a way it doesn't know.	ゲームが不明な方法で起動されました。
+The game's files aren't right.	ゲームのファイルが正しくありません。
+The graphics card stopped answering. A current driver may help.	グラフィックカードが応答しなくなりました。最新ドライバーをお試しください。
+The PC ran out of memory. Close other programs and try again.	メモリが不足しました。他のプログラムを閉じて再試行してください。
+This PC's processor is too old for the game.	このPCのプロセッサは古すぎて、このゲームを動かせません。
+The game is already running.	ゲームはすでに実行中です。
+Another program is in the way of the game. Close overlays and try again.	他のプログラムがゲームを妨げています。オーバーレイを閉じて再試行してください。
+The graphics card can't be used. Restart the PC or update its driver.	グラフィックカードを使えません。PCを再起動するか、ドライバーを更新してください。
+The game couldn't start. The logs show why.	起動できませんでした。原因はログに記録されています。
+The game stopped because of a fault. The logs show what happened.	エラーによりゲームが停止しました。詳しくはログを確認してください。
+The port can't write to its folder. The disk may be full.	移植版のフォルダに書き込めません。ディスクの空き容量がない可能性があります。
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	フォルダ{}がありません。ドライブを接続するか、ランチャーで別の場所を選んでください。
+The folder for shaders and logs can't be found. Choose another one in the launcher.	シェーダーとログのフォルダが見つかりません。ランチャーで別の場所を選んでください。
+# The launcher
+Game	ゲーム
+Display	表示
+Graphics	グラフィック
+Image	映像
+Effects	エフェクト
+Controls	操作
+Keys and Buttons	キーとボタン
+General	全般
+Saves	セーブ
+Play	プレイ
+Reset Settings	設定を初期化
+Open Logs	ログを開く
+Uninstall	アンインストール
+Update	更新
+Undo Update	更新を取り消す
+Join the Discord	Discordに参加
+Game Folder	ゲームのフォルダ
+Choose...	選択...
+Open	開く
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	復号済みの自分のゲーム、バージョン{}のフォルダか.zarファイルを選んでください。
+Choose the game on the Game page first.	先に「ゲーム」ページでゲームを選んでください。
+Choose the game in the launcher first.	先にランチャーでゲームを選んでください。
+{} is missing. Unzip the whole download again.	{}がありません。ダウンロードしたファイルをもう一度すべて展開してください。
+The port wasn't tested with this release, {}.	移植版はこの版では確認されていません、{}。
+The game's program isn't the tested one. It may not work.	ゲームのプログラムが確認済みのものと違います。動かないことがあります。
+Shaders	シェーダー
+Make Now	今すぐ作る
+Stop	停止
+Checking...	確認中...
+The shaders are ready.	シェーダーの準備ができています。
+The game makes them at its start, or do it now.	起動時にゲームが作ります。今すぐ作ることもできます。
+The game's program is version {}, the launcher {}. Unzip the new version again.	ゲームのプログラムは{}、ランチャーは{}です。新しい版をもう一度展開してください。
+Making the shaders, {} %	シェーダーを作成中、{} %
+Making the shaders, {} %, {} min left	シェーダーを作成中、{} %、残り{}分
+Stopping...	停止中...
+Stopped. The next time it goes on from there.	停止しました。次回は続きから始めます。
+Not all shaders could be made. The game makes the rest at its start.	作れないシェーダーがありました。残りは起動時にゲームが作ります。
+Press Play. The first start takes a few minutes.	プレイを押してください。初回の起動は数分かかります。
+Archive	アーカイブ
+Compress...	圧縮...
+A .zar file of the game takes a third less room.	ゲームの.zarファイルは容量が3分の1ほど減ります。
+Choose a place outside the game's folder.	ゲームのフォルダの外を選んでください。
+Make an archive of the game? It needs about {}, and the folder stays as it is.	ゲームのアーカイブを作りますか？約{}必要で、元のフォルダはそのまま残ります。
+Making the archive, {} %	アーカイブを作成中、{} %
+The archive is ready, {} instead of {}. Play from it from now on?	アーカイブができました、{}、元は{}。今後はこれで遊びますか？
+Stopped. No archive was kept.	停止しました。アーカイブは残していません。
+The archive can't be made. The disk may be full.	アーカイブを作れません。ディスクがいっぱいの可能性があります。
+There isn't enough room there.	その場所には十分な空きがありません。
+Safe Mode	セーフモード
+Starts once with default settings, in a window.	標準の設定のウィンドウで一度だけ起動します。
+Check for Updates	更新を確認
+Looks for a new version at every start.	起動のたびに新しい版を確認します。
+Desktop Shortcut	デスクトップショートカット
+Start Menu Shortcut	スタートメニューに追加
+Menu Entry	メニュー項目
+The shortcut can't be made.	ショートカットを作れません。
+Graphics Card	グラフィックカード
+Graphics Driver	グラフィックドライバー
+Memory	メモリ
+The graphics driver is too old for the game. Please update it.	グラフィックドライバーがゲームには古すぎます。更新してください。
+This graphics card lacks something the game needs. Surfaces will look faceted.	このグラフィックカードには必要な機能がありません。表面が角ばって見えます。
+The game needs a graphics card with at least 4 GB.	ゲームには4 GB以上のグラフィックカードが必要です。
+This graphics card has little memory. The Low preset helps.	このグラフィックカードはメモリが少なめです。プリセットの「低」が役立ちます。
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	AMDとIntelのカードではまだ確認されていません。動作の様子を知らせてください。
+The game needs 16 GB of memory.	ゲームには16 GBのメモリが必要です。
+With this much memory, keep 30 GB free on the system drive.	このメモリ容量では、システムドライブに30 GBの空きを残してください。
+This processor may be slow for the game.	このプロセッサーではゲームが遅いかもしれません。
+Enter a number from {} to {}.	{}から{}の数値を入力してください。
+Download DLSS	DLSSをダウンロード
+Download	ダウンロード
+License	ライセンス
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSSをNVIDIAからダウンロードしますか？これによりNVIDIAのライセンスに同意したことになります。
+Downloading DLSS, {} %	DLSSをダウンロード中、{} %
+DLSS is ready.	DLSSの準備ができました。
+DLSS can't be put in the port's folder. Move the port to another folder.	移植版のフォルダにDLSSを置けません。移植版を別のフォルダに移してください。
+Shaders and Logs	シェーダーとログ
+Move...	移動...
+Moving shaders and logs, {} %	シェーダーとログを移動中、{} %
+They are in the new folder now.	新しいフォルダに移しました。
+They are in the new folder now. Delete the old one by hand, {}.	新しいフォルダに移しました。古い方は自分で削除してください、{}。
+They are in that folder already.	すでにそのフォルダにあります。
+That folder can't be used. Choose one apart from the game and the port.	そのフォルダは使えません。ゲームや移植版とは別の場所を選んでください。
+That folder holds other files. Choose another one.	そのフォルダには別のファイルがあります。別の場所を選んでください。
+The folder can't be changed. The disk may be full.	フォルダを変更できません。ディスクがいっぱいの可能性があります。
+The folder can't be moved. Everything is where it was.	フォルダを移動できません。すべて元の場所にあります。
+Stopped. Everything is where it was.	停止しました。すべて元の場所にあります。
+Action	操作
+Controller	コントローラ
+No Key	キーなし
+Reset	初期化
+Press the new key for {}. Escape keeps {}.	{}に割り当てる新しいキーを押してください。Escで{}のままにします。
+Press the new button for {}. Escape keeps {}.	{}に割り当てる新しいボタンを押してください。Escで{}のままにします。
+All keys and buttons are back to default.	すべてのキーとボタンを初期状態に戻しました。
+Where your saves are kept.	セーブの保存先。
+Backup	バックアップ
+Made	作成日時
+Why	理由
+Restore	復元
+Back Up Now	今すぐバックアップ
+Import Saves	セーブを取り込む
+Open Backups	バックアップを開く
+PS5 Saves	PS5 Saves
+Characters	キャラクター
+While Playing	プレイ中
+By Hand	手動
+Before an Import	取り込み前
+Before a Restore	復元前
+Restore {} from {}? What it replaces is backed up first.	{}を{}の状態に復元しますか？置き換える分は先にバックアップします。
+The backup is back. What it replaced was backed up.	バックアップを復元しました。置き換えたセーブもバックアップ済みです。
+The backup can't be put back. Nothing was changed.	バックアップを復元できません。何も変更していません。
+All saves are backed up.	すべてのセーブをバックアップしました。
+There are no saves yet.	セーブはまだありません。
+The saves can't be backed up. The disk may be full.	セーブをバックアップできません。ディスクがいっぱいの可能性があります。
+The saves are there already.	セーブはすでにそのフォルダにあります。
+The saves were copied there.	そのフォルダにセーブをコピーしました。
+The saves in that folder are used from now on.	今後はそのフォルダのセーブを使います。
+The saves can't be copied there.	そのフォルダにセーブをコピーできません。
+There is no save in that folder.	そのフォルダにセーブはありません。
+Not all saves could be imported.	取り込めないセーブがありました。
+The saves are imported.	セーブを取り込みました。
+The saves are imported. The ones they replaced are backed up.	セーブを取り込みました。置き換えた分はバックアップしました。
+Put all settings and keys back to default?	すべての設定とキーを初期状態に戻しますか？
+All settings are back to default.	すべての設定を初期状態に戻しました。
+The settings can't be read now.	今は設定を読み込めません。
+The settings can't be written. The disk may be full.	設定を書き込めません。ディスクがいっぱいの可能性があります。
+There are no logs yet.	ログはまだありません。
+Report It	報告する
+Close	閉じる
+OK	OK
+Yes	はい
+No	いいえ
+Start	開始
+Try Again	もう一度
+The game is running.	ゲームは実行中です。
+The game can't be started.	ゲームを起動できません。
+Close the game first.	先にゲームを終了してください。
+The game didn't end properly last time. Safe Mode may help.	前回正常に終了しませんでした。セーフモードをお試しください。
+The launcher isn't done yet. Stop and close?	ランチャーの処理がまだ終わっていません。停止して閉じますか？
+The launcher can't open its window. Unzip the whole download again.	ランチャーの画面を開けません。ダウンロードしたファイルをもう一度すべて展開してください。
+The settings and saves of the earlier version are here.	以前の版の設定とセーブを引き継ぎました。
+Not all of the earlier version could be taken over. It is still there.	以前の版の一部を引き継げませんでした。以前の版はそのまま残っています。
+Taking over the shaders, {} %	シェーダーを引き継ぎ中、{} %
+Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります。
+Delete saves too	セーブも削除
+The port is removed.	移植版を削除しました。
+The port is removed. Delete what is left by hand. {}	移植版を削除しました。残りは手動で削除してください。{}
+# Updates
+Version {} is out.	バージョン{}が公開されています。
+Downloading version {}, {} %	バージョン{}をダウンロード中、{} %
+Installing...	インストールしています...
+Version {} is installed.	バージョン{}をインストールしました。
+The download stopped. Try again later.	ダウンロードが止まりました。後でもう一度試してください。
+The download isn't right. Nothing was changed.	ダウンロードが正しくありません。何も変更していません。
+The update can't be written. The disk may be full.	更新を書き込めません。ディスクがいっぱいの可能性があります。
+The update can't be installed. Close other programs and try again.	更新をインストールできません。ほかのプログラムを閉じて、もう一度試してください。
+The port's folder can't be changed. Get the new version from its page.	移植版のフォルダを変更できません。新しい版はそのページから入手してください。
+The new version didn't start. The old one is back.	新しい版が起動しないため、元の版に戻しました。
+The new version didn't start. Get it from its page and unzip it here.	新しい版が起動しませんでした。そのページから入手して、ここに展開してください。
+The old version can't be put back. Close other programs and try again.	前の版に戻せません。ほかのプログラムを閉じて、もう一度試してください。
+The old version isn't there any more.	前の版はもうありません。
+The update was interrupted. The old version is back.	更新が中断されました。元の版に戻しました。
+The update was interrupted. Close other programs and start the launcher again.	更新が中断されました。ほかのプログラムを閉じて、ランチャーをもう一度起動してください。

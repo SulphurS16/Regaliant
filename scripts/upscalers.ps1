@@ -1,6 +1,6 @@
 # Fetches the upscalers' libraries for the player package into local-data\upscalers
 # (git-ignored): Intel XeSS (libxess.dll), NVIDIA DLSS and its frame generation
-# (nvngx_dlss.dll, nvngx_dlssg.dll and Reflex's NvLowLatencyVk.dll, out of the Streamline SDK,
+# (nvngx_dlss.dll, nvngx_dlssg.dll, out of the Streamline SDK,
 # for development runs only - the package leaves them out, players add their own) and AMD FSR
 # with its frame generation
 # (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll,
@@ -38,8 +38,6 @@ $sdks = @(
       'bin/x64/nvngx_dlss.dll' = 'nvngx_dlss.dll'
       'bin/x64/nvngx_dlssg.dll' = 'nvngx_dlssg.dll'
       'bin/x64/nvngx_dlss.license.txt' = 'nvngx_dlss.license.txt'
-      'bin/x64/NvLowLatencyVk.dll' = 'NvLowLatencyVk.dll'
-      'bin/x64/reflex.license.txt' = 'reflex.license.txt'
     }
   },
   @{

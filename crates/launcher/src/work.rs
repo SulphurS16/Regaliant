@@ -1,0 +1,176 @@
+//! What takes its time, on threads of its own; what comes of it goes to the window's thread, which is woken for it. (Taken over from another port of the owner's, with this
+//! port's own jobs: docs/PROVENANCE.md.)
+
+use crate::cachemove::Moved;
+use crate::log::Failed;
+use crate::shaders::Answer;
+use crate::update::{self, Offer};
+use dsconfig::paths::Paths;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+/// What a folder or file was picked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum For {
+    /// The game's folder, or its archive.
+    Game,
+    Archive,
+    /// Where the archive of it is to be.
+    Compress,
+    Import,
+    /// Where shaders and logs are kept.
+    Cache,
+}
+
+/// The work of which only one is done at a time, as each of them needs the others to leave its files alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Doing {
+    Shaders,
+    Compress,
+    Move,
+    /// The shaders of the version before, from another folder.
+    Carry,
+    Dlss,
+    Fetch,
+    Install,
+}
+
+#[derive(Debug)]
+pub enum Told {
+    Picked(For, Option<PathBuf>),
+    /// The game has ended, with this code.
+    Ended(u32),
+    /// What the game's program says of its shaders.
+    Checked(Result<Answer, String>),
+    /// Whether the game's own program is the one the port was made with.
+    Tested(PathBuf, bool),
+    /// How far the work is, 0 to 1, and the minutes it may still take.
+    Far(f32, Option<u64>),
+    Made(Result<i32, String>),
+    Compressed(PathBuf, Result<(u64, u64), Failed>),
+    Moved(Result<Moved, Failed>),
+    Carried(Result<(), String>),
+    Dlss(Result<(), Failed>),
+    Release(Result<Option<Offer>, String>),
+    Fetched(Offer, Result<Vec<String>, Failed>),
+    Installed(Result<(), Failed>),
+}
+
+#[derive(Clone)]
+pub struct Tell {
+    to: Sender<Told>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+impl Tell {
+    pub fn tell(&self, t: Told) {
+        let _ = self.to.send(t);
+        (self.wake)();
+    }
+}
+
+pub struct Work {
+    pub tell: Tell,
+    from: Receiver<Told>,
+}
+
+impl Work {
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Work {
+        let (to, from) = channel();
+        Work { tell: Tell { to, wake }, from }
+    }
+    pub fn next(&self) -> Option<Told> {
+        self.from.try_recv().ok()
+    }
+    /// Waits for it.
+    pub fn wait(&self, ms: u64) -> Option<Told> {
+        self.from.recv_timeout(Duration::from_millis(ms)).ok()
+    }
+    fn on(&self, f: impl FnOnce(&Tell) + Send + 'static) {
+        let tell = self.tell.clone();
+        std::thread::spawn(move || f(&tell));
+    }
+
+    /// Starts the game; `Ended` comes when it has.
+    pub fn play(&self, p: &Paths, safe: bool) -> Result<(), String> {
+        let mut c = Command::new(dsconfig::paths::game_exe_in(&p.exe_dir));
+        c.current_dir(&p.exe_dir).args(safe.then_some("--safe-mode")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // (Tests hand the game more.)
+        c.args(std::env::var("DS_LAUNCHER_ARGS").unwrap_or_default().split_whitespace());
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        self.on(move |t| t.tell(Told::Ended(child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32)));
+        Ok(())
+    }
+    /// The game runs already: `Ended` comes when it has.
+    pub fn watch(&self, pid: u32) {
+        self.on(move |t| t.tell(Told::Ended(crate::sys::wait_for(pid))));
+    }
+    pub fn check(&self, p: &Paths) {
+        let p = p.clone();
+        self.on(move |t| t.tell(Told::Checked(crate::shaders::ask(&p))));
+    }
+    pub fn tested(&self, g: dsconfig::game::Game) {
+        self.on(move |t| {
+            if let Ok(same) = dsconfig::game::tested_executable(&g) {
+                t.tell(Told::Tested(g.app, same));
+            }
+        });
+    }
+    pub fn shaders(&self, p: &Paths, stop: Arc<AtomicBool>) {
+        let p = p.clone();
+        self.on(move |t| t.tell(Told::Made(crate::shaders::make(&p, &|k, m| t.tell(Told::Far(k, m)), &stop))));
+    }
+    pub fn compress(&self, from: &Path, to: &Path, stop: Arc<AtomicBool>) {
+        let (from, to) = (from.to_path_buf(), to.to_path_buf());
+        self.on(move |t| {
+            // (Many threads count at once: each tells by itself.)
+            let tell = std::sync::Mutex::new(t.clone());
+            let r = crate::game::compress(&from, &to, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k, None)), &stop);
+            t.tell(Told::Compressed(to, r));
+        });
+    }
+    pub fn move_cache(&self, p: &Paths, picked: &Path, stop: Arc<AtomicBool>) {
+        let (p, picked) = (p.clone(), picked.to_path_buf());
+        self.on(move |t| {
+            let tell = std::sync::Mutex::new(t.clone());
+            let r = crate::cachemove::go(&p, &picked, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k, None)), &stop);
+            t.tell(Told::Moved(r));
+        });
+    }
+    pub fn carry(&self, from: PathBuf, to: PathBuf, stop: Arc<AtomicBool>) {
+        self.on(move |t| {
+            let shown = std::cell::Cell::new(-1.0f32);
+            let far = |k: f32| {
+                if k - shown.get() >= 0.01 {
+                    shown.set(k);
+                    t.tell(Told::Far(k, None));
+                }
+            };
+            t.tell(Told::Carried(crate::carry::take_shaders(&from, &to, &far, &stop)));
+        });
+    }
+    pub fn dlss(&self, folder: PathBuf) {
+        self.on(move |t| t.tell(Told::Dlss(crate::dlss::fetch(&folder, &|f| t.tell(Told::Far(f, None))))));
+    }
+    pub fn release(&self, address: String) {
+        self.on(move |t| t.tell(Told::Release(update::check(&address))));
+    }
+    pub fn fetch(&self, p: &Paths, o: &Offer) {
+        let (p, o) = (p.clone(), o.clone());
+        self.on(move |t| {
+            let r = update::fetch(&p, &o, &|f| t.tell(Told::Far(f, None)));
+            t.tell(Told::Fetched(o, r));
+        });
+    }
+    pub fn install(&self, p: &Paths, names: Vec<String>, o: &Offer) {
+        let (p, o) = (p.clone(), o.clone());
+        self.on(move |t| {
+            // (The launcher's own question to the game first: it runs the game's program for a moment.)
+            crate::shaders::wait_check();
+            t.tell(Told::Installed(update::install(&p, &o, &names)));
+        });
+    }
+}

@@ -80,21 +80,32 @@ pub enum Problem {
     MissingData(String),
 }
 
+/// What the player reads (their language's by `words::t`).
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Problem::NotFound => write!(f, "No Demon's Souls game files were found in this folder. Choose the folder that holds eboot.bin and sce_sys."),
-            Problem::NotFoundInArchive => write!(f, "No Demon's Souls game files were found in this .zar archive. It must hold the folder with eboot.bin and sce_sys."),
-            Problem::Archive(e) => write!(f, "This .zar archive could not be read ({e})."),
-            Problem::OtherGame(id) => write!(f, "This folder holds another game ({id}). This port runs the PS5 game Demon's Souls (PPSA01341 or PPSA01342)."),
-            Problem::Version(v) => write!(f, "This is version {v} of the game. This port needs version {VERSION}."),
-            Problem::Param(e) => write!(f, "The game's sce_sys\\param.json could not be read ({e})."),
-            Problem::NoExecutable => write!(f, "The game's eboot.bin is missing."),
-            Problem::Encrypted => write!(f, "The game's eboot.bin is encrypted. The port needs the decrypted eboot.bin (a plain ELF, or a SELF with decrypted segments), in the game folder or in its decrypted folder."),
-            Problem::NoModule(m) => write!(f, "{m} is missing. The port needs the game's decrypted libraries in sce_module."),
-            Problem::EncryptedModule(m) => write!(f, "{m} is encrypted. The port needs the game's decrypted libraries in sce_module (plain ELF files, or SELFs with decrypted segments)."),
-            Problem::Unusable(file, why) => write!(f, "The game's {file} could not be read ({why}). Copy it from your dump again, or convert it to an ELF file."),
-            Problem::MissingData(d) => write!(f, "The game's {d} folder is missing. The game files are incomplete."),
+            Problem::NotFound => write!(f, "The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys."),
+            Problem::NotFoundInArchive => write!(f, "The game isn't in this archive. It must hold eboot.bin and sce_sys."),
+            Problem::Archive(_) => write!(f, "The archive can't be read. It may be damaged."),
+            Problem::OtherGame(id) => write!(f, "This is another game, {id}. The port needs Demon's Souls, PPSA01341 or PPSA01342."),
+            Problem::Version(v) => write!(f, "This is version {v}. The port needs {VERSION}."),
+            Problem::Param(_) => write!(f, "{} can't be read. Copy it again.", "sce_sys\\param.json"),
+            Problem::NoExecutable => write!(f, "{} is missing.", "eboot.bin"),
+            Problem::Encrypted => write!(f, "{} is still encrypted. The port needs decrypted files.", "eboot.bin"),
+            Problem::NoModule(m) => write!(f, "{m} is missing."),
+            Problem::EncryptedModule(m) => write!(f, "{m} is still encrypted. The port needs decrypted files."),
+            Problem::Unusable(file, _) => write!(f, "{file} can't be read. Copy it again."),
+            Problem::MissingData(d) => write!(f, "The folder {d} is missing. The game's files aren't complete."),
+        }
+    }
+}
+
+impl Problem {
+    /// What the player isn't told: the reason as the system or the reader gave it, for the log.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Problem::Archive(e) | Problem::Param(e) | Problem::Unusable(_, e) => Some(e),
+            _ => None,
         }
     }
 }
@@ -176,6 +187,12 @@ pub fn param_from(src: &Source) -> Result<(String, String), Problem> {
     let id = get("titleId").ok_or_else(|| Problem::Param("no titleId".into()))?;
     let ver = get("contentVersion").ok_or_else(|| Problem::Param("no contentVersion".into()))?;
     Ok((id, ver))
+}
+
+/// The game's own number for the list of languages it offers (`userDefinedParam1`; `words::offered`). 0: none said.
+pub fn region(src: &Source) -> u32 {
+    let v = src.read("sce_sys/param.json").ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok());
+    v.and_then(|v| v.get("userDefinedParam1")?.as_u64()).map_or(0, |n| n as u32)
 }
 
 /// Checks the game folder at or under `dir`, or the archive `dir` (`.zar`).

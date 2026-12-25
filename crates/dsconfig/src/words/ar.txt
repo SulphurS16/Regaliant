@@ -1,0 +1,433 @@
+# Arabic words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode	وضع النافذة
+Alt+Enter switches between a window and the whole screen.	يبدل Alt+Enter بين النافذة وملء الشاشة.
+Render Scale	مقياس دقة العرض
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	الأقل أسرع والأعلى أوضح. مع DLSS أو FSR أو XeSS يحدده رفع الدقة.
+Anti-Aliasing	تنعيم الحواف
+Smooths edges. DLSS, FSR and XeSS also upscale.	ينعم الحواف. يرفع DLSS وFSR وXeSS الدقة أيضا.
+Upscaling	رفع الدقة
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	حجم الرسم في DLSS وFSR وXeSS. الأداء أسرع والجودة أوضح.
+Frame Rate Limit	حد سرعة الإطارات
+The most frames per second.	أقصى عدد للإطارات في الثانية.
+Custom Frame Rate	سرعة إطارات مخصصة
+The limit when Frame Rate Limit is set to Custom.	الحد عند ضبط حد سرعة الإطارات على مخصصة.
+Mouse Sensitivity	حساسية الماوس
+How fast the mouse turns the camera.	سرعة تدوير الكاميرا بالماوس.
+Quality Preset	إعداد الجودة المسبق
+Sets detail, shadows, filtering and scale together. High is as on the PS5.	يضبط التفاصيل والظلال والتصفية والمقياس معا. عالية كما في PS5.
+Geometry Detail	تفاصيل الأشكال
+How finely stone and walls are shaped.	مدى دقة أشكال الحجارة والجدران.
+Shadow Distance	مسافة الظلال
+How far away the sun's shadows reach.	إلى أي مسافة تصل ظلال الشمس.
+Texture Filtering	تصفية الأنسجة
+Keeps textures sharp at an angle.	تحافظ على وضوح الأنسجة عند رؤيتها بزاوية مائلة.
+Texture Detail	تفاصيل الأنسجة
+How much video memory textures may use.	مقدار ذاكرة الفيديو الذي يمكن للأنسجة استخدامه.
+Sharpening	زيادة حدة الصورة
+Makes the picture crisper.	تجعل الصورة أكثر وضوحا.
+DLSS Model	نموذج DLSS
+The model DLSS works with. Default leaves the choice to NVIDIA.	النموذج الذي يعمل به DLSS. الافتراضي يترك الاختيار لشركة NVIDIA.
+Frame Generation	توليد الإطارات
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	يعرض إطارات مولدة بين إطارات اللعبة. يتطلب 3x و4x بطاقة RTX 50.
+Frames In Between	إطارات بينية
+Draws more frames for smoother motion when the card has time.	رسم إطارات إضافية لحركة أكثر سلاسة حين تتفرغ بطاقة الرسومات.
+Motion Blur Fix	تصحيح الضبابية
+No Blur keeps everything sharp while the camera moves.	بلا ضبابية يبقى كل شيء واضحا أثناء حركة الكاميرا.
+Bloom	التوهج
+A glow around bright lights.	وهج حول الأضواء الساطعة.
+Vignette	التظليل
+Darker corners of the picture.	تعتيم زوايا الصورة.
+Needs HDR turned on in the system.	يتطلب تمكين HDR في النظام.
+Aspect Ratio	نسبة العرض إلى الارتفاع
+The shape of the picture, from the next start.	شكل الصورة، من التشغيل التالي.
+Monitor	الشاشة
+The screen the game is on.	الشاشة التي تظهر عليها اللعبة.
+Resolution	الدقة
+The screen's resolution in fullscreen.	دقة الشاشة في وضع ملء الشاشة.
+Refresh Rate	معدل التحديث
+The screen's rate in fullscreen.	معدل تحديث الشاشة في وضع ملء الشاشة.
+Performance Overlay	مؤشرات الأداء
+Shows the frame rate and more in the corner.	تعرض سرعة الإطارات وغيرها في زاوية الشاشة.
+Invert Mouse Y	عكس محور Y للماوس
+Moving the mouse forward looks down.	تحريك الماوس إلى الأمام يوجه النظر إلى الأسفل.
+Menu & HUD Size	حجم القوائم والواجهة
+The size of the menus and the HUD.	حجم القوائم وشاشة العرض الرأسية.
+HUD Edge Distance	هامش شاشة العرض الرأسية
+How far the HUD stays from the screen's edges.	مدى ابتعاد شاشة العرض الرأسية عن حواف الشاشة.
+HUD Width	اتساع شاشة العرض الرأسية
+Where the HUD sits on wide screens, from the next start.	مكان شاشة العرض الرأسية على الشاشات العريضة، من التشغيل التالي.
+Button Prompts	رموز الأزرار
+The buttons the menus show. Automatic follows the last device used.	الأزرار المعروضة في القوائم. الوضع التلقائي يتبع آخر جهاز مستخدم.
+Audio Output	مخرج الصوت
+Automatic follows the audio device.	الوضع التلقائي يتبع جهاز الصوت.
+Audio Device	جهاز الصوت
+The device that plays the sound.	الجهاز الذي يشغل الصوت.
+Controller Speaker	سماعة وحدة التحكم
+Plays what the controller's speaker would say with the other sound.	يشغل صوت سماعة وحدة التحكم مع بقية الأصوات.
+Mute in Background	كتم الصوت في الخلفية
+Mutes the game while another window is in front.	يكتم صوت اللعبة أثناء وجود نافذة أخرى في المقدمة.
+Pause in Background	إيقاف مؤقت في الخلفية
+Pauses the game while another window is in front.	يوقف اللعبة مؤقتا أثناء وجود نافذة أخرى في المقدمة.
+Skip Intro Logos	تخطي شعارات البداية
+Starts at the title screen.	تبدأ اللعبة من شاشة العنوان.
+Language Region	منطقة اللغات
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	اللغات التي توفرها اللعبة، من التشغيل التالي. تضم آسيا التايلاندية والكورية والصينية.
+Save Folder	مجلد الحفظ
+Where your saves are kept, from the next start.	مكان ملفات الحفظ، من التشغيل التالي.
+Import PS5 Saves	استيراد حفظ PS5
+Takes the saves in the PS5 Saves folder at the next start.	يأخذ ملفات الحفظ من مجلد PS5 Saves عند التشغيل التالي.
+# What they can be set to
+Off	إيقاف تشغيل
+Windowed	نافذة
+Borderless	نافذة بلا حدود
+Fullscreen	ملء الشاشة
+Visual Mode	الوضع المرئي
+Quality	الجودة
+Balanced	متوازن
+Performance	الأداء
+Ultra Performance	أقصى أداء
+Display Rate	معدل الشاشة
+Unlimited	بلا حد
+Custom	مخصصة
+Low	منخفضة
+Medium	متوسطة
+Standard	عادية
+High	عالية
+Very High	عالية جدا
+Ultra	فائقة
+Full	كامل
+Automatic	تلقائي
+Reduced	مخفضة
+Default	الافتراضي
+Game's Blur	ضبابية اللعبة
+Reduced Blur	ضبابية أقل
+No Blur	بلا ضبابية
+Small	صغير
+Full Width	بعرض الشاشة
+Keyboard & Mouse	لوحة المفاتيح والماوس
+Headphones	سماعات الرأس
+Stereo	ستيريو
+{} Surround	صوت محيطي {}
+Game's Own	إعداد اللعبة
+Americas	الأمريكتان
+Europe	أوروبا
+Japan	اليابان
+Asia	آسيا
+Documents	المستندات
+Saved Games	الألعاب المحفوظة
+Desktop	سطح المكتب
+# The other rows of the game's pages
+Settings of the PC version.	إعدادات نسخة الكمبيوتر.
+Graphics & Display	الرسوم والعرض
+Quality, effects, HDR, aspect ratio and monitor.	الجودة والتأثيرات وHDR ونسبة العرض والشاشة.
+Controls, Sound & Saves	التحكم والصوت والحفظ
+Mouse, HUD, prompts, sound and saves.	الماوس والواجهة ورموز الأزرار والصوت والحفظ.
+Save and Quit to Desktop	الحفظ والخروج إلى سطح المكتب
+Saves the game and returns to the desktop.	يحفظ اللعبة ويعود إلى سطح المكتب.
+Key Bindings	تعيين المفاتيح
+The keys and mouse buttons for each action.	المفاتيح وأزرار الماوس لكل إجراء.
+Controller Bindings	تعيين أزرار وحدة التحكم
+The controller buttons for each action.	أزرار وحدة التحكم لكل إجراء.
+Press Enter, then the new key or mouse button. Esc cancels.	اضغط Enter ثم المفتاح أو زر الماوس الجديد. Esc للإلغاء.
+Press A or Cross, then the new button. Esc cancels.	اضغط A أو زر أكس ثم الزر الجديد. Esc للإلغاء.
+Press a key...	اضغط على مفتاح...
+Press a button...	اضغط على زر...
+Trophies	الجوائز
+The trophies you have and those to come.	الجوائز التي ربحتها والتي لم تربحها بعد.
+All Trophies	كل الجوائز
+Every trophy and what it asks for.	كل جائزة وما تتطلبه.
+How many of these you have.	كم لديك منها.
+Platinum Trophies	الجوائز البلاتينية
+Gold Trophies	الجوائز الذهبية
+Silver Trophies	الجوائز الفضية
+Bronze Trophies	الجوائز البرونزية
+Platinum	بلاتينية
+Gold	ذهبية
+Silver	فضية
+Bronze	برونزية
+Locked	مقفلة
+Unlocked	تم ربحها
+Hidden Trophy	جائزة مخفية
+Its name shows once you earn it.	يظهر اسمها عندما تربحها.
+Trophy Earned	تم ربح جائزة
+{} can't be used here.	لا يمكن استخدام {} هنا.
+Frame Generation can't be used here.	لا يمكن استخدام توليد الإطارات هنا.
+The game's own filter takes its place.	سيتم استخدام تنعيم اللعبة الأصلي بدلا من ذلك.
+It stays off for now.	يبقى متوقفا حاليا.
+# Keys, buttons and what they do
+Move Forward	التحرك للأمام
+Move Back	التحرك للخلف
+Move Left	التحرك لليسار
+Move Right	التحرك لليمين
+Walk	المشي
+Roll, Dash	التدحرج والركض
+Attack	الهجوم
+Strong Attack	هجوم قوي
+Guard	الحماية
+Parry	الصد
+Two-Handed	وضع اليدين
+Use Item	استخدام العنصر
+Interact	تفاعل
+Lock On	تثبيت الهدف
+Tool Belt	حزام الأدوات
+Touch Pad Right	لوحة اللمس اليمنى
+Menu	القائمة
+Next Spell	السحر التالي
+Next Item	العنصر التالي
+Right Weapon	سلاح اليد اليمنى
+Left Weapon	سلاح اليد اليسرى
+Camera Up	الكاميرا لأعلى
+Camera Down	الكاميرا لأسفل
+Camera Left	الكاميرا لليسار
+Camera Right	الكاميرا لليمين
+Left Stick Press	ضغط العصا اليسرى
+Cross	زر أكس
+Circle	زر دائرة
+Square	زر مربع
+Triangle	زر مثلث
+Touch Pad	لوحة اللمس
+Options	Options
+View	View
+D-pad Up	زر الاتجاه لأعلى
+D-pad Down	زر الاتجاه لأسفل
+D-pad Left	زر الاتجاه لليسار
+D-pad Right	زر الاتجاه لليمين
+Left Mouse	زر الماوس الأيسر
+Right Mouse	زر الماوس الأيمن
+Middle Mouse	زر الماوس الأوسط
+Mouse {}	زر الماوس {}
+Wheel Up	عجلة الماوس لأعلى
+Wheel Down	عجلة الماوس لأسفل
+Space	مسافة
+Enter	Enter
+Esc	Esc
+Tab	Tab
+Backspace	Backspace
+Up Arrow	السهم لأعلى
+Down Arrow	السهم لأسفل
+Left Arrow	السهم لليسار
+Right Arrow	السهم لليمين
+Shift	Shift
+Left Shift	Shift الأيسر
+Right Shift	Shift الأيمن
+Ctrl	Ctrl
+Left Ctrl	Ctrl الأيسر
+Right Ctrl	Ctrl الأيمن
+Alt	Alt
+Left Alt	Alt الأيسر
+Right Alt	Alt الأيمن
+Caps Lock	Caps Lock
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+# Boxes in the game's picture
+Enter Text	أدخل النص
+Load Game	تحميل لعبة
+Confirm	تأكيد
+Cancel	إلغاء
+Done	تم
+Type	اكتب
+Erase	مسح
+Caps	Caps
+Load	تحميل
+Back	رجوع
+Up/Down Choose	أعلى/أسفل للاختيار
+Up/Down or wheel Choose	أعلى/أسفل أو العجلة للاختيار
+Enter or left click Load	Enter أو النقر الأيسر للتحميل
+Esc or right click Back	Esc أو النقر الأيمن للرجوع
+Preparing the game for this PC	جار تجهيز اللعبة لهذا الجهاز
+This takes a few minutes the first time and again after a driver update.	يستغرق ذلك بضع دقائق في المرة الأولى وبعد تحديث برنامج التشغيل.
+# The player's copy of the game
+The game's files are fine.	ملفات اللعبة سليمة.
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	اللعبة ليست في هذا المجلد. اختر المجلد الذي يضم eboot.bin وsce_sys.
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	اللعبة ليست في هذا الأرشيف. يجب أن يضم eboot.bin وsce_sys.
+The archive can't be read. It may be damaged.	تتعذر قراءة الأرشيف. ربما يكون تالفا.
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	هذه لعبة أخرى، {}. تحتاج نسخة الكمبيوتر إلى Demon's Souls، PPSA01341 أو PPSA01342.
+This is version {}. The port needs {}.	هذا هو الإصدار {}. تحتاج نسخة الكمبيوتر إلى الإصدار {}.
+{} is missing.	الملف {} مفقود.
+{} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
+{} can't be read. Copy it again.	تتعذر قراءة {}. انسخه مرة أخرى.
+The folder {} is missing. The game's files aren't complete.	المجلد {} مفقود. ملفات اللعبة غير مكتملة.
+The game's files are incomplete. {} is missing.	ملفات اللعبة غير مكتملة. الملف {} مفقود.
+# How the game ended
+The game was ended from outside.	تم إنهاء اللعبة من خارجها.
+The game was started in a way it doesn't know.	تم تشغيل اللعبة بطريقة لا تعرفها.
+The game's files aren't right.	ملفات اللعبة غير صحيحة.
+The graphics card stopped answering. A current driver may help.	توقفت بطاقة الرسومات عن الاستجابة. قد يفيد تحديث برنامج تشغيلها.
+The PC ran out of memory. Close other programs and try again.	نفدت ذاكرة الكمبيوتر. أغلق البرامج الأخرى وحاول مرة أخرى.
+This PC's processor is too old for the game.	معالج هذا الكمبيوتر قديم جدا بالنسبة إلى اللعبة.
+The game is already running.	اللعبة قيد التشغيل بالفعل.
+Another program is in the way of the game. Close overlays and try again.	برنامج آخر يعيق اللعبة. أغلق البرامج التي تظهر فوق اللعبة وحاول مرة أخرى.
+The graphics card can't be used. Restart the PC or update its driver.	يتعذر استخدام بطاقة الرسوم. أعد تشغيل الجهاز أو حدث برنامج تشغيلها.
+The game couldn't start. The logs show why.	تعذر بدء اللعبة. السجلات توضح السبب.
+The game stopped because of a fault. The logs show what happened.	توقفت اللعبة بسبب خلل. توضح السجلات ما حدث.
+The port can't write to its folder. The disk may be full.	لا تستطيع نسخة الكمبيوتر الكتابة في مجلدها. قد يكون القرص ممتلئا.
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	المجلد {} غير موجود. وصل قرصه أو اختر مجلدا آخر في مشغل اللعبة.
+The folder for shaders and logs can't be found. Choose another one in the launcher.	يتعذر العثور على مجلد برامج التظليل والسجلات. اختر مجلدا آخر في مشغل اللعبة.
+# The launcher
+Game	اللعبة
+Display	العرض
+Graphics	الرسومات
+Image	الصورة
+Effects	المؤثرات
+Controls	أدوات التحكم
+Keys and Buttons	المفاتيح والأزرار
+General	عام
+Saves	ملفات الحفظ
+Play	ابدأ اللعب
+Reset Settings	إعادة ضبط الإعدادات
+Open Logs	فتح السجلات
+Uninstall	إلغاء التثبيت
+Update	تحديث
+Undo Update	التراجع عن التحديث
+Join the Discord	انضم إلى Discord
+Game Folder	مجلد اللعبة
+Choose...	اختيار...
+Open	فتح
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	اختر مجلد نسختك من اللعبة أو ملف .zar، الإصدار {}، بعد فك التشفير.
+Choose the game on the Game page first.	اختر اللعبة أولا في صفحة اللعبة.
+Choose the game in the launcher first.	اختر اللعبة أولا في مشغل اللعبة.
+{} is missing. Unzip the whole download again.	الملف {} مفقود. فك ضغط التنزيل كله مرة أخرى.
+The port wasn't tested with this release, {}.	لم يتم اختبار نسخة الكمبيوتر مع هذا الإصدار، {}.
+The game's program isn't the tested one. It may not work.	برنامج اللعبة ليس البرنامج الذي تم اختباره. قد لا يعمل.
+Shaders	برامج التظليل
+Make Now	إنشاء الآن
+Stop	إيقاف
+Checking...	جار الفحص...
+The shaders are ready.	برامج التظليل جاهزة.
+The game makes them at its start, or do it now.	تنشئها اللعبة عند تشغيلها، أو أنشئها الآن.
+The game's program is version {}, the launcher {}. Unzip the new version again.	إصدار برنامج اللعبة هو {} والمشغل {}. فك ضغط الإصدار الجديد مرة أخرى.
+Making the shaders, {} %	جار إنشاء برامج التظليل، {} %
+Making the shaders, {} %, {} min left	جار إنشاء برامج التظليل، {} %، بقي {} د
+Stopping...	جار الإيقاف...
+Stopped. The next time it goes on from there.	تم الإيقاف. في المرة القادمة يستمر من هنا.
+Not all shaders could be made. The game makes the rest at its start.	تعذر إنشاء بعض برامج التظليل. تنشئ اللعبة الباقي عند تشغيلها.
+Press Play. The first start takes a few minutes.	اضغط ابدأ اللعب. يستغرق التشغيل الأول بضع دقائق.
+Archive	الأرشيف
+Compress...	ضغط...
+A .zar file of the game takes a third less room.	ملف .zar للعبة يشغل مساحة أقل بالثلث.
+Choose a place outside the game's folder.	اختر مكانا خارج مجلد اللعبة.
+Make an archive of the game? It needs about {}, and the folder stays as it is.	هل تريد إنشاء أرشيف للعبة؟ يحتاج إلى نحو {}، ويبقى المجلد كما هو.
+Making the archive, {} %	جار إنشاء الأرشيف، {} %
+The archive is ready, {} instead of {}. Play from it from now on?	الأرشيف جاهز، {} بدلا من {}. هل تريد اللعب منه من الآن؟
+Stopped. No archive was kept.	تم الإيقاف. لم يتم الاحتفاظ بأي أرشيف.
+The archive can't be made. The disk may be full.	يتعذر إنشاء الأرشيف. ربما يكون القرص ممتلئا.
+There isn't enough room there.	لا توجد مساحة كافية هناك.
+Safe Mode	الوضع الآمن
+Starts once with default settings, in a window.	يبدأ مرة واحدة بالإعدادات الافتراضية داخل نافذة.
+Check for Updates	التحقق من وجود تحديثات
+Looks for a new version at every start.	يبحث عن إصدار جديد عند كل تشغيل.
+Desktop Shortcut	اختصار على سطح المكتب
+Start Menu Shortcut	اختصار في قائمة ابدأ
+Menu Entry	اختصار في قائمة التطبيقات
+The shortcut can't be made.	يتعذر إنشاء الاختصار.
+Graphics Card	بطاقة الرسوم
+Graphics Driver	برنامج تشغيل الرسوم
+Memory	الذاكرة
+The graphics driver is too old for the game. Please update it.	برنامج تشغيل الرسوم قديم جدا على اللعبة. يرجى تحديثه.
+This graphics card lacks something the game needs. Surfaces will look faceted.	تنقص بطاقة الرسوم هذه ميزة تحتاجها اللعبة. ستبدو الأسطح مضلعة.
+The game needs a graphics card with at least 4 GB.	تحتاج اللعبة إلى بطاقة رسوم بذاكرة 4 GB على الأقل.
+This graphics card has little memory. The Low preset helps.	ذاكرة بطاقة الرسوم هذه قليلة. يساعد إعداد الجودة منخفضة.
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	لم يتم الاختبار على بطاقات AMD وIntel بعد. أخبرنا كيف تعمل.
+The game needs 16 GB of memory.	تحتاج اللعبة إلى ذاكرة 16 GB.
+With this much memory, keep 30 GB free on the system drive.	مع هذه الذاكرة، اترك 30 GB فارغة على قرص النظام.
+This processor may be slow for the game.	قد يكون هذا المعالج بطيئا على اللعبة.
+Enter a number from {} to {}.	أدخل رقما من {} إلى {}.
+Download DLSS	تنزيل DLSS
+Download	تنزيل
+License	الترخيص
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	هل تريد تنزيل DLSS من NVIDIA؟ بذلك تقبل ترخيص NVIDIA.
+Downloading DLSS, {} %	جار تنزيل DLSS، اكتمل {} %
+DLSS is ready.	أصبحت DLSS جاهزة.
+DLSS can't be put in the port's folder. Move the port to another folder.	يتعذر وضع DLSS في مجلد نسخة الكمبيوتر. انقلها إلى مجلد آخر.
+Shaders and Logs	التظليل والسجلات
+Move...	نقل...
+Moving shaders and logs, {} %	جار نقل التظليل والسجلات، {} %
+They are in the new folder now.	هي الآن في المجلد الجديد.
+They are in the new folder now. Delete the old one by hand, {}.	هي الآن في المجلد الجديد. احذف القديم بنفسك، {}.
+They are in that folder already.	هي موجودة في ذلك المجلد بالفعل.
+That folder can't be used. Choose one apart from the game and the port.	لا يمكن استخدام ذلك المجلد. اختر مجلدا بعيدا عن اللعبة ونسخة الكمبيوتر.
+That folder holds other files. Choose another one.	يضم ذلك المجلد ملفات أخرى. اختر مجلدا آخر.
+The folder can't be changed. The disk may be full.	يتعذر تغيير المجلد. ربما يكون القرص ممتلئا.
+The folder can't be moved. Everything is where it was.	يتعذر نقل المجلد. بقي كل شيء في مكانه.
+Stopped. Everything is where it was.	تم الإيقاف. بقي كل شيء في مكانه.
+Action	الإجراء
+Controller	وحدة التحكم
+No Key	بلا مفتاح
+Reset	إعادة الضبط
+Press the new key for {}. Escape keeps {}.	اضغط المفتاح الجديد لإجراء {}. يبقي Esc على {}.
+Press the new button for {}. Escape keeps {}.	اضغط الزر الجديد لإجراء {}. يبقي Esc على {}.
+All keys and buttons are back to default.	تمت إعادة كل المفاتيح والأزرار إلى الوضع الافتراضي.
+Where your saves are kept.	مكان ملفات الحفظ.
+Backup	النسخة الاحتياطية
+Made	الإنشاء
+Why	السبب
+Restore	استعادة
+Back Up Now	نسخ احتياطي الآن
+Import Saves	استيراد ملفات الحفظ
+Open Backups	فتح النسخ الاحتياطية
+PS5 Saves	PS5 Saves
+Characters	الشخصيات
+While Playing	أثناء اللعب
+By Hand	يدويا
+Before an Import	قبل الاستيراد
+Before a Restore	قبل الاستعادة
+Restore {} from {}? What it replaces is backed up first.	هل تريد استعادة {} من {}؟ يتم أولا نسخ ما يستبدله احتياطيا.
+The backup is back. What it replaced was backed up.	تمت استعادة النسخة الاحتياطية. تم نسخ ما حلت محله احتياطيا.
+The backup can't be put back. Nothing was changed.	تتعذر استعادة النسخة الاحتياطية. لم يتم تغيير أي شيء.
+All saves are backed up.	تم نسخ كل ملفات الحفظ احتياطيا.
+There are no saves yet.	لا توجد ملفات حفظ بعد.
+The saves can't be backed up. The disk may be full.	يتعذر نسخ ملفات الحفظ احتياطيا. ربما يكون القرص ممتلئا.
+The saves are there already.	ملفات الحفظ موجودة هناك بالفعل.
+The saves were copied there.	تم نسخ ملفات الحفظ إلى هناك.
+The saves in that folder are used from now on.	سيتم استخدام ملفات الحفظ الموجودة في ذلك المجلد من الآن فصاعدا.
+The saves can't be copied there.	يتعذر نسخ ملفات الحفظ إلى هناك.
+There is no save in that folder.	لا يوجد ملف حفظ في ذلك المجلد.
+Not all saves could be imported.	تعذر استيراد بعض ملفات الحفظ.
+The saves are imported.	تم استيراد ملفات الحفظ.
+The saves are imported. The ones they replaced are backed up.	تم استيراد ملفات الحفظ. تم نسخ ما استبدلته احتياطيا.
+Put all settings and keys back to default?	هل تريد إعادة كل الإعدادات والمفاتيح إلى الوضع الافتراضي؟
+All settings are back to default.	تمت إعادة كل الإعدادات إلى الوضع الافتراضي.
+The settings can't be read now.	تتعذر قراءة الإعدادات الآن.
+The settings can't be written. The disk may be full.	تتعذر كتابة الإعدادات. ربما يكون القرص ممتلئا.
+There are no logs yet.	لا توجد سجلات بعد.
+Report It	إبلاغ
+Close	إغلاق
+OK	موافق
+Yes	نعم
+No	لا
+Start	ابدأ
+Try Again	إعادة المحاولة
+The game is running.	اللعبة قيد التشغيل.
+The game can't be started.	يتعذر تشغيل اللعبة.
+Close the game first.	أغلق اللعبة أولا.
+The game didn't end properly last time. Safe Mode may help.	لم تنته اللعبة بشكل صحيح في المرة السابقة. قد يفيد الوضع الآمن.
+The launcher isn't done yet. Stop and close?	لم ينته مشغل اللعبة بعد. هل تريد الإيقاف والإغلاق؟
+The launcher can't open its window. Unzip the whole download again.	يتعذر على مشغل اللعبة فتح نافذته. فك ضغط التنزيل كله مرة أخرى.
+The settings and saves of the earlier version are here.	تم نقل إعدادات الإصدار السابق وملفات حفظه إلى هنا.
+Not all of the earlier version could be taken over. It is still there.	تعذر نقل كل محتويات الإصدار السابق. لا يزال موجودا في مكانه.
+Taking over the shaders, {} %	جار نقل برامج التظليل، {} %
+Remove the port from this PC? The game's files stay.	هل تريد إزالة نسخة الكمبيوتر من هذا الجهاز؟ ستبقى ملفات اللعبة.
+Delete saves too	حذف ملفات الحفظ أيضا
+The port is removed.	تمت إزالة نسخة الكمبيوتر.
+The port is removed. Delete what is left by hand. {}	تمت الإزالة. احذف الباقي يدويا. {}
+# Updates
+Version {} is out.	الإصدار {} متاح الآن.
+Downloading version {}, {} %	جار تنزيل الإصدار {}، {} %
+Installing...	جار التثبيت...
+Version {} is installed.	تم تثبيت الإصدار {}.
+The download stopped. Try again later.	توقف التنزيل. أعد المحاولة لاحقا.
+The download isn't right. Nothing was changed.	الملف الذي تم تنزيله غير صحيح. لم يتم تغيير أي شيء.
+The update can't be written. The disk may be full.	تتعذر كتابة التحديث. ربما يكون القرص ممتلئا.
+The update can't be installed. Close other programs and try again.	يتعذر تثبيت التحديث. أغلق البرامج الأخرى وأعد المحاولة.
+The port's folder can't be changed. Get the new version from its page.	يتعذر تغيير مجلد نسخة الكمبيوتر. احصل على الإصدار الجديد من صفحته.
+The new version didn't start. The old one is back.	لم يعمل الإصدار الجديد. تمت استعادة الإصدار القديم.
+The new version didn't start. Get it from its page and unzip it here.	لم يبدأ الإصدار الجديد. احصل عليه من صفحته وفك ضغطه هنا.
+The old version can't be put back. Close other programs and try again.	تتعذر استعادة الإصدار القديم. أغلق البرامج الأخرى وأعد المحاولة.
+The old version isn't there any more.	لم يعد الإصدار القديم موجودا.
+The update was interrupted. The old version is back.	توقف التحديث قبل اكتماله. تمت استعادة الإصدار القديم.
+The update was interrupted. Close other programs and start the launcher again.	تمت مقاطعة التحديث. أغلق البرامج الأخرى وشغل مشغل اللعبة من جديد.

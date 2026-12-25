@@ -1,0 +1,433 @@
+# Korean words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
+# Settings, in the game's pages and in the launcher, and what they are for
+Window Mode	창 모드
+Alt+Enter switches between a window and the whole screen.	Alt+Enter로 창과 전체 화면을 전환합니다.
+Render Scale	렌더 배율
+Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	낮을수록 빠르고, 높을수록 선명합니다. DLSS, FSR, XeSS에서는 업스케일링 설정을 따릅니다.
+Anti-Aliasing	안티에일리어싱
+Smooths edges. DLSS, FSR and XeSS also upscale.	가장자리를 부드럽게 합니다. DLSS, FSR, XeSS는 해상도도 높입니다.
+Upscaling	업스케일링
+How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS, FSR, XeSS가 그리는 크기. 성능은 더 빠르고, 품질은 더 선명합니다.
+Frame Rate Limit	프레임 제한
+The most frames per second.	초당 최대 프레임 수.
+Custom Frame Rate	사용자 지정 프레임
+The limit when Frame Rate Limit is set to Custom.	프레임 제한이 사용자 지정일 때의 제한입니다.
+Mouse Sensitivity	마우스 감도
+How fast the mouse turns the camera.	마우스로 카메라가 도는 속도.
+Quality Preset	품질 프리셋
+Sets detail, shadows, filtering and scale together. High is as on the PS5.	디테일, 그림자, 필터링, 배율을 함께 설정합니다. 높음은 PS5와 같습니다.
+Geometry Detail	지형 디테일
+How finely stone and walls are shaped.	돌과 벽이 얼마나 섬세한지 정합니다.
+Shadow Distance	그림자 거리
+How far away the sun's shadows reach.	태양 그림자가 닿는 거리.
+Texture Filtering	텍스처 필터링
+Keeps textures sharp at an angle.	비스듬한 텍스처도 선명하게 유지.
+Texture Detail	텍스처 디테일
+How much video memory textures may use.	텍스처에 쓸 수 있는 비디오 메모리의 양.
+Sharpening	선명도
+Makes the picture crisper.	화면을 더 또렷하게 합니다.
+DLSS Model	DLSS 모델
+The model DLSS works with. Default leaves the choice to NVIDIA.	DLSS가 사용하는 모델. 기본은 NVIDIA가 선택합니다.
+Frame Generation	프레임 생성
+Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	게임 프레임 사이에 생성한 프레임을 표시합니다. 3x와 4x에는 RTX 50 카드가 필요합니다.
+Frames In Between	중간 프레임
+Draws more frames for smoother motion when the card has time.	그래픽 카드에 여유가 있으면 프레임을 더 그려 움직임이 부드러워집니다.
+Motion Blur Fix	모션 블러 조정
+No Blur keeps everything sharp while the camera moves.	블러 없음은 카메라가 움직여도 모든 것을 선명하게 유지합니다.
+Bloom	블룸
+A glow around bright lights.	밝은 빛 주위의 번짐.
+Vignette	비네팅
+Darker corners of the picture.	화면 모서리를 어둡게 합니다.
+Needs HDR turned on in the system.	시스템에서 HDR을 켜야 합니다.
+Aspect Ratio	화면 비율
+The shape of the picture, from the next start.	화면의 모양. 다음 시작부터 적용됩니다.
+Monitor	모니터
+The screen the game is on.	게임을 표시할 화면.
+Resolution	해상도
+The screen's resolution in fullscreen.	전체 화면에서의 화면 해상도.
+Refresh Rate	화면 주사율
+The screen's rate in fullscreen.	전체 화면에서의 화면 주사율.
+Performance Overlay	성능 표시
+Shows the frame rate and more in the corner.	구석에 프레임 등을 표시합니다.
+Invert Mouse Y	마우스 상하 반전
+Moving the mouse forward looks down.	마우스를 앞으로 움직이면 시점이 내려갑니다.
+Menu & HUD Size	메뉴와 HUD 크기
+The size of the menus and the HUD.	메뉴와 HUD의 크기.
+HUD Edge Distance	HUD 가장자리 간격
+How far the HUD stays from the screen's edges.	HUD와 화면 가장자리의 간격.
+HUD Width	HUD 너비
+Where the HUD sits on wide screens, from the next start.	넓은 화면에서 HUD의 위치. 다음 시작부터 적용됩니다.
+Button Prompts	버튼 안내
+The buttons the menus show. Automatic follows the last device used.	메뉴에 표시할 버튼. 자동은 마지막으로 사용한 장치를 따릅니다.
+Audio Output	음향 출력
+Automatic follows the audio device.	자동은 오디오 장치를 따릅니다.
+Audio Device	오디오 장치
+The device that plays the sound.	소리를 출력할 장치.
+Controller Speaker	컨트롤러 스피커
+Plays what the controller's speaker would say with the other sound.	컨트롤러 스피커의 소리를 다른 소리와 함께 재생합니다.
+Mute in Background	비활성 시 음소거
+Mutes the game while another window is in front.	다른 창이 앞에 있는 동안 게임을 음소거합니다.
+Pause in Background	비활성 시 일시정지
+Pauses the game while another window is in front.	다른 창이 앞에 있는 동안 게임을 일시정지합니다.
+Skip Intro Logos	시작 로고 건너뛰기
+Starts at the title screen.	타이틀 화면에서 시작합니다.
+Language Region	언어 지역
+The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	게임에서 고를 수 있는 언어. 다음 시작부터 적용됩니다. 아시아에는 태국어, 한국어, 중국어가 있습니다.
+Save Folder	저장 폴더
+Where your saves are kept, from the next start.	저장 데이터의 위치. 다음 시작부터 적용됩니다.
+Import PS5 Saves	PS5 저장 가져오기
+Takes the saves in the PS5 Saves folder at the next start.	다음 시작 때 PS5 Saves 폴더의 저장 데이터를 가져옵니다.
+# What they can be set to
+Off	끄기
+Windowed	창 화면
+Borderless	테두리 없음
+Fullscreen	전체 화면
+Visual Mode	비주얼 모드
+Quality	품질
+Balanced	균형
+Performance	성능
+Ultra Performance	최고 성능
+Display Rate	화면 속도
+Unlimited	무제한
+Custom	사용자 지정
+Low	낮음
+Medium	중간
+Standard	표준
+High	높음
+Very High	매우 높음
+Ultra	최고
+Full	전체
+Automatic	자동
+Reduced	감소
+Default	기본
+Game's Blur	게임의 블러
+Reduced Blur	블러 감소
+No Blur	블러 없음
+Small	작게
+Full Width	전체 너비
+Keyboard & Mouse	키보드와 마우스
+Headphones	헤드폰
+Stereo	스테레오
+{} Surround	{}채널 서라운드
+Game's Own	게임 설정
+Americas	아메리카
+Europe	유럽
+Japan	일본
+Asia	아시아
+Documents	문서
+Saved Games	저장된 게임
+Desktop	바탕 화면
+# The other rows of the game's pages
+Settings of the PC version.	PC 버전 설정.
+Graphics & Display	그래픽과 화면
+Quality, effects, HDR, aspect ratio and monitor.	품질, 효과, HDR, 화면 비율, 모니터.
+Controls, Sound & Saves	조작, 음향, 저장
+Mouse, HUD, prompts, sound and saves.	마우스, HUD, 버튼 안내, 음향, 저장.
+Save and Quit to Desktop	저장하고 바탕 화면으로
+Saves the game and returns to the desktop.	게임을 저장하고 바탕 화면으로 돌아갑니다.
+Key Bindings	키 설정
+The keys and mouse buttons for each action.	각 동작의 키와 마우스 버튼.
+Controller Bindings	컨트롤러 설정
+The controller buttons for each action.	각 동작의 컨트롤러 버튼.
+Press Enter, then the new key or mouse button. Esc cancels.	Enter를 누른 다음 새 키나 마우스 버튼을 누르십시오. Esc는 취소입니다.
+Press A or Cross, then the new button. Esc cancels.	A나 ×를 누른 다음 새 버튼을 누르십시오. Esc는 취소입니다.
+Press a key...	키를 누르십시오...
+Press a button...	버튼을 누르십시오...
+Trophies	트로피
+The trophies you have and those to come.	획득한 트로피와 앞으로 획득할 트로피.
+All Trophies	모든 트로피
+Every trophy and what it asks for.	각 트로피와 그 조건.
+How many of these you have.	이 중 획득한 수.
+Platinum Trophies	플래티넘 트로피
+Gold Trophies	골드 트로피
+Silver Trophies	실버 트로피
+Bronze Trophies	브론즈 트로피
+Platinum	플래티넘
+Gold	골드
+Silver	실버
+Bronze	브론즈
+Locked	미획득
+Unlocked	획득함
+Hidden Trophy	숨겨진 트로피
+Its name shows once you earn it.	획득하면 이름이 표시됩니다.
+Trophy Earned	트로피 획득
+{} can't be used here.	이 PC에서는 {} 기능을 사용할 수 없습니다.
+Frame Generation can't be used here.	여기서는 프레임 생성을 사용할 수 없습니다.
+The game's own filter takes its place.	대신 게임 기본 필터를 사용합니다.
+It stays off for now.	지금은 꺼져 있습니다.
+# Keys, buttons and what they do
+Move Forward	앞으로 이동
+Move Back	뒤로 이동
+Move Left	왼쪽 이동
+Move Right	오른쪽 이동
+Walk	걷기
+Roll, Dash	구르기, 질주
+Attack	공격
+Strong Attack	강공격
+Guard	방패 막기
+Parry	쳐내기
+Two-Handed	양손 자세
+Use Item	아이템 사용
+Interact	상호작용
+Lock On	표적 고정
+Tool Belt	도구 벨트
+Touch Pad Right	터치패드 오른쪽
+Menu	메뉴
+Next Spell	다음 마법
+Next Item	다음 아이템
+Right Weapon	오른손 무기
+Left Weapon	왼손 무기
+Camera Up	카메라 위
+Camera Down	카메라 아래
+Camera Left	카메라 왼쪽
+Camera Right	카메라 오른쪽
+Left Stick Press	왼쪽 스틱 누르기
+Cross	× 버튼
+Circle	동그라미 버튼
+Square	네모 버튼
+Triangle	세모 버튼
+Touch Pad	터치패드
+Options	OPTIONS 버튼
+View	보기
+D-pad Up	방향키 위
+D-pad Down	방향키 아래
+D-pad Left	방향키 왼쪽
+D-pad Right	방향키 오른쪽
+Left Mouse	마우스 왼쪽
+Right Mouse	마우스 오른쪽
+Middle Mouse	마우스 가운데
+Mouse {}	마우스 {}
+Wheel Up	스크롤 위로
+Wheel Down	스크롤 아래로
+Space	스페이스바
+Enter	Enter
+Esc	Esc
+Tab	Tab
+Backspace	Backspace
+Up Arrow	위쪽 화살표
+Down Arrow	아래쪽 화살표
+Left Arrow	왼쪽 화살표
+Right Arrow	오른쪽 화살표
+Shift	Shift
+Left Shift	왼쪽 Shift
+Right Shift	오른쪽 Shift
+Ctrl	Ctrl
+Left Ctrl	왼쪽 Ctrl
+Right Ctrl	오른쪽 Ctrl
+Alt	Alt
+Left Alt	왼쪽 Alt
+Right Alt	오른쪽 Alt
+Caps Lock	Caps Lock
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+# Boxes in the game's picture
+Enter Text	문자 입력
+Load Game	게임 불러오기
+Confirm	확인
+Cancel	취소
+Done	완료
+Type	입력
+Erase	지우기
+Caps	Caps
+Load	불러오기
+Back	뒤로
+Up/Down Choose	위/아래 선택
+Up/Down or wheel Choose	위/아래 또는 휠 선택
+Enter or left click Load	Enter 또는 왼쪽 클릭 불러오기
+Esc or right click Back	Esc 또는 오른쪽 클릭 뒤로
+Preparing the game for this PC	이 PC에 맞게 게임을 준비하는 중
+This takes a few minutes the first time and again after a driver update.	처음과 드라이버 업데이트 후에는 몇 분 걸립니다.
+# The player's copy of the game
+The game's files are fine.	게임 파일에 문제가 없습니다.
+The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	이 폴더에 게임이 없습니다. eboot.bin과 sce_sys가 있는 폴더를 고르십시오.
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	이 압축 파일에 게임이 없습니다. eboot.bin과 sce_sys가 있어야 합니다.
+The archive can't be read. It may be damaged.	압축 파일을 읽을 수 없습니다. 손상되었을 수 있습니다.
+This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	다른 게임입니다, {}. 이식판에는 Demon's Souls PPSA01341 또는 PPSA01342가 필요합니다.
+This is version {}. The port needs {}.	이 게임은 버전 {}입니다. 이식판에는 {} 버전이 필요합니다.
+{} is missing.	{} 파일이 없습니다.
+{} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 파일이 필요합니다.
+{} can't be read. Copy it again.	{} 파일을 읽을 수 없습니다. 다시 복사하십시오.
+The folder {} is missing. The game's files aren't complete.	{} 폴더가 없습니다. 게임 파일이 완전하지 않습니다.
+The game's files are incomplete. {} is missing.	게임 파일이 완전하지 않습니다. {} 파일이 없습니다.
+# How the game ended
+The game was ended from outside.	게임이 외부에서 강제 종료되었습니다.
+The game was started in a way it doesn't know.	알 수 없는 방식으로 게임이 시작되었습니다.
+The game's files aren't right.	게임 파일이 올바르지 않습니다.
+The graphics card stopped answering. A current driver may help.	그래픽 카드가 응답을 멈췄습니다. 최신 드라이버를 써 보십시오.
+The PC ran out of memory. Close other programs and try again.	PC의 메모리가 부족합니다. 다른 프로그램을 닫고 다시 시도하십시오.
+This PC's processor is too old for the game.	이 PC의 프로세서는 너무 오래되어 게임을 실행할 수 없습니다.
+The game is already running.	게임이 이미 실행 중입니다.
+Another program is in the way of the game. Close overlays and try again.	다른 프로그램이 게임을 방해합니다. 오버레이를 끄고 다시 시도하십시오.
+The graphics card can't be used. Restart the PC or update its driver.	그래픽 카드를 사용할 수 없습니다. PC를 다시 시작하거나 드라이버를 업데이트하십시오.
+The game couldn't start. The logs show why.	게임을 시작하지 못했습니다. 로그에서 원인을 확인할 수 있습니다.
+The game stopped because of a fault. The logs show what happened.	오류로 게임이 중단되었습니다. 로그에서 원인을 확인할 수 있습니다.
+The port can't write to its folder. The disk may be full.	이식판 폴더에 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	{} 폴더가 없습니다. 드라이브를 연결하거나 런처에서 다른 폴더를 고르십시오.
+The folder for shaders and logs can't be found. Choose another one in the launcher.	셰이더와 로그 폴더를 찾을 수 없습니다. 런처에서 다른 폴더를 고르십시오.
+# The launcher
+Game	게임
+Display	표시
+Graphics	화질
+Image	영상
+Effects	효과
+Controls	조작
+Keys and Buttons	키와 버튼
+General	일반
+Saves	저장
+Play	플레이
+Reset Settings	설정 초기화
+Open Logs	로그 열기
+Uninstall	제거
+Update	업데이트
+Undo Update	업데이트 취소
+Join the Discord	Discord 참가
+Game Folder	게임 폴더
+Choose...	선택...
+Open	열기
+Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	복호화된 본인의 게임 버전 {} 폴더나 .zar 파일을 고르십시오.
+Choose the game on the Game page first.	먼저 게임 페이지에서 게임을 고르십시오.
+Choose the game in the launcher first.	먼저 런처에서 게임을 고르십시오.
+{} is missing. Unzip the whole download again.	{} 파일이 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
+The port wasn't tested with this release, {}.	이식판은 이 판에서 확인되지 않았습니다, {}.
+The game's program isn't the tested one. It may not work.	게임 프로그램이 확인된 것과 다릅니다. 작동하지 않을 수 있습니다.
+Shaders	셰이더
+Make Now	지금 만들기
+Stop	중지
+Checking...	확인 중...
+The shaders are ready.	셰이더가 준비되었습니다.
+The game makes them at its start, or do it now.	게임이 시작할 때 만들며, 지금 만들 수도 있습니다.
+The game's program is version {}, the launcher {}. Unzip the new version again.	게임 프로그램은 버전 {}, 런처는 {}입니다. 새 버전의 압축을 다시 푸십시오.
+Making the shaders, {} %	셰이더 만드는 중, {} %
+Making the shaders, {} %, {} min left	셰이더 만드는 중, {} %, {}분 남음
+Stopping...	중지하는 중...
+Stopped. The next time it goes on from there.	중지했습니다. 다음에는 이어서 진행합니다.
+Not all shaders could be made. The game makes the rest at its start.	일부 셰이더를 만들 수 없었습니다. 나머지는 게임이 시작할 때 만듭니다.
+Press Play. The first start takes a few minutes.	플레이를 누르십시오. 첫 시작은 몇 분 걸립니다.
+Archive	압축 파일
+Compress...	압축...
+A .zar file of the game takes a third less room.	게임의 .zar 파일은 공간을 3분의 1 적게 차지합니다.
+Choose a place outside the game's folder.	게임 폴더 밖의 위치를 고르십시오.
+Make an archive of the game? It needs about {}, and the folder stays as it is.	게임을 압축하시겠습니까? 약 {} 필요하며, 폴더는 그대로 남습니다.
+Making the archive, {} %	압축 파일 만드는 중, {} %
+The archive is ready, {} instead of {}. Play from it from now on?	압축 파일이 준비되었습니다, {}, 원래 {}. 이제부터 이것으로 플레이하시겠습니까?
+Stopped. No archive was kept.	중지했습니다. 압축 파일은 남기지 않았습니다.
+The archive can't be made. The disk may be full.	압축 파일을 만들 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+There isn't enough room there.	그곳에는 공간이 부족합니다.
+Safe Mode	안전 모드
+Starts once with default settings, in a window.	기본 설정과 창 화면으로 한 번 시작합니다.
+Check for Updates	업데이트 확인
+Looks for a new version at every start.	시작할 때마다 새 버전을 확인합니다.
+Desktop Shortcut	바탕 화면 바로 가기
+Start Menu Shortcut	시작 메뉴 바로 가기
+Menu Entry	메뉴 항목
+The shortcut can't be made.	바로 가기를 만들 수 없습니다.
+Graphics Card	그래픽 카드
+Graphics Driver	그래픽 드라이버
+Memory	메모리
+The graphics driver is too old for the game. Please update it.	그래픽 드라이버가 게임에 비해 너무 오래되었습니다. 업데이트하십시오.
+This graphics card lacks something the game needs. Surfaces will look faceted.	이 그래픽 카드에는 게임에 필요한 기능이 없습니다. 표면이 각져 보입니다.
+The game needs a graphics card with at least 4 GB.	게임에는 4 GB 이상의 그래픽 카드가 필요합니다.
+This graphics card has little memory. The Low preset helps.	이 그래픽 카드는 메모리가 적습니다. 낮음 프리셋이 도움이 됩니다.
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	AMD와 Intel 카드에서는 아직 확인되지 않았습니다. 어떻게 작동하는지 알려 주십시오.
+The game needs 16 GB of memory.	게임에는 메모리 16 GB가 필요합니다.
+With this much memory, keep 30 GB free on the system drive.	이 메모리 용량이라면 시스템 드라이브에 30 GB를 비워 두십시오.
+This processor may be slow for the game.	이 프로세서는 게임에 느릴 수 있습니다.
+Enter a number from {} to {}.	{}에서 {} 사이의 수를 입력하십시오.
+Download DLSS	DLSS 다운로드
+Download	다운로드
+License	라이선스
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	NVIDIA에서 DLSS를 다운로드할까요? 다운로드하면 NVIDIA의 라이선스에 동의하게 됩니다.
+Downloading DLSS, {} %	DLSS 다운로드 중, {} %
+DLSS is ready.	DLSS가 준비되었습니다.
+DLSS can't be put in the port's folder. Move the port to another folder.	이식판 폴더에 DLSS를 넣을 수 없습니다. 이식판을 다른 폴더로 옮기십시오.
+Shaders and Logs	셰이더와 로그
+Move...	이동...
+Moving shaders and logs, {} %	셰이더와 로그 옮기는 중, {} %
+They are in the new folder now.	이제 새 폴더에 있습니다.
+They are in the new folder now. Delete the old one by hand, {}.	이제 새 폴더에 있습니다. 이전 폴더는 직접 삭제하십시오, {}.
+They are in that folder already.	이미 그 폴더에 있습니다.
+That folder can't be used. Choose one apart from the game and the port.	그 폴더는 사용할 수 없습니다. 게임과 이식판에서 떨어진 폴더를 고르십시오.
+That folder holds other files. Choose another one.	그 폴더에는 다른 파일이 있습니다. 다른 폴더를 고르십시오.
+The folder can't be changed. The disk may be full.	폴더를 바꿀 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+The folder can't be moved. Everything is where it was.	폴더를 옮길 수 없습니다. 모두 원래 자리에 있습니다.
+Stopped. Everything is where it was.	중지했습니다. 모두 원래 자리에 있습니다.
+Action	동작
+Controller	컨트롤러
+No Key	키 없음
+Reset	초기화
+Press the new key for {}. Escape keeps {}.	{}의 새 키를 누르십시오. Esc를 누르면 {} 그대로 둡니다.
+Press the new button for {}. Escape keeps {}.	{}의 새 버튼을 누르십시오. Esc를 누르면 {} 그대로 둡니다.
+All keys and buttons are back to default.	모든 키와 버튼을 기본값으로 되돌렸습니다.
+Where your saves are kept.	저장 데이터의 위치.
+Backup	백업
+Made	만든 날짜
+Why	이유
+Restore	복원
+Back Up Now	지금 백업
+Import Saves	저장 가져오기
+Open Backups	백업 열기
+PS5 Saves	PS5 Saves
+Characters	캐릭터
+While Playing	플레이 중
+By Hand	수동
+Before an Import	가져오기 전
+Before a Restore	복원 전
+Restore {} from {}? What it replaces is backed up first.	{} 데이터를 {} 백업으로 복원하시겠습니까? 바뀌는 데이터는 먼저 백업합니다.
+The backup is back. What it replaced was backed up.	백업을 복원했습니다. 대체된 저장 데이터도 백업했습니다.
+The backup can't be put back. Nothing was changed.	백업을 복원할 수 없습니다. 아무것도 바꾸지 않았습니다.
+All saves are backed up.	모든 저장 데이터를 백업했습니다.
+There are no saves yet.	아직 저장 데이터가 없습니다.
+The saves can't be backed up. The disk may be full.	저장 데이터를 백업할 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+The saves are there already.	저장 데이터가 이미 그 폴더에 있습니다.
+The saves were copied there.	저장 데이터를 그 폴더에 복사했습니다.
+The saves in that folder are used from now on.	이제부터 그 폴더의 저장 데이터를 사용합니다.
+The saves can't be copied there.	저장 데이터를 그 폴더에 복사할 수 없습니다.
+There is no save in that folder.	그 폴더에 저장 데이터가 없습니다.
+Not all saves could be imported.	일부 저장 데이터를 가져올 수 없었습니다.
+The saves are imported.	저장 데이터를 가져왔습니다.
+The saves are imported. The ones they replaced are backed up.	저장 데이터를 가져왔습니다. 바뀐 데이터는 백업했습니다.
+Put all settings and keys back to default?	모든 설정과 키를 기본값으로 되돌리시겠습니까?
+All settings are back to default.	모든 설정을 기본값으로 되돌렸습니다.
+The settings can't be read now.	지금은 설정을 읽을 수 없습니다.
+The settings can't be written. The disk may be full.	설정을 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+There are no logs yet.	아직 로그가 없습니다.
+Report It	신고
+Close	닫기
+OK	OK
+Yes	예
+No	아니요
+Start	시작
+Try Again	다시 시도
+The game is running.	게임이 실행 중입니다.
+The game can't be started.	게임을 시작할 수 없습니다.
+Close the game first.	먼저 게임을 종료하십시오.
+The game didn't end properly last time. Safe Mode may help.	지난번에 게임이 비정상 종료되었습니다. 안전 모드를 써 보십시오.
+The launcher isn't done yet. Stop and close?	런처의 작업이 아직 끝나지 않았습니다. 중지하고 닫으시겠습니까?
+The launcher can't open its window. Unzip the whole download again.	런처 창을 열 수 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
+The settings and saves of the earlier version are here.	이전 버전의 설정과 저장 데이터를 이어받았습니다.
+Not all of the earlier version could be taken over. It is still there.	이전 버전의 일부를 이어받지 못했습니다. 이전 버전은 그대로 남아 있습니다.
+Taking over the shaders, {} %	셰이더 가져오는 중, {} %
+Remove the port from this PC? The game's files stay.	이 PC에서 이식판을 제거하시겠습니까? 게임 파일은 남습니다.
+Delete saves too	저장도 삭제
+The port is removed.	이식판을 제거했습니다.
+The port is removed. Delete what is left by hand. {}	이식판을 제거했습니다. 남은 것은 직접 지우십시오. {}
+# Updates
+Version {} is out.	버전 {} 출시됨.
+Downloading version {}, {} %	버전 {} 다운로드 중, {} %
+Installing...	설치하는 중...
+Version {} is installed.	버전 {} 설치 완료.
+The download stopped. Try again later.	다운로드가 중단되었습니다. 나중에 다시 시도하십시오.
+The download isn't right. Nothing was changed.	다운로드가 올바르지 않아 바꾸지 않았습니다.
+The update can't be written. The disk may be full.	업데이트를 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+The update can't be installed. Close other programs and try again.	업데이트를 설치할 수 없습니다. 다른 프로그램을 닫고 다시 시도하십시오.
+The port's folder can't be changed. Get the new version from its page.	이식판 폴더를 바꿀 수 없습니다. 새 버전은 해당 페이지에서 받으십시오.
+The new version didn't start. The old one is back.	새 버전이 시작되지 않아 이전 버전으로 되돌렸습니다.
+The new version didn't start. Get it from its page and unzip it here.	새 버전이 시작되지 않았습니다. 해당 페이지에서 받아 여기에 압축을 푸십시오.
+The old version can't be put back. Close other programs and try again.	이전 버전으로 되돌릴 수 없습니다. 다른 프로그램을 닫고 다시 시도하십시오.
+The old version isn't there any more.	이전 버전이 더 이상 없습니다.
+The update was interrupted. The old version is back.	업데이트가 중단되어 이전 버전으로 되돌렸습니다.
+The update was interrupted. Close other programs and start the launcher again.	업데이트가 중단되었습니다. 다른 프로그램을 닫고 런처를 다시 시작하십시오.
