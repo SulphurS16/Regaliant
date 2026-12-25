@@ -32,6 +32,8 @@ Frame Generation	Generowanie klatek
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Pokazuje wygenerowane klatki między klatkami gry. 3x i 4x wymagają karty RTX 50.
 Frames In Between	Klatki pośrednie
 Draws more frames for smoother motion when the card has time.	Rysuje więcej klatek dla płynniejszego ruchu, gdy karta nadąża.
+Low Latency	Małe opóźnienie
+Starts each frame as late as possible for faster response.	Zaczyna każdą klatkę najpóźniej, jak się da, dla szybszej reakcji.
 Motion Blur Fix	Poprawka rozmycia
 No Blur keeps everything sharp while the camera moves.	Bez rozmycia wszystko jest ostre, gdy kamera się porusza.
 Bloom	Poświata

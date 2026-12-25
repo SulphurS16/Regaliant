@@ -32,6 +32,8 @@ Frame Generation	Bildgenerering
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Visar genererade bilder mellan spelets. 3x och 4x kräver ett RTX 50-kort.
 Frames In Between	Mellanbilder
 Draws more frames for smoother motion when the card has time.	Ritar fler bilder för mjukare rörelser när kortet hinner.
+Low Latency	Låg latens
+Starts each frame as late as possible for faster response.	Börjar varje bild så sent som möjligt för snabbare respons.
 Motion Blur Fix	Rörelseoskärpa
 No Blur keeps everything sharp while the camera moves.	Utan oskärpa är allt skarpt medan kameran rör sig.
 Bloom	Bloom

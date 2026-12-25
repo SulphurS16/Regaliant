@@ -509,6 +509,36 @@ const FIXES: &[Fix] = &[
         why: "the title steps the game by 1/59.94 s at least and in halves of it, whatever the frames' real spacing",
         only_with: None,
     },
+    // A frame's main thread is through with it (`mov rdi,[rbx+28F0h]`, r14 the frame), and after its wait for the render thread
+    // (0x9febb0) hands it over (`mov rax,[rbx+40F0h]`).
+    Fix {
+        name: "a frame's work is over on the main thread",
+        offset: 0xb2608b,
+        from: (7, 0x6fda9be6f0aed055),
+        change: Change::Hook { at: 0, handler: crate::latency::through },
+        kind: "PC settings: Low Latency",
+        why: "how long frames wait for one another",
+        only_with: None,
+    },
+    Fix {
+        name: "a frame goes to the render thread",
+        offset: 0xb260e0,
+        from: (7, 0x3b11a28afad74fd5),
+        change: Change::Hook { at: 0, handler: crate::latency::handed },
+        kind: "PC settings: Low Latency",
+        why: "how long frames wait for one another",
+        only_with: None,
+    },
+    // (RenderThread::ProcessRenderThread, 0x9ffc20, its state set back to idle: `mov rdi,r14; xor esi,esi`.)
+    Fix {
+        name: "the render thread is through with a frame",
+        offset: 0x9ffe37,
+        from: (5, 0x94ea4c0702bd5f80),
+        change: Change::Hook { at: 0, handler: crate::latency::over },
+        kind: "PC settings: Low Latency",
+        why: "how long frames wait for one another",
+        only_with: None,
+    },
 ];
 
 /// Whether the fix of this name was applied.

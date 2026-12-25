@@ -359,6 +359,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     }
     crate::loading::frame();
     crate::background::wait();
+    crate::latency::begin();
     let now = Instant::now();
     let title = rdf(timer + T_STEP);
     let mut g = STATE.lock();

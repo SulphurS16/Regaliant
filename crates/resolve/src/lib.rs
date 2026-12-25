@@ -350,7 +350,7 @@ impl Resolve {
         }
         self.let_go(images);
         let base = self.tables(space)?.guest + IMAGES;
-        let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None }, 0);
+        let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None, by_slices: false }, 0);
         let (up, composite) = (own(0, Kind::Color)?, own(1, Kind::Color)?);
         let words = turned(&n.words, up.t.base, output, up.first);
         self.larger = Some(Larger { render: n.size, output, up, composite, tiles: None, words, result: 0, into: 0 });
@@ -583,7 +583,7 @@ impl Resolve {
         let (tw, th) = tile(l.output);
         if l.tiles.is_none() {
             let base = tables.guest + IMAGES + 2 * 0x1000;
-            let x = images.make(&turned(&small, base, (tw, th), 0), How { kind: Kind::Color, written: true, stencil: None }, 0).ok()?;
+            let x = images.make(&turned(&small, base, (tw, th), 0), How { kind: Kind::Color, written: true, stencil: None, by_slices: false }, 0).ok()?;
             let w = turned(&small, base, (tw, th), x.first);
             l.tiles = Some((x, w));
         }
@@ -641,7 +641,7 @@ impl Resolve {
         if self.layer.as_ref().is_none_or(|l| (l.0.t.width, l.0.t.height) != size) {
             let base = self.tables.as_ref()?.guest + IMAGES + 3 * 0x1000;
             images.forget(base, 0x1000);
-            let x = images.make(&turned(w, base, size, 0), How { kind: Kind::Color, written: true, stencil: None }, 0).ok()?;
+            let x = images.make(&turned(w, base, size, 0), How { kind: Kind::Color, written: true, stencil: None, by_slices: false }, 0).ok()?;
             let words = turned(w, base, size, x.first);
             self.layer = Some((x, words));
         }
@@ -670,7 +670,7 @@ impl Resolve {
         if self.generated.bare.as_ref().is_none_or(|b| (b.size, b.format) != (size, format)) {
             self.generated.bare = None;
             images.forget(base, 2 * 0x1000);
-            let how = || How { kind: Kind::Color, written: true, stencil: None };
+            let how = || How { kind: Kind::Color, written: true, stencil: None, by_slices: false };
             let mut t = turned(template, base, size, 0);
             t[1] = t[1] & !(0x1FF << 20) | (format as u32 & 0x1FF) << 20;
             let picture = images.make(&t, how(), 0).ok()?;

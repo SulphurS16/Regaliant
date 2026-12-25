@@ -697,6 +697,11 @@ impl App {
         let plain = |names: Vec<String>, now: usize| Some(List { values: (0..names.len()).map(|i| i as f32).collect(), names, now });
         match kind {
             Kind::Toggle(_) | Kind::Number(..) => None,
+            Kind::Choice(_, _) if id == "LowLatency" => {
+                let maker = sys::gpu().map_or(0, |g| g.vendor);
+                let l = table::low_latency(maker == sys::VENDOR_NVIDIA, maker == sys::VENDOR_AMD);
+                plain(l.iter().map(|n| t(n)).collect(), (now as usize).min(l.len() - 1))
+            }
             Kind::Choice(l, _) => plain(l.iter().map(|n| t(n)).collect(), now as usize),
             Kind::Slider(from, to, _) => {
                 // (In tenths; and what it was set to in the game, where that is between them.)

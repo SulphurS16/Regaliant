@@ -1,4 +1,8 @@
 //! Device memory in blocks, handed out in pieces: best fit in an ordered list of holes.
+//!
+//! Images come and go all the time, in sizes from kilobytes to many megabytes. In blocks of 128 MiB for all of them a run through the game's places ended with 3.8 GiB of images in 5.5 GiB of
+//! blocks, the holes the large ones leave filled by small ones that stay. With blocks of half that size, each for images of about one size, and the fullest block first, the same images in the
+//! same order end in 4.0 GiB (2026-12-25, local-data/scripts/newr/memsim.py on what `GPU_MEMORY_LOG` notes).
 
 use super::err;
 use crate::gpu_log;
@@ -7,6 +11,27 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 const BLOCK: u64 = 128 << 20;
+/// The same for images; larger ones than a quarter of it have a block of their own.
+const IMAGES: u64 = 64 << 20;
+/// What shares a block: data; images of about one size, and those the device writes apart from those it only reads.
+fn class(size: u64, linear: bool, written: bool) -> u8 {
+    let size = match size {
+        _ if linear => return 0,
+        0..0x4_0000 => 1,
+        0x4_0000..0x20_0000 => 2,
+        _ => 3,
+    };
+    size + if written { 3 } else { 0 }
+}
+/// How much it matters that it lies in the card's own memory, where that has not enough room for all: the system moves what matters least out first, and the card reads it over the bus. What is
+/// drawn into comes first, then data, then textures.
+fn priority(class: u8) -> f32 {
+    match class {
+        0 => 0.75,
+        1..=3 => 0.4,
+        _ => 1.0,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -30,6 +55,10 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// Which block it is in, where it shares one.
+    pub(crate) fn block(&self) -> Option<u32> {
+        (self.block < u32::MAX - 1).then_some(self.block)
+    }
     pub(crate) const NONE: Memory = Memory { raw: vk::DeviceMemory::null(), offset: 0, size: 0, ptr: std::ptr::null_mut(), block: u32::MAX };
     /// An allocation of its own, outside the blocks.
     pub(crate) fn own(raw: vk::DeviceMemory, size: u64, ptr: *mut u8) -> Memory {
@@ -57,6 +86,11 @@ struct Block {
     /// (offset, size), by offset.
     holes: Vec<(u64, u64)>,
     whole: bool,
+    /// What it is for (`class`), and its bytes not in use.
+    class: u8,
+    left: u64,
+    /// What lies in it is to go elsewhere (`Allocator::closing`): nothing new comes.
+    closing: bool,
     /// Nothing has lain in it since then.
     empty: Option<Instant>,
 }
@@ -69,18 +103,31 @@ pub(crate) struct Allocator {
     props: vk::PhysicalDeviceMemoryProperties,
     blocks: Mutex<Vec<Option<Block>>>,
     direct: u64,
-    /// Buffers may be asked for their addresses.
+    /// Buffers may be asked for their addresses; the system is told what matters most (`priority`).
     addresses: bool,
+    ranked: bool,
     used: std::sync::atomic::AtomicU64,
     direct_used: std::sync::atomic::AtomicU64,
+    /// `GPU_MEMORY_LOG=<file>`: every piece taken and given back, a line each, to try other ways of placing them on.
+    log: Option<Mutex<(Instant, std::io::BufWriter<std::fs::File>)>>,
 }
 
 unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
-    pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, direct: u64) -> Allocator {
-        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default() }
+    pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, ranked: bool, direct: u64) -> Allocator {
+        let log = std::env::var_os("GPU_MEMORY_LOG").and_then(|p| std::fs::File::create(p).ok()).map(|f| Mutex::new((Instant::now(), std::io::BufWriter::new(f))));
+        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, ranked, used: Default::default(), direct_used: Default::default(), log }
+    }
+
+    fn note(&self, what: char, m: &Memory, ty: u32, linear: bool, align: u64) {
+        use std::io::Write;
+        if let Some(l) = &self.log {
+            let mut g = l.lock();
+            let t = g.0.elapsed().as_millis();
+            let _ = writeln!(g.1, "{what} {t} {} {} {} {ty} {} {align}", m.block, m.offset, m.size, linear as u8);
+        }
     }
 
     pub fn used(&self) -> (u64, u64) {
@@ -134,6 +181,16 @@ impl Allocator {
         l.into_iter().map(|x| x.1).collect()
     }
 
+    /// Whether the system is told what matters most.
+    pub fn ranked(&self) -> bool {
+        self.ranked
+    }
+
+    /// The kind of memory among `bits` that is fastest for the device.
+    pub fn device_type(&self, bits: u32) -> Option<u32> {
+        self.types(Kind::Device, bits).first().copied()
+    }
+
     /// The kind of memory among `bits` that both sides see at once, cached by the processor if there is a choice.
     pub fn shared_type(&self, bits: u32) -> Option<u32> {
         use vk::MemoryPropertyFlags as F;
@@ -141,10 +198,12 @@ impl Allocator {
         (0..l.len() as u32).filter(|i| bits >> i & 1 != 0 && l[*i as usize].property_flags.contains(F::HOST_VISIBLE | F::HOST_COHERENT)).max_by_key(|&i| l[i as usize].property_flags.contains(F::HOST_CACHED))
     }
 
-    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, linear: bool) -> Result<Memory, String> {
+    /// `written`: an image the device draws into or writes.
+    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, linear: bool, written: bool) -> Result<Memory, String> {
         let types = self.types(kind, req.memory_type_bits);
         for &ty in &types {
-            if let Some(m) = self.alloc_from(dev, req, ty, linear)? {
+            if let Some(m) = self.alloc_from(dev, req, ty, linear, written)? {
+                self.note('a', &m, ty, linear, req.alignment);
                 self.used.fetch_add(m.size, std::sync::atomic::Ordering::Relaxed);
                 return Ok(m);
             }
@@ -152,39 +211,44 @@ impl Allocator {
         Err(format!("out of memory for {} bytes ({kind:?})", req.size))
     }
 
-    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool) -> Result<Option<Memory>, String> {
+    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool, written: bool) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
         let mut blocks = self.blocks.lock();
-        let big = size > BLOCK / 4;
+        let (block, class) = (if linear { BLOCK } else { IMAGES }, class(size, linear, written));
+        // (A quarter of it and more: so the engine's buffers, in pieces of 32 MiB, go back one by one.)
+        let big = size >= block / 4;
         if big {
             // One of about that size that rests: the smallest.
-            let fits = |x: &Block| x.whole && x.empty.is_some() && x.ty == ty && x.linear == linear && x.size >= size && x.size - size <= size / 4;
+            let fits = |x: &Block| x.whole && x.empty.is_some() && x.ty == ty && x.class == class && x.size >= size && x.size - size <= size / 4;
             let found = blocks.iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| fits(x)).map(|x| (x.size, i))).min();
             if let Some((_, i)) = found {
                 let x = blocks[i].as_mut().unwrap();
                 x.empty = None;
                 x.holes = if x.size > size { vec![(size, x.size - size)] } else { vec![] };
+                x.left = x.size - size;
                 return Ok(Some(Memory { raw: x.raw, offset: 0, size, ptr: x.ptr, block: i as u32 }));
             }
         } else {
-            // The smallest hole that fits.
-            let mut best: Option<(u64, usize, usize, u64)> = None;
+            // The smallest hole that fits; an image's in the block with the least room, so that the others run empty.
+            let mut best: Option<((u64, u64), usize, usize, u64)> = None;
             for (b, x) in blocks.iter().enumerate() {
                 let Some(x) = x else { continue };
-                if x.ty != ty || x.linear != linear || x.whole {
+                if x.ty != ty || x.whole || x.class != class || x.left < size || x.closing {
                     continue;
                 }
                 for (h, &(o, n)) in x.holes.iter().enumerate() {
                     let at = o.next_multiple_of(align);
-                    if at + size <= o + n && best.is_none_or(|y| n < y.0) {
-                        best = Some((n, b, h, at));
+                    let key = (if linear { 0 } else { x.left }, n);
+                    if at + size <= o + n && best.is_none_or(|y| key < y.0) {
+                        best = Some((key, b, h, at));
                     }
                 }
             }
             if let Some((_, b, h, at)) = best {
                 let x = blocks[b].as_mut().unwrap();
                 x.empty = None;
+                x.left -= size;
                 let (o, n) = x.holes.remove(h);
                 let mut i = h;
                 if at > o {
@@ -203,7 +267,7 @@ impl Allocator {
         let mappable = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let direct = mappable && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let heap = self.props.memory_heaps[t.heap_index as usize].size;
-        let bytes = if big { size } else { BLOCK.min(heap / 16).max(size) };
+        let bytes = if big { size } else { block.min(heap / 16).max(size) };
         let t0 = std::time::Instant::now();
         // SAFETY: a plain allocation, mapped for its whole life where it can be.
         unsafe {
@@ -211,6 +275,10 @@ impl Allocator {
             let mut info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
             if linear && self.addresses {
                 info = info.push_next(&mut flags);
+            }
+            let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(priority(class));
+            if self.ranked && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                info = info.push_next(&mut rank);
             }
             let mut r = dev.allocate_memory(&info, None);
             // (Refused: what rests there goes at once, then once more.)
@@ -233,7 +301,7 @@ impl Allocator {
                 self.direct_used.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
             let holes = if bytes > size { vec![(size, bytes - size)] } else { vec![] };
-            let block = Block { raw, size: bytes, ptr, ty, linear, holes, whole: big, empty: None };
+            let block = Block { raw, size: bytes, ptr, ty, linear, holes, whole: big, class, left: bytes - size, closing: false, empty: None };
             let mut blocks = self.blocks.lock();
             let i = match blocks.iter().position(|b| b.is_none()) {
                 Some(i) => {
@@ -258,11 +326,13 @@ impl Allocator {
             unsafe { dev.free_memory(m.raw, None) };
             return;
         }
+        self.note('f', &m, 0, false, 0);
         self.used.fetch_sub(m.size, std::sync::atomic::Ordering::Relaxed);
         let mut blocks = self.blocks.lock();
         let b = blocks[m.block as usize].as_mut().unwrap();
         let i = b.holes.partition_point(|h| h.0 < m.offset);
         b.holes.insert(i, (m.offset, m.size));
+        b.left += m.size;
         if i + 1 < b.holes.len() && b.holes[i].0 + b.holes[i].1 == b.holes[i + 1].0 {
             b.holes[i].1 += b.holes[i + 1].1;
             b.holes.remove(i + 1);
@@ -273,11 +343,36 @@ impl Allocator {
         }
         if b.holes == [(0, b.size)] {
             b.empty = Some(Instant::now());
+            b.closing = false;
         }
     }
 
-    /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays; with `tight`, the card
-    /// nearly full, none of the card's rests at all.
+    /// The block of images the device only reads that has the least in it, where the others of its kind have room for that: from now on nothing new comes into it. Its number, and the bytes in
+    /// it. (One at a time: it is over once the block is empty, or `keep`.)
+    pub fn closing(&self) -> Option<(u32, u64)> {
+        let mut blocks = self.blocks.lock();
+        if blocks.iter().flatten().any(|b| b.closing) {
+            return None;
+        }
+        let used = |b: &Block| b.size - b.left;
+        let fit = |b: &Block| (1..=3).contains(&b.class) && !b.whole && b.empty.is_none();
+        let room = |b: &Block| blocks.iter().flatten().filter(|x| fit(x) && x.class == b.class && x.ty == b.ty).map(|x| x.left).sum::<u64>() - b.left;
+        // (Twice as much room as it takes: the holes are of all sizes. And not one that is nearly full.)
+        let found = blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|b| fit(b) && used(b) < b.size / 4 * 3 && room(b) >= 2 * used(b)).map(|b| (used(b), i))).min();
+        let (n, i) = found?;
+        blocks[i].as_mut().unwrap().closing = true;
+        Some((i as u32, n))
+    }
+
+    /// The block stays after all.
+    pub fn keep(&self, block: u32) {
+        if let Some(b) = self.blocks.lock().get_mut(block as usize).and_then(|b| b.as_mut()) {
+            b.closing = false;
+        }
+    }
+
+    /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays, unless `tight`: with the
+    /// card nearly full none rests at all.
     pub fn tidy(&self, dev: &ash::Device, tight: bool) {
         let gone = {
             let mut blocks = self.blocks.lock();
@@ -287,7 +382,7 @@ impl Allocator {
                 let rest = if card && tight { Duration::ZERO } else { REST[if !card { 0 } else if f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) { 2 } else { 1 }] };
                 x.empty.is_some_and(|t| t.elapsed() >= rest)
             };
-            let spare = |x: &Block| !x.whole && blocks.iter().flatten().filter(|y| y.ty == x.ty && y.linear == x.linear && !y.whole && y.empty.is_some()).count() < 2;
+            let spare = |x: &Block| !tight && !x.whole && blocks.iter().flatten().filter(|y| y.ty == x.ty && y.class == x.class && !y.whole && y.empty.is_some()).count() < 2;
             let found = blocks.iter().position(|b| b.as_ref().is_some_and(|x| long(x) && !spare(x)));
             found.and_then(|i| blocks[i].take())
         };

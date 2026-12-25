@@ -88,6 +88,34 @@ pub fn tick() {
         *l = Some(std::time::Instant::now());
         drop(l);
         look(false);
+        // (Where the card is nearly full, textures move together and whole blocks go back: a few times a second, on a thread of its own.)
+        static TIDY: std::sync::Once = std::sync::Once::new();
+        TIDY.call_once(|| {
+            let _ = std::thread::Builder::new().name("render-tidy".into()).spawn(|| {
+                crate::log::set_thread_name("render-tidy");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(im) = super::images() {
+                        im.tidy();
+                    }
+                }
+            });
+        });
+        // (`DS_MEMORY_SAID=1`: whenever what the driver has of its own goes up or down by much.)
+        static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SAID.get_or_init(|| std::env::var("DS_MEMORY_SAID").is_ok_and(|v| v.trim() == "1")) {
+            beside();
+        }
+    }
+}
+
+fn beside() {
+    static WAS: AtomicU64 = AtomicU64::new(0);
+    let Some(g) = super::gpu() else { return };
+    let (n, was) = (g.memory_beside() / MIB, WAS.load(Relaxed));
+    if n.abs_diff(was) >= 40 {
+        WAS.store(n, Relaxed);
+        crate::info!("render: the memory: the driver's own part goes from {was} to {n} MiB; {}", super::programs_line());
     }
 }
 

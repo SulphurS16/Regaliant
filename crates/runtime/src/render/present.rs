@@ -68,6 +68,8 @@ struct Drawn {
     image: usize,
     /// So many generated ones come right before it, with the numbers before its own.
     generated: u64,
+    /// The engine's frame it is (`latency`; 0: a picture between two, or generated).
+    frame: u64,
 }
 
 /// Those, the oldest first.
@@ -135,6 +137,7 @@ impl Window {
         // (The table's last sampler: the engine's few dozen are numbered from its beginning.)
         let screen = screen::Screen::new(gpu, gpu.samplers_size() - 1)?;
         crate::perfhud::set_device(gpu.caps.vendor, gpu.caps.uuid);
+        crate::latency::window(swap.latency());
         Ok(Some(Window { swap, screen, hand: Vec::new(), changed: true, lost: false, small: [None, None], seen: Vec::new(), trouble: Trouble::default(), said: (0, 0, 0, 0) }))
     }
 
@@ -332,7 +335,7 @@ impl Window {
                 c.image(image, Access::Color, Access::Present);
             }
             signals.push(signal);
-            drawn.push(Drawn { number, version: self.swap.version, image: i, generated: if own { generated } else { 0 } });
+            drawn.push(Drawn { number, version: self.swap.version, image: i, generated: if own { generated } else { 0 }, frame: 0 });
         }
         // (The next frame may draw into the display buffer as soon as this has read it.)
         c.buffers(Access::Work, Access::Work);
@@ -458,6 +461,13 @@ fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
     }
 }
 
+/// The picture drawn last is the engine's frame `frame`.
+pub fn of(frame: u64) {
+    if let Some(d) = DRAWN.lock().back_mut() {
+        d.frame = frame;
+    }
+}
+
 /// The same for a picture in between, if the window has an image to spare now.
 pub fn more(index: i32) -> Option<(agc::build::Shown, u64)> {
     drawn(index, true)
@@ -556,7 +566,11 @@ fn hand_over(number: u64) {
                     }
                 }
             }
-            match w.swap.present(d.image) {
+            let id = crate::latency::number(d.frame);
+            crate::latency::presenting(id, true);
+            let r = w.swap.present(d.image, id);
+            crate::latency::presenting(id, false);
+            match r {
                 Ok(()) => {
                     w.well();
                     // (With pictures between the engine's frames the figures say both rates.)
@@ -625,7 +639,7 @@ pub fn notice(c: &crate::textbox::Content) -> bool {
         Ok(())
     };
     match drawn() {
-        Ok(()) => match w.swap.present(i) {
+        Ok(()) => match w.swap.present(i, 0) {
             Ok(()) => return true,
             Err(e) => w.refused("a notice", e),
         },

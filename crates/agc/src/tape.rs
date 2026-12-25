@@ -747,6 +747,8 @@ pub struct Snapshot {
     pub unread: Vec<(u64, u32)>,
     /// The submitter's mark (`build::Host::behind` gets it back).
     pub tag: u64,
+    /// Which of the game's frames it is of, by the submitter's count (`build::Host::flipped`).
+    pub frame: u64,
 }
 
 impl Snapshot {

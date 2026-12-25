@@ -149,6 +149,8 @@ pub fn gamma() -> f32 {
 }
 /// The time between flips the frame limit asks for now (ns; 0: none, the frame rate uncapped).
 pub static PACE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// By so much a flip may come later than that on the display's grid, where the limit isn't a whole number of its refreshes (ns; 0: never).
+pub static UNEVEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The last flip shown: its number and instant, and the time since the flip before it.
 pub fn latest_flip() -> Option<(u64, Instant, Duration)> {
@@ -337,7 +339,7 @@ fn vblank_thread() {
             }
         }
         let mut show: Option<DisplayBuffer> = None;
-        let mut show_tag = 0u64;
+        let (mut show_tag, mut ticket) = (0u64, 0);
         {
             let mut g = PORT.lock();
             let Some(p) = g.as_mut() else { continue };
@@ -455,13 +457,14 @@ fn vblank_thread() {
                     }
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                UNEVEN_NS.store(locked.filter(|_| mixed).map_or(0, |d| d.as_nanos() as u64), std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
                     use std::sync::atomic::Ordering::Relaxed;
                     crate::info!("flip #{} -> buffer {} (arg {:#x}); flips queued now {}, at most {} since the last line, the queue full {} times so far", p.count, f.index, f.arg, p.pending.len(), PENDING_MAX.swap(0, Relaxed), QUEUE_FULL.load(Relaxed));
                 }
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
-                    show_tag = f.tag;
+                    (show_tag, ticket) = (f.tag, f.ticket);
                 }
                 crate::host::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 crate::host::pacing::note_flip(p.count as u64, p.process_time);
@@ -476,6 +479,7 @@ fn vblank_thread() {
             maybe_screenshot(&b, n);
             crate::displayclock::note_present();
             // (The renderer drew it into the window's image already: `render::present`.)
+            crate::latency::shown(ticket);
             crate::render::present::show(show_tag);
             crate::render::between::shown(show_tag);
         }
@@ -554,6 +558,12 @@ pub fn commit_flip(ticket: u64) {
             FLIP_READY.wake();
         }
     }
+}
+
+/// How long the flip reserved last waits for its moment at least: as many of the limit's steps as there are flips in line, from the one shown last.
+pub fn line() -> Duration {
+    let pace = Duration::from_nanos(PACE_NS.load(std::sync::atomic::Ordering::Relaxed));
+    latest_flip().map_or(Duration::ZERO, |(_, at, _)| (at + pace * queued() as u32).saturating_duration_since(Instant::now()))
 }
 
 /// Flips reserved or ready and not shown yet.

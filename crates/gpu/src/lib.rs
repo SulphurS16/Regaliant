@@ -13,7 +13,7 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     MARKS,
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, MappedRange, SHARED_BUFFERS, Memory, Module, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
 /// What a device can do beyond the base path.
@@ -74,6 +74,15 @@ pub struct Caps {
     pub one_layout: bool,
     /// A pass may have targets a pipeline of its draws knows nothing of (`Format::NONE` in its place): they stay as they are.
     pub loose_targets: bool,
+    /// Presents carry numbers (`Swapchain::present`).
+    pub ids: bool,
+    /// A present can be waited for until it is shown (`Latency::wait_shown`).
+    pub present_wait: bool,
+    /// The driver itself says when to begin a frame: NVIDIA's Reflex (`Latency::sleep`), AMD's Anti-Lag 2 (`Gpu::anti_lag`).
+    pub reflex: bool,
+    pub anti_lag: bool,
+    /// The device's clock can be read together with the processor's (`Gpu::when`).
+    pub clocks: bool,
     /// There is a queue for compute work beside the one for everything (`Queue::Beside`).
     pub beside: bool,
 }

@@ -384,13 +384,28 @@ fn tend() {
     }
 }
 
+/// `DS_BUFFERS_LOG=1`: every buffer that comes and goes, into buffers.txt in the run's folder (milliseconds, + its address, size, maker, whether what it holds stays as it was made; - its address), to
+/// try out without the game how they are laid (local-data/scripts/newr/bufsim.py).
+fn noted(line: impl FnOnce(u128) -> String) {
+    use std::io::Write;
+    static TO: std::sync::LazyLock<Option<Mutex<(std::io::BufWriter<std::fs::File>, Instant)>>> = std::sync::LazyLock::new(|| {
+        std::env::var_os("DS_BUFFERS_LOG")?;
+        Some(Mutex::new((std::io::BufWriter::new(std::fs::File::create(crate::run_dir()?.join("buffers.txt")).ok()?), Instant::now())))
+    });
+    if let Some(t) = TO.as_ref() {
+        let mut g = t.lock();
+        let at = g.1.elapsed().as_millis();
+        let _ = writeln!(g.0, "{}", line(at));
+    }
+}
+
 /// Where the game's code that called us goes on, in its module.
 fn caller() -> Option<u64> {
     Some(crate::exception::current_guest_returns(1, &crate::exception::readable).first()?.wrapping_sub(crate::own::base()))
 }
 
 /// Memory of the card's own for a buffer of `bytes`; `filled`: the processor writes it first. None: it is made as any other.
-fn take(maker: u64, bytes: u64, filled: bool) -> Option<u64> {
+fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     static TEND: std::sync::Once = std::sync::Once::new();
     let space = super::space()?;
     if SHARED.contains(&maker) {
@@ -423,6 +438,7 @@ fn take(maker: u64, bytes: u64, filled: bool) -> Option<u64> {
     }
     BYTES.fetch_add(size, Relaxed);
     g.live.insert(at, Buf { size, small, maker });
+    noted(|t| format!("{t} + {at:x} {size:x} {maker:x} {}", fixed as u8));
     let m = g.makers.entry(maker).or_default();
     (m.now, m.bytes, m.all) = (m.now + 1, m.bytes + size, m.all + 1);
     Some(at)
@@ -436,7 +452,7 @@ extern "sysv64" fn make(object: u64, format: u32, stride: u32, count: u32, flags
     let fixed = data != 0 && matches!(kind, 0 | CARD_WRITES | COMES_ALONG);
     if on() && bytes != 0 && (fixed || kind == CARD_WRITES) {
         let maker = caller().filter(|&m| kind != COMES_ALONG || m == MESHES);
-        if let Some(at) = maker.and_then(|m| take(m, bytes, false)) {
+        if let Some(at) = maker.and_then(|m| take(m, bytes, false, fixed && kind & CARD_WRITES == 0)) {
             if fixed {
                 put(at, data, bytes, kind == COMES_ALONG);
             }
@@ -488,7 +504,7 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
 /// In place of the heap's allocate at `HEAP`, `FILLED` and `STREAMS`.
 extern "sysv64" fn allocate(size: u64, tag: u64, align: u32, flags: u32) -> u64 {
     let filled = |m: u64| FILLED.iter().chain(&STREAMS).any(|&at| at as u64 + 5 == m);
-    if let Some(at) = caller().filter(|_| size > 0).and_then(|m| take(m, size, filled(m))) {
+    if let Some(at) = caller().filter(|_| size > 0).and_then(|m| take(m, size, filled(m), false)) {
         return at;
     }
     // SAFETY: the engine's function at its place in the module, as these calls name it.
@@ -535,6 +551,7 @@ fn given_up(memory: u64) -> bool {
         (m.now, m.bytes) = (m.now.saturating_sub(1), m.bytes.saturating_sub(b.size));
     }
     BYTES.fetch_sub(b.size, Relaxed);
+    noted(|t| format!("{t} - {memory:x}"));
     if checked() {
         FROM_MESH.lock().get_or_insert_default().remove(&memory);
     }

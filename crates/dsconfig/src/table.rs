@@ -71,6 +71,8 @@ pub const DEFS: &[Def] = &[
     d("DlssModel", "DLSS Model", "The model DLSS works with. Default leaves the choice to NVIDIA.", Choice(&["Default", "J", "K", "L", "M"], 0)),
     d("FrameGeneration", "Frame Generation", "Shows generated frames between the game's. 3x and 4x need an RTX 50 card.", Choice(&["Off", "2x", "3x", "4x"], 0)),
     d("InBetweenFrames", "Frames In Between", "Draws more frames for smoother motion when the card has time.", Toggle(true)),
+    // (The choices by the card: `low_latency`.)
+    d("LowLatency", "Low Latency", "Starts each frame as late as possible for faster response.", Choice(&["Off", "On", "NVIDIA Reflex", "Reflex + Boost"], 1)),
     // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a player who saw every camera move smear, issue #6, 2026-11-25. The values stay.)
     d("MouseMotionBlur", "Motion Blur Fix", "No Blur keeps everything sharp while the camera moves.", Choice(&["Game's Blur", "Reduced Blur", "No Blur"], 2)),
     d("Bloom", "Bloom", "A glow around bright lights.", Toggle(true)),
@@ -110,7 +112,7 @@ pub fn def(id: &str) -> Option<&'static Def> {
 pub const TAB: &[&str] = &["WindowMode", "RenderScale", "AntiAliasing", "UpscaleMode", "FrameLimit", "FrameLimitNumber", "MouseSensitivity"];
 /// The Graphics & Display list.
 pub const GRAPHICS: &[&str] = &[
-    "QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "MouseMotionBlur", "Bloom", "Vignette", "HdrOutput",
+    "QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "LowLatency", "MouseMotionBlur", "Bloom", "Vignette", "HdrOutput",
     "AspectRatio", "Monitor", "Resolution", "RefreshRate", "PerfOverlay",
 ];
 /// The Controls, Sound & Saves list.
@@ -134,7 +136,7 @@ pub struct Page {
 }
 #[rustfmt::skip]
 pub const PAGES: [Page; 6] = [
-    Page { name: "Display", ids: &["FrameLimit", "InBetweenFrames", "FrameGeneration", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AspectRatio", "HdrOutput"] },
+    Page { name: "Display", ids: &["FrameLimit", "InBetweenFrames", "FrameGeneration", "LowLatency", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AspectRatio", "HdrOutput"] },
     Page { name: "Graphics", ids: &["QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail"] },
     Page { name: "Image", ids: &["AntiAliasing", "UpscaleMode", "DlssModel", "RenderScale", "Sharpness", "UiSize", "HudMargin", "HudArea"] },
     Page { name: "Effects", ids: &["MouseMotionBlur", "Bloom", "Vignette"] },
@@ -143,6 +145,15 @@ pub const PAGES: [Page; 6] = [
 ];
 /// Settings the launcher shows otherwise than as a row of a page: beside the limit, on the page of saves, or as what it does itself at once.
 pub const ELSEWHERE: &[&str] = &["FrameLimitNumber", "SaveFolder", "ImportSaves"];
+
+/// Low Latency's choices: the port's own way works with every card, the third is its maker's where the driver has it (NVIDIA's Reflex, AMD's Anti-Lag 2).
+pub fn low_latency(reflex: bool, anti_lag: bool) -> &'static [&'static str] {
+    match (reflex, anti_lag) {
+        (true, _) => &["Off", "On", "NVIDIA Reflex", "Reflex + Boost"],
+        (_, true) => &["Off", "On", "AMD Anti-Lag 2"],
+        _ => &["Off", "On"],
+    }
+}
 
 // ---- Anti-aliasing and the presets ------------------------------------------------------------------------------------------------------------------------------
 

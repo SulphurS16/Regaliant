@@ -32,6 +32,8 @@ Frame Generation	画面生成
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	在游戏画面之间显示生成的画面。3x 和 4x 需要 RTX 50 显卡。
 Frames In Between	中间画面
 Draws more frames for smoother motion when the card has time.	显卡有余力时补充画面，动作更顺。
+Low Latency	低延迟
+Starts each frame as late as possible for faster response.	尽量推迟每个画面开始，反应更快
 Motion Blur Fix	动态模糊修正
 No Blur keeps everything sharp while the camera moves.	无模糊可在视角移动时保持一切清晰。
 Bloom	泛光

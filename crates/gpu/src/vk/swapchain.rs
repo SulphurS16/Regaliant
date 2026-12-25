@@ -5,6 +5,7 @@
 //! handed over, while the queue that would have made it waited for that image). Handing a frame over (`Swapchain::present`) may
 //! keep its caller until the display has room: where the device has a queue to spare that happens there, and nobody else waits.
 
+use super::latency::{Latency, Shared};
 use super::resources::{Image, View};
 use super::{Gpu, err};
 use crate::{Format, IDENTITY, ImageDesc, ImageKind, ViewDesc, ViewKind, gpu_log, usage};
@@ -85,6 +86,8 @@ pub struct Swapchain {
     pub version: u64,
     /// The window takes HDR10 pictures if asked to.
     pub offers_hdr: bool,
+    /// For other threads: waiting until a present is shown, Reflex (`latency`).
+    shared: std::sync::Arc<Shared>,
     /// Its images can be copied from (`Access::CopyFrom`).
     pub readable: bool,
 }
@@ -129,6 +132,7 @@ impl Gpu {
             version: 0,
             offers_hdr: false,
             readable: false,
+            shared: Shared::new(),
         })
     }
 }
@@ -196,6 +200,8 @@ impl Swapchain {
             // SAFETY: nothing uses them any more.
             unsafe {
                 if self.raw != vk::SwapchainKHR::null() {
+                    let _l = self.gpu.swap_calls.lock();
+                    self.shared.raw.store(0, std::sync::atomic::Ordering::Release);
                     self.gpu.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
                 }
                 self.gpu.surface.destroy_surface(self.surface.raw, None);
@@ -257,7 +263,15 @@ impl Swapchain {
                     info = info.push_next(&mut own_screen);
                 }
             }
+            // (Reflex is allowed on every swapchain where the driver has it; whether it is on is set by `Latency::set_sleep`.)
+            let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+            if g.caps.reflex {
+                info = info.push_next(&mut latency);
+            }
             self.quiet();
+            // (Nobody else asks anything of it from here on until there is another.)
+            let calls = g.swap_calls.lock();
+            self.shared.raw.store(0, std::sync::atomic::Ordering::Release);
             if let (Some(x), true) = (&g.alone, self.alone) {
                 let _ = x.release_full_screen_exclusive_mode(self.raw);
                 self.alone = false;
@@ -273,6 +287,11 @@ impl Swapchain {
             self.how = how;
             (self.width, self.height) = (0, 0);
             self.raw = made?;
+            {
+                use vk::Handle;
+                self.shared.raw.store(self.raw.as_raw(), std::sync::atomic::Ordering::Release);
+            }
+            drop(calls);
             let d = ImageDesc { kind: ImageKind::D2, format: match f.format { vk::Format::R8G8B8A8_UNORM => Format::RGBA8, vk::Format::A2B10G10R10_UNORM_PACK32 => Format(24), vk::Format::R16G16B16A16_SFLOAT => Format::RGBA16F, _ => Format::BGRA8 }, width: e.width, height: e.height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::COLOR, cube: false, recast: false };
             for i in err("swapchain images", g.swap.get_swapchain_images(self.raw))? {
                 let i = Image::borrowed(g, i, d, f.format);
@@ -291,6 +310,9 @@ impl Swapchain {
                 }
             }
             (self.width, self.height) = (e.width, e.height);
+            if g.caps.reflex {
+                self.latency().apply();
+            }
             gpu_log!(0, "the window's frames: {}x{} {:?} {:?}, {} images, {pm:?}{}", e.width, e.height, f.format, f.color_space, self.images.len(), if self.alone { ", the screen its own" } else { "" });
             Ok(true)
         }
@@ -326,7 +348,11 @@ impl Swapchain {
             return Ok(());
         }
         // SAFETY: the fence is not in use: no image is asked for.
-        match unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) } {
+        let got = {
+            let _l = self.gpu.swap_calls.lock();
+            unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) }
+        };
+        match got {
             Ok((i, _)) => {
                 self.asked = Some(i as usize);
                 self.out += 1;
@@ -342,12 +368,23 @@ impl Swapchain {
         (&self.images[i], &self.views[i], self.ready[i])
     }
 
-    /// Hands an image over, its work submitted. May wait for the display.
-    pub fn present(&mut self, i: usize) -> Result<(), Refusal> {
+    /// The window's frames for other threads: waiting until a present is shown, Reflex.
+    pub fn latency(&self) -> Latency {
+        Latency::new(self.gpu, self.shared.clone())
+    }
+
+    /// Hands an image over, its work submitted. May wait for the display. `id`: its number, greater than any before (`Caps::ids`); 0 for none.
+    pub fn present(&mut self, i: usize, id: u64) -> Result<(), Refusal> {
         let (w, s, k) = ([self.ready[i]], [self.raw], [i as u32]);
+        let ids = [id];
+        let mut numbered = vk::PresentIdKHR::default().present_ids(&ids);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);
-        // SAFETY: the queue is held; the image was taken and drawn.
-        let r = self.gpu.showing(|q, _| unsafe { self.gpu.swap.queue_present(q, &info) });
+        let info = if self.gpu.caps.ids && id != 0 { info.push_next(&mut numbered) } else { info };
+        let r = {
+            let _l = self.gpu.swap_calls.lock();
+            // SAFETY: the queue is held, and the swapchain by the lock; the image was taken and drawn.
+            self.gpu.showing(|q, _| unsafe { self.gpu.swap.queue_present(q, &info) })
+        };
         self.out = self.out.saturating_sub(1);
         // (The next one as soon as the window has it: asked for now, it is there when a frame wants it.)
         let next = if r.is_ok() { self.ask() } else { Ok(()) };
@@ -368,6 +405,8 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         self.quiet();
         self.let_go();
+        let _l = self.gpu.swap_calls.lock();
+        self.shared.raw.store(0, std::sync::atomic::Ordering::Release);
         // SAFETY: nothing uses them any more.
         unsafe {
             if self.raw != vk::SwapchainKHR::null() {

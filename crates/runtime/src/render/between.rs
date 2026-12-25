@@ -46,6 +46,11 @@ static PATIENCE: AtomicU64 = AtomicU64::new(4000);
 pub fn patience() -> Duration {
     Duration::from_micros(PATIENCE.load(Relaxed))
 }
+/// So long after the engine's frame before them is shown the next one's camera is there early enough (microseconds): what `latency` begins that one by. 0: no pictures come.
+static SOON: AtomicU64 = AtomicU64::new(0);
+pub fn soon() -> Option<Duration> {
+    Some(Duration::from_micros(SOON.load(Relaxed))).filter(|s| !s.is_zero())
+}
 
 /// For `n` pictures, the next frame `each` after this one, the card's `card` milliseconds for a picture: a quarter of that time, and longer where the first still has the time to be drawn by its
 /// moment. (Until 2026-12-24 never more than 12 ms. At 15 frames a second, beside other ports, the next one's lists came later than that in 12 of 100 frames, and a shield that turned round
@@ -66,6 +71,7 @@ pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
     if n == 0 {
         SHARE.store(1, Relaxed);
+        SOON.store(0, Relaxed);
     }
     if MODE.swap(n, Relaxed) != n {
         crate::info!("render: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
@@ -685,6 +691,8 @@ struct State {
     leaps: Option<(Pipeline, Buffer)>,
     steps: HashMap<(u64, u64, u32), (u32, u64)>,
     corners: Option<Buffer>,
+    /// The most bytes of them a picture asked for lately, over so many pictures.
+    corners_most: (u64, u32),
     onward: Option<Pipeline>,
     /// The program that carries stones on, and where what the frame has of them is kept meanwhile.
     throws: Option<(Pipeline, Buffer)>,
@@ -1090,6 +1098,9 @@ pub fn pictures(tag: u64) -> usize {
         n => n as usize,
     };
     SHARE.store(if MODE.load(Relaxed) == AUTO { 1 + n as u32 } else { 1 }, Relaxed);
+    if n == 0 {
+        SOON.store(0, Relaxed);
+    }
     COUNTS[10].fetch_add(1, Relaxed);
     let give_up = |k: usize| {
         COUNTS[k].fetch_add(1, Relaxed);
@@ -1111,7 +1122,10 @@ pub fn pictures(tag: u64) -> usize {
     COUNTS[0].fetch_add(n as u64, Relaxed);
     write_down(view, &cam, time, &seen.drawn);
     let each = TIMES.lock().as_ref().map_or(Duration::ZERO, |t| t.each);
-    PATIENCE.store(patient(each, n, s.room.work.1).as_micros() as u64, Relaxed);
+    // (Counted from the moment this frame is shown: at a limit that is after it is done. Until 2026-12-25 from now, which with frames begun just in time was too early to know the next camera.)
+    let (soon, line) = (patient(each, n, s.room.work.1), crate::hle::libs::videoout::line().min(Duration::from_millis(60)));
+    SOON.store(soon.as_micros() as u64, Relaxed);
+    PATIENCE.store((soon + line).as_micros() as u64, Relaxed);
     s.plan = Some(Plan { noted, seen, view, cam, time, n, index: s.index, of: s.number });
     n
 }
@@ -2048,8 +2062,15 @@ impl State {
         if out.is_empty() {
             return Ok(out);
         }
-        if self.corners.as_ref().is_none_or(|b| b.size < at) {
-            self.corners = Some(gpu.buffer((at * 5 / 4).next_multiple_of(1 << 20))?);
+        // (As large as the most of the last few hundred pictures asks for: a crowd in one place kept 180 MiB of the card's memory for good.)
+        self.corners_most.1 += 1;
+        self.corners_most.0 = self.corners_most.0.max(at);
+        let much = self.corners_most.1 > 600 && self.corners.as_ref().is_some_and(|b| b.size > 2 * self.corners_most.0 + (16 << 20));
+        if much || self.corners.as_ref().is_none_or(|b| b.size < at) {
+            self.corners = Some(gpu.buffer((self.corners_most.0.max(at) * 5 / 4).next_multiple_of(1 << 20))?);
+        }
+        if self.corners_most.1 > 600 {
+            self.corners_most = (at, 0);
         }
         if self.onward.is_none() {
             let words: Vec<u32> = between::ONWARD.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();

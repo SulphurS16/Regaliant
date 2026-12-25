@@ -42,7 +42,7 @@ pub fn asked_for(size: u64) -> For {
         return For::Any;
     }
     if BLOCK.get() {
-        return For::Frames;
+        return if enough() { For::Any } else { For::Frames };
     }
     // (The memory map's lock is held here: the system's own word on what can be read.)
     for a in crate::exception::current_guest_returns(12, &crate::exception::readable) {
@@ -56,6 +56,13 @@ pub fn asked_for(size: u64) -> For {
         }
     }
     For::Any
+}
+
+/// Whether the frame allocators' blocks have copies enough on the card: four hold what its frames take, more of them come of moments when many pile up and stay from then on. Where the card's
+/// memory is short its programs read those later ones out of the PC's.
+fn enough() -> bool {
+    let small = super::gpu().and_then(|g| g.memory_share()).is_some_and(|m| m.1 < 10 << 30);
+    small && super::space().is_some_and(|s| s.twins().len() >= 4)
 }
 
 thread_local! {
@@ -198,7 +205,7 @@ extern "sysv64" fn block(allocator: u64, size: u64, align: u32, kind: u32) -> u6
     if r != 0 {
         BLOCKS[0].fetch_add(1, Relaxed);
         let ours = |a: u64| super::space().is_some_and(|s| s.behind(a).is_some());
-        if super::space().is_some() && !(ours(at) && ours(at + size - 1)) && anew(at, size, "a block of the frame allocators") {
+        if super::space().is_some() && !(ours(at) && ours(at + size - 1)) && !enough() && anew(at, size, "a block of the frame allocators") {
             BLOCKS[1].fetch_add(1, Relaxed);
         }
     }

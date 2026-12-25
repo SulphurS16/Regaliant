@@ -32,6 +32,8 @@ Frame Generation	Geração de fotogramas
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Mostra fotogramas gerados entre os do jogo. 3x e 4x exigem uma placa RTX 50.
 Frames In Between	Fotogramas intermédios
 Draws more frames for smoother motion when the card has time.	Desenha mais fotogramas para maior fluidez quando a placa tem tempo.
+Low Latency	Baixa latência
+Starts each frame as late as possible for faster response.	Cada fotograma começa o mais tarde possível para responder mais depressa.
 Motion Blur Fix	Correção do desfoque
 No Blur keeps everything sharp while the camera moves.	Sem desfoque, tudo fica nítido enquanto a câmara se move.
 Bloom	Bloom

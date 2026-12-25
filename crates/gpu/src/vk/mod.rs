@@ -1,19 +1,25 @@
 //! The layer on Vulkan 1.3.
 
+mod anti_lag;
 mod binary;
 mod commands;
 mod fault;
+mod latency;
 mod memory;
+mod pages;
 mod pipeline;
 mod query;
 mod resources;
 mod rest;
 mod swapchain;
 
+pub use anti_lag::Step as LagStep;
 pub use binary::Unkept;
 pub use commands::{Commands, Pass, Submission};
 pub use fault::MARKS;
+pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
+pub use pages::Pages;
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
@@ -35,6 +41,16 @@ pub struct Gpu {
     pub(crate) pdev: vk::PhysicalDevice,
     pub(crate) dev: ash::Device,
     pub(crate) swap: khr::swapchain::Device,
+    /// Only with `Caps::present_wait`, `Caps::reflex`, `Caps::anti_lag`, `Caps::clocks`.
+    pub(crate) waits: Option<khr::present_wait::Device>,
+    pub(crate) latency: Option<ash::nv::low_latency2::Device>,
+    pub(crate) anti_lag: Option<anti_lag::Update>,
+    pub(crate) clocks: Option<latency::Clocks>,
+    pub(crate) calibration: Mutex<Option<latency::Calibration>>,
+    /// One driver call on the window's swapchain at a time (`latency`).
+    pub(crate) swap_calls: Mutex<()>,
+    /// Which frame the work submitted now belongs to, by the number it is presented with (`set_frame`).
+    pub(crate) frame: AtomicU64,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -73,6 +89,9 @@ pub struct Gpu {
     /// What to free once nothing names it.
     pub(crate) garbage: rest::Rest<Garbage>,
     free_commands: Mutex<Vec<(u64, commands::Recorder)>>,
+    recorders: std::sync::atomic::AtomicUsize,
+    /// Small work that goes ahead of the next submission, and how many pieces it is (`Gpu::soon`).
+    small: Mutex<Option<(Commands, u32)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
     /// Asks the cleaner to look what the device is done with.
@@ -80,6 +99,10 @@ pub struct Gpu {
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
+    /// Images may have their memory in pages (`pages`): the blocks it comes from, and the queue that is told, where it does nothing else.
+    pub(crate) pages_on: bool,
+    pub(crate) pool: pages::Pool,
+    binds: Option<Mutex<vk::Queue>>,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
     pub(crate) guard: crate::guard::Guard,
@@ -163,6 +186,8 @@ pub(crate) enum Garbage {
     Slots(u32, u32),
     /// With its address.
     Buffer(vk::Buffer, Memory, u64),
+    /// Memory behind parts of an image.
+    Pages(Vec<pages::Run>),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
 }
 
@@ -327,11 +352,27 @@ impl Gpu {
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
             const LOOSE: &CStr = c"VK_EXT_dynamic_rendering_unused_attachments";
             let loose = dhas(LOOSE) && !without("loose");
+            // (Presents with numbers, waiting for one until it is shown, Reflex, AMD's Anti-Lag 2: `latency`, `anti_lag`.)
+            let mut f_ids = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+            let mut f_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+            let mut f_lag = anti_lag::Features::new(false);
+            let (ids, lag) = (dhas(khr::present_id::NAME) && !without("present_id"), dhas(anti_lag::NAME) && !without("anti_lag"));
+            let waits = ids && dhas(khr::present_wait::NAME) && !without("present_wait");
+            let pretend_lag = std::env::var("GPU_WITH").is_ok_and(|v| v.split(',').any(|w| w == "anti_lag"));
             let mut f_loose = Switch::new(1000499000);
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
             // (`GPU_COLD=1` tries a first start: nothing kept is used.)
             let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && BINARIES.lock().is_some() && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
+            if ids {
+                f2 = f2.push_next(&mut f_ids);
+            }
+            if waits {
+                f2 = f2.push_next(&mut f_waits);
+            }
+            if lag {
+                f2 = f2.push_next(&mut f_lag);
+            }
             // (Structures this version of the bindings doesn't know: put in front of the chain by hand.)
             let mut chain = f2.p_next;
             if meet {
@@ -353,7 +394,20 @@ impl Gpu {
             }
             f2.p_next = chain;
             instance.get_physical_device_features2(pdev, &mut f2);
+            // (The device's clock read with the processor's, under its new name or its old one.)
+            let clock_name = [khr::calibrated_timestamps::NAME, ash::ext::calibrated_timestamps::NAME].into_iter().find(|n| dhas(n)).filter(|_| !without("clocks"));
+            let clock_name = clock_name.filter(|n| {
+                let domains = if *n == khr::calibrated_timestamps::NAME {
+                    khr::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev)
+                } else {
+                    ash::ext::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev)
+                };
+                domains.unwrap_or_default().contains(&vk::TimeDomainKHR::DEVICE)
+            });
             let f = f2.features;
+            let ids = ids && f_ids.present_id != 0;
+            let waits = ids && waits && f_waits.present_wait != 0;
+            let reflex = ids && dhas(ash::nv::low_latency2::NAME) && !without("reflex");
             let mut p_float = vk::PhysicalDeviceFloatControlsProperties::default();
             let mut p_driver = vk::PhysicalDeviceDriverProperties::default();
             let mut p_parts = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
@@ -382,6 +436,8 @@ impl Gpu {
             let identity = [&p.vendor_id.to_le_bytes()[..], &p.device_id.to_le_bytes(), &p.driver_version.to_le_bytes(), &p.pipeline_cache_uuid].concat();
             let (vendor, device) = (p.vendor_id, p.device_id);
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
+            // (Images whose memory comes in pages: read where there is none, they give zeros as well.)
+            let pages_on = sparse && f.sparse_residency_image2_d != 0 && !offline && !without("pages");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
                 ("dynamic rendering", f13.dynamic_rendering),
@@ -448,11 +504,17 @@ impl Gpu {
                 one_layout: f_layout.on != 0,
                 beside: false,
                 loose_targets: f_loose.on != 0,
+                ids,
+                present_wait: waits,
+                reflex,
+                anti_lag: lag && f_lag.anti_lag != 0 || pretend_lag,
+                clocks: clock_name.is_some(),
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 geometry_shader: caps.geometry as u32,
                 sparse_binding: sparse as u32,
                 sparse_residency_buffer: sparse as u32,
+                sparse_residency_image2_d: pages_on as u32,
                 draw_indirect_first_instance: f.draw_indirect_first_instance,
                 robust_buffer_access: f.robust_buffer_access,
                 image_cube_array: f.image_cube_array,
@@ -529,7 +591,7 @@ impl Gpu {
                     _ => {}
                 }
             }
-            let prio = [1.0f32; 2];
+            let prio = [1.0f32; 3];
             // (Another family that computes: work there goes on beside the drawing. And one that only copies.)
             let all = instance.get_physical_device_queue_family_properties(pdev);
             let of = |yes: vk::QueueFlags, no: vk::QueueFlags| all.iter().position(|q| q.queue_flags.contains(yes) && !q.queue_flags.intersects(no) && q.timestamp_valid_bits > 0).map(|f| f as u32);
@@ -539,7 +601,17 @@ impl Gpu {
             let sharing: Vec<u32> = [Some(family), beside, copies].into_iter().flatten().collect();
             // (Handing a frame to the window may wait for the display: in a queue of its own where the first one's family has another.)
             let shows = all.get(family as usize).is_some_and(|q| q.queue_count > 1) && !without("shows");
-            let queues: Vec<_> = sharing.iter().copied().map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (shows && f == family) as usize])).collect();
+            // (Pages are put behind images by a queue that does nothing else, where there is one more in any of these families: the others go on meanwhile.)
+            let more = |f: u32, n: u32| all.get(f as usize).is_some_and(|q| q.queue_count > n && q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING));
+            let binds = sharing.iter().map(|&f| (f, 1 + (shows && f == family) as u32)).find(|&(f, n)| pages_on && more(f, n));
+            let queues: Vec<_> = sharing
+                .iter()
+                .copied()
+                .map(|f| {
+                    let n = 1 + (shows && f == family) as usize + binds.is_some_and(|b| b.0 == f) as usize;
+                    vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..n])
+                })
+                .collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(if offline { &[] } else { &queues }).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -598,6 +670,34 @@ impl Gpu {
             if says_budget {
                 names.push(ash::ext::memory_budget::NAME.as_ptr());
             }
+            let mut w_ids = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+            let mut w_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            if caps.ids {
+                names.push(khr::present_id::NAME.as_ptr());
+                info = info.push_next(&mut w_ids);
+            }
+            if caps.present_wait {
+                names.push(khr::present_wait::NAME.as_ptr());
+                info = info.push_next(&mut w_waits);
+            }
+            if caps.reflex {
+                names.push(ash::nv::low_latency2::NAME.as_ptr());
+            }
+            let mut w_lag = anti_lag::Features::new(true);
+            if caps.anti_lag && !pretend_lag {
+                names.push(anti_lag::NAME.as_ptr());
+                info = info.push_next(&mut w_lag);
+            }
+            if let Some(n) = clock_name {
+                names.push(n.as_ptr());
+            }
+            // (What matters most where the card's memory is full: `memory::priority`.)
+            let ranked = dhas(ash::ext::memory_priority::NAME) && !without("priority");
+            let mut w_ranked = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+            if ranked {
+                names.push(ash::ext::memory_priority::NAME.as_ptr());
+                info = info.push_next(&mut w_ranked);
+            }
             // (Why it was lost, should it be.)
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -624,6 +724,7 @@ impl Gpu {
             let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
             let queue = families.map(|f| if offline { vk::Queue::null() } else { dev.get_device_queue(f, 0) });
             let shows = shows.then(|| Mutex::new(dev.get_device_queue(family, 1)));
+            let binds = binds.map(|(f, n)| Mutex::new(dev.get_device_queue(f, n)));
             let binaries = if keep && !stats { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
             let guard = crate::guard::Guard::new(BINARIES.lock().clone(), &caps.driver.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>());
             if let Some(b) = &binaries {
@@ -636,7 +737,7 @@ impl Gpu {
                 err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))
             };
             let timelines = [timeline()?, timeline()?, timeline()?];
-            let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images))?;
+            let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images), p_index.max_update_after_bind_descriptors_in_all_pools, !without("two_tables"))?;
             let queries = query::Queries::new(&dev)?;
             let sets = [table.layout];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
@@ -658,7 +759,18 @@ impl Gpu {
             gpu_log!(0, "pipeline caches: {} MiB read in {CACHES}", read >> 20);
             CACHE_READ.store(read as u64, Relaxed);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
+            let yes = |b: bool| if b { "yes" } else { "no" };
+            gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, Anti-Lag 2 {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.anti_lag), yes(caps.clocks));
+            let lag = if pretend_lag { Some(anti_lag::stand_in as anti_lag::Update) } else { instance.get_device_proc_addr(dev.handle(), c"vkAntiLagUpdateAMD".as_ptr()).map(|f| std::mem::transmute::<unsafe extern "system" fn(), anti_lag::Update>(f)) };
+            let clocks = clock_name.map(|n| if n == khr::calibrated_timestamps::NAME { latency::Clocks::Khr(khr::calibrated_timestamps::Device::new(&instance, &dev)) } else { latency::Clocks::Ext(ash::ext::calibrated_timestamps::Device::new(&instance, &dev)) });
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
+                waits: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
+                latency: caps.reflex.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
+                anti_lag: lag.filter(|_| caps.anti_lag),
+                clocks,
+                calibration: Mutex::new(None),
+                swap_calls: Mutex::new(()),
+                frame: AtomicU64::new(0),
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
@@ -668,7 +780,7 @@ impl Gpu {
                 alone: alone.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &dev)),
                 debug_dev: labels.then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
-                memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
+                memory: memory::Allocator::new(mem_props, true, ranked, caps.direct_memory),
                 _entry: entry,
                 instance,
                 pdev,
@@ -691,10 +803,15 @@ impl Gpu {
                 freed: AtomicU64::new(0),
                 garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
+                recorders: Default::default(),
+                small: Mutex::new(None),
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 sparse,
+                pages_on,
+                pool: Default::default(),
+                binds,
                 binaries,
                 guard,
                 says_budget,
@@ -810,6 +927,11 @@ impl Gpu {
         true
     }
 
+    /// Submissions from now on belong to the frame presented with this number (Reflex; 0 for none).
+    pub fn set_frame(&self, id: u64) {
+        self.frame.store(id, Relaxed);
+    }
+
     pub(crate) fn retire(&self, g: Garbage) {
         self.garbage.put(g, self.submitted.load(Acquire) + REST);
     }
@@ -829,6 +951,9 @@ impl Gpu {
 
     /// Has what the device no longer uses freed. Called once a frame.
     pub fn collect(&self) {
+        if let Err(e) = self.flush() {
+            gpu_log!(1, "small work: {e}");
+        }
         *self.clean.0.lock() = true;
         self.clean.1.notify_one();
     }
@@ -844,14 +969,19 @@ impl Gpu {
                     self.clean.1.wait(&mut g);
                 }
             }
+            self.turn();
             self.make_ready();
             self.free_garbage();
             // (How full the card is is asked at most four times a second.)
             if asked.elapsed() > std::time::Duration::from_millis(250) {
                 asked = std::time::Instant::now();
-                tight = self.memory.rests() && self.memory_share().is_some_and(|(used, may)| used > may / 100 * 70);
+                tight = (self.memory.rests() || self.pool.rests()) && self.tight();
             }
             self.memory.tidy(&self.dev, tight);
+            if let Some(m) = self.pool.rested(tight) {
+                // SAFETY: no page of it is in use, and nobody finds it any more.
+                unsafe { self.dev.free_memory(m, None) };
+            }
         }
     }
 
@@ -889,6 +1019,7 @@ impl Gpu {
                         self.dev.destroy_buffer(b, None);
                         self.memory.free(&self.dev, m);
                     }
+                    Garbage::Pages(l) => self.pool.give(&l),
                     Garbage::Pipeline(p, parts) => {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);
@@ -904,13 +1035,34 @@ impl Gpu {
         self.memory.used()
     }
 
+    /// A block of images the device only reads whose few images fit into the others: once they are made again elsewhere it goes back to the system. Its number (`Image::block`), and their bytes.
+    pub fn closing(&self) -> Option<(u32, u64)> {
+        self.memory.closing()
+    }
+    /// It isn't to go after all.
+    pub fn keep_block(&self, block: u32) {
+        self.memory.keep(block)
+    }
+    /// Whether the card's memory is nearly full, by what the system lets this program have.
+    pub fn tight(&self) -> bool {
+        self.memory_share().is_some_and(|(used, may)| used > may / 100 * 70)
+    }
+
+    /// What the driver has of the card's memory beside the blocks of this layer, in bytes.
+    pub fn memory_beside(&self) -> u64 {
+        let ours: u64 = self.memory.census().iter().filter(|x| x.0 != "the PC's").map(|x| x.3).sum::<u64>() + self.pool.told().1;
+        self.memory_share().map_or(0, |m| m.0).saturating_sub(ours)
+    }
+
     /// Where the memory goes, for people: the blocks this layer has by what they are, and what the driver has of the card's beside them (pipelines, the swapchain, tables, other libraries).
     pub fn memory_told(&self) -> String {
         let l = self.memory.census();
         let mib = |n: u64| n >> 20;
+        let (blocks_of_pages, all_pages, pages) = self.pool.told();
         let blocks: Vec<String> = l.iter().map(|(whose, what, n, all, used)| format!("{whose} for {what} {} MiB in {n} blocks ({} in use)", mib(*all), mib(*used))).collect();
-        let card: u64 = l.iter().filter(|x| x.0 != "the PC's").map(|x| x.3).sum();
-        let rest = self.memory_share().map_or(String::new(), |(used, _)| format!("; {} MiB of the card's beside them", mib(used.saturating_sub(card))));
+        let blocks = [blocks, if blocks_of_pages > 0 { vec![format!("the card's in pages for images {} MiB in {blocks_of_pages} blocks ({} in use)", mib(all_pages), mib(pages))] } else { vec![] }].concat();
+        let card: u64 = l.iter().filter(|x| x.0 != "the PC's").map(|x| x.3).sum::<u64>() + all_pages;
+        let rest = self.memory_share().map_or(String::new(), |(used, _)| format!("; {} MiB of the card's beside them, {} recordings", mib(used.saturating_sub(card)), self.recorders()));
         format!("{}{rest}", blocks.join(", "))
     }
 

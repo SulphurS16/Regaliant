@@ -30,6 +30,7 @@ mod hostload;
 mod input;
 mod jitter;
 mod jobidle;
+mod latency;
 mod loader;
 mod loading;
 mod mem;

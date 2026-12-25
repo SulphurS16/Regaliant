@@ -155,6 +155,7 @@ fn item(id: &str) -> Item {
     let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let kind = match d.kind {
         Kind::Toggle(on) => ItemKind::Toggle(on),
+        Kind::Choice(_, at) if d.id == "LowLatency" => ItemKind::Choice(names(dsconfig::table::low_latency(crate::latency::offers().0, crate::latency::offers().1)), at),
         Kind::Choice(l, at) => ItemKind::Choice(names(l), at),
         Kind::Slider(min, max, default) => ItemKind::Slider { min, max, default },
         Kind::Number(min, max, default, unit) => ItemKind::Number { min, max, default, unit },
@@ -312,6 +313,7 @@ pub fn apply() {
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     crate::render::between::choose(get("InBetweenFrames") != Some(0));
     crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
+    crate::latency::MODE.store(get("LowLatency").unwrap_or(1).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's

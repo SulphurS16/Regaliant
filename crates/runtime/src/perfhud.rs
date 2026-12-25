@@ -7,6 +7,7 @@
 //!   swapchain, generated ones included: the native presenter's hook, `note_shown`) give the
 //!   rate and the lows, and the game's own rate follows them ("game") where it differs by more
 //!   than a tenth (the user, 2026-12-11: the overlay showed only the game's rate);
+//! - the latency: from the moment the game reads the controls for a frame to that frame going to the display, over the last second (`latency`);
 //! - the CPU use of the game's busiest thread: the share of the time it ran, 100% a whole core
 //!   (the frame rate's limit when one thread holds it, which the total over all cores hides).
 //!   Players asked for the main thread's, but the title's thread of that name only starts the
@@ -323,6 +324,9 @@ impl Sampler {
         if mode < 2 {
             self.threads = None;
             return out;
+        }
+        if let Some(ms) = crate::latency::recent() {
+            out.push(vec![l("Latency "), v(format!("{ms:.0} ms"))]);
         }
         // The busiest thread: the most cycles any thread ran since the last sample.
         let at = std::time::Instant::now();

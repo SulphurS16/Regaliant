@@ -1,6 +1,6 @@
 //! The development control channel (`--control <file>`): lines a test script appends to a file, done as they come.
 
-use crate::{audio, camhook, dispmode, exception, gamestep, guestprof, hle, host, input, jitter, log, mem, pcsettings, render, speeds, thread, uistate, RUN_DIR};
+use crate::{audio, camhook, dispmode, exception, gamestep, guestprof, hle, host, input, jitter, latency, log, mem, pcsettings, render, speeds, thread, uistate, RUN_DIR};
 use crate::{host_thread_stacks, shutdown, thread_summary, thread_summary_ex};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -246,6 +246,20 @@ pub fn poll(path: &Path, offset: &mut u64) {
             // `tables [<draws>]`: where the next draws' tables lie, and whose memory that is (`render::memory::tables`).
             "tables" => {
                 render::memory::tables(parts.next().and_then(|v| v.parse().ok()).unwrap_or(30_000));
+                Ok(())
+            }
+            // `latency [<name>]`: how long each part of the last frames' way to the screen took; `latency test [<times>] [<name>]` (`latency`).
+            "latency" => {
+                match parts.next() {
+                    Some("test") => latency::test(parts.next().and_then(|v| v.parse().ok()).unwrap_or(20), parts.next().unwrap_or("-").to_string()),
+                    w => latency::command(w),
+                }
+                Ok(())
+            }
+            // `memory [<name>]`: where the card's memory goes now, in one line.
+            "memory" => {
+                let used = render::gpu().map(|g| (g.memory_share().map_or(0, |m| m.0 >> 20), g.memory_told())).unwrap_or_default();
+                info!("memory {}: {} MiB of the card's: {}", parts.next().unwrap_or("now"), used.0, used.1);
                 Ok(())
             }
             // `keep <name> [<frames>] [<x> <y> <z>]`: the renderer's next frames (two) kept in local-data/frames/<name>,

@@ -5,8 +5,10 @@ use super::{Garbage, Gpu, err};
 use crate::{Compare, Filter, Format, FormatClass, ImageDesc, ImageKind, SamplerDesc, ViewDesc, ViewKind, Wrap, usage};
 use ash::vk;
 use parking_lot::Mutex;
+use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Vulkan's format of each DXGI number.
 #[rustfmt::skip]
@@ -43,6 +45,8 @@ pub struct Image {
     /// The format it was made with.
     pub(crate) format: vk::Format,
     pub(crate) aspect: vk::ImageAspectFlags,
+    /// Its memory comes in pages (`Gpu::image_in_pages`).
+    pub(crate) paged: Option<Box<super::pages::Paged>>,
 }
 
 /// A view of an image.
@@ -96,10 +100,14 @@ impl Drop for Slots {
 impl Image {
     /// An image owned by something else (a swapchain).
     pub(crate) fn borrowed(gpu: &'static Gpu, raw: vk::Image, desc: ImageDesc, format: vk::Format) -> Image {
-        Image { gpu, raw, memory: Memory::NONE, desc, format, aspect: vk::ImageAspectFlags::COLOR }
+        Image { gpu, raw, memory: Memory::NONE, desc, format, aspect: vk::ImageAspectFlags::COLOR, paged: None }
     }
     pub fn bytes(&self) -> u64 {
         self.memory.size
+    }
+    /// Which block of the card's memory it lies in with others (`Gpu::closing`).
+    pub fn block(&self) -> Option<u32> {
+        self.memory.block()
     }
     pub fn gpu(&self) -> &'static Gpu {
         self.gpu
@@ -162,26 +170,66 @@ impl Places {
     }
 }
 
+/// Views and their entries as they go into the table: (entry, view, binding).
+fn told(l: &[(u32, &View, bool)]) -> Vec<(u32, vk::ImageView, u32)> {
+    l.iter()
+        .map(|x| {
+            let array = matches!(x.1.desc.kind, ViewKind::D2Array | ViewKind::CubeArray);
+            (x.0, x.1.raw, [[IMAGES, IMAGES_ARRAYS], [STORAGE, STORAGE_ARRAYS]][x.2 as usize][array as usize])
+        })
+        .collect()
+}
+
+/// Entries that get other views while programs may be reading them (`Gpu::replace`).
+struct Change {
+    /// (Entry, view, binding.)
+    puts: Vec<(u32, vk::ImageView, u32)>,
+    /// What holds those views, and what they replace.
+    _new: Arc<dyn Any + Send + Sync>,
+    old: Arc<dyn Any + Send + Sync>,
+}
+
+/// What `Gpu::replace` was asked for: in neither copy of the table yet; in the one now bound, not in the other.
+#[derive(Default)]
+struct Changes {
+    waiting: Vec<Change>,
+    half: Vec<Change>,
+}
+
+impl Changes {
+    /// These entries get something else by other means: nothing asked for them before comes after it.
+    fn over(&mut self, gone: impl Fn(u32, u32) -> bool) {
+        for c in self.waiting.iter_mut().chain(&mut self.half) {
+            c.puts.retain(|p| !gone(p.0, p.2));
+        }
+    }
+}
+
+/// The table is there twice, where the device takes that many entries. An entry the device may be reading must not be written. So what replaces something goes into the copy no work under way has
+/// bound, the recordings from then on bind that one, and once the last with the other is over it gets the same: from then on nothing reads what was there before.
 pub(crate) struct Table {
     pub layout: vk::DescriptorSetLayout,
-    pub set: vk::DescriptorSet,
+    sets: Vec<vk::DescriptorSet>,
+    /// Which one recordings bind now; the last submission of each.
+    now: AtomicUsize,
+    last: [AtomicU64; 2],
     images: Mutex<Places>,
     /// The entries from `size - HIGH_ENTRIES` on.
     high: Mutex<Places>,
     samplers: Mutex<(u32, HashMap<SamplerDesc, u32>)>,
     /// Entries of the table of images.
     pub size: u32,
-    /// Held while the table's entries are written: the set is one object, written from several
+    /// Held while the table's entries are written: a set is one object, written from several
     /// threads (textures made on the game's, entries emptied on the cleaner's).
-    writes: Mutex<()>,
+    writes: Mutex<Changes>,
     /// How often its fixed buffers were set (`Gpu::set_shared`, `set_globals`): their bindings may not change
     /// under a recording the set is bound in, so that those begun before are begun again.
     version: AtomicU64,
 }
 
 impl Table {
-    /// `most`: how many images the device takes in one table.
-    pub fn new(dev: &ash::Device, most: u32) -> Result<Table, String> {
+    /// `most`: how many images the device takes in one table; `all`: how many entries in all its tables.
+    pub fn new(dev: &ash::Device, most: u32, all: u32, twice: bool) -> Result<Table, String> {
         let n = (most / 2).min(1 << 17);
         let mut kinds = vec![
             (vk::DescriptorType::SAMPLED_IMAGE, n),
@@ -204,11 +252,13 @@ impl Table {
         // SAFETY: plain object creation.
         unsafe {
             let layout = err("table layout", dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds).flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).push_next(&mut bf), None))?;
-            let sizes: Vec<_> = kinds.iter().map(|k| vk::DescriptorPoolSize { ty: k.0, descriptor_count: k.1 }).collect();
-            let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
-            let layouts = [layout];
-            let set = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?[0];
-            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::new(()), version: AtomicU64::new(1) })
+            let sum: u64 = kinds.iter().map(|k| k.1 as u64).sum();
+            let copies = if twice && 2 * sum <= all as u64 { 2 } else { 1 };
+            let sizes: Vec<_> = kinds.iter().map(|k| vk::DescriptorPoolSize { ty: k.0, descriptor_count: copies * k.1 }).collect();
+            let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(copies).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
+            let layouts = vec![layout; copies as usize];
+            let sets = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?;
+            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default(), version: AtomicU64::new(1) })
         }
     }
 
@@ -222,6 +272,22 @@ impl Table {
 
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
+    }
+
+    /// The copy recordings bind now, and its number (`used`).
+    pub fn set(&self) -> (vk::DescriptorSet, usize) {
+        let k = self.now.load(Ordering::Acquire);
+        (self.sets[k], k)
+    }
+
+    /// Copy `k`.
+    pub fn copy(&self, k: usize) -> vk::DescriptorSet {
+        self.sets[k]
+    }
+
+    /// Submission `n` has copy `k` bound. (With the queues held.)
+    pub fn used(&self, k: usize, n: u64) {
+        self.last[k].fetch_max(n, Ordering::AcqRel);
     }
 }
 
@@ -259,15 +325,20 @@ impl Gpu {
         if !self.caps.robust {
             return;
         }
-        let _w = self.table.writes.lock();
+        let mut w = self.table.writes.lock();
+        w.over(|e, _| (first..first + count).contains(&e));
         let none = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL };
         let infos = vec![none; count.min(4096) as usize];
         let mut at = first;
         while at < first + count {
             let n = (first + count - at).min(4096) as usize;
-            let w: Vec<_> = [(IMAGES, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE, vk::DescriptorType::STORAGE_IMAGE), (IMAGES_ARRAYS, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE_ARRAYS, vk::DescriptorType::STORAGE_IMAGE)]
-                .into_iter()
-                .map(|(b, t)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(b).dst_array_element(at).descriptor_type(t).image_info(&infos[..n]))
+            let kinds = [(IMAGES, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE, vk::DescriptorType::STORAGE_IMAGE), (IMAGES_ARRAYS, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE_ARRAYS, vk::DescriptorType::STORAGE_IMAGE)];
+            let w: Vec<_> = self
+                .table
+                .sets
+                .iter()
+                .flat_map(|&s| kinds.map(|k| (s, k)))
+                .map(|(s, (b, t))| vk::WriteDescriptorSet::default().dst_set(s).dst_binding(b).dst_array_element(at).descriptor_type(t).image_info(&infos[..n]))
                 .collect();
             // SAFETY: the entries are the caller's.
             unsafe { self.dev.update_descriptor_sets(&w, &[]) };
@@ -360,7 +431,7 @@ impl Gpu {
         self.wait(self.next_submission() - 1);
         let _w = self.table.writes.lock();
         // SAFETY: the device has finished what uses the table.
-        unsafe { self.dev.update_descriptor_sets(&[w.dst_set(self.table.set)], &[]) };
+        self.table.sets.iter().for_each(|&s| unsafe { self.dev.update_descriptor_sets(&[w.dst_set(s)], &[]) });
         self.table.version.fetch_add(1, Ordering::Release);
     }
 
@@ -377,6 +448,11 @@ impl Gpu {
     }
 
     pub fn image(&'static self, d: &ImageDesc) -> Result<Image, String> {
+        self.made_image(d, false)
+    }
+
+    /// `in_pages`: without memory, for `pages`.
+    pub(crate) fn made_image(&'static self, d: &ImageDesc, in_pages: bool) -> Result<Image, String> {
         let depth = d.usage & usage::DEPTH != 0;
         let f = if depth { d.format.depth() } else { d.format };
         let format = vk_format(f);
@@ -428,6 +504,20 @@ impl Gpu {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(u)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if in_pages {
+            use vk::ImageCreateFlags as C;
+            info.flags |= C::SPARSE_BINDING | C::SPARSE_RESIDENCY;
+            // SAFETY: questions of the device's own.
+            let (parts, takes) = unsafe {
+                (
+                    self.instance.get_physical_device_sparse_image_format_properties(self.pdev, format, info.image_type, info.samples, info.usage, info.tiling),
+                    self.instance.get_physical_device_image_format_properties(self.pdev, format, info.image_type, info.tiling, info.usage, info.flags),
+                )
+            };
+            if parts.is_empty() || takes.is_err() {
+                return Err(format!("no memory in pages for {d:?}: the device doesn't do that"));
+            }
+        }
         if mutable && !list.is_empty() {
             info = info.push_next(&mut fl);
         }
@@ -439,8 +529,11 @@ impl Gpu {
         // SAFETY: plain object creation, the memory bound before anything uses the image.
         unsafe {
             let raw = self.dev.create_image(&info, None).map_err(|e| format!("image {d:?}: {e}"))?;
+            if in_pages {
+                return Ok(Image { gpu: self, raw, memory: Memory::NONE, desc: *d, format, aspect, paged: None });
+            }
             let req = self.dev.get_image_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, false) {
+            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, false, d.usage & (usage::COLOR | usage::DEPTH | usage::STORAGE) != 0) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_image(raw, None);
@@ -448,7 +541,7 @@ impl Gpu {
                 }
             };
             err("bind image", self.dev.bind_image_memory(raw, memory.raw, memory.offset))?;
-            Ok(Image { gpu: self, raw, memory, desc: *d, format, aspect })
+            Ok(Image { gpu: self, raw, memory, desc: *d, format, aspect, paged: None })
         }
     }
 
@@ -504,23 +597,71 @@ impl Gpu {
     /// Puts views into entries of the table: (entry, view, to be written). An entry must not be in use by the device with
     /// another view.
     pub fn put(&self, l: &[(u32, &View, bool)]) {
-        let _w = self.table.writes.lock();
+        let l = told(l);
+        let mut w = self.table.writes.lock();
+        w.over(|e, b| l.iter().any(|x| (x.0, x.2) == (e, b)));
+        self.table.sets.iter().for_each(|&s| self.write(s, &l));
+    }
+
+    /// The same for entries programs may be reading, for good: work recorded from some later moment on finds the new views, and `old`, what holds those there now, is let go once nothing reads
+    /// them. `new` holds the views given. False: this device can't, nothing was done.
+    pub fn replace(&self, l: &[(u32, &View, bool)], new: Arc<dyn Any + Send + Sync>, old: Arc<dyn Any + Send + Sync>) -> bool {
+        if self.table.sets.len() < 2 {
+            return false;
+        }
+        self.table.writes.lock().waiting.push(Change { puts: told(l), _new: new, old });
+        true
+    }
+
+    /// Whether `replace` works here.
+    pub fn replaces(&self) -> bool {
+        self.table.sets.len() > 1
+    }
+
+    /// Carries out what `replace` was asked for, as far as the device allows now (the cleaner, once a frame). True: recordings bind the other copy from now on.
+    pub(crate) fn turn(&self) -> bool {
+        if self.table.sets.len() < 2 || { let w = self.table.writes.lock(); w.waiting.is_empty() && w.half.is_empty() } {
+            return false;
+        }
+        let mut let_go = Vec::new();
+        let turned = {
+            // (Nothing is submitted meanwhile: the copy that isn't bound now stays out of use.)
+            let _q = self.queue.lock();
+            let mut w = self.table.writes.lock();
+            let other = 1 - self.table.now.load(Ordering::Acquire);
+            if self.table.last[other].load(Ordering::Acquire) > self.finished() {
+                return false;
+            }
+            let set = self.table.sets[other];
+            for c in std::mem::take(&mut w.half) {
+                self.write(set, &c.puts);
+                let_go.push(c.old);
+            }
+            let turned = !w.waiting.is_empty();
+            if turned {
+                w.half = std::mem::take(&mut w.waiting);
+                w.half.iter().for_each(|c| self.write(set, &c.puts));
+                self.table.now.store(other, Ordering::Release);
+                self.table.version.fetch_add(1, Ordering::Release);
+            }
+            turned
+        };
+        // (What nothing reads any more, freed with nothing held.)
+        drop(let_go);
+        turned
+    }
+
+    /// Writes entries of one copy of the table. (With `writes` held.)
+    fn write(&self, set: vk::DescriptorSet, l: &[(u32, vk::ImageView, u32)]) {
         for l in l.chunks(64) {
-            let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1.raw, image_layout: vk::ImageLayout::GENERAL }]).collect();
+            let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1, image_layout: vk::ImageLayout::GENERAL }]).collect();
             let w: Vec<_> = l
                 .iter()
                 .zip(&infos)
                 .map(|(x, i)| {
-                    let array = matches!(x.1.desc.kind, ViewKind::D2Array | ViewKind::CubeArray);
-                    let binding = match (x.2, array) {
-                        (false, false) => IMAGES,
-                        (false, true) => IMAGES_ARRAYS,
-                        (true, false) => STORAGE,
-                        (true, true) => STORAGE_ARRAYS,
-                    };
-                    (x, i, binding)
+                    let kind = if matches!(x.2, STORAGE | STORAGE_ARRAYS) { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE };
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(x.2).dst_array_element(x.0).descriptor_type(kind).image_info(i)
                 })
-                .map(|(x, i, binding)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(binding).dst_array_element(x.0).descriptor_type(if x.2 { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE }).image_info(i))
                 .collect();
             // SAFETY: the entries are the caller's; the table takes changes to entries not in use at any time.
             unsafe { self.dev.update_descriptor_sets(&w, &[]) };
@@ -548,7 +689,7 @@ impl Gpu {
         unsafe {
             let raw = err("buffer", self.dev.create_buffer(&self.buffer_info().size(size).usage(usage), None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, kind, true) {
+            let memory = match self.memory.alloc(&self.dev, req, kind, true, false) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(raw, None);
@@ -708,7 +849,7 @@ impl Gpu {
         let _w = self.table.writes.lock();
         for first in (0..MAX_SAMPLERS).step_by(256) {
             let ii: Vec<_> = (first..(first + 256).min(MAX_SAMPLERS)).map(|at| [vk::DescriptorImageInfo { sampler: made[at as usize % made.len()], image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }]).collect();
-            let wr: Vec<_> = ii.iter().enumerate().map(|(k, i)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(first + k as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(i)).collect();
+            let wr: Vec<_> = self.table.sets.iter().flat_map(|&s| ii.iter().enumerate().map(move |(k, i)| (s, k, i))).map(|(s, k, i)| vk::WriteDescriptorSet::default().dst_set(s).dst_binding(SAMPLERS).dst_array_element(first + k as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(i)).collect();
             // SAFETY: nothing uses the table yet.
             unsafe { self.dev.update_descriptor_sets(&wr, &[]) };
         }
@@ -718,7 +859,7 @@ impl Gpu {
     fn sampler_into(&self, at: u32, d: &SamplerDesc) -> Result<(), String> {
         let s = self.make_sampler(d)?;
         let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
-        let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
+        let wr: Vec<_> = self.table.sets.iter().map(|&s| vk::WriteDescriptorSet::default().dst_set(s).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)).collect();
         let _w = self.table.writes.lock();
         // SAFETY: the entry is the caller's to change; the table takes changes to entries not in use at any time.
         unsafe { self.dev.update_descriptor_sets(&wr, &[]) };

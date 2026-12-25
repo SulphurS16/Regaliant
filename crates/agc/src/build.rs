@@ -208,6 +208,8 @@ pub trait Host: Send + Sync {
     fn before(&self, _queue: u32, _on: Side) -> Option<Behind> {
         None
     }
+    /// The flip with this ticket is of frame `frame` (`tape::Snapshot::frame`).
+    fn flipped(&self, _frame: u64, _ticket: u64) {}
     /// The work before a reserved flip is done: it may be shown.
     fn flip_done(&self, ticket: u64);
     /// Whether the display buffer the words name (handle, index) is shown or queued
@@ -1632,6 +1634,9 @@ impl Walker {
                         if self.between {
                             // (The pictures in between come after all of the frame, the other queue's work too.)
                             self.cut(1 - k, true);
+                        }
+                        if let Some(f) = &flip {
+                            self.host.flipped(snap.frame, f.ticket);
                         }
                         match flip {
                             Some(Flip { ticket, shown: None }) => {

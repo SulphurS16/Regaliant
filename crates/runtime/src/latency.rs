@@ -1,0 +1,667 @@
+//! Low Latency: a frame begins only when there is something to gain from beginning it, so that what the player does reaches the screen sooner.
+//!
+//! The engine steps a frame first thing and reads the controls then (`gamestep::after_step`), works it out on its main thread, waits there until its render thread is through with the frame before, and
+//! hands the frame over (eboot+0xb26030). The render thread records it, the renderer's builder and the card follow, then the display's line. Whichever of them is the slowest has the frames of the
+//! others wait in front of it, and what the player did waits with them: at a frame rate limit finished pictures wait for their moment, with a slow card the engine is two frames ahead of it.
+//!
+//! - **The port's own way** (On, for every card, `due`): how long each step takes is known from the last frames, and so is when the render thread, the card and the display's line will be ready for the
+//!   next one. It begins as late as still has it there in time.
+//! - **NVIDIA's Reflex and AMD's Anti-Lag 2**, choices where the driver has them: it says when a frame begins, and is told of each frame's steps. They know the card's line only, not the engine's
+//!   nor the limit's. (`gpu::Latency` and `gpu::Gpu::anti_lag`, from another port of the owner's, which has no card of AMD's either to try the last on.)
+//!
+//! `latency` in the control file says how long each part of a frame's way takes, `latency test` times it from the mouse to the picture, `latency off|own|reflex|antilag|auto` compares in one run.
+
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// The setting: 0 off, 1 the port's own way, 2 the maker's of the card (Reflex, Anti-Lag 2), 3 Reflex with the card's clock kept up.
+pub static MODE: AtomicU8 = AtomicU8::new(1);
+/// A test's (`latency off|own|...`): 0 as the setting says, else a `Way` and one.
+static FORCED: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Way {
+    Off,
+    Own,
+    Reflex,
+    AntiLag,
+}
+const WAYS: [(Way, &str); 4] = [(Way::Off, "off"), (Way::Own, "own"), (Way::Reflex, "reflex"), (Way::AntiLag, "antilag")];
+
+/// What the card's driver has: Reflex, Anti-Lag 2.
+pub fn offers() -> (bool, bool) {
+    crate::render::gpu().map_or((false, false), |g| (g.caps.reflex, g.caps.anti_lag))
+}
+
+/// How frames begin now.
+fn way() -> Way {
+    let has = |w: Way| match w {
+        Way::Reflex => offers().0 && WINDOW.lock().is_some(),
+        Way::AntiLag => offers().1,
+        _ => true,
+    };
+    let want = match (FORCED.load(Relaxed), MODE.load(Relaxed)) {
+        (0, 0) => Way::Off,
+        (0, 1) => Way::Own,
+        (0, _) if offers().1 => Way::AntiLag,
+        (0, _) => Way::Reflex,
+        (f, _) => WAYS[(f as usize - 1).min(3)].0,
+    };
+    if has(want) { want } else { Way::Own }
+}
+
+/// A frame's steps, in their order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// It begins: the controls are read from here on.
+    Begun,
+    /// The game last read the controller for it.
+    Read,
+    /// The engine's main thread is through with it, and its render thread free for it: it is handed over.
+    Through,
+    Handed,
+    /// The render thread is through with it.
+    Over,
+    /// Its camera is known; the first of its work comes to the renderer; the builder comes to its flip.
+    Viewed,
+    First,
+    Flip,
+    /// The card is done with it.
+    Done,
+    /// It goes to the display.
+    Shown,
+}
+const STEPS: usize = 10;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    n: u64,
+    /// When the engine's main thread came for it.
+    came: Instant,
+    at: [Option<Instant>; STEPS],
+    ticket: u64,
+    /// Where its camera looks.
+    ahead: Option<[f32; 3]>,
+    /// The nanoseconds the card had worked by its beginning.
+    card: u64,
+}
+
+/// The last frames, one after the other by number.
+static FRAMES: Mutex<VecDeque<Frame>> = Mutex::new(VecDeque::new());
+/// The frame the main thread is at, and the one the render thread is at (0: none).
+static NOW: AtomicU64 = AtomicU64::new(0);
+static HANDED: AtomicU64 = AtomicU64::new(0);
+
+fn with<T>(n: u64, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+    let mut g = FRAMES.lock();
+    let first = g.front()?.n;
+    g.get_mut(n.checked_sub(first)? as usize).map(f)
+}
+
+/// Notes a step of frame `n`, its first time.
+fn note(n: u64, step: Step) {
+    let now = Instant::now();
+    with(n, |f| {
+        f.at[step as usize].get_or_insert(now);
+    });
+}
+
+/// The engine's main thread is about to begin a frame: here it waits until it is to.
+pub fn begin() {
+    let came = Instant::now();
+    let n = NOW.load(Relaxed) + 1;
+    let way = way();
+    let frame = |begun: Instant| {
+        let card = crate::render::worked();
+        let mut at = [None; STEPS];
+        at[Step::Begun as usize] = Some(begun);
+        let mut g = FRAMES.lock();
+        g.push_back(Frame { n, came, at, ticket: 0, ahead: None, card });
+        while g.len() > 4096 {
+            g.pop_front();
+        }
+        NOW.store(n, Relaxed);
+    };
+    told(way);
+    if crate::loading::on() {
+        return frame(came);
+    }
+    match way {
+        Way::Off => {}
+        Way::Own => {
+            if let Some(ms) = own(n, came) {
+                let until = came + Duration::from_secs_f64(ms / 1e3);
+                while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| *l > Duration::from_micros(50)) {
+                    crate::thread::short_sleep(left);
+                }
+            }
+        }
+        Way::Reflex => {
+            // (Should the driver not answer, as when nothing is presented, the next frames don't wait for it.)
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let w = WINDOW.lock().clone();
+            if MISSED.load(Relaxed) > 0 {
+                MISSED.fetch_sub(1, Relaxed);
+            } else if w.is_some_and(|w| !w.sleep(Duration::from_millis(100))) {
+                MISSED.store(30, Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| crate::warn!("latency: Reflex didn't say when to begin a frame within 100 ms"));
+            }
+        }
+        Way::AntiLag => {
+            if let Some(g) = crate::render::gpu() {
+                g.anti_lag(Some((gpulayer::LagStep::Input, n)));
+            }
+        }
+    }
+    frame(Instant::now());
+    mark(way, n, gpulayer::Mark::Begin);
+    mark(way, n, gpulayer::Mark::Input);
+}
+
+// --- The port's own way -------------------------------------------------------------------------------------------------------
+
+/// A frame's steps for `due`, in ms from any moment; what isn't known yet is no number.
+#[derive(Clone, Copy, Debug)]
+struct Past {
+    n: u64,
+    begun: f64,
+    through: f64,
+    handed: f64,
+    over: f64,
+    viewed: f64,
+    first: f64,
+    flip: f64,
+    done: f64,
+    shown: f64,
+}
+
+/// How things stand, for `due`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stand {
+    /// The time from flip to flip the limit asks for (ms; 0: none), and how much a flip may come later than that by the display's own step (where a limit isn't a whole number of refreshes).
+    pace: f64,
+    uneven: f64,
+    /// How long the card works on a frame.
+    card: f64,
+    /// Pictures between the engine's frames need the next one's camera so long after a frame is shown (ms); None: there are none.
+    soon: Option<f64>,
+}
+
+/// Frames looked back over.
+const BACK: usize = 128;
+/// The card holds the game up while it works this much of the time.
+const BUSY: f64 = 0.87;
+
+/// The value a share `f` of them lie under.
+fn at(mut l: Vec<f64>, f: f64) -> f64 {
+    l.sort_by(f64::total_cmp);
+    l.get(((l.len() as f64 * f) as usize).min(l.len().saturating_sub(1))).copied().unwrap_or(0.0)
+}
+
+/// When frame `n` is to begin, by the frames before it (in a row, the last of them on their way). The latest of these, none of which holds anything up:
+/// - so that the main thread is through with it as the render thread gets free;
+/// - where the card holds the game up, so that its first work comes to the card a little before that is free;
+/// - at a frame rate limit that is held, so that its picture is there a little before its moment.
+///
+/// How long each step takes comes from the last frames, never how often frames came: a rule that went by that would keep any pace it once fell to (2026-12-25: 30 ms a frame where 22 were possible,
+/// long after what had been slow was over). None: at once.
+fn due(l: &[Past], n: u64, s: Stand) -> Option<f64> {
+    let l = &l[l.len().saturating_sub(BACK + 4)..];
+    let done: Vec<&Past> = l.iter().filter(|p| p.shown.is_finite()).collect();
+    let last = l.last()?;
+    if done.len() < 9 || last.n + 1 != n || last.handed.is_nan() {
+        return None;
+    }
+    let lately = &done[done.len().saturating_sub(16)..];
+    let each = |f: &dyn Fn(&Past) -> f64, share: f64| at(lately.iter().map(|p| f(p)).filter(|v| v.is_finite()).collect(), share);
+    let main = each(&|p| p.through - p.begun, 0.8);
+    let render = each(&|p| p.over - p.handed, 0.2);
+    let first = each(&|p| p.first - p.handed, 0.5);
+    let free = if last.over.is_finite() { last.over } else { last.handed + render };
+    let engine = free - main - 0.75;
+
+    // The card: what is before this frame there, one after the other.
+    let gaps: Vec<f64> = lately.windows(2).map(|w| w[1].shown - w[0].shown).collect();
+    let apart = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    let card = (s.card >= BUSY * apart).then(|| {
+        // (What the quicker ones of the last frames took: idle, it would cost the next one's time.)
+        let work = at(lately.windows(2).map(|w| w[1].done - w[0].done.max(w[1].first)).collect(), 0.15);
+        let (mut t, mut k) = (f64::NEG_INFINITY, 0);
+        for p in l {
+            if p.done.is_finite() {
+                (t, k) = (p.done, p.n);
+            } else if p.n > k {
+                t = t.max(if p.first.is_finite() { p.first } else { p.handed + first }) + work;
+            }
+        }
+        // (The render thread goes on recording while the first of its work waits.)
+        t - main - first - 1.0 - 0.1 * apart
+    });
+
+    // The limit: each of the last frames could have begun later by what it waited in vain, and this one as many of the limit's steps after that. A picture that comes late is seen, so the one that had
+    // least to spare counts, but for those no waiting picture would have covered. (What waits for the card isn't all in vain: the render thread works on meanwhile.)
+    let steps = gaps.iter().filter(|g| **g < s.pace * 1.02 + s.uneven).count();
+    let moment = (s.pace > 0.0 && steps * 4 >= gaps.len() * 3).then(|| {
+        let spare: Vec<(bool, f64)> = done
+            .windows(2)
+            .map(|w| {
+                let (b, f) = (w[0], w[1]);
+                let (late, card) = ((f.shown - b.shown - s.pace * 1.02 - s.uneven).max(0.0), (b.done - f.first).max(0.0));
+                (card < s.pace * 0.15, f.begun + (f.handed - f.through) + card / 2.0 + (f.shown - f.done) - late + (n - f.n) as f64 * s.pace)
+            })
+            .collect();
+        // (Frames that wait for one another say too little: while they still do, the newest are enough to go by, and a few steps later it is known how long one takes that waits for nothing.)
+        let clear = spare[spare.len() - 8..].iter().filter(|x| x.0).count() >= 6;
+        let l: Vec<f64> = if clear { spare.iter().filter(|x| x.0).map(|x| x.1).collect() } else { spare[spare.len() - 8..].iter().map(|x| x.1).collect() };
+        let middle = at(l.clone(), 0.5);
+        let sure = l.into_iter().filter(|t| *t > middle - s.pace).fold(middle, f64::min);
+        sure - 0.75 - (middle - sure) * 0.25
+    });
+
+    // (The pictures between the frame before and this one are made with this one's camera.)
+    let later = card.unwrap_or(f64::NEG_INFINITY).max(moment.unwrap_or(f64::NEG_INFINITY));
+    let later = match s.soon {
+        Some(p) => {
+            let shown = if last.done.is_finite() { last.done } else { last.begun + each(&|p| p.done - p.begun - (p.handed - p.through), 0.5) };
+            let newest = done[done.len() - 1];
+            let shown = if moment.is_some() { shown.max(newest.shown + (last.n - newest.n) as f64 * s.pace) } else { shown };
+            later.min(shown + p - 0.5 - each(&|p| p.viewed - p.begun - (p.handed - p.through), 0.95))
+        }
+        None => later,
+    };
+    Some(engine.max(later))
+}
+
+/// When frame `n` is to begin, in ms from `now`; None: at once.
+fn own(n: u64, now: Instant) -> Option<f64> {
+    let ms = |t: Instant| if t >= now { (t - now).as_secs_f64() * 1e3 } else { -(now - t).as_secs_f64() * 1e3 };
+    let (l, card) = {
+        let g = FRAMES.lock();
+        let mut l: Vec<Past> = Vec::with_capacity(BACK + 4);
+        // (From the last one back, as long as they follow one another. A longer gap is something else: a place that was loaded, the window moved. A wait of ours can be four frames of a low limit.)
+        let mut oldest = None;
+        for f in g.iter().rev().take(BACK + 4) {
+            let t = |s: Step| f.at[s as usize].map_or(f64::NAN, ms);
+            let p = Past {
+                n: f.n,
+                begun: t(Step::Begun),
+                through: t(Step::Through),
+                handed: t(Step::Handed),
+                over: t(Step::Over),
+                viewed: if f.at[Step::Viewed as usize].is_some() { t(Step::Viewed) } else { t(Step::Handed) },
+                first: t(Step::First),
+                flip: t(Step::Flip),
+                done: t(Step::Done),
+                shown: t(Step::Shown),
+            };
+            if l.last().is_some_and(|x: &Past| x.begun - p.begun > 400.0) || p.begun < -4000.0 {
+                break;
+            }
+            l.push(p);
+            oldest = Some(f);
+        }
+        l.reverse();
+        let (newest, oldest) = (g.back()?, oldest?);
+        (l, newest.card.saturating_sub(oldest.card) as f64 / 1e6 / (newest.n - oldest.n).max(1) as f64)
+    };
+    use crate::hle::libs::videoout::{PACE_NS, UNEVEN_NS};
+    let stand = Stand {
+        pace: PACE_NS.load(Relaxed) as f64 / 1e6,
+        uneven: UNEVEN_NS.load(Relaxed) as f64 / 1e6,
+        card,
+        soon: crate::render::between::soon().map(|s| s.as_secs_f64() * 1e3),
+    };
+    due(&l, n, stand).filter(|t| *t > 0.0).map(|t| t.min(150.0))
+}
+
+// --- The makers' ways ---------------------------------------------------------------------------------------------------------
+
+/// The window's swapchain for Reflex's calls.
+static WINDOW: Mutex<Option<gpulayer::Latency>> = Mutex::new(None);
+pub fn window(l: gpulayer::Latency) {
+    *WINDOW.lock() = Some(l);
+}
+
+/// The driver hears what is chosen, when that changes.
+fn told(way: Way) {
+    static TOLD: Mutex<Option<(Way, bool)>> = Mutex::new(None);
+    let want = (way, way == Way::Reflex && MODE.load(Relaxed) == 3);
+    let mut t = TOLD.lock();
+    if *t == Some(want) {
+        return;
+    }
+    let was = t.replace(want);
+    crate::info!("latency: {}{}", WAYS[way as usize].1, if want.1 { ", the card's clock kept up" } else { "" });
+    if offers().0 {
+        if let Some(w) = WINDOW.lock().as_ref() {
+            w.set_sleep(gpulayer::Sleep { on: way == Way::Reflex, boost: want.1, interval_us: 0 });
+        }
+    }
+    if was.is_some_and(|w| w.0 == Way::AntiLag) {
+        if let Some(g) = crate::render::gpu() {
+            g.anti_lag(None);
+            g.set_frame(0);
+        }
+    }
+}
+
+/// Reflex hears of a frame's steps while it is chosen.
+fn mark(way: Way, n: u64, m: gpulayer::Mark) {
+    if way == Way::Reflex && n != 0 {
+        if let Some(w) = WINDOW.lock().as_ref() {
+            w.mark(n, m);
+        }
+    }
+}
+
+/// The number a frame's picture is presented with (0: none), and the drivers' two calls around that.
+pub fn number(n: u64) -> u64 {
+    if matches!(way(), Way::Reflex | Way::AntiLag) { n } else { 0 }
+}
+pub fn presenting(n: u64, before: bool) {
+    let way = way();
+    if n == 0 {
+        return;
+    }
+    if before && way == Way::AntiLag {
+        if let Some(g) = crate::render::gpu() {
+            g.anti_lag(Some((gpulayer::LagStep::Present, n)));
+        }
+    }
+    mark(way, n, if before { gpulayer::Mark::PresentBegin } else { gpulayer::Mark::PresentEnd });
+}
+
+// --- A frame's steps ------------------------------------------------------------------------------------------------------------
+
+/// The game reads the controller.
+pub fn controls() {
+    let now = Instant::now();
+    with(NOW.load(Relaxed), |f| {
+        if f.at[Step::Through as usize].is_none() {
+            f.at[Step::Read as usize] = Some(now);
+        }
+    });
+}
+
+/// eboot+0xb2608b, before the main thread waits for the render thread.
+pub extern "sysv64" fn through(_: *const u64, _: u32) {
+    let n = NOW.load(Relaxed);
+    note(n, Step::Through);
+    mark(way(), n, gpulayer::Mark::Ended);
+}
+
+/// eboot+0xb260e0, after: the frame goes to the render thread, which is through with the one before.
+pub extern "sysv64" fn handed(_: *const u64, _: u32) {
+    let n = NOW.load(Relaxed);
+    note(n, Step::Handed);
+    HANDED.store(n, Relaxed);
+}
+
+/// eboot+0x9ffe37: the render thread is through with its frame, and says so next.
+pub extern "sysv64" fn over(_: *const u64, _: u32) {
+    note(HANDED.load(Relaxed), Step::Over);
+}
+
+/// The camera of the frame the render thread is at.
+pub fn viewed(ahead: [f32; 3]) {
+    let n = HANDED.load(Relaxed);
+    note(n, Step::Viewed);
+    with(n, |f| f.ahead = Some(ahead));
+}
+
+/// Work comes to the renderer: whose it is.
+pub fn submitted() -> u64 {
+    let n = HANDED.load(Relaxed);
+    let now = Instant::now();
+    if with(n, |f| f.at[Step::First as usize].replace(f.at[Step::First as usize].unwrap_or(now)).is_none()) == Some(true) {
+        mark(way(), n, gpulayer::Mark::SubmitBegin);
+    }
+    n
+}
+
+/// The builder is at the flip of frame `n`, which the display has a ticket for.
+pub fn flipped(n: u64, ticket: u64) {
+    let now = Instant::now();
+    with(n, |f| {
+        if f.at[Step::Flip as usize].is_none() {
+            (f.at[Step::Flip as usize], f.ticket) = (Some(now), ticket);
+        }
+    });
+    let way = way();
+    mark(way, n, gpulayer::Mark::SubmitEnd);
+    // (What is submitted from here on is the next one's.)
+    if way == Way::Reflex {
+        if let Some(g) = crate::render::gpu() {
+            g.set_frame(n + 1);
+        }
+    }
+}
+
+fn by_ticket(ticket: u64, step: Step) {
+    let now = Instant::now();
+    let mut g = FRAMES.lock();
+    if let Some(f) = g.iter_mut().rev().take(64).find(|f| f.ticket == ticket && ticket != 0) {
+        f.at[step as usize].get_or_insert(now);
+    }
+}
+/// The card is done with the frame of this ticket; it goes to the display.
+pub fn done(ticket: u64) {
+    by_ticket(ticket, Step::Done);
+}
+pub fn shown(ticket: u64) {
+    by_ticket(ticket, Step::Shown);
+}
+
+// --- Said -------------------------------------------------------------------------------------------------------------------
+
+/// Mean, middle and the one in twenty that is longer, in ms.
+fn figures(mut l: Vec<f64>) -> String {
+    if l.is_empty() {
+        return "-".into();
+    }
+    l.sort_by(f64::total_cmp);
+    let mean = l.iter().sum::<f64>() / l.len() as f64;
+    format!("{mean:.2} (p5 {:.2} p50 {:.2} p95 {:.2})", l[l.len() / 20], l[l.len() / 2], l[l.len() * 19 / 20])
+}
+
+/// The frames shown since the last report: how long each part of their way took.
+pub fn report() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let l: Vec<Frame> = FRAMES.lock().iter().copied().collect();
+    let from = LAST.swap(l.iter().rev().find(|f| f.at[Step::Shown as usize].is_some()).map_or(0, |f| f.n), Relaxed);
+    let mut parts: [Vec<f64>; 12] = Default::default();
+    for w in l.windows(2).filter(|w| w[1].n > from) {
+        let t = |k: usize, s: Step| w[k].at[s as usize];
+        let (Some(begun), Some(through), Some(handed), Some(first), Some(flip), Some(done), Some(shown)) =
+            (t(1, Step::Begun), t(1, Step::Through), t(1, Step::Handed), t(1, Step::First), t(1, Step::Flip), t(1, Step::Done), t(1, Step::Shown))
+        else {
+            continue;
+        };
+        let (Some(done_before), Some(shown_before)) = (t(0, Step::Done), t(0, Step::Shown)) else { continue };
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+        let read = t(1, Step::Read).unwrap_or(begun);
+        for (p, v) in parts.iter_mut().zip([
+            ms(shown_before, shown),
+            ms(w[1].came, begun),
+            ms(begun, read),
+            ms(begun, through),
+            ms(through, handed),
+            ms(handed, t(1, Step::Over).unwrap_or(handed)),
+            ms(handed, first),
+            ms(first, done_before),
+            ms(first.max(done_before), done),
+            ms(flip, done),
+            ms(done, shown),
+            ms(begun, shown),
+        ]) {
+            p.push(v);
+        }
+    }
+    let n = parts[0].len();
+    let names = ["a frame every", "held back", "the controller last read after", "the main thread's part", "waits for the render thread", "the render thread's part", "to the first work", "that waits for the card", "the card's and the rest", "the builder's flip to the card done", "waits for its moment", "FROM THE CONTROLS TO THE DISPLAY"];
+    format!("{n} frames, ms: {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "))
+}
+
+/// From a frame's beginning to its going to the display, over the last second (ms).
+pub fn recent() -> Option<f64> {
+    let now = Instant::now();
+    let g = FRAMES.lock();
+    let l: Vec<f64> = g
+        .iter()
+        .rev()
+        .take(1024)
+        .filter_map(|f| {
+            let shown = f.at[Step::Shown as usize]?;
+            (now.saturating_duration_since(shown) < Duration::from_secs(1)).then(|| shown.saturating_duration_since(f.at[Step::Begun as usize].unwrap()).as_secs_f64() * 1e3)
+        })
+        .collect();
+    (!l.is_empty()).then(|| l.iter().sum::<f64>() / l.len() as f64)
+}
+
+/// `latency [<a way>|<name>]` in the control file: a way is taken from now on (`auto`: the setting's), else the report under this name.
+pub fn command(w: Option<&str>) {
+    match (w, WAYS.iter().find(|x| Some(x.1) == w)) {
+        (_, Some(x)) => FORCED.store(x.0 as u8 + 1, Relaxed),
+        (Some("auto"), _) => FORCED.store(0, Relaxed),
+        _ => crate::info!("latency {}: {}", w.unwrap_or("now"), report()),
+    }
+}
+
+/// `latency test [<times>] [<name>]`: the mouse moves at moments of no rule, and it is timed until a picture goes to the display whose camera turned.
+pub fn test(times: u32, name: String) {
+    let _ = std::thread::Builder::new().name("lagtest".into()).spawn(move || {
+        let mut l = Vec::new();
+        let mut seed = 0x9E37_79B9u32;
+        for k in 0..times {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            std::thread::sleep(Duration::from_micros(120_000 + (seed >> 8) as u64 % 60_000));
+            let was = FRAMES.lock().iter().rev().find_map(|f| f.ahead);
+            let at = Instant::now();
+            crate::input::inject_motion(if k % 2 == 0 { 40 } else { -40 }, 0, 0);
+            let Some(was) = was else { continue };
+            // (The first frame that looks elsewhere, once it is shown.)
+            while at.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(2));
+                let turned = |f: &&Frame| f.at[Step::Handed as usize].is_some_and(|t| t > at) && f.ahead.is_some_and(|a| (0..3).any(|k| (a[k] - was[k]).abs() > 1e-3));
+                let g = FRAMES.lock();
+                if let Some(t) = g.iter().rev().take(200).filter(turned).last().and_then(|f| f.at[Step::Shown as usize]) {
+                    l.push(t.saturating_duration_since(at).as_secs_f64() * 1e3);
+                    break;
+                }
+            }
+        }
+        let n = l.len();
+        crate::info!("latency test {name}: from the mouse to the display {} ms, {n} of {times} times", figures(l));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `play` found for the last thousand frames: the time from a frame's beginning to its picture, the frames' time, the share of pictures that came more than half a frame late, and of those that
+    /// were in time for the pictures between; and how many frames from the first one on it took until a frame's way was as short as in the end.
+    #[derive(Debug)]
+    struct Found {
+        way: f64,
+        each: f64,
+        late: f64,
+        in_time: f64,
+        until: usize,
+    }
+
+    /// A pipeline of the engine's main thread, its render thread, the card and the display's line, each with one frame at a time, 1,600 of them, those from the 200th to the 300th three times as slow.
+    /// `ms`: how long each works on one, give or take the share `uneven`. `between`: pictures between them need the next frame's camera so long after a frame is shown.
+    fn play(ms: [f64; 3], limit: f64, low: bool, between: Option<f64>, uneven: f64) -> Found {
+        let mut l: Vec<Past> = Vec::new();
+        let (mut main, mut render, mut card, mut line) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut seed = 0x2545_F491u32;
+        // (Most are near the middle, one in forty takes twice as long and more.)
+        let mut some = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let v = seed as f64 / u32::MAX as f64;
+            1.0 + uneven * if v > 0.975 { 4.0 } else { 2.0 * v - 1.0 }
+        };
+        for n in 1..=1600u64 {
+            let slow = if (200..300).contains(&n) { 3.0 } else { 1.0 };
+            let mean = ms[2] * slow;
+            let ms = [ms[0] * slow * some(), ms[1] * slow * some(), ms[2] * slow * some()];
+            let mut begun = main;
+            if low {
+                // (Only what is over by now is known.)
+                let known = |t: f64| if t <= main { t } else { f64::NAN };
+                let seen: Vec<Past> = l.iter().rev().take(BACK + 4).rev().map(|p| Past { over: known(p.over), viewed: known(p.viewed), first: known(p.first), flip: known(p.flip), done: known(p.done), shown: known(p.shown), ..*p }).collect();
+                if let Some(t) = due(&seen, n, Stand { pace: limit, uneven: 0.0, card: mean, soon: between }) {
+                    begun = begun.max(t);
+                }
+            }
+            // (Never more than three pictures wait for their moment, and the frames behind them.)
+            let through = begun + ms[0];
+            let handed = through.max(render);
+            let first = handed + 0.3;
+            // (The render thread hands its first work over at once and is through once the card has begun with the frame.)
+            let room = l.iter().rev().nth(2).map_or(0.0, |p| p.shown);
+            let start = first.max(card).max(room);
+            render = (handed + ms[1]).max(start);
+            let done = start.max(render - ms[2]) + ms[2];
+            card = done;
+            let shown = done.max(line);
+            line = shown + limit;
+            main = handed + 0.1;
+            l.push(Past { n, begun, through, handed, over: render, viewed: handed, first, flip: done - ms[2] / 2.0, done, shown });
+        }
+        let last = &l[600..];
+        let each = (last[last.len() - 1].shown - last[0].shown) / (last.len() - 1) as f64;
+        let share = |f: &dyn Fn(&[Past]) -> bool| last.windows(2).filter(|w| f(w)).count() as f64 / (last.len() - 1) as f64;
+        let way = last.iter().map(|p| p.shown - p.begun).sum::<f64>() / last.len() as f64;
+        Found {
+            way,
+            until: l.windows(8).skip(8).position(|w| w.iter().map(|p| p.shown - p.begun).sum::<f64>() / 8.0 < way * 1.25).unwrap_or(9999),
+            each,
+            late: share(&|w| w[1].shown - w[0].shown > each * 1.5),
+            in_time: share(&|w| w[1].viewed <= w[0].shown + between.unwrap_or(0.0)),
+        }
+    }
+
+    #[test]
+    fn frames_begin_later_and_come_as_often() {
+        let both = |ms, limit, between, uneven| {
+            let (was, is) = (play(ms, limit, false, between, uneven), play(ms, limit, true, between, uneven));
+            println!("{ms:?} at {limit}, uneven by {uneven}{}: {was:.2?}, then {is:.2?}", if between.is_some() { ", with pictures between" } else { "" });
+            (was, is)
+        };
+        // At a limit: from some four or five frames' time to little more than the work itself.
+        for (ms, limit) in [([2.0, 3.0, 4.0], 16.68), ([2.0, 3.0, 4.0], 8.33), ([1.0, 5.0, 9.0], 16.68)] {
+            let (was, is) = both(ms, limit, None, 0.0);
+            assert!((is.each - limit).abs() < 0.01 && is.way < ms.iter().sum::<f64>() + 2.5 && was.way > is.way + limit && is.until < 60);
+            // (Uneven frames: hardly one more that is late.)
+            let (was, is) = both(ms, limit, None, 0.3);
+            assert!(is.each < was.each * 1.002 && is.late < was.late + 0.001 && is.way < was.way - limit);
+        }
+        // The card holds the game up, or the render thread, or the main thread: no frame less.
+        for ms in [[2.0, 3.0, 20.0], [2.0, 12.0, 4.0], [12.0, 5.0, 4.0]] {
+            let (was, is) = both(ms, 0.0, None, 0.0);
+            assert!(is.each < was.each * 1.001 && is.way < was.way + 0.1 && (ms[0] > 10.0 || is.way < was.way - 5.0));
+            let (was, is) = both(ms, 0.0, None, 0.3);
+            assert!(is.each < was.each * 1.02 && is.way < was.way + 0.1);
+        }
+        // With pictures between: later too, but no later than those need the next camera.
+        for (ms, limit) in [([2.0, 3.0, 4.0], 16.68), ([4.0, 12.0, 4.0], 0.0)] {
+            let (was, is) = both(ms, limit, Some(4.0), 0.0);
+            assert!(is.each < was.each * 1.001 && is.way < was.way - 5.0 && is.in_time > 0.98);
+            let (was, is) = both(ms, limit, Some(4.0), 0.3);
+            assert!(is.each < was.each * 1.02 && is.way < was.way - 3.0 && is.in_time > was.in_time - 0.1);
+        }
+    }
+
+    #[test]
+    fn nothing_known_nothing_waited() {
+        assert!(due(&[], 1, Stand::default()).is_none());
+    }
+}

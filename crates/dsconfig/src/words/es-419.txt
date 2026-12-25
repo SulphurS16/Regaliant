@@ -32,6 +32,8 @@ Frame Generation	Generación de cuadros
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Muestra cuadros generados entre los del juego. 3x y 4x requieren una tarjeta RTX 50.
 Frames In Between	Cuadros intermedios
 Draws more frames for smoother motion when the card has time.	Dibuja más cuadros para mayor fluidez cuando la tarjeta tiene tiempo.
+Low Latency	Baja latencia
+Starts each frame as late as possible for faster response.	Empieza cada cuadro lo más tarde posible para responder antes.
 Motion Blur Fix	Corrección del desenfoque
 No Blur keeps everything sharp while the camera moves.	Sin desenfoque, todo se ve nítido mientras se mueve la cámara.
 Bloom	Resplandor (bloom)

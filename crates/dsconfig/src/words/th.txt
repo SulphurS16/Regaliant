@@ -32,6 +32,8 @@ Frame Generation	การสร้างเฟรม
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	แสดงเฟรมที่สร้างขึ้นระหว่างเฟรมของเกม 3x และ 4x ต้องใช้การ์ด RTX 50
 Frames In Between	แทรกเฟรม
 Draws more frames for smoother motion when the card has time.	สร้างเฟรมเพิ่มเพื่อให้ภาพลื่นไหลขึ้น เมื่อการ์ดจอมีเวลาเหลือ
+Low Latency	ความหน่วงต่ำ
+Starts each frame as late as possible for faster response.	เริ่มแต่ละเฟรมให้ช้าที่สุดเพื่อให้ตอบสนองเร็วขึ้น
 Motion Blur Fix	แก้ไขโมชันเบลอ
 No Blur keeps everything sharp while the camera moves.	ไม่มีเบลอช่วยให้ทุกอย่างคมชัดขณะกล้องเคลื่อนไหว
 Bloom	แสงฟุ้ง

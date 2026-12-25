@@ -32,6 +32,8 @@ Frame Generation	Kuvien luonti
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Näyttää luotuja kuvia pelin kuvien välissä. 3x ja 4x vaativat RTX 50 -kortin.
 Frames In Between	Välikuvat
 Draws more frames for smoother motion when the card has time.	Piirtää lisäkuvia sulavampaan liikkeeseen, kun näytönohjain ehtii.
+Low Latency	Pieni viive
+Starts each frame as late as possible for faster response.	Aloittaa kuvat mahdollisimman myöhään, jotta vaste on nopeampi.
 Motion Blur Fix	Liikesumennus
 No Blur keeps everything sharp while the camera moves.	Ilman sumennusta kaikki on terävää kameran liikkuessa.
 Bloom	Bloom

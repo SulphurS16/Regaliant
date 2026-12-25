@@ -32,6 +32,8 @@ Frame Generation	프레임 생성
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	게임 프레임 사이에 생성한 프레임을 표시합니다. 3x와 4x에는 RTX 50 카드가 필요합니다.
 Frames In Between	중간 프레임
 Draws more frames for smoother motion when the card has time.	그래픽 카드에 여유가 있으면 프레임을 더 그려 움직임이 부드러워집니다.
+Low Latency	저지연
+Starts each frame as late as possible for faster response.	각 프레임을 가능한 한 늦게 시작해 반응을 빠르게 합니다
 Motion Blur Fix	모션 블러 조정
 No Blur keeps everything sharp while the camera moves.	블러 없음은 카메라가 움직여도 모든 것을 선명하게 유지합니다.
 Bloom	블룸

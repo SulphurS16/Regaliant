@@ -32,6 +32,8 @@ Frame Generation	Генерация кадров
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Показывает созданные кадры между кадрами игры. Для 3x и 4x нужна карта RTX 50.
 Frames In Between	Промежуточные кадры
 Draws more frames for smoother motion when the card has time.	Рисует больше кадров для плавности, когда видеокарта успевает.
+Low Latency	Низкая задержка
+Starts each frame as late as possible for faster response.	Каждый кадр начинается как можно позже ради быстрого отклика.
 Motion Blur Fix	Уменьшение размытия
 No Blur keeps everything sharp while the camera moves.	Без размытия все остается четким при движении камеры.
 Bloom	Свечение

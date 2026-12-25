@@ -32,6 +32,8 @@ Frame Generation	Kare Üretimi
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Oyunun kareleri arasında üretilmiş kareler gösterir. 3x ve 4x için RTX 50 kartı gerekir.
 Frames In Between	Ara Kareler
 Draws more frames for smoother motion when the card has time.	Kartın vakti varsa daha akıcı hareket için fazladan kare çizer.
+Low Latency	Düşük Gecikme
+Starts each frame as late as possible for faster response.	Daha hızlı tepki için her kareyi olabildiğince geç başlatır.
 Motion Blur Fix	Bulanıklık Düzeltmesi
 No Blur keeps everything sharp while the camera moves.	Bulanıklık olmadan kamera hareket ederken her şey keskin kalır.
 Bloom	Işık Taşması

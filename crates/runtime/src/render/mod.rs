@@ -97,6 +97,12 @@ static BUILDER: OnceLock<std::sync::Arc<agc::build::Builder>> = OnceLock::new();
 /// What the game's side gives the builder: its memory, the display's flips, the library's defaults.
 struct GameHost;
 
+/// The nanoseconds the card has worked so far, on the engine's frames and on pictures between them.
+pub fn worked() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    BUILDER.get().map_or(0, |b| b.counts.card.load(Relaxed) + b.counts.between.load(Relaxed))
+}
+
 /// Memory the system has left now, in MiB: of the PC's own, and of what it can still promise.
 pub fn memory_left() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -106,6 +112,9 @@ pub fn memory_left() -> u64 {
     // SAFETY: as large as it says.
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullAvailPhys.min(m.ullAvailPageFile) >> 20 }
 }
+
+/// The last flip's picture went to the window.
+static DREW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl agc::build::Host for GameHost {
     fn read(&self, addr: u64, out: &mut [u32]) -> bool {
@@ -132,6 +141,7 @@ impl agc::build::Host for GameHost {
         let arg = w.get(3).copied().unwrap_or(0) as u64 | (w.get(4).copied().unwrap_or(0) as u64) << 32;
         // (The flip carries its picture's number: 0, none in the window.)
         let (shown, number) = present::draw(index).unzip();
+        DREW.store(number.is_some(), std::sync::atomic::Ordering::Relaxed);
         between::flipped(index, number.unwrap_or(0));
         upscale::follow();
         // (The engine's lists of commands lie in the frame allocators' blocks, those that have a copy on the card.)
@@ -151,7 +161,14 @@ impl agc::build::Host for GameHost {
         if ticket & between::TICKET != 0 && ticket != u64::MAX {
             return between::done(ticket);
         }
+        crate::latency::done(ticket);
         crate::hle::libs::videoout::commit_flip(ticket);
+    }
+    fn flipped(&self, frame: u64, ticket: u64) {
+        if DREW.load(std::sync::atomic::Ordering::Relaxed) {
+            present::of(frame);
+        }
+        crate::latency::flipped(frame, ticket);
     }
     fn between(&self) -> bool {
         between::on()
@@ -382,6 +399,11 @@ pub fn keep_frames(name: &str, flips: u64, at: Option<[f32; 3]>) {
     *KEEP.lock() = Some((name.to_string(), flips.clamp(1, 8), at));
 }
 
+/// How many programs and pipelines there are, in words.
+pub fn programs_line() -> String {
+    BUILDER.get().map(|b| b.programs.line().chars().take(420).collect()).unwrap_or_default()
+}
+
 /// The device, once `init` opened it.
 pub fn gpu() -> Option<&'static gpulayer::Gpu> {
     PARTS.get().map(|p| p.gpu)
@@ -571,6 +593,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     let mut snap = agc::tape::submitted(queue, buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
     // (The camera's view it was drawn for: an upscaler wants to know how that was moved.)
     snap.tag = crate::jitter::mark();
+    snap.frame = crate::latency::submitted();
     b.submit(queue, snap);
 }
 
@@ -603,6 +626,7 @@ pub fn status() -> String {
     s += &textures::status();
     s += &pool::status();
     s += &gpu().map(|g| format!("    render: the memory: {}\n", g.memory_told())).unwrap_or_default();
+    s += &textures::shared();
     s += &images().map(|i| i.largest(24).iter().map(|l| format!("    render: the memory: images {l}\n")).collect::<String>()).unwrap_or_default();
     s += &makers::status();
     s += &buffers::status();

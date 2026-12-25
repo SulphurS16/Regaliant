@@ -1,0 +1,377 @@
+//! Images whose memory comes in pages of 64 KiB, level by level and slice by slice, as a console's textures get theirs: one image for life, nothing copied when a larger level comes, nothing left
+//! behind when one goes, a slice nobody fills takes nothing, and no holes between images (Vulkan's sparse residency, an extra of some devices: `Gpu::image_in_pages` says so where it can't).
+//!
+//! The driver is told of new pages by a call of its own (`fill_image`), which takes a fraction of a millisecond: on a queue nobody else uses where the device has one, and waited for by the
+//! caller, a thread that loads. What a page holds comes after, as for any image. Pages an image no longer needs stay named by it until others take their place there: nobody reads them any more,
+//! as the caller promises when it drops `Pages`, and they go to another image once the device is done with all that was recorded before (`Garbage::Pages`).
+
+use super::{Garbage, Gpu, err};
+use crate::{Image, ImageDesc, ImageKind, gpu_log, usage};
+use ash::vk;
+use parking_lot::Mutex;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+const PAGE: u64 = 64 << 10;
+/// Pages of a block of the device's memory.
+const BLOCK: u32 = 1024;
+/// How long a block without a page in use rests before the system gets it back.
+const REST: Duration = Duration::from_secs(10);
+
+/// What an image in pages is made of.
+pub(crate) struct Paged {
+    /// The texels of a page.
+    tile: [u32; 2],
+    /// The first of the smallest levels, which lie together (the tail): where a slice's begins for the driver, its bytes, from one slice's to the next; one for all slices.
+    tail: u32,
+    tail_at: u64,
+    tail_bytes: u64,
+    tail_stride: u64,
+    tail_once: bool,
+    /// Whether each slice's is there.
+    tails: Mutex<Vec<bool>>,
+    /// The kind of memory it takes.
+    ty: u32,
+}
+
+/// Pages in a row: of block `block`, from `first` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    block: u32,
+    first: u32,
+    count: u32,
+}
+
+/// The memory behind some levels and slices of an image. Dropped: they aren't read any more by work recorded from now on.
+pub struct Pages {
+    gpu: &'static Gpu,
+    runs: Vec<Run>,
+}
+impl Pages {
+    pub fn bytes(&self) -> u64 {
+        self.runs.iter().map(|r| r.count as u64 * PAGE).sum()
+    }
+}
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if !self.runs.is_empty() {
+            self.gpu.retire(Garbage::Pages(std::mem::take(&mut self.runs)));
+        }
+    }
+}
+
+struct Block {
+    raw: vk::DeviceMemory,
+    ty: u32,
+    pages: u32,
+    /// (first, count), by the first.
+    free: Vec<(u32, u32)>,
+    left: u32,
+    empty: Option<Instant>,
+}
+
+/// The blocks all pages come from.
+#[derive(Default)]
+pub(crate) struct Pool {
+    blocks: Mutex<Vec<Option<Block>>>,
+}
+
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+impl Pool {
+    /// Takes up to `n` free pages from blocks of kind `ty`, the fullest block first (so that the emptier ones run empty), of each its longest rows first.
+    fn take(&self, ty: u32, n: u32) -> Vec<Run> {
+        let mut g = self.blocks.lock();
+        let mut order: Vec<(u32, usize)> = g.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|b| b.ty == ty && b.left > 0).map(|b| (b.left, i))).collect();
+        order.sort_unstable();
+        let (mut out, mut want) = (Vec::new(), n);
+        for (_, i) in order {
+            let b = g[i].as_mut().unwrap();
+            while want > 0 && b.left > 0 {
+                let k = (0..b.free.len()).max_by_key(|&k| b.free[k].1.min(want)).unwrap();
+                let (first, have) = b.free[k];
+                let count = have.min(want);
+                if count == have {
+                    b.free.remove(k);
+                } else {
+                    b.free[k] = (first + count, have - count);
+                }
+                (b.left, b.empty, want) = (b.left - count, None, want - count);
+                out.push(Run { block: i as u32, first, count });
+            }
+            if want == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn add(&self, raw: vk::DeviceMemory, ty: u32, pages: u32) {
+        let b = Block { raw, ty, pages, free: vec![(0, pages)], left: pages, empty: None };
+        let mut g = self.blocks.lock();
+        match g.iter().position(|b| b.is_none()) {
+            Some(i) => g[i] = Some(b),
+            None => g.push(Some(b)),
+        }
+    }
+
+    /// Pages nobody uses any more.
+    pub fn give(&self, runs: &[Run]) {
+        let mut g = self.blocks.lock();
+        for r in runs {
+            let b = g[r.block as usize].as_mut().unwrap();
+            let i = b.free.partition_point(|f| f.0 < r.first);
+            b.free.insert(i, (r.first, r.count));
+            if i + 1 < b.free.len() && b.free[i].0 + b.free[i].1 == b.free[i + 1].0 {
+                b.free[i].1 += b.free.remove(i + 1).1;
+            }
+            if i > 0 && b.free[i - 1].0 + b.free[i - 1].1 == b.free[i].0 {
+                b.free[i - 1].1 += b.free.remove(i).1;
+            }
+            b.left += r.count;
+            if b.left == b.pages {
+                b.empty = Some(Instant::now());
+            }
+        }
+    }
+
+    fn raw(&self, block: u32) -> vk::DeviceMemory {
+        self.blocks.lock()[block as usize].as_ref().unwrap().raw
+    }
+
+    /// A block that rested long enough, or any that rests where the device's memory is `tight` (one a call).
+    pub fn rested(&self, tight: bool) -> Option<vk::DeviceMemory> {
+        let mut g = self.blocks.lock();
+        let i = g.iter().position(|b| b.as_ref().is_some_and(|b| b.empty.is_some_and(|t| tight || t.elapsed() >= REST)))?;
+        g[i].take().map(|b| b.raw)
+    }
+
+    /// Whether a block rests that `rested` may give back.
+    pub fn rests(&self) -> bool {
+        self.blocks.lock().iter().flatten().any(|b| b.empty.is_some())
+    }
+
+    /// Blocks, their bytes, those in use.
+    pub fn told(&self) -> (usize, u64, u64) {
+        let g = self.blocks.lock();
+        let l = || g.iter().flatten();
+        (l().count(), l().map(|b| b.pages as u64 * PAGE).sum(), l().map(|b| (b.pages - b.left) as u64 * PAGE).sum())
+    }
+}
+
+/// `count` pages of a level of `cols` by any number of rows, from the one numbered `from` on (row by row), as rectangles (x, y, width, height).
+fn rectangles(cols: u32, mut from: u32, mut count: u32) -> Vec<[u32; 4]> {
+    let mut l = Vec::new();
+    while count > 0 {
+        let (x, y) = (from % cols, from / cols);
+        let r = if x == 0 && count >= cols { [0, y, cols, count / cols] } else { [x, y, count.min(cols - x), 1] };
+        l.push(r);
+        (from, count) = (from + r[2] * r[3], count - r[2] * r[3]);
+    }
+    l
+}
+
+impl Gpu {
+    /// Whether images can have their memory in pages at all.
+    pub fn has_pages(&self) -> bool {
+        self.pages_on
+    }
+
+    /// An image like `image` makes, without memory: `fill_image` brings it, for the levels and slices named. What has none reads as zeros. Err: not for such an image, or not on this device.
+    pub fn image_in_pages(&'static self, d: &ImageDesc) -> Result<Image, String> {
+        if !self.pages_on || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & (usage::COLOR | usage::DEPTH) != 0 {
+            return Err("no memory in pages for such an image".into());
+        }
+        let mut i = self.made_image(d, true)?;
+        // SAFETY: the image just made; as many answers as it says there are.
+        let (req, parts) = unsafe { (self.dev.get_image_memory_requirements(i.raw), self.dev.get_image_sparse_memory_requirements(i.raw)) };
+        let part = parts.iter().find(|p| p.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR));
+        let refused = |why: &str| Err(format!("no memory in pages for {d:?}: {why}"));
+        let Some(p) = part else { return refused("the device says nothing of its pages") };
+        let g = p.format_properties.image_granularity;
+        if req.alignment != PAGE || g.width == 0 || g.height == 0 || g.depth > 1 {
+            return refused(&format!("pages of {} bytes, {}x{}x{} texels", req.alignment, g.width, g.height, g.depth));
+        }
+        let Some(ty) = self.memory.device_type(req.memory_type_bits) else { return refused("no kind of memory fits") };
+        let once = p.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+        i.paged = Some(Box::new(Paged {
+            tile: [g.width, g.height],
+            tail: p.image_mip_tail_first_lod.min(d.mips.max(1)),
+            tail_at: p.image_mip_tail_offset,
+            tail_bytes: p.image_mip_tail_size,
+            tail_stride: p.image_mip_tail_stride,
+            tail_once: once,
+            tails: Mutex::new(vec![false; if once { 1 } else { d.layers.max(1) as usize }]),
+            ty,
+        }));
+        Ok(i)
+    }
+
+    /// `n` pages of kind `ty`.
+    fn pages(&'static self, ty: u32, n: u32) -> Result<Pages, String> {
+        let mut p = Pages { gpu: self, runs: Vec::new() };
+        let mut left = n;
+        while left > 0 {
+            p.runs.extend(self.pool.take(ty, left));
+            left = n - p.runs.iter().map(|r| r.count).sum::<u32>();
+            if left == 0 {
+                break;
+            }
+            let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
+            let mut info = vk::MemoryAllocateInfo::default().allocation_size(BLOCK as u64 * PAGE).memory_type_index(ty);
+            if self.memory.ranked() {
+                info = info.push_next(&mut rank);
+            }
+            // SAFETY: a plain allocation.
+            let raw = err("memory for pages", unsafe { self.dev.allocate_memory(&info, None) })?;
+            self.pool.add(raw, ty, BLOCK);
+        }
+        Ok(p)
+    }
+
+    /// Memory of its own behind the levels and slices named of an image made by `image_in_pages`, whatever lay there before; the device sees it when this returns. (The smallest levels lie together
+    /// and come with the first of them.)
+    pub fn fill_image(&'static self, i: &Image, levels: Range<u32>, slices: Range<u32>) -> Result<Pages, String> {
+        let p = i.paged.as_ref().ok_or("an image whose memory doesn't come in pages")?;
+        let (levels, slices) = (levels.start..levels.end.min(i.desc.mips.max(1)), slices.start..slices.end.min(i.desc.layers.max(1)));
+        let size = |m: u32| [(i.desc.width >> m).max(1), (i.desc.height >> m).max(1)];
+        let grid = |m: u32| [size(m)[0].div_ceil(p.tile[0]), size(m)[1].div_ceil(p.tile[1])];
+        // (Which tails are wanted and not there.)
+        let mut tails = p.tails.lock();
+        let ends: Vec<u32> = if levels.end <= p.tail || p.tail_bytes == 0 {
+            vec![]
+        } else if p.tail_once {
+            (0..1).filter(|_| !tails[0]).collect()
+        } else {
+            slices.clone().filter(|&s| !tails[s as usize]).collect()
+        };
+        let whole: Vec<(u32, u32)> = slices.clone().flat_map(|s| (levels.start..levels.end.min(p.tail)).map(move |m| (m, s))).collect();
+        let tail_pages = p.tail_bytes.div_ceil(PAGE) as u32;
+        let n = whole.iter().map(|&(m, _)| grid(m)[0] * grid(m)[1]).sum::<u32>() + ends.len() as u32 * tail_pages;
+        if n == 0 {
+            return Ok(Pages { gpu: self, runs: Vec::new() });
+        }
+        let pages = self.pages(p.ty, n)?;
+        // One page after another is handed out.
+        let (mut run, mut at) = (0usize, 0u32);
+        let mut next = |most: u32| {
+            let r = pages.runs[run];
+            let count = most.min(r.count - at);
+            let from = (self.pool.raw(r.block), (r.first + at) as u64 * PAGE, count);
+            at += count;
+            if at == r.count {
+                (run, at) = (run + 1, 0);
+            }
+            from
+        };
+        let mut binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
+        for (m, s) in whole {
+            let ([w, h], [cols, rows]) = (size(m), grid(m));
+            let mut done = 0;
+            while done < cols * rows {
+                let (memory, mut offset, count) = next(cols * rows - done);
+                for [x, y, cw, ch] in rectangles(cols, done, count) {
+                    let (x0, y0) = (x * p.tile[0], y * p.tile[1]);
+                    binds.push(
+                        vk::SparseImageMemoryBind::default()
+                            .subresource(vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: m, array_layer: s })
+                            .offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
+                            .extent(vk::Extent3D { width: (cw * p.tile[0]).min(w - x0), height: (ch * p.tile[1]).min(h - y0), depth: 1 })
+                            .memory(memory)
+                            .memory_offset(offset),
+                    );
+                    offset += (cw * ch) as u64 * PAGE;
+                }
+                done += count;
+            }
+        }
+        let mut opaque: Vec<vk::SparseMemoryBind> = Vec::new();
+        for &s in &ends {
+            let mut done = 0;
+            while done < tail_pages {
+                let (memory, offset, count) = next(tail_pages - done);
+                let from = p.tail_at + s as u64 * p.tail_stride + done as u64 * PAGE;
+                opaque.push(vk::SparseMemoryBind::default().resource_offset(from).size((count as u64 * PAGE).min(p.tail_bytes - done as u64 * PAGE)).memory(memory).memory_offset(offset));
+                done += count;
+            }
+        }
+        let images = [vk::SparseImageMemoryBindInfo::default().image(i.raw).binds(&binds)];
+        let ends_of = [vk::SparseImageOpaqueMemoryBindInfo::default().image(i.raw).binds(&opaque)];
+        let mut info = vk::BindSparseInfo::default();
+        if !binds.is_empty() {
+            info = info.image_binds(&images);
+        }
+        if !opaque.is_empty() {
+            info = info.image_opaque_binds(&ends_of);
+        }
+        let t = Instant::now();
+        // SAFETY: an image made for it, whole pages inside it, memory of ours that nothing uses; the call waited for.
+        unsafe {
+            let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
+            let r = self.binding(|q| self.dev.queue_bind_sparse(q, &[info], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+            self.dev.destroy_fence(fence, None);
+            if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.lost();
+            }
+            err("pages put behind an image", r)?;
+        }
+        if t.elapsed() > Duration::from_millis(8) {
+            gpu_log!(0, "{} pages put behind an image took {:.1} ms", n, t.elapsed().as_secs_f64() * 1e3);
+        }
+        ends.iter().for_each(|&s| tails[s as usize] = true);
+        Ok(pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(blocks: usize) -> Pool {
+        let p = Pool::default();
+        (0..blocks).for_each(|_| p.add(vk::DeviceMemory::null(), 0, BLOCK));
+        p
+    }
+
+    #[test]
+    fn pages_are_handed_out_once_and_come_back_whole() {
+        let p = pool(2);
+        let mut seen = std::collections::HashSet::new();
+        let l: Vec<Vec<Run>> = [1u32, 21, 64, 700, 5, 300, 1000].iter().map(|&n| p.take(0, n)).collect();
+        for r in l.iter().flatten() {
+            (r.first..r.first + r.count).for_each(|k| assert!(seen.insert((r.block, k)), "page {k} of block {} twice", r.block));
+        }
+        // (More was asked for than there is: the last one gets what is left.)
+        assert_eq!((seen.len() as u32, p.told().2), (2 * BLOCK, 2 * BLOCK as u64 * PAGE));
+        assert!(p.take(0, 1).is_empty() && p.take(1, 1).is_empty() && p.rested(true).is_none());
+        l.iter().for_each(|r| p.give(r));
+        let g = p.blocks.lock();
+        assert!(g.iter().flatten().all(|b| b.free == [(0, BLOCK)] && b.left == BLOCK && b.empty.is_some()));
+        drop(g);
+        assert!(p.rested(false).is_none() && p.rested(true).is_some() && p.told().0 == 1);
+    }
+
+    #[test]
+    fn the_fullest_block_is_filled_first() {
+        let p = pool(2);
+        let (a, b) = (p.take(0, 1000), p.take(0, 1000));
+        assert_eq!((a[0].block, b.iter().map(|r| r.count).sum::<u32>()), (0, 1000));
+        // (Two pages go back to each: the next go into the one with less room, and one of them runs empty in the end.)
+        p.give(&b);
+        let c = p.take(0, 30);
+        assert_eq!(c.iter().map(|r| (r.block, r.count)).collect::<Vec<_>>(), [(0, 24), (1, 6)]);
+    }
+
+    #[test]
+    fn rows_of_pages_as_rectangles() {
+        assert_eq!(rectangles(8, 0, 64), [[0, 0, 8, 8]]);
+        assert_eq!(rectangles(8, 5, 20), [[5, 0, 3, 1], [0, 1, 8, 2], [0, 3, 1, 1]]);
+        assert_eq!(rectangles(1, 2, 3), [[0, 2, 1, 3]]);
+        for (cols, from, n) in [(3u32, 1u32, 11u32), (7, 13, 40), (16, 0, 5)] {
+            let mut l: Vec<u32> = rectangles(cols, from, n).iter().flat_map(|r| (r[1]..r[1] + r[3]).flat_map(|y| (r[0]..r[0] + r[2]).map(move |x| y * cols + x))).collect();
+            l.sort_unstable();
+            assert_eq!(l, (from..from + n).collect::<Vec<_>>());
+        }
+    }
+}

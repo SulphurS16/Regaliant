@@ -32,6 +32,8 @@ Frame Generation	Génération d'images
 Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Affiche des images générées entre celles du jeu. 3x et 4x demandent une carte RTX 50.
 Frames In Between	Images intermédiaires
 Draws more frames for smoother motion when the card has time.	Ajoute des images pour un mouvement plus fluide quand la carte en a le temps.
+Low Latency	Faible latence
+Starts each frame as late as possible for faster response.	Débute chaque image au plus tard pour une réponse plus vive.
 Motion Blur Fix	Correction du flou
 No Blur keeps everything sharp while the camera moves.	Sans flou, tout reste net quand la caméra bouge.
 Bloom	Flou lumineux (bloom)

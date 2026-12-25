@@ -67,7 +67,7 @@ pub fn number_at(at: u64, what: &str, make: bool) {
     }
     let n = match im.number_for(&w) {
         Some(Ok(n)) => n,
-        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None }, 0) {
+        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None, by_slices: false }, 0) {
             Ok(x) => {
                 FORMED[2].fetch_add(1, Relaxed);
                 x.first
@@ -155,7 +155,9 @@ pub fn created(t: u64, usage: u32, name: &str) {
     // (A depth target's stencil plane, by its description's register pairs: 1 DB_STENCIL_INFO, 3 and 7 the plane's address.)
     let pair = |k: u64| rd::<u32>(t + DEPTH_TARGET + 8 * k + 4).unwrap_or(0);
     let stencil = (kind == Kind::Depth && pair(1) & 1 != 0).then(|| (pair(3) as u64) << 8 | ((pair(7) & 0xFF) as u64) << 40).filter(|&b| b != 0);
-    make_at(t + DESCRIPTOR, How { kind, written: true, stencil }, 0, if name.is_empty() { "a texture" } else { name });
+    // (The arrays the engine fills from files, a slice as an effect or a light comes up: `into_pool`. Its `BakedShadow`, drawn into, is not one of them.)
+    let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo"));
+    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices }, 0, if name.is_empty() { "a texture" } else { name });
 }
 
 /// The descriptor of a texture object `tex` the engine changed (a streamed part raised or lowered):
@@ -181,7 +183,7 @@ fn renumber(tex: u64) {
 pub fn filed(tex: u64) {
     let resident = rd::<u32>(tex + 0x27c).unwrap_or(0) as u64;
     let missing = rd::<[u32; 8]>(tex + DESCRIPTOR).map_or(0, |w| first_loaded(&TDesc::decode(&w), resident));
-    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None }, missing, "a texture file") else { return };
+    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None, by_slices: false }, missing, "a texture file") else { return };
     upload(&x, 0, resident, None);
     super::memory::uploaded(x.t.base, resident);
 }
@@ -372,6 +374,21 @@ mod tests {
             }
         }
     }
+}
+
+/// What the images take that programs write or draw into, and how much of the engine's memory they lie at, where several share it (each has an image of its own here).
+pub fn shared() -> String {
+    let Some(im) = images() else { return String::new() };
+    let mut l: Vec<(u64, u64, u64)> = im.all().iter().filter(|x| x.written || x.target).map(|x| (x.t.base, x.t.base + bytes(&x.t), x.bytes())).filter(|x| x.1 > x.0).collect();
+    l.sort_unstable();
+    let (mut union, mut end, mut own, mut over) = (0, 0, 0, 0);
+    for &(a, b, n) in &l {
+        union += b.saturating_sub(a.max(end));
+        over += b.min(end.max(a)) - a;
+        end = end.max(b);
+        own += n;
+    }
+    format!("    render: the memory: {} images that are written: {} MiB, over {} MiB of the engine's; {} MiB of them lie over one another\n", l.len(), own >> 20, union >> 20, over >> 20)
 }
 
 pub fn status() -> String {

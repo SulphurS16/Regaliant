@@ -246,6 +246,7 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     }
     *LAST_VIEW.lock() = (vc, j.frame);
     if let Some(now) = &j.cam {
+        crate::latency::viewed(now.fwd);
         crate::render::between::turned(vc, now, q.back().filter(|l| l.frame + 1 == j.frame).and_then(|l| l.cam.as_ref()));
     }
     q.push_back(j);

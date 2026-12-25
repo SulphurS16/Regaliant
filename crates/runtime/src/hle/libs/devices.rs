@@ -360,6 +360,7 @@ sysv! {
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
         if h != 1 || data.is_null() { return 0x80920003u32 as i32; }
         note_pad_buffer(data, "scePadReadState");
+        crate::latency::controls();
         std::ptr::write_unaligned(data, read_pad());
         0
     }
@@ -368,6 +369,7 @@ sysv! {
     fn scePadRead(h: i32, data: *mut PadData, num: i32) -> i32 {
         if h != 1 || data.is_null() || num < 1 { return 0x80920003u32 as i32; }
         note_pad_buffer(data, "scePadRead");
+        crate::latency::controls();
         std::ptr::write_unaligned(data, read_pad());
         1
     }
