@@ -32,9 +32,40 @@ struct Twin {
     at: Vec<u32>,
     image: gpu::Image,
     views: Vec<View>,
-    /// Over into the depth image, a level each: recorded once; the buffers in between.
+    /// Over into the depth image, a level each: recorded once; what it needs.
     over: Vec<Option<Submission>>,
-    kept: Vec<gpu::Buffer>,
+    kept: Vec<Needs>,
+}
+
+/// What a level's way over needs as long as it is done again: the buffer in between, or where the twin is read and the depth image is drawn to.
+#[allow(dead_code)]
+enum Needs {
+    Buffer(gpu::Buffer),
+    Views([View; 2], gpu::Slots),
+}
+
+/// The pass that draws a twin into its depth image. (Until 2026-12-25 it went through a buffer, 136 us of every frame on an RTX 4090 for half the scene's size: the card gives up what it knows of a
+/// depth image that is copied into.)
+struct Drawn {
+    vertex: gpu::Module,
+    pixel: gpu::Module,
+    /// By the depth's format.
+    made: Vec<(Format, gpu::Pipeline)>,
+}
+
+impl Drawn {
+    fn new(gpu: &'static Gpu) -> Result<Drawn, String> {
+        let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+        Ok(Drawn { vertex: gpu.module(&words(include_bytes!("../shaders/depth.vert.spv")))?, pixel: gpu.module(&words(include_bytes!("../shaders/depth.frag.spv")))?, made: Vec::new() })
+    }
+
+    fn pipeline(&mut self, gpu: &'static Gpu, f: Format) -> Result<&gpu::Pipeline, String> {
+        if !self.made.iter().any(|m| m.0 == f) {
+            let p = gpu.graphics(&gpu::PipelineDesc { vertex: Some(&self.vertex), pixel: Some(&self.pixel), depth: f, samples: 1, ..Default::default() })?;
+            self.made.push((f, p));
+        }
+        Ok(&self.made.iter().find(|m| m.0 == f).unwrap().1)
+    }
 }
 
 /// What programs write, by where they lie.
@@ -72,6 +103,7 @@ pub(crate) struct Twins {
     /// Where depth targets lie, as of the images' version.
     depths: (u64, HashSet<u64>),
     list: Vec<Twin>,
+    drawn: Option<Drawn>,
     /// (`Host::switch("lostdepths")`: what such steps write gets lost, as before.)
     off: bool,
 }
@@ -81,7 +113,7 @@ const MOST: usize = 16;
 
 impl Twins {
     pub fn new(gpu: &'static Gpu, off: bool) -> Twins {
-        Twins { gpu, programs: Written::default(), depths: (u64::MAX, HashSet::new()), list: Vec::new(), off }
+        Twins { gpu, programs: Written::default(), depths: (u64::MAX, HashSet::new()), list: Vec::new(), drawn: None, off }
     }
 
     /// The depth targets the program of these registers writes, each with the descriptor it writes it by.
@@ -147,7 +179,10 @@ impl Twins {
             w.stand(self.gpu, n);
         }
         let level = TDesc::decode(t).base_level.min(w.over.len() as u32 - 1);
-        Ok(Behind { work: w.over(self.gpu, level)?, held: vec![x.clone()], comes: Comes::Again })
+        if self.drawn.is_none() {
+            self.drawn = Some(Drawn::new(self.gpu)?);
+        }
+        Ok(Behind { work: w.over(self.gpu, level, self.drawn.as_mut().unwrap())?, held: vec![x.clone()], comes: Comes::Again })
     }
 }
 
@@ -190,14 +225,19 @@ impl Twin {
         self.at.push(n);
     }
 
-    fn over(&mut self, gpu: &'static Gpu, level: u32) -> Result<Submission, String> {
+    fn over(&mut self, gpu: &'static Gpu, level: u32, drawn: &mut Drawn) -> Result<Submission, String> {
         if let Some(s) = &self.over[level as usize] {
             return Ok(s.clone());
         }
         let d = &self.image.desc;
         let size = [(d.width >> level).max(1), (d.height >> level).max(1), 1];
         let r = Region { mip: level, layer: 0, layers: d.layers, offset: [0; 3], size };
-        // (Between a number's image and a depth image there is no way but through a buffer.)
+        if d.layers == 1 && self.of.image.desc.usage & usage::DEPTH != 0 {
+            let s = self.draw(gpu, level, (size[0], size[1]), drawn)?;
+            self.over[level as usize] = Some(s.clone());
+            return Ok(s);
+        }
+        // (Several at once, or one nothing is drawn into: between a number's image and a depth image there is no other way but through a buffer.)
         let between = gpu.buffer(4 * size[0] as u64 * size[1] as u64 * d.layers as u64)?;
         let depth = &self.of.image;
         let mut c = gpu.commands_again(Queue::Main)?;
@@ -214,9 +254,37 @@ impl Twin {
         c.barriers();
         c.label_end();
         let s = c.finish();
-        self.kept.push(between);
+        self.kept.push(Needs::Buffer(between));
         self.over[level as usize] = Some(s.clone());
         Ok(s)
+    }
+
+    fn draw(&mut self, gpu: &'static Gpu, level: u32, size: (u32, u32), drawn: &mut Drawn) -> Result<Submission, String> {
+        let depth = &self.of.image;
+        let format = depth.desc.format.depth();
+        let view = |i: &gpu::Image, format: Format, usage: u32| gpu.view(i, &ViewDesc { kind: ViewKind::D2, format, mip: level, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpu::IDENTITY, usage });
+        let (from, to) = (view(&self.image, Format::R32F, usage::SAMPLED)?, view(depth, format, usage::DEPTH)?);
+        let slot = gpu.slots(1)?;
+        gpu.put(&[(slot.first, &from, false)]);
+        let pipe = drawn.pipeline(gpu, format)?;
+        let mut c = gpu.commands_again(Queue::Main)?;
+        c.label("a depth target written by a program");
+        c.buffers(Access::Work, Access::Work);
+        c.begin(&gpu::Pass { colors: [None; 8], depth: Some((&to, gpu::Load::Discard, gpu::Load::Keep, false)), width: size.0, height: size.1, layers: 1 });
+        c.pipeline(pipe);
+        c.topology(gpu::Topology::Triangles);
+        c.plain_state();
+        c.raster(&gpu::RasterState { depth_test: true, depth_write: true, ..gpu::RasterState::PLAIN });
+        let r = gpu::Rect { x: 0, y: 0, width: size.0, height: size.1 };
+        c.viewports(&[gpu::Viewport { x: 0.0, y: 0.0, width: size.0 as f32, height: size.1 as f32, min: 0.0, max: 1.0 }], &[r]);
+        c.words(0, &[slot.first]);
+        c.draw(3, 1, 0, 0);
+        c.end();
+        c.buffers(Access::Work, Access::Work);
+        c.barriers();
+        c.label_end();
+        self.kept.push(Needs::Views([from, to], slot));
+        Ok(c.finish())
     }
 }
 

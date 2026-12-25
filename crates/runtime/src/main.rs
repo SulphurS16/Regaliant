@@ -30,6 +30,8 @@ mod hostload;
 mod input;
 mod jitter;
 mod jobidle;
+mod jobsample;
+mod jobtrace;
 mod latency;
 mod loader;
 mod loading;
@@ -1246,6 +1248,7 @@ fn main() {
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
     }
     thread::apply_power_optout(host::tune::power_optout() != 0);
+    host::cpus::begin();
     hle::kernel::time::init();
     // (Its samples are timed by the process clock.)
     guestprof::start_trace();

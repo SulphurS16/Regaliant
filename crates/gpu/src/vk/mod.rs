@@ -25,7 +25,8 @@ pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, HIGH_ENTRIES, Image, SHARED_BUFFERS, Slots, View, vk_format};
-pub use swapchain::{Present, Refusal, Showing, Surface, Swapchain};
+pub use commands::{TELL_WAITS, WAITS};
+pub use swapchain::{Present, Refusal, Showing, Surface, Swapchain, WINDOW_TRY};
 
 use crate::{Caps, Queue, gpu_log};
 use ash::{khr, vk};
@@ -96,6 +97,8 @@ pub struct Gpu {
     ready_commands: Mutex<Vec<commands::Recorder>>,
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
+    /// `told_work`.
+    pub(crate) work: [AtomicU64; 17],
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
@@ -241,7 +244,7 @@ unsafe extern "system" fn on_message(sev: vk::DebugUtilsMessageSeverityFlagsEXT,
 
 /// Extras this run does without (`GPU_WITHOUT=geometry,robust,...`), to try the fallbacks on a device that has them.
 fn without(what: &str) -> bool {
-    std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
+    std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split([',', '+']).any(|x| x.trim() == what))
 }
 
 impl Gpu {
@@ -816,6 +819,7 @@ impl Gpu {
                 small: Mutex::new(None),
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
+                work: [const { AtomicU64::new(0) }; 17],
                 fault,
                 sparse,
                 aliased,
@@ -989,6 +993,17 @@ impl Gpu {
         p.at.is_some_and(|n| self.finished() >= n)
     }
 
+    /// What was done beside the drawing since the last question, for people: submissions by queue, small work sent and how much was in it, pages bound, what the cleaner gave back and how long each of
+    /// its parts took.
+    pub fn told_work(&self) -> String {
+        let n: Vec<u64> = self.work.iter().map(|x| x.swap(0, Relaxed)).collect();
+        let ms = |i: usize| n[i] as f64 / 1e3;
+        format!(
+            "submissions {} {} {}, small work {} times with {} in it, pages bound {} times in {:.0} ms; given back: images {}, views {}, entries {}, buffers {}, pages {}, pipelines {}; the cleaner: entries {:.0} ms, recordings {:.0}, freeing {:.0}, blocks {:.0}",
+            n[0], n[1], n[2], n[3], n[4], n[5], ms(6), n[7], n[8], n[9], n[10], n[11], n[12], ms(13), ms(14), ms(15), ms(16)
+        )
+    }
+
     /// Has what the device no longer uses freed. Called once a frame.
     pub fn collect(&self) {
         if let Err(e) = self.flush() {
@@ -1009,15 +1024,20 @@ impl Gpu {
                     self.clean.1.wait(&mut g);
                 }
             }
-            self.turn();
-            self.make_ready();
-            self.free_garbage();
+            let timed = |i: usize, f: &mut dyn FnMut()| {
+                let t = std::time::Instant::now();
+                f();
+                self.work[i].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            };
+            timed(13, &mut || drop(self.turn()));
+            timed(14, &mut || self.make_ready());
+            timed(15, &mut || self.free_garbage());
             // (How full the card is is asked at most four times a second.)
             if asked.elapsed() > std::time::Duration::from_millis(250) {
                 asked = std::time::Instant::now();
                 tight = (self.memory.rests() || self.pool.rests()) && self.tight();
             }
-            self.memory.tidy(&self.dev, tight);
+            timed(16, &mut || self.memory.tidy(&self.dev, tight));
             if let Some(m) = self.pool.rested(tight) {
                 // SAFETY: no page of it is in use, and nobody finds it any more.
                 unsafe { self.dev.free_memory(m, None) };
@@ -1042,6 +1062,8 @@ impl Gpu {
         // reads one anyway through a number a descriptor kept, finds nothing rather than a destroyed view.)
         due.sort_by_key(|g| !matches!(g, Garbage::Slots(..)));
         for g in due {
+            let kind = match g { Garbage::Image(..) => 7, Garbage::View(..) => 8, Garbage::Slots(..) => 9, Garbage::Buffer(..) => 10, Garbage::Pages(..) => 11, Garbage::Pipeline(..) => 12 };
+            self.work[kind].fetch_add(1, Relaxed);
             // SAFETY: no submission names these any more.
             unsafe {
                 match g {

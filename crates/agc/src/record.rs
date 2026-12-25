@@ -153,6 +153,18 @@ struct Asked {
     turn: u64,
 }
 
+/// So many states of draws are kept within a piece.
+const STATES: usize = 256;
+
+impl Asked {
+    /// Where such a state is kept (`Recorder::known`).
+    fn place(&self) -> usize {
+        let p = self.programs;
+        let x = self.context ^ (p[0].0 >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p[1].0 >> 8).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (self.uconfig[0] as u64) << 40 ^ (self.uconfig[1] as u64) << 50 ^ self.indexed as u64;
+        (x ^ x >> 32) as usize % STATES
+    }
+}
+
 /// A target drawn into: the texture, its view, the level, the slice.
 type Into_ = (Arc<Tex>, Arc<gpu::View>, u32, u32);
 
@@ -489,9 +501,10 @@ impl State {
     pub fn set(&mut self, op: Op, w: &[u32], cleared: &[(u32, u32)]) -> Result<bool, &'static str> {
         match op {
             Op::Set { space, reg, .. } => self.regs.set(space, reg, w),
-            Op::Pairs { space, n, .. } => {
-                let k = (2 * n as usize).min(w.len());
-                self.regs.pairs(space, &w[..k]);
+            Op::Pairs { .. } | Op::Regs { .. } | Op::Bound(_) => {
+                if !self.regs.listed(op, w) {
+                    return Err("a set of programs' registers cut short");
+                }
             }
             Op::ClearState => self.regs.clear_state(cleared),
             Op::IndexBase(a) => self.index_base = a,
@@ -567,6 +580,8 @@ pub(crate) struct Piece {
     pub apart: bool,
     pub came: u64,
     pub mark: u64,
+    /// When it was cut.
+    pub cut: Option<std::time::Instant>,
 }
 
 /// A piece recorded.
@@ -586,6 +601,10 @@ pub(crate) struct Finished {
     did: Vec<Did>,
     states: Vec<DrawState>,
     span: Option<(u32, u32)>,
+    /// Each step's end on the card's clock and what it was (`build::STEPS`).
+    times: Vec<(u32, String)>,
+    /// When the last of its commands came, when it was cut, when it was recorded (`build::TRACE`).
+    when: [Option<std::time::Instant>; 3],
     blocks: Vec<Arc<Block>>,
     /// Signalled once it is done (`build::Shown`): the submission ends with it.
     signals: Vec<gpu::Semaphore>,
@@ -712,8 +731,15 @@ pub(crate) struct Done {
     pub tickets: Vec<u64>,
     pub did: Vec<(Vec<Did>, Vec<DrawState>)>,
     pub spans: Vec<(u32, u32)>,
+    /// Which of the pieces each of these is.
+    pub spanned: Vec<usize>,
     /// The same around pictures in between.
     pub between: Vec<(u32, u32)>,
+    /// Each piece's steps (`build::STEPS`).
+    pub times: Vec<Vec<(u32, String)>>,
+    /// Each piece's way to the card (`Finished::when`), and when the submission was handed over.
+    pub when: Vec<[Option<std::time::Instant>; 3]>,
+    pub sent: Option<std::time::Instant>,
     pub blocks: Vec<Arc<Block>>,
 }
 
@@ -729,6 +755,21 @@ impl Done {
         let (did, states) = self.did.get(k)?;
         let at = (mark & 0xF_FFFF) as usize;
         Some(format!("command {at} of piece {}, {} of {}: {}", mark >> 20, k + 1, self.pieces.len(), did.get(at).map_or("(nothing more in it)".into(), |d| d.said(states))))
+    }
+
+    /// What its piece `k` holds, in numbers: draws, dispatches, copies, clears, targets' size of the last draw, and its first command.
+    pub fn short(&self, k: usize) -> String {
+        let Some((did, states)) = self.did.get(k) else { return String::new() };
+        let (mut n, mut size) = ([0u32; 4], (0, 0));
+        for d in did {
+            match d {
+                Did::Draw { width, height, .. } => (n[0], size) = (n[0] + 1, (*width, *height)),
+                Did::Dispatch { .. } | Did::Indirect { .. } => n[1] += 1,
+                Did::Copy { .. } => n[2] += 1,
+                Did::ClearDepth { .. } | Did::ClearColor { .. } => n[3] += 1,
+            }
+        }
+        format!("{} {} {} {} {}x{} {}", n[0], n[1], n[2], n[3], size.0, size.1, did.first().map_or(String::new(), |d| d.said(states)))
     }
 
     /// What it holds in words, `most` commands from its end (`last`) or its beginning.
@@ -781,8 +822,6 @@ struct Outbox {
     through: u64,
     /// Somebody is sending.
     busy: bool,
-    /// The game's submissions whose memory the card has been brought (`Piece::news`).
-    news: u64,
 }
 
 impl Outbox {
@@ -835,8 +874,9 @@ pub(crate) struct Shared {
     /// All pieces up to this one are done, and which of the others are, by their number (modulo `PIECES`).
     finished: AtomicU64,
     over: Vec<AtomicU64>,
-    /// Submissions of the game's that have come.
+    /// Submissions of the game's that have come, and those of them whose memory the card has been brought (`Piece::news`).
     pub came: AtomicU64,
+    followed: AtomicU64,
     /// The card's clock is noted around each piece.
     pub clock: AtomicBool,
     /// Stamps on their way (`build::Host::stamp`): the piece, the stamp's name, the question to the card.
@@ -879,12 +919,13 @@ impl Shared {
             over_with: AtomicU64::new(0),
             work: Mutex::default(),
             go: Condvar::new(),
-            out: Mutex::new(Outbox { ready: BTreeMap::new(), last: [0; 2], sent: vec![(0, 0); PIECES as usize], through: 0, busy: false, news: 0 }),
+            out: Mutex::new(Outbox { ready: BTreeMap::new(), last: [0; 2], sent: vec![(0, 0); PIECES as usize], through: 0, busy: false }),
             sent: Condvar::new(),
             done: done.map(Mutex::new),
             finished: AtomicU64::new(0),
             over: (0..PIECES).map(|_| AtomicU64::new(0)).collect(),
             came: AtomicU64::new(0),
+            followed: AtomicU64::new(0),
             clock: AtomicBool::new(false),
             stamps: Mutex::new(Vec::new()),
             recordings: AtomicU64::new(0),
@@ -977,12 +1018,11 @@ impl Shared {
                 l.extend(g.ready.remove(&n));
                 g.last[queue as usize] = n;
             }
-            let (news, after) = (g.news, g.went(after).unwrap_or(0));
+            let after = g.went(after).unwrap_or(0);
             let pieces: Vec<u64> = l.iter().map(|f| f.number).collect();
             drop(g);
-            let (now, s) = self.send(l, queue, after, news);
+            let s = self.send(l, queue, after);
             g = self.out.lock();
-            g.news = now;
             for n in pieces {
                 g.sent[(n % PIECES) as usize] = (n, s);
             }
@@ -1028,13 +1068,17 @@ impl Shared {
     }
 
     /// Submits pieces of one queue one after another, after submission `after` of the other, with what the processor wrote since in
-    /// front of them where one of them may read it; how many of the game's submissions the card has the memory of then (`news`:
-    /// before), and the submission's number.
-    fn send(&self, mut l: Vec<Finished>, queue: Queue, after: u64, news: u64) -> (u64, u64) {
+    /// front of them where one of them may read it and it isn't there yet; the submission's number.
+    fn send(&self, mut l: Vec<Finished>, queue: Queue, after: u64) -> u64 {
         let up = |a: &AtomicU64, n: u64| a.fetch_add(n, Relaxed);
+        let news = l.iter().map(|f| f.news).max().unwrap_or(0);
         // (Counted before it is looked at: what these wrote before they were submitted is there.)
         let came = self.came.load(Acquire);
-        let follow = l.iter().any(|f| f.news > news);
+        let mut looked = false;
+        let mut follow = || {
+            looked = news > self.followed.load(Acquire);
+            looked
+        };
         let (mut work, mut held) = (Vec::new(), Vec::new());
         let pictures = l.iter().any(|f| f.between.is_some());
         for f in &mut l {
@@ -1076,16 +1120,24 @@ impl Shared {
         }
         let mut failed = None;
         let signals = l.last().map(|f| f.signals.clone()).unwrap_or_default();
-        let sent = self.space.submit_to(queue, after, work, follow, signals, &mut |e| failed = Some(e));
+        let sent = self.space.submit_to(queue, after, work, &mut follow, signals, &mut |e| failed = Some(e));
+        if looked {
+            self.followed.fetch_max(came, AcqRel);
+        }
         if let Some(e) = failed {
             self.once("settle", 2, &format!("render: {e}"));
         }
         drop(held);
-        let mut d = Done { submission: 0, queue, pieces: Vec::new(), tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), between: Vec::new(), blocks: Vec::new() };
+        let mut d = Done { submission: 0, queue, pieces: Vec::new(), tickets: Vec::new(), did: Vec::new(), spans: Vec::new(), spanned: Vec::new(), between: Vec::new(), blocks: Vec::new(), times: Vec::new(), when: Vec::new(), sent: Some(std::time::Instant::now()) };
         for f in l {
+            d.when.push(f.when);
             d.pieces.push(f.number);
             d.tickets.extend(f.tickets);
             d.did.push((f.did, f.states));
+            d.times.push(f.times);
+            if !f.again && f.span.is_some() {
+                d.spanned.push(d.pieces.len() - 1);
+            }
             if f.again { &mut d.between } else { &mut d.spans }.extend(f.span);
             d.blocks.extend(f.blocks);
             // (The imports and textures it named go back now: the device frees them after this submission.)
@@ -1103,7 +1155,7 @@ impl Shared {
         }
         let n = d.submission;
         let _ = self.done[queue as usize].lock().send(d);
-        (if follow { came } else { news }, n)
+        n
     }
 
     fn block(&self) -> Arc<Block> {
@@ -1261,6 +1313,9 @@ pub(crate) struct Recorder {
     starts: Map<u64, u32>,
     /// The last draw's state.
     last: Option<Box<Ready>>,
+    /// The states before it in this piece, by a number made of what they were asked by (`Asked::place`), and which places are taken.
+    known: Vec<Option<Box<Ready>>>,
+    known_at: Vec<u16>,
     /// Passes begun so far; those whose draws read arguments.
     pass_no: u64,
     indirect_passes: Set<PassNow>,
@@ -1353,6 +1408,8 @@ impl Recorder {
             formats: Map::default(),
             starts: Map::default(),
             last: None,
+            known: Vec::new(),
+            known_at: Vec::new(),
             pass_no: 0,
             indirect_passes: Set::default(),
             wide: None,
@@ -1398,6 +1455,7 @@ impl Recorder {
     /// Nothing known of the game's memory holds any more (`Stepper::restore`: another state of it).
     pub fn forget(&mut self) {
         self.last = None;
+        self.forget_states();
         self.compute.clear();
         self.shaders.clear();
     }
@@ -1417,12 +1475,17 @@ impl Recorder {
 
     fn record(&mut self, p: Piece) -> Finished {
         let from = std::time::Instant::now();
+        let when = p.parts.last().and_then(|x| x.snap.at);
         (self.recording, self.side, self.twice) = (p.number, p.queue, p.again);
         self.measure(p.round);
         if let Some(b) = &mut self.block {
             b.2 = false;
         }
         self.sync = Order { work: !p.clean, pass: !p.clean, ..Order::default() };
+        let steps = crate::build::STEPS.load(Relaxed);
+        if steps {
+            self.times.get_or_insert_default();
+        }
         self.wrote.clear();
         self.cleared = self.shared.cleared.lock().clone();
         self.refresh();
@@ -1440,7 +1503,7 @@ impl Recorder {
                             t.pop_front();
                         }
                         // (A list of registers whole: which targets it binds is what one looks for.)
-                        let most = if matches!(e.op, Op::Pairs { .. }) { 512 } else { 16 };
+                        let most = if matches!(e.op, Op::Pairs { .. } | Op::Regs { .. } | Op::Bound(_)) { 512 } else { 16 };
                         t.push_back(format!("{list}:{:#x} {:?} {:x?}", e.at, e.op, &w[..w.len().min(most)]));
                     }
                     self.command(e.op, w);
@@ -1450,11 +1513,16 @@ impl Recorder {
             self.queues[part.queue] = Some(std::mem::take(&mut self.q));
         }
         let mut f = Finished { queue: p.queue, before: p.before, after: p.after, ..self.finish(p.number, p.closes, p.news, p.tickets) };
+        f.when = [when, p.cut, Some(std::time::Instant::now())];
+        if steps {
+            f.times = self.times.take().unwrap_or_default();
+        }
         if let Some(k) = &mut f.kept {
             (k.before, k.came, k.mark, k.clean, k.apart) = (p.before, p.came, p.mark, p.clean, p.apart);
         }
         // (Nothing here keeps what others let go: whoever records next may be another.)
         self.last = None;
+        self.forget_states();
         self.near.fill_with(|| None);
         self.queues.fill_with(|| None);
         let (mut t, c) = (std::mem::take(&mut self.tally), &self.shared.counts);
@@ -1732,6 +1800,13 @@ impl Recorder {
             // The LOD statistics (sceAgcDcbGetLodStats): the buffer's address, its bytes, flags (bit 19 starting again).
             10 if w.len() >= 4 => self.lod_report(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, w[3] & (1 << 19) != 0),
             _ => {}
+        }
+    }
+
+    /// None of the states kept is known any more.
+    fn forget_states(&mut self) {
+        while let Some(at) = self.known_at.pop() {
+            self.known[at as usize] = None;
         }
     }
 
@@ -2506,19 +2581,32 @@ impl Recorder {
         let (vs, ps) = crate::draws::Stage::both(r);
         let asked = Asked {
             queue: self.queue,
-            context: r.changes,
+            context: r.content,
             uconfig: [crate::draws::uc::VGT_PRIMITIVE_TYPE, crate::draws::uc::VGT_INDEX_TYPE].map(|k| r.uconfig[k as usize]),
             programs: [(vs.address, vs.rsrc2), (ps.address, ps.rsrc2)],
             instance: indirect.as_ref().map(|x| x.instance),
             indexed,
             turn: self.turn,
         };
+        let images = self.images.version();
         let mut ready = match self.last.take() {
-            Some(l) if l.asked == asked && l.images == self.images.version() && !self.said_draws() => l,
-            _ => match self.ready(asked, kind, count) {
-                Some(l) => Box::new(l),
-                None => return,
-            },
+            Some(l) if l.asked == asked && l.images == images && !self.said_draws() => l,
+            other => {
+                // (Or one before it: some passes go back and forth between a few.)
+                if let Some(l) = other {
+                    let at = l.asked.place();
+                    self.known.resize_with(STATES, || None);
+                    self.known[at] = Some(l);
+                    self.known_at.push(at as u16);
+                }
+                match self.known.get_mut(asked.place()).and_then(|k| k.take_if(|l| l.asked == asked && l.images == images)).filter(|_| !self.said_draws()) {
+                    Some(l) => l,
+                    None => match self.ready(asked, kind, count) {
+                        Some(l) => Box::new(l),
+                        None => return,
+                    },
+                }
+            }
         };
         // (The same state, but another mesh, whose buffers may be read in another way.)
         if !ready.vs.0.typed.is_empty() {

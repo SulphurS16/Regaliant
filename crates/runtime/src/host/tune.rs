@@ -55,9 +55,6 @@ values! {
     acm_reverb = "DS_ACM_REVERB", 1;
     /// The library's plans of descriptor tables from their last use.
     plan_fast = "DS_PLAN_FAST", 1;
-    /// The processors the port's own busy threads keep to, and the game's threads: a mask of them, 0 all, `cpus::AUTO` one cache's and the rest.
-    own_cpus = "DS_CP_CPUS", super::cpus::AUTO;
-    game_cpus = "DS_GUEST_CPUS", super::cpus::AUTO;
 }
 
 #[inline(always)]

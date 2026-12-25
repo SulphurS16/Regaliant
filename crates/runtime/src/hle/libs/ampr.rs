@@ -241,7 +241,22 @@ fn file(id: u32) -> Option<Arc<AprFile>> {
     FILES.lock().as_ref()?.files.get((id as usize).wrapping_sub(1)).cloned()
 }
 
-fn open_handle(f: &AprFile) -> Result<Arc<File>, i32> {
+/// Files kept open, the last read at the end: no more than so many. (Windows keeps the pages of an open file as memory in use, not as memory it can give away at once: with every file the game ever
+/// read left open that came to 12.8 GiB after twenty places, 2026-12-25, and the PC ran short of memory.)
+static OPEN: Mutex<std::collections::VecDeque<Arc<AprFile>>> = Mutex::new(std::collections::VecDeque::new());
+const OPEN_MOST: usize = 48;
+
+fn open_handle(f: &Arc<AprFile>) -> Result<Arc<File>, i32> {
+    let gone = {
+        let mut l = OPEN.lock();
+        if let Some(k) = l.iter().position(|x| Arc::ptr_eq(x, f)) {
+            l.remove(k);
+        }
+        l.push_back(f.clone());
+        if l.len() > OPEN_MOST { l.pop_front() } else { None }
+    };
+    // (Who still reads from it holds it open that long.)
+    drop(gone.map(|g| g.handle.lock().take()));
     let mut h = f.handle.lock();
     if let Some(x) = h.as_ref() {
         return Ok(x.clone());

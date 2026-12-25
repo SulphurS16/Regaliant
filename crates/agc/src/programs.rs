@@ -425,6 +425,17 @@ pub(crate) fn digest(b: &[u8]) -> u128 {
     half(0x8EBC_6AF0_9C88_C6E3) as u128 | (half(0x5899_65CC_7537_4CC3) as u128) << 64
 }
 
+/// `AGC_X=<flags>:<digest's first 16 digits>+...`: the experiments (`rdna::translate::X`) for this program; no list: for every one.
+fn experiments(code: &[u32]) -> u32 {
+    static X: std::sync::OnceLock<Option<(u32, Vec<u64>)>> = std::sync::OnceLock::new();
+    let x = X.get_or_init(|| {
+        let v = std::env::var("AGC_X").ok()?;
+        let (f, l) = v.split_once(':').unwrap_or((&v, ""));
+        Some((f.parse().ok()?, l.split('+').filter_map(|a| u64::from_str_radix(a, 16).ok()).collect()))
+    });
+    x.as_ref().filter(|x| x.1.is_empty() || x.1.contains(&((digest_words(code) >> 64) as u64))).map_or(0, |x| x.0)
+}
+
 fn digest_words(w: &[u32]) -> u128 {
     digest(&w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
 }
@@ -1119,14 +1130,7 @@ impl Programs {
     /// `f` translates the program at `address`: with the game's instructions named in the module where it is one written out and
     /// `LINES` asks for it (the others stay as they are, and the driver finds them compiled).
     fn translated<R>(&self, address: u64, code: &[u32], f: impl FnOnce() -> R) -> R {
-        // (Experiments: `AGC_X=<flags>:<digest's first 16 digits>+...`, `rdna::translate::X`; no list: every program.)
-        static X: std::sync::OnceLock<Option<(u32, Vec<u64>)>> = std::sync::OnceLock::new();
-        let x = X.get_or_init(|| {
-            let v = std::env::var("AGC_X").ok()?;
-            let (f, l) = v.split_once(':').unwrap_or((&v, ""));
-            Some((f.parse().ok()?, l.split('+').filter_map(|a| u64::from_str_radix(a, 16).ok()).collect()))
-        });
-        rdna::translate::X.with(|c| c.set(x.as_ref().filter(|x| x.1.is_empty() || x.1.contains(&((digest_words(code) >> 64) as u64))).map_or(0, |x| x.0)));
+        rdna::translate::X.with(|c| c.set(experiments(code)));
         let named = LINES.load(Relaxed) && self.dump.0.contains(&address);
         if named {
             rdna::translate::DEBUG_LINES.store(true, Relaxed);
@@ -1253,6 +1257,8 @@ impl Programs {
 
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32, of: Option<u128>) -> Program {
         let t0 = std::time::Instant::now();
+        // (One of an experiment is neither looked for nor kept.)
+        let of = of.filter(|_| experiments(code) == 0);
         let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));

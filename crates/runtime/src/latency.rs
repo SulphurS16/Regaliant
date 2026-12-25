@@ -129,6 +129,7 @@ fn begun(came: Instant) {
             g.pop_front();
         }
         NOW.store(n, Relaxed);
+        crate::jobtrace::step(1, n);
     };
     told(way);
     if crate::loading::on() {
@@ -396,6 +397,10 @@ pub fn controls() {
 pub extern "sysv64" fn through(_: *const u64, _: u32) {
     let n = NOW.load(Relaxed);
     note(n, Step::Through);
+    crate::jobtrace::step(2, n);
+    if crate::jobtrace::WHOSE.load(Relaxed) {
+        crate::jobtrace::whose(crate::jobtrace::MAIN);
+    }
     mark(way(), n, gpulayer::Mark::Ended);
 }
 
@@ -403,12 +408,17 @@ pub extern "sysv64" fn through(_: *const u64, _: u32) {
 pub extern "sysv64" fn handed(_: *const u64, _: u32) {
     let n = NOW.load(Relaxed);
     note(n, Step::Handed);
+    crate::jobtrace::step(3, n);
     HANDED.store(n, Relaxed);
 }
 
 /// eboot+0x9ffe37: the render thread is through with its frame, and says so next.
 pub extern "sysv64" fn over(_: *const u64, _: u32) {
     note(HANDED.load(Relaxed), Step::Over);
+    crate::jobtrace::step(4, HANDED.load(Relaxed));
+    if crate::jobtrace::WHOSE.load(Relaxed) {
+        crate::jobtrace::whose(crate::jobtrace::RENDER);
+    }
 }
 
 /// The camera of the frame the render thread is at.
@@ -512,7 +522,7 @@ pub fn report() -> String {
     let work = if work.is_empty() { String::new() } else { format!("; the card at work {:.2} ms for each, {:.2} at the least", work[work.len() / 2], work[0]) };
     let n = parts[0].len();
     let names = ["a frame every", "held back", "the controller last read after", "the main thread's part", "waits for the render thread", "the render thread's part", "to the first work", "that waits for the card", "the card's and the rest", "the builder's flip to the card done", "waits for its moment", "FROM THE CONTROLS TO THE DISPLAY"];
-    format!("{n} frames{work}, ms: {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "))
+    format!("{n} frames{work}, ms: {}; {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "), crate::render::present::shown())
 }
 
 /// From a frame's beginning to its going to the display, over the last second (ms).

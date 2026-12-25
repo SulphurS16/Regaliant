@@ -152,6 +152,9 @@ fn mastering() -> vk::HdrMetadataEXT<'static> {
         .max_frame_average_light_level(400.0)
 }
 
+/// Ways to make the window's images, to compare (bits: 1 and 2 the driver may take the screen for the window, 4 without copies from them, 8 without the maker's low latency).
+pub static WINDOW_TRY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl Swapchain {
     /// Everything submitted and handed over so far is through: what the window's images were used for is over.
     fn quiet(&mut self) {
@@ -237,12 +240,15 @@ impl Swapchain {
                 Present::Immediate => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
             };
             let pm = want.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
-            let n = ((caps.min_image_count + 1).max(3) + how.more).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            // (One is shown, one waits, the card draws the third, and the next frame's commands name the fourth by then.)
+            let n = ((caps.min_image_count + 2).max(4) + how.more).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
             self.readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-            let use_ = vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_SRC);
+            let use_ = vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & if WINDOW_TRY.load(std::sync::atomic::Ordering::Relaxed) & 4 != 0 { vk::ImageUsageFlags::empty() } else { vk::ImageUsageFlags::TRANSFER_SRC });
             // (The screen for itself only where it was asked for: a driver may otherwise change a display's mode for a window that
             // covers it.)
-            let mut own_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if how.alone.is_some() { vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED } else { vk::FullScreenExclusiveEXT::DISALLOWED });
+            let tried = WINDOW_TRY.load(std::sync::atomic::Ordering::Relaxed);
+            let shared = if tried & 1 != 0 { vk::FullScreenExclusiveEXT::DEFAULT } else if tried & 2 != 0 { vk::FullScreenExclusiveEXT::ALLOWED } else { vk::FullScreenExclusiveEXT::DISALLOWED };
+            let mut own_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if how.alone.is_some() { vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED } else { shared });
             let mut own_screen = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(how.alone.unwrap_or(0) as vk::HMONITOR);
             let mut info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface.raw)
@@ -265,7 +271,7 @@ impl Swapchain {
             }
             // (Reflex is allowed on every swapchain where the driver has it; whether it is on is set by `Latency::set_sleep`.)
             let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
-            if g.caps.reflex {
+            if g.caps.reflex && tried & 8 == 0 {
                 info = info.push_next(&mut latency);
             }
             self.quiet();

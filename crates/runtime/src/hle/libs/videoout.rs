@@ -276,7 +276,8 @@ fn vblank_thread() {
             }
             None => {}
         }
-        let grid = crate::host::tune::flip_grid() != 0 && !vrr;
+        // (Without any limit a frame is shown when it is done: until 2026-12-25 at the next tick of the game's 240 a second, so that a frame of 8.4 ms took 12.5.)
+        let grid = crate::host::tune::flip_grid() != 0 && !vrr && !(uncapped && crate::render::present::unlimited());
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
         // (With pictures between them the engine's frames have their share of it: `render::between::share`.)

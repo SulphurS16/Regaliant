@@ -109,6 +109,10 @@ static BEYOND: AtomicBool = AtomicBool::new(false);
 pub fn beyond(on: bool) {
     BEYOND.store(on, Relaxed);
 }
+/// Whether there is no limit at all, not even the display's.
+pub fn unlimited() -> bool {
+    BEYOND.load(Relaxed)
+}
 
 /// How the frames are to be shown now; `hdr`: the game draws for an HDR10 display.
 fn how(hdr: bool, shared: bool) -> Showing {
@@ -120,8 +124,9 @@ fn how(hdr: bool, shared: bool) -> Showing {
         _ => None,
     });
     // (Uncapped: the newest at each refresh, whole.)
-    let mode = asked.unwrap_or(if BEYOND.load(Relaxed) { gpulayer::Present::Newest } else { gpulayer::Present::Wait });
-    Showing { mode, hdr, alone: crate::host::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) }
+    let tried = gpulayer::WINDOW_TRY.load(Relaxed);
+    let mode = asked.unwrap_or(if tried & 256 != 0 { gpulayer::Present::Immediate } else if BEYOND.load(Relaxed) { gpulayer::Present::Newest } else { gpulayer::Present::Wait });
+    Showing { mode, hdr, alone: crate::host::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) + if tried & 512 != 0 { 2 } else { 0 } }
 }
 
 /// The window's surface takes HDR10 pictures (false before its first images).
@@ -277,6 +282,15 @@ impl Window {
             crate::info!("render: the window: a picture of {}x{} into {}x{} at {}x{}+{}+{}", size.0, size.1, window.0, window.1, at.width, at.height, at.x, at.y);
         }
         let mut c = gpu.commands()?;
+        let tries = gpulayer::WINDOW_TRY.load(Relaxed);
+        let mut clock: Vec<u32> = Vec::new();
+        let mut note = |c: &mut gpulayer::Commands| {
+            if tries & 64 != 0 && let Some(q) = gpu.query(gpulayer::Query::Time) {
+                c.note_time(q);
+                clock.push(q);
+            }
+        };
+        note(&mut c);
         // (With generated ones before it, it comes as large as it is shown.)
         let slot = self.seen[seen].2.first;
         let finished = super::generate::Finished { tex: &tex, slot, format: self.seen[seen].1.desc.format, hdr: hdr10, between, size: (at.width, at.height) };
@@ -303,13 +317,19 @@ impl Window {
             let (image, view, signal) = self.swap.image(i);
             c.image(image, Access::Nothing, Access::Color);
             c.barriers();
-            self.screen.draw(&mut c, from, size, view, window, at, sharpen(), crate::hle::libs::videoout::gamma(), hdr)?;
+            note(&mut c);
+            if tries & 16 != 0 {
+                self.screen.blank(&mut c, view, window);
+            } else {
+                self.screen.draw(&mut c, from, if tries & 32 != 0 { window } else { size }, view, window, at, sharpen(), crate::hle::libs::videoout::gamma(), hdr)?;
+            }
             for (s, at) in self.small.iter().zip(over) {
                 if let (Some(s), Some(at)) = (s, at) {
                     self.screen.over(&mut c, s, view, at, hdr)?;
                 }
             }
             c.end();
+            note(&mut c);
             let (want, watched) = (wanted(), super::watching::on());
             if !own && (want.is_some() || watched) {
                 super::between::tell(number, format!("generated, {} of {generated} before picture {}", k + 1, number + generated - k as u64));
@@ -337,9 +357,29 @@ impl Window {
             signals.push(signal);
             drawn.push(Drawn { number, version: self.swap.version, image: i, generated: if own { generated } else { 0 }, frame: 0 });
         }
+        c.barriers();
+        note(&mut c);
         // (The next frame may draw into the display buffer as soon as this has read it.)
         c.buffers(Access::Work, Access::Work);
         c.barriers();
+        note(&mut c);
+        if !clock.is_empty() {
+            static LAST: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
+            let mut l = LAST.lock();
+            l.push(clock);
+            if l.len() >= 200 {
+                let mut sums = [0f64; 8];
+                let mut n = 0;
+                for q in l.drain(..100) {
+                    let t: Vec<u64> = q.iter().filter_map(|&q| gpu.answer(gpulayer::Query::Time, q)).collect();
+                    if t.len() == q.len() {
+                        n += 1;
+                        t.windows(2).zip(&mut sums).for_each(|(w, s)| *s += (w[1].saturating_sub(w[0])) as f64 * gpu.caps.timestamps_ns / 1e3);
+                    }
+                }
+                crate::info!("render: the window: tried {tries}: us of {n} frames' steps: {:?}", sums.iter().map(|s| (s / n.max(1) as f64 * 10.0).round() / 10.0).collect::<Vec<_>>());
+            }
+        }
         c.label_end();
         self.hand.drain(..drawn.len());
         Ok((agc::build::Shown { work: c.finish(), signals }, drawn))
@@ -402,31 +442,74 @@ fn is_hdr(index: i32) -> bool {
 
 /// Whether the display takes the flip of buffer `index` now (`agc::build::Host::room`).
 pub fn room(index: i32) -> bool {
+    let mut why = no_room(index);
+    let mut g = LACKED.lock();
+    let now = Instant::now();
+    // (The window keeps its images, or whoever hands one over to it is held there: this frame isn't shown, and the game isn't held.)
+    if why == 0 {
+        ROW_WITHOUT.store(0, Relaxed);
+    } else if why >= 2 && (ROW_WITHOUT.load(Relaxed) > 0 || g.0.is_some_and(|(_, t)| now - t > PATIENCE)) {
+        WITHOUT.fetch_add(1, Relaxed);
+        ROW_WITHOUT.fetch_add(1, Relaxed);
+        why = 0;
+    }
+    match (g.0, why) {
+        (None, 0) => {}
+        (None, k) => g.0 = Some((k, now)),
+        (Some((k, t)), 0) => {
+            g.1[k] = (g.1[k].0 + 1, g.1[k].1 + (now - t));
+            g.0 = None;
+        }
+        _ => {}
+    }
+    why == 0
+}
+
+/// So long a frame waits for an image of the window's, unless the one before went without. Where the window is seen they come back at every refresh. One that is covered gets them when the system gets
+/// round to it: until 2026-12-25 the game waited for that, 86 frames a second with every tenth twice as long in world 2-3 where it makes 110, and just as well with five images as with three.
+const PATIENCE: Duration = Duration::from_millis(4);
+/// Frames that went without, all and the last ones in a row.
+static WITHOUT: AtomicU64 = AtomicU64::new(0);
+static ROW_WITHOUT: AtomicU64 = AtomicU64::new(0);
+
+/// How often and how long a flip waited for room, by what there was none of: a place in the display's queue, the window itself (a frame is handed over), an image of its.
+static LACKED: Mutex<(Option<(usize, Instant)>, [(u32, Duration); 4])> = Mutex::new((None, [(0, Duration::ZERO); 4]));
+
+/// `LACKED` in words, begun anew.
+pub fn lacked() -> String {
+    let l = std::mem::take(&mut LACKED.lock().1);
+    let of = |k: usize| format!("{} times {:.1} ms", l[k].0, l[k].1.as_secs_f64() * 1e3 / l[k].0.max(1) as f64);
+    format!("flips waited for a place in the display's queue {}, for the window {}, for an image of its {}; {} frames so far went without one", of(1), of(2), of(3), WITHOUT.load(Relaxed))
+}
+
+/// What there is no room for the flip of buffer `index` for (`LACKED`); 0: there is.
+fn no_room(index: i32) -> usize {
     // (Frames the display's thread hasn't shown yet: as on the console no more than its queue holds.)
     if crate::hle::libs::videoout::queued() >= 3 {
-        return false;
+        return 1;
     }
     if NONE.load(Relaxed) {
-        return true;
+        return 0;
     }
     // (The display's thread hands a frame over: it wakes the builder after.)
-    let Some(mut g) = WINDOW.try_lock() else { return false };
+    let Some(mut g) = WINDOW.try_lock() else { return 2 };
     if g.is_none() {
         match Window::new() {
             Ok(Some(w)) => *g = Some(w),
-            Ok(None) => return true,
+            Ok(None) => return 0,
             Err(e) => {
                 crate::error!("render: the window can't be drawn to: {e}");
                 NONE.store(true, Relaxed);
-                return true;
+                return 0;
             }
         }
     }
     let room = g.as_mut().unwrap().room(is_hdr(index));
     if !room {
         SHOWN[2].fetch_add(1, Relaxed);
+        return 3;
     }
-    room
+    0
 }
 
 /// The work that draws display buffer `index` into the window, and the frame's number; None: it is shown nowhere.
@@ -436,7 +519,7 @@ pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
 }
 
 fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
-    let mut g = WINDOW.lock();
+    let mut g = WINDOW.try_lock_for(Duration::from_millis(1))?;
     let w = g.as_mut()?;
     // (What it is refused is looked into when the next frame asks for room.)
     let _ = w.fill();
@@ -491,7 +574,7 @@ pub fn show(number: u64) {
     let generated = DRAWN.lock().iter().find(|d| d.number == number).map_or(0, |d| d.generated);
     // (What is still to come before it goes with it.)
     LATER.lock().clear();
-    hand_over(number - generated);
+    give(number - generated);
     if generated == 0 {
         return;
     }
@@ -502,6 +585,32 @@ pub fn show(number: u64) {
     let (now, part) = (Instant::now(), super::between::each_shown() / (generated as u32 + 1));
     LATER.lock().extend((1..=generated).map(|k| (number - generated + k, now + part * k as u32)));
     NEXT.notify_all();
+}
+
+/// Pictures up to `number` go to the window, handed over by a thread of its own: that may be held there until the window takes another, and the display's thread, which tells the engine that its flips are
+/// done, has to go on.
+fn give(number: u64) {
+    static UP_TO: AtomicU64 = AtomicU64::new(0);
+    static THREAD: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+    let run = || {
+        crate::log::set_thread_name("window-show");
+        crate::thread::sampler_priority();
+        let mut done = 0;
+        loop {
+            let n = UP_TO.load(Acquire);
+            if n > done {
+                hand_over(n);
+                done = n;
+            } else {
+                std::thread::park();
+            }
+        }
+    };
+    UP_TO.fetch_max(number, AcqRel);
+    match THREAD.get_or_init(|| std::thread::Builder::new().name("window-show".into()).spawn(run).ok().map(|h| h.thread().clone())) {
+        Some(t) => t.unpark(),
+        None => hand_over(number),
+    }
 }
 
 fn at_their_moments() {
@@ -529,6 +638,21 @@ fn at_their_moments() {
 
 /// When the last picture was handed over, and the times from each of the last ones to the next.
 static GAPS: Mutex<(Option<Instant>, VecDeque<Duration>)> = Mutex::new((None, VecDeque::new()));
+
+/// The same in milliseconds, all since `shown` was asked last.
+static SINCE: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// How many pictures a second went to the window since this was asked last, those between the engine's frames among them, and how evenly.
+pub fn shown() -> String {
+    let mut l = std::mem::take(&mut *SINCE.lock());
+    if l.is_empty() {
+        return "no picture shown".into();
+    }
+    let mean = l.iter().sum::<f32>() / l.len() as f32;
+    l.sort_by(f32::total_cmp);
+    let at = |p: usize| l[(l.len() - 1) * p / 100];
+    format!("{:.1} pictures a second shown (ms apart: p5 {:.2} p50 {:.2} p95 {:.2} p99 {:.2}), the longest {:.1}", 1000.0 / mean.max(0.001), at(5), at(50), at(95), at(99), l[l.len() - 1])
+}
 
 /// How far apart the last pictures were handed over, in words: the middle one of the times, how many of them were a quarter off it, the longest.
 fn paces() -> String {
@@ -560,6 +684,11 @@ fn hand_over(number: u64) {
             {
                 let mut g = GAPS.lock();
                 if let Some(l) = g.0.replace(t) {
+                    let mut since = SINCE.lock();
+                    if since.len() < 1 << 16 {
+                        since.push((t - l).as_secs_f32() * 1e3);
+                    }
+                    drop(since);
                     g.1.push_back(t - l);
                     if g.1.len() > 512 {
                         g.1.pop_front();

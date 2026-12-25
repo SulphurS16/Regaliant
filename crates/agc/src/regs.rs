@@ -3,29 +3,48 @@
 //! from 0xA000, uconfig from 0xC000; config registers share the uconfig file, as nothing here reads
 //! them).
 
-use crate::tape::Space;
+use crate::tape::{Op, Space};
 
 pub struct Regs {
     pub sh: Box<[u32; 0x400]>,
     pub ctx: Box<[u32; 0x400]>,
     pub uconfig: Box<[u32; 0x1000]>,
-    /// How often a context register got another value: what was worked out from them holds until then.
-    pub changes: u64,
+    /// A number for what the context registers hold: the same whenever they hold the same again, so that what was worked out from them is known again too. (A count of their changes until
+    /// 2026-12-25: a pass that goes back and forth between two states, as the engine's decals do, had each worked out anew at every draw.)
+    pub content: u64,
+}
+
+/// What a context register's value adds to `content`: nothing where it is 0.
+#[inline]
+fn part(r: usize, v: u32) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let x = (v as u64 | (r as u64 + 1) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^ x >> 31
 }
 
 impl Default for Regs {
     fn default() -> Regs {
-        Regs { sh: Box::new([0; 0x400]), ctx: Box::new([0; 0x400]), uconfig: Box::new([0; 0x1000]), changes: 0 }
+        Regs { sh: Box::new([0; 0x400]), ctx: Box::new([0; 0x400]), uconfig: Box::new([0; 0x1000]), content: 0 }
     }
 }
 
 impl Clone for Regs {
     fn clone(&self) -> Regs {
-        Regs { sh: self.sh.clone(), ctx: self.ctx.clone(), uconfig: self.uconfig.clone(), changes: self.changes }
+        Regs { sh: self.sh.clone(), ctx: self.ctx.clone(), uconfig: self.uconfig.clone(), content: self.content }
     }
 }
 
 impl Regs {
+    /// Registers that hold this.
+    pub fn of(sh: Box<[u32; 0x400]>, ctx: Box<[u32; 0x400]>, uconfig: Box<[u32; 0x1000]>) -> Regs {
+        let mut r = Regs { sh, uconfig, ..Regs::default() };
+        r.put_context(ctx);
+        r
+    }
+
     fn file(&mut self, s: Space) -> &mut [u32] {
         match s {
             Space::Sh => &mut self.sh[..],
@@ -46,8 +65,14 @@ impl Regs {
             if to == from {
                 return;
             }
-            to.copy_from_slice(from);
-            self.changes += 1;
+            let mut c = 0;
+            for (k, (a, &b)) in to.iter_mut().zip(from).enumerate() {
+                if *a != b {
+                    c ^= part(at + k, *a) ^ part(at + k, b);
+                    *a = b;
+                }
+            }
+            self.content ^= c;
         } else if let ([a], [b]) = (&mut *to, from) {
             *a = *b;
         } else {
@@ -57,21 +82,42 @@ impl Regs {
 
     /// {register, value} pairs (the register's index in the low half of the first word).
     pub fn pairs(&mut self, s: Space, w: &[u32]) {
+        let context = s == Space::Context;
         let f = self.file(s);
-        let mut new = false;
+        let mut c = 0;
         for p in w.chunks_exact(2) {
-            if let Some(r) = f.get_mut((p[0] & 0xFFFF) as usize) {
-                new |= *r != p[1];
+            let at = (p[0] & 0xFFFF) as usize;
+            if let Some(r) = f.get_mut(at) && *r != p[1] {
+                if context {
+                    c ^= part(at, *r) ^ part(at, p[1]);
+                }
                 *r = p[1];
             }
         }
-        self.changes += (new && s == Space::Context) as u64;
+        self.content ^= c;
+    }
+
+    /// Registers a list of them sets, with its words (`Op::Pairs`, `Op::Regs`, `Op::Bound`). False: it is another command, or one cut short.
+    #[inline]
+    pub fn listed(&mut self, op: Op, w: &[u32]) -> bool {
+        match op {
+            Op::Pairs { space, n, .. } => self.pairs(space, &w[..(2 * n as usize).min(w.len())]),
+            Op::Regs { space, .. } => self.pairs(space, w),
+            Op::Bound(_) => {
+                let Some((_, [cx, uc, sh])) = crate::tape::bound(w) else { return false };
+                self.pairs(Space::Context, cx);
+                self.pairs(Space::Uconfig, uc);
+                self.pairs(Space::Sh, sh);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// All context registers as they were kept.
     pub fn put_context(&mut self, c: Box<[u32; 0x400]>) {
+        self.content = c.iter().enumerate().fold(0, |h, (k, &v)| h ^ part(k, v));
         self.ctx = c;
-        self.changes += 1;
     }
 
     pub fn get(&self, s: Space, reg: u32) -> u32 {
@@ -85,12 +131,10 @@ impl Regs {
 
     /// The context registers back to their cleared values (`Op::ClearState`).
     pub fn clear_state(&mut self, defaults: &[(u32, u32)]) {
-        self.changes += 1;
+        self.content = 0;
         self.ctx.fill(0);
         for &(r, v) in defaults {
-            if let Some(x) = self.ctx.get_mut(r as usize) {
-                *x = v;
-            }
+            self.set(Space::Context, r, &[v]);
         }
     }
 
@@ -164,19 +208,33 @@ mod tests {
     fn only_another_value_changes_the_context() {
         let mut r = Regs::default();
         r.set(Space::Context, 5, &[1, 2]);
-        let n = r.changes;
+        let n = r.content;
         r.set(Space::Context, 5, &[1, 2]);
         r.set(Space::Sh, 5, &[7]);
         r.pairs(Space::Context, &[6, 2, 0x3FF, 0]);
         // (Past the file's end nothing is kept.)
         r.set(Space::Context, 0x3FF, &[0, 9]);
         r.set(Space::Context, 0x7FF, &[3]);
-        assert_eq!(r.changes, n);
+        assert_eq!(r.content, n);
         r.pairs(Space::Context, &[6, 3]);
-        assert_eq!((r.changes, r.get(Space::Context, 6)), (n + 1, 3));
+        let m = r.content;
+        assert_eq!((m != n, r.get(Space::Context, 6)), (true, 3));
         r.set(Space::Context, 0x3FF, &[4, 9]);
-        assert_eq!((r.changes, r.get(Space::Context, 0x3FF)), (n + 2, 4));
+        assert_eq!((r.content != m && r.content != n, r.get(Space::Context, 0x3FF)), (true, 4));
+        // (Back to what it held: the same number again, whichever way it came there.)
+        r.pairs(Space::Context, &[0x3FF, 0]);
+        assert_eq!(r.content, m);
+        r.set(Space::Context, 5, &[1, 2]);
+        assert_eq!(r.content, n);
+        // (Two registers with their values the other way round are something else.)
+        let of = |l: &[u32]| {
+            let mut r = Regs::default();
+            r.pairs(Space::Context, l);
+            r.content
+        };
+        assert!(of(&[1, 5, 2, 7]) != of(&[1, 7, 2, 5]) && of(&[1, 5, 2, 7]) == of(&[2, 7, 1, 5]));
         r.clear_state(&[(1, 1)]);
-        assert!(r.changes > n + 2);
+        assert_eq!(r.content, of(&[1, 1]));
+        assert_eq!(Regs::of(r.sh.clone(), r.ctx.clone(), r.uconfig.clone()).content, r.content);
     }
 }

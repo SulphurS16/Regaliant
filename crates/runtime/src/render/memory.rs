@@ -86,7 +86,10 @@ const REGION: u32 = 0x801d00;
 /// process alone with a copy on the card: until 2026-12-23 it did, and when a new block lay half over an old one the old one's other half was gone
 /// (run 20261223-110809, at the start of the Tower Knight's fight). What comes back is kept for the next that is asked for (`Spare`), which
 /// spares mapping it anew in play; more than that becomes shared memory again first.
-const GIVES: u32 = 0x7fe6c4;
+///
+/// (There are two such calls in 0x7fe540. The one at 0x7fe6c4 gives back the record of a group of blocks, 64 KiB, and that one was ours until 2026-12-25: no block was ever kept. Each place loaded left one or two
+/// behind with their copies on the card, looked through before every submission, while the engine had long lent their memory to others. This one has the block's address, record +0x10.)
+const GIVES: u32 = 0x7fe762;
 const TAKES: u32 = 0x801a10;
 
 /// Blocks given out by the engine, those that came out of memory mapped before; given back and kept, given out again, given back for good; times
@@ -157,6 +160,10 @@ pub fn in_use(out: &mut Vec<(u64, u64, u128)>) {
     use crate::own::rd;
     if WHOLE.load(Relaxed) {
         return;
+    }
+    match super::space().map_or(0, |s| s.nobodys.swap(0, Relaxed)) {
+        0 => {}
+        at => crate::warn!("render: memory: the block at {at:#x}, which has a copy on the card, stands in none of the engine's lists any more: it was given back unnoticed"),
     }
     // SAFETY: records of the engine's, given out as it knows; its allocators, which live as long as it does, read while nobody changes them.
     unsafe {

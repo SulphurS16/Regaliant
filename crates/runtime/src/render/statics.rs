@@ -42,9 +42,8 @@ const ENOUGH: u64 = 4000;
 struct Object {
     at: [f32; 3],
     radius: f32,
-    /// How many levels it has, and the one the shadow views draw.
+    /// How many levels it has.
     levels: u32,
-    shadow_level: u32,
     /// A level is used while the object is at least so large.
     sizes: [f32; 8],
     /// How far away it is seen, how large it has to be to throw shadows.
@@ -66,17 +65,46 @@ struct State {
     changed: f32,
 }
 
-/// An instance: its box (three rows of: half an axis, half an axis, half an axis, the centre), its place among the
-/// set's, what kinds of pass and which views it is for.
+/// An instance: its box (three rows of: half an axis, half an axis, half an axis, the centre), its place among the set's.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Instance {
     rows: [f32; 12],
     place: u32,
+}
+
+/// What an instance has to say about itself before its box counts: its level, what kinds of pass and which views it is for.
+#[derive(Clone, Copy)]
+struct Marks {
+    level: u32,
     kinds: u32,
     views: u32,
-    level: u32,
 }
+
+/// Boxes along the world's axes: the middle, half the size, eight at a time.
+type Boxes = [Lanes; 6];
+
+/// A set's instances in the order their masks are worked out in, and what leaves most of them out at once. (Until 2026-12-25 every view went through all instances of every object, 64 bytes each: 3.7 ms
+/// of the frame's first job in world 3-1, which all passes of the static world wait for.)
+#[derive(Default)]
+struct Sorted {
+    /// By object and level.
+    all: Vec<Instance>,
+    marks: Vec<Marks>,
+    /// Where each object's instances of each level begin (the last place: those of any higher one, then the next object's).
+    first: Vec<u32>,
+    /// Those that throw shadows (of the level the shadow views draw, for such passes at all): their place in `all`, their views; where each object's begin.
+    casts: Vec<(u32, u32)>,
+    casts_first: Vec<u32>,
+    /// Round each object's instances, and round all of them.
+    around: Vec<Boxes>,
+    whole: [f32; 6],
+    /// The views any of those that throw shadows is for.
+    cast_views: u32,
+}
+
+/// Levels with a place of their own in `Sorted::first`.
+const LEVELS: usize = 9;
 
 /// A set of objects as it is here.
 struct Set {
@@ -90,9 +118,7 @@ struct Set {
     loose: [bool; 2],
     objects: Vec<Object>,
     states: Vec<State>,
-    /// The instances by object and level; where each object's begin (one more at the end).
-    sorted: Vec<Instance>,
-    first: Vec<u32>,
+    sorted: Sorted,
     /// Instances still to be tested: their place in `sorted`, and the masks each goes into.
     wanted: Vec<(u32, u8)>,
 }
@@ -119,7 +145,23 @@ struct Levels {
     cascades: [f32; 4],
     /// Over how long a way they fade out, and what that is multiplied by.
     fade: [f32; 2],
+    fades: Fades,
 }
+
+/// Which objects fade from one level into the next: the engine has a program for each, and its settings say which (+0xc74). With the render scale at half it is another one than at full size: until
+/// 2026-12-25 the masks went back to the card for the rest of the session then, and every frame waited 2 to 4 ms in its middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fades {
+    /// Those that say so.
+    Marked,
+    /// They and those nearer than the way over which things fade out.
+    Near,
+    All,
+    None,
+}
+
+/// The programs by their names (`agc::known::id`).
+const FADES: [(u64, Fades); 4] = [(0xa451_ee41_2d10_a29e, Fades::Marked), (0x4a38_2e13_87a3_6657, Fades::Near), (0xcff6_9411_f7bc_7f7c, Fades::All), (0x2b34_9d15_b02c_e00e, Fades::None)];
 
 /// The program at the frame's start (its number 0x10e): each object's level and fades.
 fn step(objects: &[Object], states: &mut [State], c: &Camera, l: &Levels) {
@@ -143,7 +185,13 @@ fn step(objects: &[Object], states: &mut [State], c: &Camera, l: &Levels) {
         for (t, x) in s.there[1..].iter_mut().zip(texel) {
             *t = if o.radius * x * 1080.0 < o.shadow_size { 0.0 } else { 1.0f32 }.min(main);
         }
-        if !o.fades {
+        let fades = match l.fades {
+            Fades::Marked => o.fades,
+            Fades::Near => o.fades || l.fade[0] > square.sqrt(),
+            Fades::All => true,
+            Fades::None => false,
+        };
+        if !fades {
             (s.now, s.before, s.changed) = (level, level, 1.0);
         } else if s.now == level {
             s.changed = (s.changed + l.step).min(1.0);
@@ -219,26 +267,164 @@ fn test(sorted: &[Instance], wanted: &[(u32, u8)], planes: &[[f32; 4]], out: &mu
     }
 }
 
-/// `test` in the widest form this processor has.
-fn tested(sorted: &[Instance], wanted: &[(u32, u8)], planes: &[[f32; 4]], out: &mut [&mut [u32]]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "avx,avx2")]
-        fn wide(sorted: &[Instance], wanted: &[(u32, u8)], planes: &[[f32; 4]], out: &mut [&mut [u32]]) {
-            test(sorted, wanted, planes, out);
+/// Which of eight boxes lie wholly outside one of the planes, by more than any rounding: nothing in them can pass `inside`, which only shortens what it cuts.
+#[inline(always)]
+fn outside(b: &Boxes, planes: &[[f32; 4]]) -> u8 {
+    let mut out = 0u8;
+    for p in planes {
+        let q = p.map(f32::abs);
+        let reach = each(|i| q[0] * b[3][i] + q[1] * b[4][i] + q[2] * b[5][i]);
+        let far = each(|i| p[0] * b[0][i] + p[1] * b[1][i] + p[2] * b[2][i] + p[3] + reach[i]);
+        let room = each(|i| 1e-4 * (q[0] * b[0][i].abs() + q[1] * b[1][i].abs() + q[2] * b[2][i].abs() + q[3] + reach[i]));
+        for i in 0..8 {
+            out |= ((far[i] < -room[i]) as u8) << i;
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: the processor has it.
-            return unsafe { wide(sorted, wanted, planes, out) };
+        if out == 0xFF {
+            break;
         }
     }
-    test(sorted, wanted, planes, out);
+    out
+}
+
+/// What a view asks for: a shadow view its bit and whose fades count (1 to 4: a cascade of the sun's, 0 any other light's); the main one what kinds of pass, its bit.
+#[derive(Clone, Copy)]
+enum Asks {
+    Shadow { views: u32, column: usize },
+    Main { kinds: u32, views: u32 },
+}
+
+/// `$f` (inlined) in the widest form this processor has.
+macro_rules! widest {
+    ($name:ident, $f:ident, $($a:ident: $t:ty),*) => {
+        fn $name($($a: $t),*) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx,avx2")]
+                fn wide($($a: $t),*) {
+                    $f($($a),*);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has it.
+                    return unsafe { wide($($a),*) };
+                }
+            }
+            $f($($a),*);
+        }
+    };
+}
+widest!(tested, test, sorted: &[Instance], wanted: &[(u32, u8)], planes: &[[f32; 4]], out: &mut [&mut [u32]]);
+widest!(viewed, view, s: &Sorted, states: &[State], asks: Asks, wanted: &mut Vec<(u32, u8)>, planes: &[[f32; 4]], out: &mut [&mut [u32]]);
+
+/// The masks of a view: of a shadow view two, what is wholly there and what is fading; of the main view four, but for what is hidden: all of them; those wholly there; those that fade, or come in with
+/// a change of level; those that go with one.
+#[inline(always)]
+fn view(s: &Sorted, states: &[State], asks: Asks, wanted: &mut Vec<(u32, u8)>, planes: &[[f32; 4]], out: &mut [&mut [u32]]) {
+    wanted.clear();
+    let w = &s.whole;
+    if outside(&w.map(|x| [x; 8]), planes) != 0 || matches!(asks, Asks::Shadow { views, .. } if s.cast_views & views == 0) {
+        return;
+    }
+    // (A plane that has all of the set on its inner side leaves none of its objects out.)
+    let (mut cuts, mut n) = ([[0f32; 4]; 16], 0);
+    for p in planes.iter().take(16) {
+        let least = p[0] * w[0] + p[1] * w[1] + p[2] * w[2] + p[3] - p[0].abs() * w[3] - p[1].abs() * w[4] - p[2].abs() * w[5];
+        if !(least >= 0.0) {
+            cuts[n] = *p;
+            n += 1;
+        }
+    }
+    let cuts = &cuts[..n];
+    for (e, b) in s.around.iter().enumerate() {
+        let mut left = !outside(b, cuts);
+        while left != 0 {
+            let k = 8 * e + left.trailing_zeros() as usize;
+            left &= left - 1;
+            let Some(t) = states.get(k) else { break };
+            match asks {
+                Asks::Shadow { views, column } => {
+                    let there = t.there[column];
+                    if there > 0.01 {
+                        let masks = if there > 0.99 { 1 } else { 2 };
+                        let l = &s.casts[s.casts_first[k] as usize..s.casts_first[k + 1] as usize];
+                        wanted.extend(l.iter().filter(|c| c.1 & views != 0).map(|c| (c.0, masks)));
+                    }
+                }
+                Asks::Main { kinds, views } => {
+                    let there = t.there[0];
+                    if there > 0.01 {
+                        let (whole, changing) = (there > 0.99, t.changed < 1.0);
+                        // (The level now, and while one changes the level before where that is another.)
+                        let other = if changing && t.before != t.now { t.before } else { -1.0 };
+                        for (level, now) in [(t.now, true), (other, false)] {
+                            if !(level >= 0.0) {
+                                continue;
+                            }
+                            let before = level == t.before;
+                            let masks = 1 | ((whole && !changing) as u8) << 1 | ((now && !whole && !changing || changing && !before) as u8) << 2 | ((changing && before) as u8) << 3;
+                            let at = LEVELS * k + (level as usize).min(LEVELS - 1);
+                            for i in s.first[at]..s.first[at + 1] {
+                                let x = &s.marks[i as usize];
+                                if x.level as f32 == level && x.kinds & kinds != 0 && x.views & views != 0 {
+                                    wanted.push((i, masks));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    test(&s.all, wanted, planes, out);
+}
+
+impl Sorted {
+    fn of(objects: &[[u32; 16]], instances: &[[u32; 16]]) -> Sorted {
+        let mut l: Vec<(u32, u32, u32)> = instances.iter().enumerate().filter(|(_, r)| (r[12] as usize) < objects.len()).map(|(k, r)| (r[12], r[13], k as u32)).collect();
+        l.sort_unstable();
+        let mut s = Sorted { first: vec![0; LEVELS * objects.len() + 1], casts_first: vec![0; objects.len() + 1], ..Default::default() };
+        // (Lowest and highest along each axis; none yet: nothing is outside of it, and there is nothing in it.)
+        const NONE: [[f32; 3]; 2] = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+        let (mut around, mut whole) = (vec![NONE; objects.len()], NONE);
+        for &(o, level, k) in &l {
+            let r = &instances[k as usize];
+            let rows: [f32; 12] = std::array::from_fn(|i| f32::from_bits(r[i]));
+            let (kinds, views) = (r[14], r[15]);
+            if level == objects[o as usize][1] >> 16 && kinds & 1 != 0 {
+                s.casts.push((s.all.len() as u32, views));
+                s.cast_views |= views;
+                s.casts_first[o as usize + 1] += 1;
+            }
+            s.first[LEVELS * o as usize + (level as usize).min(LEVELS - 1) + 1] += 1;
+            for x in [&mut around[o as usize], &mut whole] {
+                for a in 0..3 {
+                    let half = rows[4 * a].abs() + rows[4 * a + 1].abs() + rows[4 * a + 2].abs();
+                    // (What is no number keeps its object from ever being left out.)
+                    let (lo, hi) = if half.is_finite() && rows[4 * a + 3].is_finite() { (rows[4 * a + 3] - half, rows[4 * a + 3] + half) } else { (f32::NEG_INFINITY, f32::INFINITY) };
+                    (x[0][a], x[1][a]) = (x[0][a].min(lo), x[1][a].max(hi));
+                }
+            }
+            s.all.push(Instance { rows, place: k });
+            s.marks.push(Marks { level, kinds, views });
+        }
+        for f in [&mut s.first, &mut s.casts_first] {
+            for k in 1..f.len() {
+                f[k] += f[k - 1];
+            }
+        }
+        // (Without bounds the middle is 0 and half the size endless: a plane that doesn't lean that way makes NaN of it, and that is outside of nothing.)
+        let boxed = |x: &[[f32; 3]; 2]| -> [f32; 6] {
+            let at = |a: usize| if x[0][a].is_finite() && x[1][a].is_finite() { (0.5 * (x[0][a] + x[1][a]), 0.5 * (x[1][a] - x[0][a])) } else { (0.0, f32::INFINITY) };
+            [at(0).0, at(1).0, at(2).0, at(0).1, at(1).1, at(2).1]
+        };
+        s.around = around.chunks(8).map(|c| std::array::from_fn(|v| std::array::from_fn(|i| c.get(i).map_or(0.0, |x| boxed(x)[v])))).collect();
+        s.whole = boxed(&whole);
+        s
+    }
 }
 
 impl Set {
     /// A set from the engine's data of it: the objects' and the instances' records, the state both begin in.
     fn of(data: u64, objects: &[[u32; 16]], instances: &[[u32; 16]], fades: &[[f32; 8]], levels: &[[f32; 2]]) -> Set {
-        let (sorted, first) = Set::sort(objects, instances);
         let state = |(a, b): (&[f32; 8], &[f32; 2])| State { now: b[0], before: b[1], there: std::array::from_fn(|k| a[k]), changed: a[6] };
         Set {
             data,
@@ -247,29 +433,9 @@ impl Set {
             loose: [true; 2],
             objects: objects.iter().map(Set::object).collect(),
             states: fades.iter().zip(levels).map(state).collect(),
-            sorted,
-            first,
+            sorted: Sorted::of(objects, instances),
             wanted: Vec::new(),
         }
-    }
-
-    /// The instances by object and level, and where each object's begin.
-    fn sort(objects: &[[u32; 16]], instances: &[[u32; 16]]) -> (Vec<Instance>, Vec<u32>) {
-        let mut sorted: Vec<(u32, Instance)> = instances
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| (r[12] as usize) < objects.len())
-            .map(|(k, r)| (r[12], Instance { rows: std::array::from_fn(|i| f32::from_bits(r[i])), place: k as u32, kinds: r[14], views: r[15], level: r[13] }))
-            .collect();
-        sorted.sort_by_key(|(o, i)| (*o, i.level, i.place));
-        let mut first = vec![0u32; objects.len() + 1];
-        for (o, _) in &sorted {
-            first[*o as usize + 1] += 1;
-        }
-        for k in 1..first.len() {
-            first[k] += first[k - 1];
-        }
-        (sorted.into_iter().map(|x| x.1).collect(), first)
     }
 
     /// Takes the engine's records again where the processor may have changed them.
@@ -285,7 +451,7 @@ impl Set {
         }
         if other {
             self.objects = self.records[0].iter().map(Set::object).collect();
-            (self.sorted, self.first) = Set::sort(&self.records[0], &self.records[1]);
+            self.sorted = Sorted::of(&self.records[0], &self.records[1]);
             DID[5].fetch_add(1, Relaxed);
         }
     }
@@ -302,7 +468,6 @@ impl Set {
             at: [f(r[12]), f(r[13]), f(r[14])],
             radius: f(r[15]),
             levels: r[1] & 0xFFFF,
-            shadow_level: r[1] >> 16,
             sizes: std::array::from_fn(|k| f(r[4 + k])),
             seen: f(r[2]),
             shadow_size: f(r[3]),
@@ -310,44 +475,9 @@ impl Set {
         }
     }
 
-    /// The masks of a shadow view: what is wholly there, what is fading. `column`: whose fades count (1 to 4: a cascade of the
-    /// sun's, 0 any other light's).
-    fn shadow(&mut self, planes: &[[f32; 4]], views: u32, column: usize, out: &mut [&mut [u32]]) {
-        self.wanted.clear();
-        for (k, (o, s)) in self.objects.iter().zip(&self.states).enumerate() {
-            let there = s.there[column];
-            if there > 0.01 {
-                let masks = if there > 0.99 { 1 } else { 2 };
-                for i in self.first[k]..self.first[k + 1] {
-                    let x = &self.sorted[i as usize];
-                    if x.level == o.shadow_level && x.kinds & 1 != 0 && x.views & views != 0 {
-                        self.wanted.push((i, masks));
-                    }
-                }
-            }
-        }
-        tested(&self.sorted, &self.wanted, planes, out);
-    }
-
-    /// The main view's four masks, but for what is hidden: all of them; those wholly there; those that fade, or come in with a
-    /// change of level; those that go with one.
-    fn main(&mut self, planes: &[[f32; 4]], kinds: u32, views: u32, out: &mut [&mut [u32]]) {
-        self.wanted.clear();
-        for (k, s) in self.states.iter().enumerate() {
-            let there = s.there[0];
-            if there > 0.01 {
-                let (whole, changing) = (there > 0.99, s.changed < 1.0);
-                for i in self.first[k]..self.first[k + 1] {
-                    let x = &self.sorted[i as usize];
-                    let (now, before) = (x.level as f32 == s.now, x.level as f32 == s.before);
-                    if (now || changing && before) && x.kinds & kinds != 0 && x.views & views != 0 {
-                        let masks = 1 | ((whole && !changing) as u8) << 1 | ((now && !whole && !changing || changing && !before) as u8) << 2 | ((changing && before) as u8) << 3;
-                        self.wanted.push((i, masks));
-                    }
-                }
-            }
-        }
-        tested(&self.sorted, &self.wanted, planes, out);
+    /// A view's masks (`view`).
+    fn masks(&mut self, planes: &[[f32; 4]], asks: Asks, out: &mut [&mut [u32]]) {
+        viewed(&self.sorted, &self.states, asks, &mut self.wanted, planes, out);
     }
 }
 
@@ -371,7 +501,7 @@ fn decals(decals: &[Decal], c: &Camera, planes: &[[f32; 4]], much: f32, out: &mu
         .iter()
         .enumerate()
         .filter(|(_, d)| much * there(d) > 0.0)
-        .map(|(k, d)| Instance { rows: d[..12].try_into().unwrap(), place: k as u32, kinds: 0, views: 0, level: 0 })
+        .map(|(k, d)| Instance { rows: d[..12].try_into().unwrap(), place: k as u32 })
         .collect();
     let all: Vec<(u32, u8)> = (0..l.len() as u32).map(|k| (k, 1)).collect();
     tested(&l, &all, planes, &mut [out]);
@@ -509,7 +639,7 @@ fn never(why: &str) {
 
 /// Whether anything is to be done here now.
 fn on() -> bool {
-    wanted() && !NEVER.load(Relaxed)
+    wanted() && !NEVER.load(Relaxed) && !CARD.load(Relaxed)
 }
 
 fn set_of(set: u64) -> Option<Arc<Mutex<Set>>> {
@@ -576,31 +706,65 @@ fn camera(x: u64) -> Option<Camera> {
 
 /// The levels of a set's objects for this frame (0xa1f600): the shape all of them fade out over, the set, the job's context.
 extern "sysv64" fn levels(over: f32, set: u64, x: u64) -> u64 {
+    // (Its own first: that has the program for it loaded.)
+    let r = own::levels().map_or(0, |game| game(over, set, x));
     if on() {
         let t = std::time::Instant::now();
         update(over, set, x);
         DID[2].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
     }
-    own::levels().map_or(0, |game| game(over, set, x))
+    r
+}
+
+/// The control command `masks <0|1>`, to compare in one run: the card's or ours.
+pub fn choose(ours: bool) {
+    CARD.store(!ours, Relaxed);
+}
+static CARD: AtomicBool = AtomicBool::new(false);
+
+/// How the program the engine takes with this setting (0xa1f600: number 0x10b, 0x10c or 0x10d for 1 to 3, else 0x10e) lets objects fade. None: one that is not known.
+fn fades(choice: u32) -> Option<Fades> {
+    static KNOWN: [std::sync::atomic::AtomicU8; 4] = [const { std::sync::atomic::AtomicU8::new(0) }; 4];
+    let choice = if choice.wrapping_sub(1) < 3 { choice as usize } else { 0 };
+    let k = match KNOWN[choice].load(Relaxed) {
+        0 => {
+            // SAFETY: the backend's table of programs and the program itself, as the engine's function has just used them; its code to its end.
+            let id = unsafe {
+                let table = rd::<u64>(rd::<u64>(rd::<u64>(rd::<u64>(crate::own::base() + 0x2f0_a5f8) + 0x950) + 0x20) + 0x68);
+                let resource = rd::<u64>(table + (if choice == 0 { 0x10e } else { 0x10a + choice as u64 }) * 0x10);
+                let object = rd::<u64>(rd::<u64>(rd::<u64>(resource + 0x20) + 0x60));
+                let (code, bytes) = (rd::<u64>(object + 0x10), rd::<u32>(object + 0x44));
+                if code == 0 || bytes > 0x1_0000 { 0 } else { agc::known::id(std::slice::from_raw_parts(code as *const u32, bytes as usize / 4)) }
+            };
+            let k = FADES.iter().position(|f| f.0 == id).map_or(255, |k| k as u8 + 1);
+            crate::info!("render: masks: the levels of detail with setting {choice}: {}", if k == 255 { format!("by an unknown program {id:#x}") } else { format!("{:?} fade", FADES[k as usize - 1].1) });
+            KNOWN[choice].store(k, Relaxed);
+            k
+        }
+        k => k,
+    };
+    FADES.get(k as usize - 1).map(|f| f.1)
 }
 
 fn update(over: f32, set: u64, x: u64) {
     // SAFETY: the engine's own objects, as its function reads them (its constants, eboot+0xa1f600).
-    let (data, choice, l) = unsafe {
+    let (data, choice, mut l) = unsafe {
         let (view, settings) = (rd::<u64>(x + 0x40), rd::<u64>(x + 0x68));
         let l = Levels {
             step: rd::<f32>(rd::<u64>(x + 0x10) + 0x50),
             seen: if rd::<u8>(settings + 0xc64) == 1 { rd::<f32>(settings + 0xc68) } else { -1.0 },
             cascades: [0x10c, 0x124, 0x13c, 0x154].map(|o| rd::<f32>(view + o)),
             fade: [rd::<f32>(settings + 0xc6c), over],
+            fades: Fades::Marked,
         };
         (rd::<u64>(set + 0x38), rd::<u32>(settings + 0xc74), l)
     };
     if data == 0 {
         return;
     }
-    if choice.wrapping_sub(1) < 3 {
-        return never("the levels of detail are worked out another way (a developer's setting)");
+    match fades(choice) {
+        Some(f) => l.fades = f,
+        None => return never("the levels of detail are worked out another way"),
     }
     let Some(c) = camera(x) else { return };
     let known = match set_of(set) {
@@ -694,7 +858,7 @@ extern "sysv64" fn shadow(set: u64, x: u64, view: i32, a4: u64, v: u64, bit: u32
             (planes(v), b(0xcd5) != 0 || b(0x2f) != 0 || b(0x972) != 0 || b(0x973) == 1)
         };
         let (views, column) = if view > 3 { (bit << 9, 0) } else { (bit << 4, view as usize + 1) };
-        let done = masks(set, x, [4 + view as u32, 0x18 + view as u32], |s, out| s.shadow(&l, if off { 0 } else { views }, column, out));
+        let done = masks(set, x, [4 + view as u32, 0x18 + view as u32], |s, out| s.masks(&l, Asks::Shadow { views: if off { 0 } else { views }, column }, out));
         DID[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         if done {
             return 0;
@@ -719,7 +883,7 @@ extern "sysv64" fn main(set: u64, x: u64, view: u64, v: u64) -> u64 {
             NOW.set(false);
             never("a view of the developers' is on");
         } else {
-            let done = masks(set, x, [0, 1, 2, 3], |s, out| s.main(&l, kinds, views, out));
+            let done = masks(set, x, [0, 1, 2, 3], |s, out| s.masks(&l, Asks::Main { kinds, views }, out));
             DID[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             if done {
                 return 0;
@@ -775,7 +939,7 @@ extern "sysv64" fn decal_set(much: f32, set: u64, x: u64, view: u64, v: u64) -> 
 
 /// All of them (0xa08830).
 extern "sysv64" fn all_decals(x: u64) -> u64 {
-    NOW.set(USED.load(Relaxed) && camera(x).is_some());
+    NOW.set(on() && USED.load(Relaxed) && camera(x).is_some());
     let r = own::all_decals().map_or(0, |game| game(x));
     there(x, 0x200);
     r
@@ -817,13 +981,13 @@ extern "sysv64" fn all_shadows(x: u64) -> u64 {
     r
 }
 extern "sysv64" fn all_main(x: u64) -> u64 {
-    NOW.set(USED.load(Relaxed) && camera(x).is_some());
+    NOW.set(on() && USED.load(Relaxed) && camera(x).is_some());
     let r = own::all_main().map_or(0, |game| game(x));
     there(x, 0x1c0);
     r
 }
 extern "sysv64" fn main_alone(x: u64) -> u64 {
-    NOW.set(USED.load(Relaxed) && camera(x).is_some());
+    NOW.set(on() && USED.load(Relaxed) && camera(x).is_some());
     let r = own::main_alone().map_or(0, |game| game(x));
     there(x, 0x1c0);
     r
@@ -979,21 +1143,21 @@ mod tests {
         let mut s = Set::of(1, &[object(0)], &boxes, &[[1.0; 8]], &[[0.0, 0.0]]);
         let planes = [[1.0, 0.0, 0.0, -1.0], [-1.0, 0.0, 0.0, 3.0]];
         let (mut a, mut b) = (vec![0u32; 2], vec![0u32; 2]);
-        s.shadow(&planes, 1, 1, &mut [&mut a, &mut b]);
+        s.masks(&planes, Asks::Shadow { views: 1, column: 1 }, &mut [&mut a, &mut b]);
         let want: u32 = (0..20).filter(|&k| k as f32 * 0.5 + 0.4 >= 1.0 && k as f32 * 0.5 - 0.4 <= 3.0).map(|k| 1 << k).sum();
         assert_eq!((a[0], b[0]), (want, 0));
         // Half gone, it is in the other mask; gone, in none.
         s.states[0].there[1] = 0.5;
         (a[0], b[0]) = (0, 0);
-        s.shadow(&planes, 1, 1, &mut [&mut a, &mut b]);
+        s.masks(&planes, Asks::Shadow { views: 1, column: 1 }, &mut [&mut a, &mut b]);
         assert_eq!((a[0], b[0]), (0, want));
         s.states[0].there[1] = 0.0;
         b[0] = 0;
-        s.shadow(&planes, 1, 1, &mut [&mut a, &mut b]);
+        s.masks(&planes, Asks::Shadow { views: 1, column: 1 }, &mut [&mut a, &mut b]);
         assert_eq!((a[0], b[0]), (0, 0));
         // The main view: all, those wholly there, those that fade, those that go.
         let mut l = vec![vec![0u32; 2]; 4];
-        s.main(&planes, 0x1e, 6, &mut l.iter_mut().map(|x| &mut x[..]).collect::<Vec<_>>());
+        s.masks(&planes, Asks::Main { kinds: 0x1e, views: 6 }, &mut l.iter_mut().map(|x| &mut x[..]).collect::<Vec<_>>());
         assert_eq!(l.iter().map(|x| x[0]).collect::<Vec<_>>(), [want, want, 0, 0]);
     }
 
@@ -1001,7 +1165,7 @@ mod tests {
     #[test]
     fn levels_change_with_the_distance() {
         let mut o = Object { at: [0.0; 3], radius: 1.0, levels: 3, sizes: [100.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], seen: 1.0, fades: true, ..Default::default() };
-        let l = Levels { step: 0.25, seen: -1.0, cascades: [1.0; 4], fade: [10.0, 1.0] };
+        let l = Levels { step: 0.25, seen: -1.0, cascades: [1.0; 4], fade: [10.0, 1.0], fades: Fades::Marked };
         let camera = |z: f32| Camera { at: [0.0, 0.0, z], scale: 1000.0, size: -1.0, level: -1 };
         let mut s = [State { now: -1.0, before: -1.0, changed: 0.0, ..Default::default() }];
         step(&[o], &mut s, &camera(5.0), &l);
@@ -1015,6 +1179,20 @@ mod tests {
         o.fades = false;
         step(&[o], &mut s, &camera(500.0), &l);
         assert_eq!((s[0].now, s[0].before, s[0].changed), (2.0, 2.0, 1.0));
+        // (All, those near the camera, none: whatever the object says.)
+        let before = s;
+        step(&[o], &mut s, &camera(5.0), &Levels { fades: Fades::Near, ..l });
+        assert_eq!((s[0].now, s[0].before, s[0].changed), (0.0, 2.0, 0.0), "5 away it fades");
+        s = before;
+        step(&[o], &mut s, &camera(50.0), &Levels { fades: Fades::Near, ..l });
+        assert_eq!((s[0].now, s[0].before, s[0].changed), (1.0, 1.0, 1.0), "50 away it does not");
+        s = before;
+        step(&[o], &mut s, &camera(50.0), &Levels { fades: Fades::All, ..l });
+        assert_eq!((s[0].now, s[0].before, s[0].changed), (1.0, 2.0, 0.0));
+        s = before;
+        step(&[Object { fades: true, ..o }], &mut s, &camera(50.0), &Levels { fades: Fades::None, ..l });
+        assert_eq!((s[0].now, s[0].before, s[0].changed), (1.0, 1.0, 1.0));
+        s = before;
         // (Seen as far as it covers a pixel: 1,000 away, gone 10 further on.)
         assert_eq!(s[0].there, [1.0; 5]);
         step(&[o], &mut s, &camera(1010.0), &l);
@@ -1040,7 +1218,7 @@ mod tests {
         for _ in 0..word() {
             let (objects, instances) = (word() as usize, word() as usize);
             let k: [f32; 8] = std::array::from_fn(|_| f(word()));
-            let l = Levels { step: k[0], seen: k[1], cascades: [k[2], k[3], k[4], k[5]], fade: [k[6], k[7]] };
+            let l = Levels { step: k[0], seen: k[1], cascades: [k[2], k[3], k[4], k[5]], fade: [k[6], k[7]], fades: Fades::Marked };
             let (o, i) = (rows::<16>(&mut word, objects), rows::<16>(&mut word, instances));
             let fades: Vec<[f32; 8]> = rows::<8>(&mut word, objects).iter().map(|r| r.map(f)).collect();
             let levels: Vec<[f32; 2]> = rows::<2>(&mut word, objects).iter().map(|r| r.map(f)).collect();
@@ -1063,7 +1241,7 @@ mod tests {
                 let mut out: Vec<&mut [u32]> = ours.iter_mut().map(|x| &mut x[..]).collect();
                 let from = std::time::Instant::now();
                 for _ in 0..20 {
-                    if main { s.main(&planes, kinds, seen, &mut out) } else { s.shadow(&planes, seen, column, &mut out) }
+                    s.masks(&planes, if main { Asks::Main { kinds, views: seen } } else { Asks::Shadow { views: seen, column } }, &mut out);
                 }
                 took += from.elapsed().as_secs_f64() / 20.0;
                 for k in 0..words {

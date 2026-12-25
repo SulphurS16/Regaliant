@@ -529,6 +529,16 @@ const FIXES: &[Fix] = &[
         why: "how long frames wait for one another",
         only_with: None,
     },
+    // (The engine runs a job, 0x83c1e0, r14; it is over: `mov [rbp-38h],rax; shl rax,4`.)
+    Fix {
+        name: "a job is over",
+        offset: 0x83c488,
+        from: (8, 0x28efea4ac2ca82b0),
+        change: Change::Hook { at: 0, handler: crate::jobtrace::end },
+        kind: "diagnosis",
+        why: "what the engine's workers run when (the control command `jobtrace`)",
+        only_with: Some("DS_JOB_TRACE"),
+    },
     // (RenderThread::ProcessRenderThread, 0x9ffc20, its state set back to idle: `mov rdi,r14; xor esi,esi`.)
     Fix {
         name: "the render thread is through with a frame",

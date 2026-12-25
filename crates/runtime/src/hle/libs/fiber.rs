@@ -230,6 +230,16 @@ pub fn guest_stack_words(n: usize) -> Option<Vec<u64>> {
     Some((0..n).map(|i| unsafe { *((g + 8 * i as u64) as *const u64) }).collect())
 }
 
+/// The words on the fiber's own stack above this call of ours, `n` at most, when it was made there.
+pub fn own_stack_words(n: usize) -> Vec<u64> {
+    let (rsp, hi) = (current_rsp(), STACK_HI.with(|c| c.get()));
+    if !in_fiber_stack(rsp) {
+        return guest_stack_words(n).unwrap_or_default();
+    }
+    // SAFETY: the stack this runs on, up to its end.
+    (0..n.min(((hi - rsp) / 8) as usize)).map(|i| unsafe { *((rsp + 8 * i as u64) as *const u64) }).collect()
+}
+
 /// Runs a guest function called by HLE code. On a fiber's host stack it
 /// runs on the fiber's own stack instead, below the frames of the HLE call
 /// (the title's code expects its own stacks), and HLE calls it makes move to
@@ -379,6 +389,20 @@ pub fn stack_lo() -> u64 {
     STACK_LO.with(|c| c.get())
 }
 
+/// Where the running fiber's own stack ends (0: the thread's).
+pub fn stack_hi() -> u64 {
+    STACK_HI.with(|c| c.get())
+}
+
+/// The end of the own stack of the fiber whose stack of ours, behind it, ends at `top` (`sample`).
+pub fn behind(top: u64) -> Option<u64> {
+    let g = FIBERS.try_lock()?;
+    let l: Vec<(u64, u64)> = g.as_ref()?.iter().map(|(&fiber, f)| (fiber, f.ctx + f.ctx_size)).collect();
+    drop(g);
+    // SAFETY: the fibers' own records, which the game keeps for the session.
+    l.into_iter().find(|&(fiber, _)| unsafe { std::ptr::read_volatile(field(fiber, OBJ_ALT_BASE)) }.wrapping_add(ALT_SIZE) == top).map(|x| x.1)
+}
+
 /// True when `rsp` is on the stack of the fiber running on this thread.
 #[inline]
 pub fn in_fiber_stack(rsp: u64) -> bool {
@@ -518,6 +542,7 @@ sysv! {
         });
         let Some((lo, hi, report)) = ok else { return ERR_STATE };
         if let Some(r) = report { crate::error!("{r}"); }
+        crate::jobtrace::switch(cur, fiber);
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         let rsp = claim(fiber);

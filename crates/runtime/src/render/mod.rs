@@ -37,6 +37,7 @@ pub mod pixels;
 pub mod pool;
 pub mod present;
 pub mod rays;
+pub mod registers;
 pub mod results;
 pub mod statics;
 pub mod swizzle_tables;
@@ -55,6 +56,7 @@ pub fn tables() -> Vec<crate::own::Replace> {
     t.extend(makers::table());
     t.extend(buffers::table());
     t.extend(statics::rows());
+    t.extend(registers::table());
     if !memory::import_all() {
         t.extend(pixels::table());
     }
@@ -620,6 +622,7 @@ pub fn status() -> String {
     }
     s += &memory::status();
     s += &made::status();
+    s += &registers::status();
     s += &files::status();
     s += &drain::status();
     s += &format!("    render: commands: {}\n", agc::tape::status());

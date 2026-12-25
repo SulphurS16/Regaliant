@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
-    /// `Table::version` when the set was bound in it (0: not begun), and which copy of the table that was.
-    pub set: u64,
+    /// Which copy of the table is bound in it.
     pub copy: usize,
     /// The queue its pool is for.
     pub queue: Queue,
@@ -209,6 +208,11 @@ fn breaks(sure: bool) -> bool {
     EVERY.is_some_and(|(only, n)| (sure || !only) && (COUNT.fetch_add(1, Relaxed) + 1).is_multiple_of(n))
 }
 
+/// What each submission waits for, while it is asked for (`agc::build::TRACE`): its number, its queue, how many recordings, for each wait the queue and the submission there.
+pub static WAITS: parking_lot::Mutex<std::collections::VecDeque<Waits>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+pub static TELL_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+type Waits = (u64, usize, usize, Vec<(usize, u64)>);
+
 impl Gpu {
     /// A recording for `queue` that `f` makes, again where the driver had no memory for it.
     pub fn surely(&'static self, queue: Queue, f: &dyn Fn(&mut Commands)) -> Result<Submission, String> {
@@ -252,10 +256,8 @@ impl Gpu {
             // (The one done with last first: those not needed any more stay behind, and go.)
             g.iter().rposition(|r| r.queue == queue && r.again == again && r.large == large).map(|i| g.remove(i))
         };
-        let r = match ready {
-            Some(r) if r.set == self.table.version() => r,
-            // (What the shared set holds was changed since: a recording it is bound in is void.)
-            Some(r) => self.begin(Some(r), queue, again, large)?,
+        let mut r = match ready {
+            Some(r) => r,
             None => {
                 let done = self.finished();
                 let free = {
@@ -265,6 +267,15 @@ impl Gpu {
                 self.begin(free, queue, again, large)?
             }
         };
+        // (**The table is bound as it is now, not when the recording was begun ahead**: a set changed since would make that void. Until 2026-12-25 it was bound then, and every change, a texture put
+        // in another's place, had all that waited begun again. While textures came in after a load that was up to 2,400 of them a few dozen times a second: the cleaner's thread never got through,
+        // more were made in their place, and the card, whose memory for commands went back and forth, took up to three times as long for a frame.)
+        let (table, copy) = self.table.set();
+        r.copy = copy;
+        for &p in points(queue) {
+            // SAFETY: a recording just begun, nothing else in it.
+            unsafe { self.dev.cmd_bind_descriptor_sets(r.raw, p, self.layout, 0, &[table], &[]) };
+        }
         Ok(Commands { gpu: self, begun: Begun(self, self.garbage.begin()), queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), set: Set::default() })
     }
 
@@ -280,17 +291,10 @@ impl Gpu {
         self.free_commands.lock().retain_mut(|x| {
             let over = x.0 <= done;
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, set: 0, copy: 0, queue: x.1.queue, again: x.1.again, large: x.1.large, used: Instant::now() });
+                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, copy: 0, queue: x.1.queue, again: x.1.again, large: x.1.large, used: Instant::now() });
             }
             !over
         });
-        // (Those begun before the table changed: again.)
-        let now = self.table.version();
-        {
-            let mut g = self.ready_commands.lock();
-            let old = (0..g.len()).rev().filter(|&i| g[i].set != now).collect::<Vec<_>>();
-            free.extend(old.into_iter().map(|i| g.remove(i)));
-        }
         let gone: Vec<Recorder> = {
             let mut g = self.ready_commands.lock();
             let idle = |r: &Recorder| r.used.elapsed() > IDLE;
@@ -320,19 +324,13 @@ impl Gpu {
                     let family = self.families[queue as usize];
                     let pool = self.patient("command pool", || self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = self.patient("commands", || self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw, set: 0, copy: 0, queue, again, large, used: Instant::now() }
+                    Recorder { pool, raw, copy: 0, queue, again, large, used: Instant::now() }
                 }
             };
-            (r.set, r.again, r.large) = (self.table.version(), again, large);
-            let (table, copy) = self.table.set();
-            r.copy = copy;
+            (r.again, r.large) = (again, large);
             // (Its next submission may come before the last is done.)
             let flags = if again { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
             self.patient("begin commands", || self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(flags)))?;
-            let cmd = r.raw;
-            for &p in points(queue) {
-                self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[table], &[]);
-            }
             Ok(r)
         }
     }
@@ -390,6 +388,8 @@ impl Gpu {
             if s.broken() {
                 crate::gpu_log!(2, "the driver had no memory for {many} uploads and copies of images, which are left out");
             }
+            self.work[3].fetch_add(1, Relaxed);
+            self.work[4].fetch_add(many as u64, Relaxed);
             let n = self.sent_to(Queue::Main, vec![s], 0, &[], None)?;
             self.common[0].fetch_max(n, AcqRel);
         }
@@ -421,13 +421,24 @@ impl Gpu {
         for (k, l) in self.open.lock().iter().enumerate().filter(|x| x.0 != queue as usize) {
             // (What all work may need, and what it was told to come after.)
             let v = l.iter().rev().find(|&&x| x <= after).copied().unwrap_or(0).max(self.common[k].load(Acquire));
-            if v > done {
+            // (Not what is done by now, asked of the queue itself.)
+            // SAFETY: the device's own semaphore.
+            if v > done && !unsafe { self.dev.get_semaphore_counter_value(self.timelines[k]) }.is_ok_and(|n| n >= v) {
                 waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[k]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
             }
         }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[queue as usize]).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         for s in signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        if TELL_WAITS.load(Relaxed) {
+            // (Which of the queue's own the wait is for: 0 to 3 by its line, 9 a semaphore of the window's.)
+            let l = waits.iter().map(|w| (self.timelines.iter().position(|t| *t == w.semaphore).unwrap_or(9), w.value)).collect();
+            let mut g = WAITS.lock();
+            g.push_back((n, queue as usize, infos.len(), l));
+            if g.len() > 4096 {
+                g.pop_front();
+            }
         }
         let info = vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals);
         // (Which frame's work it is, for Reflex.)
@@ -436,6 +447,7 @@ impl Gpu {
         let info = [if self.caps.reflex && frame != 0 { info.push_next(&mut belongs) } else { info }];
         // SAFETY: the queue is held; the recordings are finished, and submitted once but for those begun for more.
         l.iter().for_each(|s| self.table.used(s.0.r.as_ref().unwrap().copy, n));
+        self.work[queue as usize].fetch_add(1, Relaxed);
         let mut r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
         // (No memory for it: nothing happened, and it may be asked again.)
         let from = Instant::now();
@@ -483,10 +495,14 @@ impl Gpu {
 
     /// The queue that puts pages behind images.
     pub(crate) fn binding<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
-        match &self.binds {
+        let t = Instant::now();
+        let r = match &self.binds {
             Some(q) => f(*q.lock()),
             None => self.with_queue(f),
-        }
+        };
+        self.work[5].fetch_add(1, Relaxed);
+        self.work[6].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        r
     }
 
     /// The queue that hands frames to the window, and whether it does nothing else.
@@ -789,23 +805,7 @@ impl Commands {
 
     /// No culling, no depth, no stencil: a plain draw of one's own.
     pub fn plain_state(&mut self) {
-        let face = crate::StencilFace { ops: [0; 3], compare: 7 };
-        let s = RasterState {
-            cull_front: false,
-            cull_back: false,
-            front_ccw: false,
-            bias: [0.0; 3],
-            depth_test: false,
-            depth_write: false,
-            depth_compare: crate::Compare::Always,
-            stencil: false,
-            stencil_read: 255,
-            stencil_write: 255,
-            front: face,
-            back: face,
-            stencil_ref: 0,
-        };
-        self.raster(&s);
+        self.raster(&RasterState::PLAIN);
         self.blend_constants([0.0; 4]);
         if self.gpu.caps.dynamic_clamp {
             self.clamp_depth(false);

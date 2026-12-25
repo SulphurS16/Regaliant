@@ -245,8 +245,10 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
     nothing_found();
 }
 
-/// The worker runs a job: its streak ends (a watcher stops watching).
-pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+/// The worker runs a job (r15): its streak ends (a watcher stops watching).
+pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
+    // SAFETY: the registers the hook hands over.
+    crate::jobtrace::run(unsafe { *regs.add(15) });
     if crate::host::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {

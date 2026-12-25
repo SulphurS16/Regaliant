@@ -192,6 +192,8 @@ struct Twin {
     /// The process's, to copy from.
     here: Arc<Import>,
     there: Arc<Import>,
+    /// How many times in a row nobody said which pieces of it are in use.
+    whole: std::sync::atomic::AtomicU32,
 }
 
 /// Bytes of the memory for what programs leave for the processor (`Space::results`).
@@ -242,6 +244,10 @@ pub struct Space {
     asks: std::sync::atomic::AtomicBool,
     /// Stretches and bytes sent over for the twins, how often there were any, the microseconds to find and record them.
     pub sent: [std::sync::atomic::AtomicU64; 4],
+    /// The twin nobody has said anything about for long (0: none).
+    pub nobodys: std::sync::atomic::AtomicU64,
+    /// Times that was looked for, microseconds, stretches of memory, bytes (`told_looks`).
+    looked: [std::sync::atomic::AtomicU64; 4],
     zero: Buffer,
     /// Where programs store what goes nowhere (the table of windows: `mem::place_store`); never read.
     sink: Buffer,
@@ -304,6 +310,8 @@ impl Space {
             used: Mutex::new(None),
             asks: Default::default(),
             sent: Default::default(),
+            nobodys: Default::default(),
+            looked: Default::default(),
             hold: Default::default(),
             zero,
             sink: gpu.buffer(64 << 10)?,
@@ -388,13 +396,13 @@ impl Space {
     /// back what the changes before it put there), and all that was submitted before comes before it. What of that failed goes to
     /// `say`.
     pub fn submit(&self, l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
-        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, true, Vec::new(), say)
+        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, &mut || true, Vec::new(), say)
     }
 
-    /// The same for a queue of the card's, once submission `after` is done as far as the others go. `follow`: what the processor
+    /// The same for a queue of the card's, once submission `after` is done as far as the others go. `follow` (asked with nobody else submitting): what the processor
     /// wrote into the twins' memory goes over (looked for in all of it: a third of a millisecond). Without it the caller knows that
     /// nothing `l` reads there is newer than the last time. `signals`: once `l` is done.
-    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: bool, signals: Vec<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: &mut dyn FnMut() -> bool, signals: Vec<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
         let _order = self.order.lock();
         if !self.gpu.caps.beside {
             // (One queue: all in one go.)
@@ -404,7 +412,7 @@ impl Space {
                 Ok(None) => {}
                 Err(e) => say(e),
             }
-            match if follow { self.follow() } else { Ok(None) } {
+            match if follow() { self.follow() } else { Ok(None) } {
                 // (Behind the changes, in front of the work.)
                 Ok(Some(s)) => l.insert(l.len() - work, s),
                 Ok(None) => {}
@@ -420,7 +428,7 @@ impl Space {
         }
         // (What the processor wrote is in memory no work under way uses: the engine gives it out anew only once that is done. So
         // it waits for nothing but `hold`.)
-        match if follow { self.follow() } else { Ok(None) } {
+        match if follow() { self.follow() } else { Ok(None) } {
             Ok(Some(s)) => drop(self.gpu.submit_for_all(Queue::Copies, vec![s], self.hold.load(std::sync::atomic::Ordering::Acquire))?),
             Ok(None) => {}
             Err(e) => say(e),
@@ -461,7 +469,7 @@ impl Space {
             return Err(e);
         }
         let (there, _) = self.owned(guest, size)?;
-        self.twins.write().push(Twin { guest, size, here, there });
+        self.twins.write().push(Twin { guest, size, here, there, whole: Default::default() });
         Ok(())
     }
 
@@ -529,14 +537,25 @@ impl Space {
             runs.clear();
             match named.iter().find(|x| x.0 == t.guest) {
                 Some(&(_, piece, bits)) => {
+                    t.whole.store(0, Relaxed);
                     for (first, n) in stretches(bits) {
                         let (a, b) = (first * piece, ((first + n) * piece).min(t.size));
                         if a < b {
+                            self.looked[2].fetch_add(1, Relaxed);
+                            self.looked[3].fetch_add(b - a, Relaxed);
                             watch(t.here.host + a, b - a, &mut runs);
                         }
                     }
                 }
-                None => watch(t.here.host, t.size, &mut runs),
+                None => {
+                    // (A block that was just made. One that stays so was given back and nobody noticed: what the engine lends out of it then is another's.)
+                    if t.whole.fetch_add(1, Relaxed) + 1 == 2000 {
+                        self.nobodys.store(t.guest, Relaxed);
+                    }
+                    self.looked[2].fetch_add(1, Relaxed);
+                    self.looked[3].fetch_add(t.size, Relaxed);
+                    watch(t.here.host, t.size, &mut runs)
+                }
             }
             if runs.is_empty() {
                 continue;
@@ -546,6 +565,8 @@ impl Space {
             self.sent[1].fetch_add(parts.iter().map(|p| p.2).sum::<u64>(), Relaxed);
             all.push((&t.here.buffer, &t.there.buffer, parts));
         }
+        self.looked[0].fetch_add(1, Relaxed);
+        self.looked[1].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
         if all.is_empty() {
             return Ok(None);
         }
@@ -1249,6 +1270,13 @@ impl Space {
     }
 
     /// For the status report: imports, their bytes, failures, mappings in the table.
+    /// How what the processor wrote was looked for (`follow`) since this was asked last.
+    pub fn told_looks(&self) -> String {
+        let n = [0, 1, 2, 3].map(|k| self.looked[k].swap(0, std::sync::atomic::Ordering::Relaxed));
+        let each = |v: u64| v as f64 / n[0].max(1) as f64;
+        format!("looked {} times for what the processor wrote, {:.0} us each, in {:.1} stretches of {:.1} MiB", n[0], each(n[1]), each(n[2]), each(n[3]) / 1048576.0)
+    }
+
     pub fn line(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
         let c = |i: usize| self.counts[i].load(Relaxed);

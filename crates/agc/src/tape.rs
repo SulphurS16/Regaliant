@@ -57,6 +57,11 @@ pub enum Op {
     /// {register, value} pairs the title keeps in its own memory at `addr` (its `Set*Indirect`
     /// calls), `n` of them, as the command processor reads them where the console runs the command.
     Pairs { space: Space, n: u32, addr: u64 },
+    /// The same with the pairs among its words, as they were when it was put here (the library's lists of registers, `render::registers` in the runtime).
+    Regs { space: Space, words: Span },
+    /// The registers of a set of drawing programs bound together, kept once for all who bind them (`bound_set`): how many pairs of the context's, the uconfig's and the SH registers, a number that stands
+    /// for these very pairs, then they.
+    Bound(&'static [u32]),
     /// The context registers back to their cleared values.
     ClearState,
     IndexBase(u64),
@@ -104,16 +109,47 @@ pub const CONTEXT_STATE: u32 = 12;
 pub const CLEAR_COLOR: u32 = 14;
 pub const CLEAR_DEPTH: u32 = 15;
 
+/// `Op::Bound`'s words before the pairs.
+pub const BOUND: usize = 5;
+
+/// What `Op::Bound`'s words hold: the number that stands for them, and the pairs of the context's, the uconfig's and the SH registers.
+#[inline]
+pub fn bound(w: &[u32]) -> Option<(u64, [&[u32]; 3])> {
+    let (head, l) = w.split_at_checked(BOUND)?;
+    let (cx, l) = l.split_at_checked(2 * head[0] as usize)?;
+    let (uc, l) = l.split_at_checked(2 * head[1] as usize)?;
+    Some((head[3] as u64 | (head[4] as u64) << 32, [cx, uc, l.get(..2 * head[2] as usize)?]))
+}
+
+/// The words of `Op::Bound` for these pairs (of the context's, the uconfig's and the SH registers), the same for all that ask for the same: they stay for good (a few thousand in a game, half a
+/// kilobyte each). (Written out with every draw until 2026-12-25: a megabyte a frame that no processor had in its cache.)
+pub fn bound_set(context: &[u32], uconfig: &[u32], sh: &[u32]) -> &'static [u32] {
+    static SETS: Mutex<BTreeMap<u64, Vec<&'static [u32]>>> = Mutex::new(BTreeMap::new());
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let hash = [context, uconfig, sh].iter().flat_map(|l| l.iter()).fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23));
+    let mut g = SETS.lock();
+    let l = g.entry(hash).or_default();
+    if let Some(s) = l.iter().find(|s| bound(s).is_some_and(|(_, x)| x == [context, uconfig, sh])) {
+        return s;
+    }
+    let n = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut w = vec![context.len() as u32 / 2, uconfig.len() as u32 / 2, sh.len() as u32 / 2, n as u32, (n >> 32) as u32];
+    [context, uconfig, sh].iter().for_each(|x| w.extend_from_slice(&x[..x.len() & !1]));
+    let s: &'static [u32] = Box::leak(w.into_boxed_slice());
+    l.push(s);
+    s
+}
+
 impl Op {
     fn span_mut(&mut self) -> Option<&mut Span> {
         match self {
-            Op::Set { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(words),
+            Op::Set { words, .. } | Op::Regs { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(words),
             _ => None,
         }
     }
     pub fn span(&self) -> Option<Span> {
         match self {
-            Op::Set { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(*words),
+            Op::Set { words, .. } | Op::Regs { words, .. } | Op::Draw { words, .. } | Op::DrawIndirect { words, .. } | Op::Effect { words, .. } | Op::Private { words, .. } => Some(*words),
             _ => None,
         }
     }
@@ -181,7 +217,11 @@ fn tally(i: usize, of: usize) {
 
 /// Room for a run's entries and words, by size, and how much of each is kept: what a run outgrew or left is
 /// the next one's, so that none begins with fresh pages of the system's.
-const ROOMS: [(usize, usize, usize); 5] = [(64, 128, 512), (256, 512, 256), (1024, 2048, 128), (4096, 8192, 64), (16384, 32768, 16)];
+const ROOMS: [(usize, usize, usize); 4] = [(32, 512, 1024), (128, 2048, 512), (512, 8192, 256), (PIECE, WORDS, 512)];
+/// A run goes no further than so many commands or words: the next begins, and none is copied for having grown large. (With the registers among the words, 2026-12-25, a pass's list came to
+/// some megabytes, copied at every doubling and in fresh pages of the system's each time.)
+const PIECE: usize = 1024;
+const WORDS: usize = 32768;
 type Room = (Vec<Entry>, Vec<u32>);
 static SPARE: [Mutex<Vec<Room>>; ROOMS.len()] = [const { Mutex::new(Vec::new()) }; ROOMS.len()];
 
@@ -200,6 +240,18 @@ fn give_back((mut e, mut w): Room) {
     if g.len() < ROOMS[k].2 {
         g.push((e, w));
     }
+}
+
+/// The line at `p` is written soon.
+#[inline(always)]
+fn soon<T>(p: *const T) {
+    // SAFETY: a hint, of any address.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_ET0 }>(p as *const i8);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 
 /// Commands written one after another, and the words they hold.
@@ -224,6 +276,9 @@ impl Run {
             self.noted.push(self.entries.len() as u32);
         }
         self.entries.push(e);
+        // (What comes next is written where another processor read last: asked for ahead, a sixth of a pass's job went into waiting for it, 2026-12-25.)
+        soon(self.entries.as_ptr().wrapping_add(self.entries.len() + 5));
+        soon(self.pool.as_ptr().wrapping_add(self.pool.len() + 40));
     }
 
     /// `words` in the pool. (The common sizes inline, without the library's copy of any size.)
@@ -251,7 +306,10 @@ impl Run {
     }
 
     fn words(&self, e: &Entry) -> &[u32] {
-        e.op.span().map_or(&[], |s| s.of(&self.pool))
+        match e.op {
+            Op::Bound(w) => w,
+            _ => e.op.span().map_or(&[], |s| s.of(&self.pool)),
+        }
     }
 }
 
@@ -274,12 +332,14 @@ struct Seg {
     start: u64,
     /// The first address past the last entry.
     end: u64,
-    /// The commands submissions took, run by run, and how many of each still stand (one at least).
-    taken: Vec<(Arc<Run>, usize)>,
+    /// The runs before the open one, how many commands of each still stand (one at least), and whether a submission took it (else it only came to its size, `PIECE`).
+    taken: Vec<(Arc<Run>, usize, bool)>,
     /// Those since.
     open: Run,
     /// The frame (`FRAMES`) in which it was begun or a submission asked for it last.
     used: u64,
+    /// So many commands lay here when its runs were cut to their size (`Seg::fit`).
+    fitted: usize,
 }
 
 impl Seg {
@@ -294,9 +354,50 @@ impl Seg {
             }
             return o[..from].binary_search_by_key(&at, |e| e.at).ok().map(|k| (self.taken.len(), k));
         }
-        let p = self.taken.partition_point(|(r, _)| r.entries[0].at <= at).checked_sub(1)?;
-        let (r, n) = &self.taken[p];
+        let p = self.taken.partition_point(|x| x.0.entries[0].at <= at).checked_sub(1)?;
+        let (r, n, _) = &self.taken[p];
         r.entries[..*n].binary_search_by_key(&at, |e| e.at).ok().map(|k| (p, k))
+    }
+
+    /// Puts a command behind the others.
+    #[inline]
+    fn push(&mut self, e: Entry, words: &[u32]) {
+        if self.open.entries.len() >= PIECE || self.open.pool.len() + words.len() > WORDS && !self.open.entries.is_empty() {
+            self.turn(false);
+        }
+        self.open.push(e, words);
+    }
+
+    /// The open run is closed, the next begins with nothing.
+    #[cold]
+    fn turn(&mut self, taken: bool) {
+        let r = std::mem::take(&mut self.open);
+        let n = r.entries.len();
+        self.taken.push((Arc::new(r), n, taken));
+    }
+
+    fn len(&self) -> usize {
+        self.open.entries.len() + self.taken.iter().map(|t| t.1).sum::<usize>()
+    }
+
+    /// Its runs with no more room than they need. (A list written once keeps what its last run had to spare for as long as the engine has it: 800 MiB of lists outside the passing memory after a few
+    /// areas, 2026-12-25.)
+    fn fit(&mut self) {
+        self.fitted = self.len();
+        let cut = |r: &mut Run| {
+            if r.entries.capacity() > r.entries.len() + r.entries.len() / 8 {
+                r.entries = r.entries.as_slice().to_vec();
+            }
+            if r.pool.capacity() > r.pool.len() + r.pool.len() / 8 {
+                r.pool = r.pool.as_slice().to_vec();
+            }
+        };
+        cut(&mut self.open);
+        // (One a submission still holds: with the next look.)
+        self.taken.iter_mut().for_each(|t| match Arc::get_mut(&mut t.0) {
+            Some(r) => cut(r),
+            None => self.fitted = usize::MAX,
+        });
     }
 
     /// The run `part` to change: one a submission still holds is copied first.
@@ -314,7 +415,7 @@ impl Seg {
         self.open.entries.truncate(k);
         self.open.noted.retain(|&i| (i as usize) < k);
         if k == 0 {
-            while let Some((r, n)) = self.taken.last_mut() {
+            while let Some((r, n, _)) = self.taken.last_mut() {
                 *n = r.entries[..*n].partition_point(|e| e.at < at);
                 if *n > 0 {
                     break;
@@ -322,7 +423,7 @@ impl Seg {
                 self.taken.pop();
             }
         }
-        let last = self.open.entries.last().or_else(|| self.taken.last().map(|(r, n)| &r.entries[*n - 1]));
+        let last = self.open.entries.last().or_else(|| self.taken.last().map(|(r, n, _)| &r.entries[*n - 1]));
         self.end = last.map_or(self.start, |e| e.end()).min(at).max(self.start);
     }
 }
@@ -332,7 +433,9 @@ type SegRef = Arc<Mutex<Seg>>;
 /// Frames of the engine's that are over (`frame_over`).
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// So many frames after a submission asked for them last, commands in passing memory go. (The engine is two or three frames ahead of who counts them.)
-const AGE: u64 = 8;
+const AGE: u64 = 4;
+/// Commands elsewhere that nobody asked for in so many are cut to their size (`Seg::fit`).
+const STILL: u64 = 30;
 /// Those no submission ever asked for go after so many.
 const NEVER_ASKED: u64 = 240;
 /// So many segments are looked at a frame: all of them within a few, and nobody who writes waits long for the index.
@@ -352,16 +455,19 @@ pub fn frame_over(passing: &[(u64, u64)]) {
         look.1 = passing.to_vec();
     }
     // (Let go outside the index's lock.)
-    let mut gone: Vec<(Vec<(Arc<Run>, usize)>, Run)> = Vec::new();
+    let mut gone: Vec<(Vec<(Arc<Run>, usize, bool)>, Run)> = Vec::new();
     let mut index = INDEX.lock();
     let (mut old, mut last, mut n) = (Vec::new(), 0, 0);
     for (&at, s) in index.range(look.0..).take(LOOKED_AT) {
         (last, n) = (at, n + 1);
-        if !passing.iter().any(|p| at >= p.0 && at < p.1) {
-            continue;
-        }
         let mut g = s.lock();
         let age = now.saturating_sub(g.used);
+        if !passing.iter().any(|p| at >= p.0 && at < p.1) {
+            if age > STILL && g.fitted != g.len() {
+                g.fit();
+            }
+            continue;
+        }
         if age > if g.open.entries.is_empty() { AGE } else { NEVER_ASKED } {
             // (A thread that wrote here last may still name it: with this end nothing continues it.)
             g.end = u64::MAX;
@@ -411,7 +517,7 @@ pub fn put(cb: u64, at: u64, dwords: u32, op: Op, words: &[u32]) {
         if s.end != at {
             return false;
         }
-        s.open.push(e, words);
+        s.push(e, words);
         s.end = end;
         true
     });
@@ -451,7 +557,7 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
     let limit = index.range(at + 1..).next().map_or(u64::MAX, |(&k, _)| k);
     {
         let mut s = seg.lock();
-        s.open.push(e, words);
+        s.push(e, words);
         s.end = end;
         s.used = FRAMES.load(Ordering::Relaxed);
     }
@@ -461,7 +567,7 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
 
 fn new_seg(index: &mut BTreeMap<u64, SegRef>, at: u64) -> SegRef {
     count(1);
-    let s = Arc::new(Mutex::new(Seg { start: at, end: at, taken: Vec::new(), open: Run::default(), used: FRAMES.load(Ordering::Relaxed) }));
+    let s = Arc::new(Mutex::new(Seg { start: at, end: at, taken: Vec::new(), open: Run::default(), used: FRAMES.load(Ordering::Relaxed), fitted: 0 }));
     index.insert(at, s.clone());
     s
 }
@@ -501,8 +607,11 @@ pub fn patch(at: u64, f: impl FnOnce(&mut Entry, &mut [u32])) -> bool {
 
 /// `patch` for an entry that was found.
 fn change(s: &mut Seg, p: usize, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
-    if p < s.taken.len() {
-        return late(s, p, k, f);
+    if let Some(t) = s.taken.get(p) {
+        if t.2 {
+            return late(s, p, k, f);
+        }
+        return apply_patch(s.run(p), k, f);
     }
     apply_patch(&mut s.open, k, f);
 }
@@ -559,7 +668,8 @@ pub fn submitted(queue: u32, ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &m
         !theirs
     });
     count_by(8, first.len() as u64);
-    valued(commands_after(first, ranges), read)
+    let at = Some(std::time::Instant::now());
+    Snapshot { at, ..valued(commands_after(first, ranges), read) }
 }
 
 /// The segment that begins last at or before `at`.
@@ -575,6 +685,23 @@ fn apply_patch(r: &mut Run, k: usize, f: impl FnOnce(&mut Entry, &mut [u32])) {
         None => &mut [],
     };
     f(e, words);
+}
+
+/// `f` for this thread's last commands, the newest first, back to its last draw or dispatch, until it answers.
+pub fn since_draw<T>(f: &mut dyn FnMut(&Entry, &[u32]) -> Option<T>) -> Option<T> {
+    CUR.with(|c| {
+        let c = c.borrow();
+        let s = c.as_ref()?.seg.lock();
+        for e in s.open.entries.iter().rev().take(400) {
+            if matches!(e.op, Op::Draw { .. } | Op::DrawIndirect { .. } | Op::Dispatch { .. } | Op::DispatchIndirect { .. }) {
+                return None;
+            }
+            if let Some(x) = f(e, s.open.words(e)) {
+                return Some(x);
+            }
+        }
+        None
+    })
 }
 
 /// Replaces the command at `at` with `op` and its words (`dwords` its new length: a draw that grows
@@ -749,6 +876,8 @@ pub struct Snapshot {
     pub tag: u64,
     /// Which of the game's frames it is of, by the submitter's count (`build::Host::flipped`).
     pub frame: u64,
+    /// When it was submitted.
+    pub at: Option<std::time::Instant>,
 }
 
 impl Snapshot {
@@ -808,6 +937,8 @@ impl Snapshot {
                 let t: [u64; 5] = match e.op {
                     Op::Set { space, reg, filled, index, .. } => [0, space_number(space) as u64, reg as u64, filled as u64, index as u64],
                     Op::Pairs { space, n, addr } => [1, space_number(space) as u64, n as u64, addr, 0],
+                    Op::Regs { space, .. } => [15, space_number(space) as u64, 0, 0, 0],
+                    Op::Bound(_) => [16, 0, 0, 0, 0],
                     Op::ClearState => [2, 0, 0, 0, 0],
                     Op::IndexBase(a) => [3, a, 0, 0, 0],
                     Op::IndexSize(n) => [4, n as u64, 0, 0, 0],
@@ -865,6 +996,11 @@ impl Snapshot {
                     12 => Op::Effect { op: t[1] as u32, words },
                     13 => Op::Private { op: t[1] as u32, words },
                     14 => Op::Nop,
+                    15 => Op::Regs { space: space_of(t[1] as u32)?, words },
+                    16 => {
+                        let (_, [context, uconfig, sh]) = bound(&w)?;
+                        Op::Bound(bound_set(context, uconfig, sh))
+                    }
                     _ => return None,
                 };
                 let e = Entry { at, dwords, op };
@@ -901,7 +1037,13 @@ fn valued(mut s: Snapshot, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Sna
     s.valued = true;
     let Snapshot { lists, unread, .. } = &mut s;
     for l in lists {
-        let (mut pool, mut values) = (Vec::<u32>::new(), Vec::new());
+        // (Room for all of them at once: grown as they came, a third of a submission's time went into copying what was there already, 2026-12-25.)
+        let each = |p: &Part| p.run.entries[p.from..p.to].iter().filter_map(|e| e.op.titles(e.at)).fold((0, 0), |a, (_, n)| (a.0 + 1, a.1 + n as usize));
+        let (many, all) = l.parts.iter().map(each).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        if many == 0 {
+            continue;
+        }
+        let (mut pool, mut values) = (Vec::<u32>::with_capacity(all), Vec::with_capacity(many));
         for p in &l.parts {
             for (a, n) in p.run.entries[p.from..p.to].iter().filter_map(|e| e.op.titles(e.at)) {
                 let start = pool.len();
@@ -963,16 +1105,15 @@ fn collect(s: &mut Snapshot, addr: u64, dwords: u32, depth: u32) -> usize {
         g.used = now;
         // (What it holds so far is shared from here on, the next command begins a new run.)
         if !g.open.entries.is_empty() {
-            let r = std::mem::take(&mut g.open);
-            let n = r.entries.len();
-            g.taken.push((Arc::new(r), n));
+            g.turn(true);
         }
-        let first = g.taken.partition_point(|(r, n)| r.entries[*n - 1].at < addr);
-        for (r, n) in &g.taken[first..] {
+        let first = g.taken.partition_point(|(r, n, _)| r.entries[*n - 1].at < addr);
+        for (r, n, taken) in &mut g.taken[first..] {
             let v = &r.entries[..*n];
             if v[0].at >= end {
                 break;
             }
+            *taken = true;
             let from = if v[0].at >= addr { 0 } else { v.partition_point(|e| e.at < addr) };
             let to = if v[*n - 1].at < end { *n } else { v.partition_point(|e| e.at < end) };
             if from < to {

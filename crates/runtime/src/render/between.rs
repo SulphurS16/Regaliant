@@ -116,6 +116,8 @@ struct Room {
     own: f64,
     /// What the card takes for a frame, and for a picture between.
     work: (f64, f64),
+    /// Milliseconds of each frame the card stands still although it is what holds the engine up: until the next frame's work comes.
+    lost: f64,
 }
 
 /// Frames looked back over.
@@ -145,7 +147,8 @@ impl Room {
         let busy = card + ms(now.2 - old.2) / PAST as f64;
         self.work = (card, more);
         self.own = own_time(self.own, busy, each);
-        let right = room(self.number, self.own, (card, more), limit());
+        self.lost = lost_time(self.lost, busy, each);
+        let right = room(self.number, self.own, (card, more), self.lost, limit());
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
             self.other = None;
@@ -168,6 +171,13 @@ fn own_time(own: f64, busy: f64, each: f64) -> f64 {
     } else {
         own.min(each)
     }
+}
+
+/// What the card stands still in each frame while it is busy for most of it (`own_time`'s other side). No more than 1.5 ms: what is beyond that is the engine's own.
+/// (Without it, until 2026-12-25, the engine alone was thought to be as fast as the card's bare work: 140 frames a second in 1-2, where 104 to 115 came. So there seemed to be nothing in pictures between them, and none came,
+/// where 82 with one between each fill a display of 165 Hz.)
+fn lost_time(lost: f64, busy: f64, each: f64) -> f64 {
+    if busy < 0.7 * each { lost } else { lost * 0.9 + (each - busy).clamp(0.0, 1.5) * 0.1 }
 }
 
 /// The most pictures a second: the limit that is set, and the display's own rate (every picture is on it for a refresh at least: `present::how`).
@@ -196,7 +206,7 @@ pub fn least_apart() -> Duration {
     }
 }
 
-/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between, and
+/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between and stands still for `lost` a frame, and
 /// no more than `limit` a second are shown. One more is right
 /// - where nearly a third more pictures are shown with it,
 /// - and where neither the card's work for it nor the limit's share hold the engine's own frames up much (an eighth longer at most), or they
@@ -204,10 +214,10 @@ pub fn least_apart() -> Duration {
 ///   another port, 2026-12-23), and 82 with one between fill a 165 Hz display evenly, where 90 alone come after one refresh and after two by turns.
 ///
 /// What there is `now` stays where it wouldn't come: the number is not to change all the time.
-fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
-    let own = own.max(work.0);
+fn room(now: usize, own: f64, work: (f64, f64), lost: f64, limit: f64) -> usize {
+    let own = own.max(work.0 + lost);
     // The engine's own frame with so many between: by the card's work, and held for the limit; what is shown then.
-    let with = |n: usize| own.max(work.0 + n as f64 * work.1).max((n + 1) as f64 * 1e3 / limit);
+    let with = |n: usize| own.max(work.0 + n as f64 * work.1 + lost).max((n + 1) as f64 * 1e3 / limit);
     let shown = |n: usize| (n + 1) as f64 / with(n);
     let right = |n: usize| {
         let (more, longer, least) = if n > now { (1.3, 1.12, 16.9) } else { (1.12, 1.3, 17.6) };
@@ -2600,8 +2610,12 @@ pub fn status() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{opened, own_time, patient, room, wider};
+    use super::{lost_time, opened, own_time, patient, wider};
     use std::time::Duration;
+
+    fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
+        super::room(now, own, work, 0.0, limit)
+    }
 
     #[test]
     fn slow_frames_leave_time_to_wait() {
@@ -2624,6 +2638,20 @@ mod tests {
         // An engine that gets slower by itself is seen to.
         (0..60).for_each(|_| own = own_time(own, 30.0, 60.0));
         assert!((own - 60.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_card_that_stands_still_between_two_frames() {
+        // World 1-2 on a 4090 at 165 Hz (2026-12-25): frames 8.7 ms apart, the card at work for 7.1 of them and for 4.3 more with a picture between; 5 ms once, in a loading screen.
+        let mut lost = 0.0;
+        (0..60).for_each(|_| lost = lost_time(lost, 7.1, 8.7));
+        assert!((lost - 1.5).abs() < 0.01);
+        assert_eq!([super::room(0, 5.0, (7.1, 4.3), 0.0, 165.0), super::room(0, 5.0, (7.1, 4.3), lost, 165.0)], [0, 1]);
+        // It stays: with it the engine is held for the display.
+        (0..60).for_each(|_| lost = lost_time(lost, 11.4, 12.4));
+        assert_eq!(super::room(1, 5.0, (7.1, 4.3), lost, 165.0), 1);
+        // An engine that holds itself up says nothing about the card.
+        assert_eq!(lost_time(1.0, 4.0, 8.0), 1.0);
     }
 
     #[test]

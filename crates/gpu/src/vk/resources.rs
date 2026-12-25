@@ -222,9 +222,6 @@ pub(crate) struct Table {
     /// Held while the table's entries are written: a set is one object, written from several
     /// threads (textures made on the game's, entries emptied on the cleaner's).
     writes: Mutex<Changes>,
-    /// How often its fixed buffers were set (`Gpu::set_shared`, `set_globals`): their bindings may not change
-    /// under a recording the set is bound in, so that those begun before are begun again.
-    version: AtomicU64,
 }
 
 impl Table {
@@ -258,7 +255,7 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(copies).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = vec![layout; copies as usize];
             let sets = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?;
-            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default(), version: AtomicU64::new(1) })
+            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default() })
         }
     }
 
@@ -268,10 +265,6 @@ impl Table {
 
     fn of(&self, first: u32) -> &Mutex<Places> {
         if first >= self.size - HIGH_ENTRIES.min(self.size / 2) { &self.high } else { &self.images }
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
     }
 
     /// The copy recordings bind now, and its number (`used`).
@@ -424,15 +417,13 @@ impl Gpu {
         self.set_fixed(vk::WriteDescriptorSet::default().dst_binding(GLOBALS).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info));
     }
 
-    /// Writes a binding that isn't `UPDATE_AFTER_BIND`: once the device is done with all submitted, the set bound anew
-    /// in every recording from here on. (Until 2026-12-22 recordings begun ahead kept the set as it was bound: on
-    /// NVIDIA's driver their draws read the uniform buffer it had then, none.)
+    /// Writes a binding that isn't `UPDATE_AFTER_BIND`, once the device is done with all submitted. (Recordings bind the set when they are taken, `Gpu::recording`. Until 2026-12-22 those begun ahead kept
+    /// it as it was bound: on NVIDIA's driver their draws read the uniform buffer it had then, none.)
     fn set_fixed(&self, w: vk::WriteDescriptorSet) {
         self.wait(self.next_submission() - 1);
         let _w = self.table.writes.lock();
         // SAFETY: the device has finished what uses the table.
         self.table.sets.iter().for_each(|&s| unsafe { self.dev.update_descriptor_sets(&[w.dst_set(s)], &[]) });
-        self.table.version.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the device can make images of format `f` for every use in `use_` (`usage` bits), with optimal tiling.
@@ -642,7 +633,6 @@ impl Gpu {
                 w.half = std::mem::take(&mut w.waiting);
                 w.half.iter().for_each(|c| self.write(set, &c.puts));
                 self.table.now.store(other, Ordering::Release);
-                self.table.version.fetch_add(1, Ordering::Release);
             }
             turned
         };

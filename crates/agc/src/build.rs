@@ -433,8 +433,9 @@ impl Builder {
                     for &t in &d.tickets {
                         h.flip_done(t);
                     }
-                    for &(a, b) in &d.spans {
+                    for (k, &(a, b)) in d.spans.iter().enumerate() {
                         if let (Some(a), Some(b)) = (gpu.answer(gpu::Query::Time, a), gpu.answer(gpu::Query::Time, b)) {
+                            traced(&d, d.spanned.get(k).copied().unwrap_or(k), [a, b], gpu);
                             // (What both queues worked on at once counts once.)
                             let mut to = covered.lock();
                             count.card.fetch_add((b.saturating_sub(a.max(*to)) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
@@ -765,6 +766,7 @@ fn runs(s: &Snapshot) -> Vec<Run> {
             match e.op {
                 Op::Set { space: crate::tape::Space::Sh, reg, .. } => regs.set(crate::tape::Space::Sh, reg, w),
                 Op::Pairs { space: crate::tape::Space::Sh, n, .. } => regs.pairs(crate::tape::Space::Sh, &w[..(2 * n as usize).min(w.len())]),
+                Op::Regs { space: crate::tape::Space::Sh, .. } => regs.pairs(crate::tape::Space::Sh, w),
                 Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
                     let r = regs.compute();
                     out.push(Run { program: r.address, user: r.user, groups: if let Op::Dispatch { groups, .. } = e.op { groups[0] } else { 0 } });
@@ -791,7 +793,7 @@ fn next_program(l: &crate::tape::List, at: usize) -> Option<u64> {
                 let of = |r: u32| r.checked_sub(reg).and_then(|k| w.get(k as usize)).copied();
                 (lo, hi) = (of(COMPUTE_PGM_LO).or(lo), of(COMPUTE_PGM_LO + 1).or(hi));
             }
-            Op::Pairs { space: Sh, .. } => {
+            Op::Pairs { space: Sh, .. } | Op::Regs { space: Sh, .. } => {
                 let of = |r: u32| w.chunks_exact(2).rev().find(|p| p[0] == r).map(|p| p[1]);
                 (lo, hi) = (of(COMPUTE_PGM_LO).or(lo), of(COMPUTE_PGM_LO + 1).or(hi));
             }
@@ -948,7 +950,7 @@ impl Walker {
             self.once("kind", 1, "render: work that nobody asked about: if it belongs to the picture, pictures in between go without it");
         }
         let (again, came, mark) = u.kind.unwrap_or_default();
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark, cut: Some(std::time::Instant::now()) };
         if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open && !d.numbers.is_empty()) {
             // (What came after something behind the pictures can't be waited for by them.)
             d.open = p.after < d.numbers[0];
@@ -1157,7 +1159,7 @@ impl Walker {
             for s in &q.stack {
                 stack.push(part::<0x400>(s)?);
             }
-            let regs = Regs { sh: part(&q.sh)?, ctx: part(&q.ctx)?, uconfig: part(&q.uconfig)?, changes: 0 };
+            let regs = Regs::of(part(&q.sh)?, part(&q.ctx)?, part(&q.uconfig)?);
             self.turn += 1;
             self.queues.push(Queue {
                 state: Box::new(State { id: q.id, regs, stack, bases: q.bases, index_base: q.index_base, index_size: q.index_size, instances: q.instances }),
@@ -1225,7 +1227,7 @@ impl Walker {
                 for (e, w) in s.lists.iter().flat_map(|l| l.iter()) {
                     match e.op {
                         Op::Set { space: Space::Sh, reg, .. } => regs.set(Space::Sh, reg, w),
-                        Op::Pairs { space: Space::Sh, .. } => regs.pairs(Space::Sh, w),
+                        Op::Pairs { space: Space::Sh, .. } | Op::Regs { space: Space::Sh, .. } => regs.pairs(Space::Sh, w),
                         Op::Dispatch { .. } | Op::DispatchIndirect { .. } => {
                             let r = regs.compute();
                             if r.address != 0 && r.rsrc2 != 0 && asked.insert((r.address, r.rsrc2, r.threads)) {
@@ -1974,6 +1976,44 @@ impl Walker {
     }
 }
 
+/// When the card worked on what, piece by piece, for a look at where it stands idle: so many pieces more, the file they go to, what is written so far (the control command `spans <pieces> <file>`).
+pub static TRACE: Mutex<Option<(u32, std::path::PathBuf, String)>> = Mutex::new(None);
+
+/// With it, each step by itself: a barrier behind each of them, so that none overlaps the next (`spans <pieces> <file> steps`).
+pub static STEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn traced(d: &Done, k: usize, ticks: [u64; 2], gpu: &Gpu) {
+    let at = ticks.map(|t| (t as f64 * gpu.caps.timestamps_ns) as u64);
+    let mut g = TRACE.lock();
+    let steps: Vec<(u64, &str)> = d.times.get(k).into_iter().flatten().filter_map(|(q, what)| Some(((gpu.answer(gpu::Query::Time, *q)? as f64 * gpu.caps.timestamps_ns) as u64, what.as_str()))).collect();
+    let Some((left, file, text)) = g.as_mut() else { return };
+    // (How long before the card began with it the last of its commands came, it was cut, recorded and handed over: microseconds.)
+    let began = gpu.when(ticks[0]);
+    let way = d.when.get(k).into_iter().flatten().chain([&d.sent]).map(|t| match (began, t) {
+        (Some(b), Some(t)) => format!("{:.0}", if b >= *t { (b - *t).as_secs_f64() * 1e6 } else { -(*t - b).as_secs_f64() * 1e6 }),
+        _ => "?".into(),
+    });
+    let way: Vec<String> = way.collect();
+    *text += &format!("{} {} {} {} {} {} | {}\n", d.queue as u32, d.submission, d.pieces.get(k).copied().unwrap_or(0), at[0], at[1], d.short(k), way.join(" "));
+    let mut last = at[0];
+    for (t, what) in steps {
+        if !what.is_empty() {
+            *text += &format!("* {:.2} {what}\n", t.saturating_sub(last) as f64 / 1e3);
+        }
+        last = t;
+    }
+    *left -= 1;
+    if *left == 0 {
+        STEPS.store(false, Relaxed);
+        gpu::TELL_WAITS.store(false, Relaxed);
+        for (n, queue, many, l) in gpu::WAITS.lock().drain(..) {
+            *text += &format!("w {n} {queue} {many} {}\n", l.iter().map(|w| format!("{}:{}", w.0, w.1)).collect::<Vec<_>>().join(" "));
+        }
+        let _ = std::fs::write(file, text);
+        *g = None;
+    }
+}
+
 /// The builder driven by hand: for frames kept on disk (`keep`). Its own thread records, unless the host asks for a crew.
 pub struct Stepper {
     w: Walker,
@@ -2053,7 +2093,7 @@ impl Stepper {
             l.insert(at, c.finish());
         }
         let mut failed = None;
-        let s = self.w.space.submit_to(Side::Main, 0, l, true, Vec::new(), &mut |e| failed = Some(e))?;
+        let s = self.w.space.submit_to(Side::Main, 0, l, &mut || true, Vec::new(), &mut |e| failed = Some(e))?;
         if !gpu.wait(s) {
             return Err("the card stopped answering in work done again".into());
         }

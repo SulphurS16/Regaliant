@@ -12,6 +12,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
+    TELL_WAITS, WAITS, WINDOW_TRY,
     MARKS,
     BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
@@ -324,6 +325,28 @@ pub struct RasterState {
     pub front: StencilFace,
     pub back: StencilFace,
     pub stencil_ref: u8,
+}
+
+impl RasterState {
+    /// Everything is drawn, nothing tested.
+    pub const PLAIN: RasterState = {
+        let face = StencilFace { ops: [0; 3], compare: 7 };
+        RasterState {
+            cull_front: false,
+            cull_back: false,
+            front_ccw: false,
+            bias: [0.0; 3],
+            depth_test: false,
+            depth_write: false,
+            depth_compare: Compare::Always,
+            stencil: false,
+            stencil_read: 255,
+            stencil_write: 255,
+            front: face,
+            back: face,
+            stencil_ref: 0,
+        }
+    };
 }
 
 /// What happens to a target when a pass begins.

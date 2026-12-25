@@ -752,15 +752,59 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 pcsettings::state_report();
                 Ok(())
             }
+            // `jobtrace <ms> <name>`: every job of the engine's workers for so long (`jobtrace`; its ends only with DS_JOB_TRACE=1).
+            "jobtrace" => {
+                let ms = parts.next().and_then(|v| v.parse().ok()).unwrap_or(120u64).min(2000);
+                crate::jobtrace::begin(ms, parts.next().unwrap_or("x"));
+                Ok(())
+            }
+            // `jobsample <seconds> <name> [<threads>]`: where the engine's jobs spend their time, or our own threads whose names begin so (`jobsample`).
+            "jobsample" => {
+                let s = parts.next().and_then(|v| v.parse().ok()).unwrap_or(5u64).min(60);
+                let name = parts.next().unwrap_or("x").to_string();
+                crate::jobsample::begin(s, &name, parts.next().unwrap_or(""));
+                Ok(())
+            }
+            // `windowtry <n>`: the window's images made anew in another way (`gpu::WINDOW_TRY`), to compare.
+            "windowtry" => {
+                gpulayer::WINDOW_TRY.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                host::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            // `masks <0|1>`: the static world's masks worked out by the card or here (`render::statics`), to compare.
+            "masks" => {
+                render::statics::choose(parts.next() != Some("0"));
+                Ok(())
+            }
+            // `registers <0|1|check>`: the library's lists of registers as they were, or straight into the renderer's list of commands (`render::registers`), to compare.
+            "registers" => {
+                render::registers::choose(parts.next().unwrap_or("1"));
+                Ok(())
+            }
+            // `spans <pieces> <name>`: when the card worked on what, piece by piece, to spans-<name>.txt in the run's folder (`agc::build::TRACE`; scripts/newr/spans.py).
+            "spans" => {
+                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(400u32).max(1);
+                let name = parts.next().unwrap_or("x").to_string();
+                if let Some(d) = RUN_DIR.get() {
+                    gpulayer::TELL_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *agc::build::TRACE.lock() = Some((n, d.join(format!("spans-{name}.txt")), String::new()));
+                    agc::build::STEPS.store(parts.next() == Some("steps"), std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            // `work [<name>]`: what the renderer did beside the drawing since the last time it was asked (`gpu::Gpu::told_work`).
+            "work" => {
+                info!("work {}: {}; {}; {}", parts.next().unwrap_or("now"), render::gpu().map_or(String::new(), |g| g.told_work()), render::present::lacked(), render::space().map_or(String::new(), |s| s.told_looks()));
+                Ok(())
+            }
+            // `cores <game> <port>`: which places of the processor the game's threads and the port's go to (`host::cpus`), nothing: as usual.
+            "cores" => host::cpus::settle(&parts.collect::<Vec<_>>().join(" ")),
             "tune" => {
                 // Measurements: `tune <switch> <value>` (`host::tune`)
                 // changes a value for the rest of the run.
                 match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
                     (Some(name), Some(v)) if host::tune::set(name, v) => {
                         info!("control: tune {name} = {v} at flip {}", host::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
-                        if name == "game_cpus" {
-                            thread::apply_guest_cpus(thread::guest_cpus());
-                        }
                         if name == "power_optout" {
                             thread::apply_power_optout(v != 0);
                         }
