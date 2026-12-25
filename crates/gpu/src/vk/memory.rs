@@ -88,6 +88,23 @@ impl Allocator {
         (self.used.load(std::sync::atomic::Ordering::Relaxed), reserved)
     }
 
+    /// The blocks by what they are: the card's own, the card's written directly, the PC's; for images or for data; their number, bytes, and the bytes in use.
+    pub fn census(&self) -> Vec<(&'static str, &'static str, usize, u64, u64)> {
+        use vk::MemoryPropertyFlags as F;
+        let mut l: std::collections::BTreeMap<(&'static str, &'static str), (usize, u64, u64)> = Default::default();
+        for b in self.blocks.lock().iter().flatten() {
+            let f = self.props.memory_types[b.ty as usize].property_flags;
+            let whose = match (f.contains(F::DEVICE_LOCAL), f.contains(F::HOST_VISIBLE)) {
+                (true, false) => "the card's",
+                (true, true) => "the card's, written directly",
+                _ => "the PC's",
+            };
+            let e = l.entry((whose, if b.linear { "data" } else { "images" })).or_default();
+            *e = (e.0 + 1, e.1 + b.size, e.2 + b.size - b.holes.iter().map(|h| h.1).sum::<u64>());
+        }
+        l.into_iter().map(|((a, b), (n, all, used))| (a, b, n, all, used)).collect()
+    }
+
     /// Memory types fit for a kind, best first.
     fn types(&self, kind: Kind, bits: u32) -> Vec<u32> {
         use vk::MemoryPropertyFlags as F;

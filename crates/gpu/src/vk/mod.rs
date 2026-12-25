@@ -904,6 +904,16 @@ impl Gpu {
         self.memory.used()
     }
 
+    /// Where the memory goes, for people: the blocks this layer has by what they are, and what the driver has of the card's beside them (pipelines, the swapchain, tables, other libraries).
+    pub fn memory_told(&self) -> String {
+        let l = self.memory.census();
+        let mib = |n: u64| n >> 20;
+        let blocks: Vec<String> = l.iter().map(|(whose, what, n, all, used)| format!("{whose} for {what} {} MiB in {n} blocks ({} in use)", mib(*all), mib(*used))).collect();
+        let card: u64 = l.iter().filter(|x| x.0 != "the PC's").map(|x| x.3).sum();
+        let rest = self.memory_share().map_or(String::new(), |(used, _)| format!("; {} MiB of the card's beside them", mib(used.saturating_sub(card))));
+        format!("{}{rest}", blocks.join(", "))
+    }
+
     /// The card's own memory: what this program has of it, and how much the system lets it have as things stand (it falls while
     /// other programs need some). None: the device doesn't say. `GPU_BUDGET_MIB=<n>`: no more than that, as on a smaller card.
     pub fn memory_share(&self) -> Option<(u64, u64)> {

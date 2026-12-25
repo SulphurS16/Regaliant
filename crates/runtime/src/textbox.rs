@@ -350,8 +350,12 @@ pub fn to_pq(bgra: &mut [u8], nits: f32) {
 mod tests {
     use super::*;
 
+    /// The language now spoken is one for the whole program: the tests that set it or go by it take turns.
+    static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn hints_are_said_part_by_part() {
+        let _t = TURN.lock();
         // (English here: every part comes out as it went in, one blank after the button.)
         assert_eq!(hint("Enter  Confirm      Esc  Cancel"), "Enter Confirm    Esc Cancel");
         assert_eq!(hint("(X) Delete    (Y) Space"), "(X) Erase    (Y) Space");
@@ -379,6 +383,7 @@ mod tests {
     /// Nothing in them is cut short in any language: measured in their fonts, at 1080 lines. (One after the other: the language spoken is the whole program's.)
     #[test]
     fn every_language_fits() {
+        let _t = TURN.lock();
         let measure = |t: &str, height: i32, face: &str| unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let f = CreateFontW(-height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as _, OUT_TT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (VARIABLE_PITCH as u32 | FF_ROMAN as u32) as _, wide(face).as_ptr());

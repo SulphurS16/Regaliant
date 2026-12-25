@@ -602,6 +602,8 @@ pub fn status() -> String {
     s += &format!("    render: commands: {}\n", agc::tape::status());
     s += &textures::status();
     s += &pool::status();
+    s += &gpu().map(|g| format!("    render: the memory: {}\n", g.memory_told())).unwrap_or_default();
+    s += &images().map(|i| i.largest(24).iter().map(|l| format!("    render: the memory: images {l}\n")).collect::<String>()).unwrap_or_default();
     s += &makers::status();
     s += &buffers::status();
     s += &pixels::status();

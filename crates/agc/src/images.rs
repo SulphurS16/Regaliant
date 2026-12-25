@@ -939,6 +939,29 @@ impl Images {
         Ok(())
     }
 
+    /// The images that aren't files' by what they are (size, slices, levels, format), the most memory first: how many, MiB, and the memory they lie at (how many places: the engine lays several
+    /// over one another, each has an image of its own here).
+    pub fn largest(&self, most: usize) -> Vec<String> {
+        type What = (u32, u32, u32, u32, u32, u32);
+        let mut l: HashMap<What, (usize, u64, std::collections::HashSet<u64>)> = HashMap::new();
+        for x in self.by_base.lock().values().flatten().filter(|x| x.written || x.target) {
+            let d = &x.image.desc;
+            let e = l.entry((d.width, d.height, d.depth, d.layers, d.mips, x.t.format as u32)).or_default();
+            e.0 += 1;
+            e.1 += x.bytes();
+            e.2.insert(x.t.base);
+        }
+        let mut l: Vec<_> = l.into_iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+        l.iter()
+            .take(most)
+            .map(|((w, h, d, layers, mips, f), (n, bytes, places))| {
+                let deep = if *d > 1 { format!("x{d}") } else if *layers > 1 { format!(" {layers} slices") } else { String::new() };
+                format!("{w}x{h}{deep}, {mips} levels, format {f}: {n} at {} places, {:.0} MiB", places.len(), *bytes as f64 / 1048576.0)
+            })
+            .collect()
+    }
+
     pub fn line(&self) -> String {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (mut live, mut looks, mut bytes) = (0, 0, [0u64; 2]);
