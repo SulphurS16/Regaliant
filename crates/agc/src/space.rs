@@ -857,7 +857,10 @@ impl Space {
         // (What waits to go there comes first: `put`.)
         self.flush()?;
         let s = self.gpu.surely(Queue::Copies, &|c| {
-            c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyFrom);
+            // (Behind the copies before it: what they brought is read here, and zeros of theirs written over.)
+            let before = if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo };
+            c.buffers(before, Access::CopyFrom);
+            c.buffers(before, Access::CopyTo);
             c.barriers();
             for (from, a, to, b, n) in l {
                 c.copy_buffer(&from.buffer, *a, &to.buffer, *b, *n);
