@@ -43,6 +43,7 @@ pub mod pixelform;
 pub mod pixels;
 pub mod pool;
 pub mod present;
+pub mod probes;
 pub mod rays;
 pub mod registers;
 pub mod results;
@@ -60,6 +61,7 @@ pub fn tables() -> Vec<crate::own::Replace> {
     let mut t = made::table();
     t.extend(drain::table());
     t.extend(files::table());
+    t.extend(probes::table());
     t.extend(makers::table());
     t.extend(buffers::table());
     t.extend(contexts::table());
@@ -741,6 +743,7 @@ pub fn status() -> String {
     s += &made::status();
     s += &registers::status();
     s += &files::status();
+    s += &probes::status();
     s += &drain::status();
     s += &format!("    render: commands: {}\n", agc::tape::status());
     s += &textures::status();

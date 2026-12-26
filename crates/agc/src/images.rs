@@ -432,7 +432,8 @@ impl Tex {
         self.slices.as_ref().map(|s| s.lock().0.iter().filter(|x| **x).count())
     }
 
-    /// Memory for slices [first, first + n), where it comes slice by slice. Those of a depth target are cleared, ahead of what is submitted from now on: what was there isn't its own.
+    /// Memory for slices [first, first + n), where it comes slice by slice. Those of a depth target, and of what programs fill bit by bit, are cleared, ahead of what is submitted from now on: what was
+    /// there isn't its own.
     pub fn bring(&self, first: u32, n: u32) -> Result<(), String> {
         let Some(s) = &self.slices else { return Ok(()) };
         let mut g = s.lock();
@@ -446,11 +447,13 @@ impl Tex {
                 let p = self.image.gpu().fill_image(&self.image, 0..self.levels, k..end)?;
                 g.1.push(p);
                 (k..end).for_each(|j| g.0[j as usize] = true);
-                if self.kind == Kind::Depth {
+                if self.kind == Kind::Depth || self.storage && !self.image.desc.format.is_block() {
                     self.image.gpu().soon(|c| {
                         c.image(&self.image, Access::Work, Access::CopyTo);
                         c.barriers();
-                        (0..self.levels).for_each(|m| c.clear_depth(&self.image, m, k, end - k, Some(0.0), None));
+                        for m in 0..self.levels {
+                            if self.kind == Kind::Depth { c.clear_depth(&self.image, m, k, end - k, Some(0.0), None) } else { c.clear_image(&self.image, m, k, end - k, [0.0; 4], false) }
+                        }
                         c.image(&self.image, Access::CopyTo, Access::Work);
                     })?;
                 }
@@ -1129,7 +1132,7 @@ impl Images {
             recast,
         };
         // (Not of small ones: each slice's smallest levels take pages of their own.)
-        let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && drop == 0 && t.width.min(t.height) >= 512;
+        let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && drop == 0 && t.width.min(t.height) >= if levels == 1 { 256 } else { 512 };
         let less = |e| if depth { Err(e) } else { self.gpu.image_in_pages(&ImageDesc { usage: usage::SAMPLED, recast: false, ..d }) };
         let in_pages = by_slices.then(|| self.gpu.image_in_pages(&d).or_else(less)).and_then(|r| {
             // (Not on this device: all slices at once.)

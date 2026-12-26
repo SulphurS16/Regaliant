@@ -111,6 +111,7 @@ pub fn gone(t: u64) {
         im.gone(&w);
     }
     OUTPUT.lock().retain(|x| x.0 != t);
+    super::probes::gone(t);
 }
 
 /// Makes the image of the T# at game address `at` (an object of the engine's, made as `how` says), without
@@ -158,7 +159,8 @@ pub fn created(t: u64, usage: u32, name: &str) {
     let stencil = (kind == Kind::Depth && pair(1) & 1 != 0).then(|| (pair(3) as u64) << 8 | ((pair(7) & 0xFF) as u64) << 40).filter(|&b| b != 0);
     // (The arrays the engine fills from files, a slice as an effect or a light comes up: `into_pool`. And its lamps' shadows, a slice for each lamp whose shadow it draws once: room for 80, 320 MiB, of
     // which a place uses some ten.)
-    let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
+    let probes = super::probes::is_ours(name);
+    let by_slices = probes || name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
     // (Where the card has little memory the effects' largest pictures do without their largest level: room for 256 of 1024x1024 takes 342 MiB, 86 without it.)
     let missing = u32::from(by_slices && kind == Kind::Sampled && super::small_card() && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| TDesc::decode(&w).width >= 1024));
     // (What is as large as the game's output and isn't one of the scene's, which are kRTT_ too: the frames for the display and the interface's own, `shown`.)
@@ -171,6 +173,14 @@ pub fn created(t: u64, usage: u32, name: &str) {
         crate::info!("render: textures: '{name}', as large as the game's output, is {:?} here", real.unwrap_or(crate::dispmode::output_size()));
     }
     make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices, real }, missing, if name.is_empty() { "a texture" } else { name });
+    if probes {
+        super::probes::made(t);
+    }
+}
+
+/// The image of the engine's texture object `t`.
+pub fn of(t: u64) -> Option<Arc<Tex>> {
+    images()?.at(TDesc::decode(&rd::<[u32; 8]>(t + DESCRIPTOR)?).base)
 }
 
 /// The interface's own layer, by its name.
