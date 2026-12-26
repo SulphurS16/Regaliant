@@ -69,6 +69,10 @@ static BLOWS: Mutex<Vec<Blow>> = Mutex::new(Vec::new());
 pub fn frame() {
     FRAME.fetch_add(1, Relaxed);
 }
+/// How many have begun.
+pub fn now() -> u64 {
+    FRAME.load(Relaxed)
+}
 
 /// The animation's events, one call for each that is on (the listener with its character at +0x10; the event: kind +0, numbers +8, the animation's moments +0x10 and +0x14, whether it begins +0x18, its
 /// window +0x20). Kinds 1 and 5 make blows, by the weapon (the slot is its second number) and by the body (its first).

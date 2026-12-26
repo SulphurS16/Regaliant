@@ -10,11 +10,15 @@ use crate::{Image, ImageDesc, ImageKind, gpu_log, usage};
 use ash::vk;
 use parking_lot::Mutex;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const PAGE: u64 = 64 << 10;
 /// Pages of a block of the device's memory.
 const BLOCK: u32 = 1024;
+/// How much the images in pages may come to in all, by their whole size: a card reads some 400 MiB of small pages as fast as any other memory, and 1 GiB 17 times slower (`examples/pagetime.rs`, an
+/// RTX 4090). What comes after that gets ordinary memory for all of it.
+pub static MOST: AtomicU64 = AtomicU64::new(400 << 20);
 /// How long a block without a page in use rests before the system gets it back.
 const REST: Duration = Duration::from_secs(10);
 
@@ -33,6 +37,16 @@ pub(crate) struct Paged {
     /// The kind of memory it takes; what its texels are.
     ty: u32,
     aspect: vk::ImageAspectFlags,
+    /// Counted among all of them (`MOST`).
+    whole: Counted,
+}
+
+/// So many bytes of the images in pages there are, as long as this is.
+struct Counted(&'static Gpu, u64);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.paged.fetch_sub(self.1, Relaxed);
+    }
 }
 
 /// Pages in a row: of block `block`, from `first` on.
@@ -209,6 +223,11 @@ impl Gpu {
             return refused(&format!("pages of {} bytes, {}x{}x{} texels", req.alignment, g.width, g.height, g.depth));
         }
         let Some(ty) = self.memory.device_type(req.memory_type_bits) else { return refused("no kind of memory fits") };
+        let whole = Counted(self, req.size);
+        let all = self.paged.fetch_add(req.size, Relaxed) + req.size;
+        if all > MOST.load(Relaxed) {
+            return refused(&format!("{} MiB in pages would be more than the card reads fast", all >> 20));
+        }
         let once = p.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
         i.paged = Some(Box::new(Paged {
             tile: [g.width, g.height],
@@ -220,6 +239,7 @@ impl Gpu {
             tails: Mutex::new(vec![false; if once { 1 } else { d.layers.max(1) as usize }]),
             ty,
             aspect,
+            whole,
         }));
         Ok(i)
     }

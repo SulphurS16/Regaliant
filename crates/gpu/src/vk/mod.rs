@@ -19,7 +19,7 @@ pub use commands::{Commands, Pass, Submission};
 pub use fault::MARKS;
 pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
-pub use pages::{Grown, Pages};
+pub use pages::{Grown, MOST as PAGES_MOST, Pages};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
@@ -106,6 +106,8 @@ pub struct Gpu {
     pub(crate) aliased: bool,
     /// Images may have their memory in pages (`pages`): the blocks it comes from, and the queue that is told, where it does nothing else.
     pub(crate) pages_on: bool,
+    /// Bytes of the images whose memory comes in pages, by their whole size (`pages::MOST`).
+    pub(crate) paged: AtomicU64,
     pub(crate) pool: pages::Pool,
     binds: Option<Mutex<vk::Queue>>,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
@@ -828,6 +830,7 @@ impl Gpu {
                 sparse,
                 aliased,
                 pages_on,
+                paged: AtomicU64::new(0),
                 pool: Default::default(),
                 binds,
                 binaries,

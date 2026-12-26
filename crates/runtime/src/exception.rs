@@ -286,6 +286,10 @@ pub fn readable(a: u64) -> bool {
     if a < 0x10000 {
         return false;
     }
+    // (The port's own map knows the game's memory without a question to Windows, which looks through all of an area's pages for an answer: milliseconds for the large ones.)
+    if crate::mem::rg_readable(a, 16) == Some(true) {
+        return true;
+    }
     unsafe {
         let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0

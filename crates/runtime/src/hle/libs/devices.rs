@@ -212,10 +212,14 @@ struct PadData {
 }
 
 /// Logs the title's pad buffers and their readers (the first eight buffer
-/// and call site pairs).
+/// and call site pairs). `DS_PAD_TRACE=1` only: **until 2026-12-26 this ran in play**, at each of the first 256 reads and every 64th after them, which is every 32nd frame. The walk through the
+/// game's stack once took 20 us. With today's memory areas it took 25 to 45 ms: a stutter three to four times a second, in the menus and in play.
 fn note_pad_buffer(data: *mut PadData, how: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_PAD_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
     static SEEN: parking_lot::Mutex<Vec<(u64, String)>> = parking_lot::Mutex::new(Vec::new());
-    // Every read at first, then every 64th (the guest unwind costs ~20 us).
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if (n >= 256 && n % 64 != 0) || SEEN.lock().len() >= 8 {

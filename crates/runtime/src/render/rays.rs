@@ -16,6 +16,8 @@ const READER: (u32, u32) = (0xa2f910, 0xa17e75);
 
 /// By slot: the label of the frame whose rays it has (0: none).
 static LABELS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Whose they are: the manager, which of its frames; in which frame of the game's they were cast.
+static CAST: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 /// Slots read, those that had to be waited for, how long in all and at most (us), given up.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -44,6 +46,21 @@ unsafe fn slot(job: u64, next: bool) -> Option<(usize, u64, usize)> {
         (1..=64).contains(&rays).then_some((k, at, rays as usize))
     }
 }
+
+/// The manager and the number of its frame.
+///
+/// # Safety
+/// As `slot`, which found it.
+unsafe fn of(job: u64) -> (u64, u64) {
+    // SAFETY: the engine's own way to it.
+    unsafe {
+        let read = |a: u64| (a as *const u64).read();
+        let manager = read(read(job + 0x18) + 0xc8);
+        (manager, ((manager + 0x260) as *const u32).read() as u64)
+    }
+}
+/// Slots that held the rays of an older frame.
+static OLD: AtomicU64 = AtomicU64::new(0);
 
 fn game(at: u32, a: u64, job: u64) {
     // SAFETY: the engine's function at its place in the module, with what it was to be called with.
@@ -136,8 +153,11 @@ extern "sysv64" fn narrow(a: u64, job: u64) {
     late();
     // SAFETY: as the engine calls it.
     if let Some((k, ..)) = unsafe { slot(job, true) } {
-        // SAFETY: the job's pointer to its frame's scene block.
-        let block = unsafe { ((job + 0x118) as *const u64).read() };
+        // SAFETY: the job's pointer to its frame's scene block; the manager `slot` went by.
+        let (block, whose) = unsafe { (((job + 0x118) as *const u64).read(), of(job)) };
+        for (c, v) in CAST[k].iter().zip([whose.0, whose.1, crate::attacks::now()]) {
+            c.store(v, Relaxed);
+        }
         LABELS[k].store(if block == 0 { 0 } else { block + 0x1a0 }, Release);
     }
     game(NARROW.0, a, job)
@@ -147,7 +167,17 @@ extern "sysv64" fn reader(a: u64, job: u64) {
     // SAFETY: as the engine calls it.
     if let Some((k, at, rays)) = unsafe { slot(job, false) } {
         COUNTS[0].fetch_add(1, Relaxed);
-        let label = LABELS[k].swap(0, AcqRel);
+        let mut label = LABELS[k].swap(0, AcqRel);
+        // SAFETY: the manager `slot` went by.
+        let whose = unsafe { of(job) };
+        let [manager, frame, when] = CAST[k].each_ref().map(|c| c.load(Relaxed));
+        let since = crate::attacks::now().wrapping_sub(when);
+        // (**Rays of the frame before, or none**: as a place begins, what stands here is the last place's. Its frame has ended and its label's memory is another's, so nothing comes any more, and until
+        // 2026-12-26 the first frames of a place waited for it in vain, a quarter of a second each. A hit names what it met by its places in lists that are gone, so nobody may have it either.)
+        if label != 0 && ((manager, frame + 1) != whose || since > 2) {
+            OLD.fetch_add(1, Relaxed);
+            label = 0;
+        }
         // SAFETY: a word of the frame's block, which stays until that frame has ended on the card.
         let there = || label != 0 && unsafe { (label as *const u32).read_volatile() } == 1;
         if !there() {
@@ -168,7 +198,7 @@ extern "sysv64" fn reader(a: u64, job: u64) {
             if !there() {
                 // (Nothing was hit then: what the counts say is another frame's.)
                 if COUNTS[4].fetch_add(1, Relaxed).is_power_of_two() {
-                    crate::warn!("render: rays: the card's answer to {rays} of them didn't come ({}): taken as none", if label == 0 { "their step wasn't seen" } else { "waited for" });
+                    crate::warn!("render: rays: the card's answer to {rays} of them didn't come ({}, cast {since} frames ago, frame {frame} of {manager:#x}, now {} of {:#x}): taken as none", if label == 0 { "not the frame before's" } else { "waited for" }, whose.1, whose.0);
                 }
                 // SAFETY: the slot's own counts, one for each ray (the reader's own way to them: 0x909940).
                 unsafe {
@@ -198,7 +228,7 @@ pub fn status() -> String {
     if n(0) == 0 {
         return String::new();
     }
-    let mut s = format!("    render: rays: read {} times, waited for {} times ({:.0} us each, {} at most), {} times without the card's answer\n", n(0), n(1), n(2) as f64 / n(1).max(1) as f64, n(3), n(4));
+    let mut s = format!("    render: rays: read {} times, waited for {} times ({:.0} us each, {} at most), {} times without the card's answer ({} of an older frame's)\n", n(0), n(1), n(2) as f64 / n(1).max(1) as f64, n(3), n(4), OLD.load(Relaxed));
     if checked() {
         let p = |k: usize| PAIRS[k].load(Relaxed);
         s += &format!("    render: rays: {} first halves, {} with their label set before; {} second halves with the card's answer, {} told of it too early\n", p(0), p(1), p(2), p(3));

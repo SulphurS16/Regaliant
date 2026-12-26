@@ -272,6 +272,12 @@ pub fn poll(path: &Path, offset: &mut u64) {
             // `latency [<name>]`: how long each part of the last frames' way to the screen took; `latency test [<times>] [<name>]` (`latency`).
             "latency" => {
                 match parts.next() {
+                    // `latency frames <name>`: the last 700 frames step by step, to frames-<name>.txt in the run's folder.
+                    Some("frames") => {
+                        if let Some(d) = RUN_DIR.get() {
+                            let _ = std::fs::write(d.join(format!("frames-{}.txt", parts.next().unwrap_or("x"))), latency::table());
+                        }
+                    }
                     Some("test") => latency::test(parts.next().and_then(|v| v.parse().ok()).unwrap_or(20), parts.next().unwrap_or("-").to_string()),
                     w => latency::command(w),
                 }

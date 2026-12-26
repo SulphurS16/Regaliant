@@ -541,6 +541,18 @@ pub fn recent() -> Option<f64> {
     (!l.is_empty()).then(|| l.iter().sum::<f64>() / l.len() as f64)
 }
 
+/// The last 700 frames step by step, for a script (`latency frames <name>`).
+pub fn table() -> String {
+    let g = FRAMES.lock();
+    let Some(first) = g.iter().rev().nth(700).or_else(|| g.front()).map(|f| (f.n, f.came)) else { return String::new() };
+    let mut s = String::from("frame\tcame (us)\tits steps behind that, in the order of `Step` (us, - none)\tthe card had worked (us)\n");
+    for f in g.iter().filter(|f| f.n >= first.0) {
+        let at: Vec<String> = f.at.iter().map(|t| t.map_or("-".into(), |t| format!("{}", t.saturating_duration_since(f.came).as_micros() as i64 - f.came.saturating_duration_since(t).as_micros() as i64))).collect();
+        s += &format!("{}\t{}\t{}\t{}\n", f.n, f.came.duration_since(first.1).as_micros(), at.join("\t"), f.card / 1000);
+    }
+    s
+}
+
 /// `latency [<a way>|<name>]` in the control file: a way is taken from now on (`auto`: the setting's), else the report under this name.
 pub fn command(w: Option<&str>) {
     match (w, WAYS.iter().find(|x| Some(x.1) == w)) {
