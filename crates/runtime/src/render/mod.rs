@@ -456,7 +456,15 @@ fn gpu_log(level: u8, text: &str) {
 pub fn init() {
     gpulayer::set_log(gpu_log);
     let _ = gpulayer::ON_LOST.set(|| {
-        let _ = std::thread::Builder::new().name("render-lost".into()).spawn(|| crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics device was lost"));
+        let _ = std::thread::Builder::new().name("render-lost".into()).spawn(|| {
+            // (The builder's threads first have to say which work the card was in. Until 2026-12-26 the program was gone before they could.)
+            let from = std::time::Instant::now();
+            while !agc::build::LOSS_TOLD.load(std::sync::atomic::Ordering::Relaxed) && from.elapsed() < std::time::Duration::from_secs(6) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics device was lost")
+        });
     });
     let validate = std::env::var("DS_RENDERER_VALIDATE").ok().as_deref() == Some("1");
     // (Diagnosis of a card that stops answering: a lower limit stops a program whose every invocation loops long, and
@@ -475,11 +483,12 @@ pub fn init() {
     if let Some(n) = std::env::var("DS_RENDER_BETWEEN").ok().and_then(|v| v.trim().parse().ok()) {
         between::set(n);
     }
-    // (`DS_RENDER_MARKS=1`: each command leaves a mark, so that a lost device says which one it was in. In every test run.)
-    gpulayer::MARKS.store(std::env::var("DS_RENDER_MARKS").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
+    // (`DS_RENDER_MARKS=1`: the card leaves a mark at each command, so that one that stands still or is lost says which one it was in. In every test run.)
+    gpulayer::MARKS.store(std::env::var("DS_RENDER_MARKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = device(&compiled, validate).and_then(|gpu| {
         upscale::opened(gpu);
+        gpu.leave_marks()?;
         default_samplers(gpu)?;
         // (`DS_RENDER_TABLE=1`: every access looked up in a table of 4 KiB pages, to compare with the windows.)
         let table = std::env::var("DS_RENDER_TABLE").is_ok_and(|v| v.trim() == "1");

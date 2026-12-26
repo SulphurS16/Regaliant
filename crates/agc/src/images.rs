@@ -380,9 +380,16 @@ pub struct Tex {
     looks: Mutex<Looks>,
     /// Views to draw into, by (level, slice, format), made when a draw first asks.
     targets: Mutex<HashMap<(u32, u32, Format), Arc<View>>>,
+    /// What goes along with it as long as anybody has it (`with`).
+    beside: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl Tex {
+    /// `x` lives as long as this does: whoever holds this for work of the card's holds that too.
+    pub(crate) fn with(&self, x: Arc<dyn std::any::Any + Send + Sync>) {
+        self.beside.lock().push(x);
+    }
+
     /// A view of level `mip`, slice `slice` to draw into, as `format` (a colour target's own where
     /// None or where the image has no texels of that size), and the view's format.
     pub fn target_view(&self, mip: u32, slice: u32, format: Option<Format>) -> Result<(Arc<View>, Format), String> {
@@ -837,7 +844,7 @@ impl Images {
         self.counts[2].fetch_add(new.len() as u64, Relaxed);
         self.counts[3].fetch_add(at, Relaxed);
         self.counts[6].fetch_add(1, Relaxed);
-        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()) });
+        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
         self.replace(old, &tex);
         Ok(tex)
     }
@@ -900,6 +907,7 @@ impl Images {
             own,
             looks: Mutex::new(Looks { all: looks, moved: None }),
             targets: Mutex::new(HashMap::new()),
+            beside: Mutex::default(),
         });
         // (After the copies in the queue: work that finds the new entries comes later still.)
         {
@@ -1101,7 +1109,7 @@ impl Images {
         })?;
         own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()) })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements

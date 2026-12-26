@@ -756,18 +756,18 @@ pub(crate) struct Done {
     pub blocks: Vec<Arc<Block>>,
 }
 
-/// A command's mark for `gpu::Commands::mark`: its piece, its place among those the piece did.
-fn mark(piece: u64, at: usize) -> u64 {
-    piece << 20 | (at as u64 & 0xF_FFFF)
+/// A command's mark for `gpu::Commands::mark`: its piece (of the last 4,096), its place among those the piece did.
+fn mark(piece: u64, at: usize) -> u32 {
+    (piece as u32) << 20 | (at as u32 & 0xF_FFFF)
 }
 
 impl Done {
     /// The command a mark stands for, if it is one of these.
-    pub fn marked(&self, mark: u64) -> Option<String> {
-        let k = self.pieces.iter().position(|&p| p == mark >> 20)?;
+    pub fn marked(&self, mark: u32) -> Option<String> {
+        let k = self.pieces.iter().position(|&p| p as u32 & 0xFFF == mark >> 20)?;
         let (did, states) = self.did.get(k)?;
         let at = (mark & 0xF_FFFF) as usize;
-        Some(format!("command {at} of piece {}, {} of {}: {}", mark >> 20, k + 1, self.pieces.len(), did.get(at).map_or("(nothing more in it)".into(), |d| d.said(states))))
+        Some(format!("command {at} of piece {}, {} of {}: {}", self.pieces[k], k + 1, self.pieces.len(), did.get(at).map_or("(nothing more in it)".into(), |d| d.said(states))))
     }
 
     /// What its piece `k` holds, in numbers: draws, dispatches, copies, clears, targets' size of the last draw, and its first command.
@@ -1207,7 +1207,7 @@ impl Shared {
                 let mut c = self.gpu.commands_again(Queue::Main)?;
                 c.buffers(Access::All, Access::All);
                 c.barriers();
-                *g = Some(c.finish());
+                *g = Some(c.finish().alone());
             }
             g.clone().unwrap()
         };
@@ -2077,6 +2077,7 @@ impl Recorder {
         if self.pass.take().is_some() {
             if let Some(c) = self.cmd.as_mut() {
                 c.end();
+                c.mark(true, mark(self.recording, self.did.len().saturating_sub(1)));
                 if self.named {
                     c.label_end();
                 }
@@ -2327,7 +2328,8 @@ impl Recorder {
             c.label(&format!("dispatch {:x}", r.address));
         }
         // (The program lives in the programs' cache as long as the builder.)
-        c.mark(mark(self.recording, self.did.len()));
+        let here = mark(self.recording, self.did.len());
+        c.mark(false, here);
         c.pipeline(pipe);
         c.words(0, &[address as u32, (address >> 32) as u32]);
         match (groups, indirect) {
@@ -2352,8 +2354,11 @@ impl Recorder {
             },
             _ => {}
         }
-        if let (true, Some(c)) = (self.named, self.cmd.as_mut()) {
-            c.label_end();
+        if let Some(c) = self.cmd.as_mut() {
+            c.mark(true, here);
+            if self.named {
+                c.label_end();
+            }
         }
         let detail = self.detail == r.address;
         self.timed(|| format!("dispatch of {:#x}{}|1", r.address, if detail { format!(" {groups:?} by {:x?}", &r.user[..user]) } else { String::new() }));
@@ -3086,7 +3091,7 @@ impl Recorder {
             c.pipeline(&r.pipe);
             self.piped = Arc::as_ptr(&r.pipe) as usize;
         }
-        c.mark(mark(self.recording, self.did.len()));
+        c.mark(false, mark(self.recording, self.did.len()));
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
         // (A direct draw's first vertex, GE_INDX_OFFSET, and its start instance.)
         let base_vertex = self.q.regs.uconfig[crate::draws::uc::GE_INDX_OFFSET as usize];

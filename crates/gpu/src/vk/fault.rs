@@ -5,7 +5,8 @@ use crate::gpu_log;
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 
 #[derive(Default)]
 pub(crate) struct Fault {
@@ -14,21 +15,42 @@ pub(crate) struct Fault {
     there: Mutex<BTreeMap<u64, (u64, &'static str, u64)>>,
     gone: Mutex<VecDeque<(u64, u64, &'static str, u64)>>,
     said: AtomicBool,
-    /// Marks in the recordings (`MARKS`, `Commands::mark`), and those the queues had come to when the device was lost.
-    pub marks: Option<ash::nv::device_diagnostic_checkpoints::Device>,
-    pub came_to: Mutex<Vec<(super::Queue, String, u64)>>,
+    /// Marks in the recordings (`MARKS`, `Commands::mark`).
+    marker: Option<ash::amd::buffer_marker::Device>,
+    /// NVIDIA's own (`MARKS` 2).
+    checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    marks: OnceLock<super::Buffer>,
 }
 
-/// Every command leaves a mark, for finding the one the device was lost in (NVIDIA's devices; `Gpu::came_to`). Set before the device is made.
-pub static MARKS: AtomicBool = AtomicBool::new(false);
+/// Every command leaves two marks the device writes itself, when it comes to it and when it is through with it: to find the one it stands still in or was lost in (`Gpu::came_to`;
+/// devices with `VK_AMD_buffer_marker`, NVIDIA's too). Set before the device is made. 0: none. 2: NVIDIA's checkpoints in their place, as until 2026-12-26: all six runs that were lost with a
+/// write to address 0 had them, in recordings that are sent more than once, and they told nothing afterwards (to try whether they are the cause).
+pub static MARKS: AtomicU32 = AtomicU32::new(0);
+
+/// How far apart a queue's marks are.
+const APART: u64 = 64;
 
 impl Fault {
     /// `known`: the device tells (`VK_EXT_device_fault`).
-    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, marks: bool) -> Fault {
+    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, marks: u32) -> Fault {
         // SAFETY: the extension's own function by its name.
         let get = known.then(|| unsafe { instance.get_device_proc_addr(dev.handle(), c"vkGetDeviceFaultInfoEXT".as_ptr()) }).flatten();
         // SAFETY: the name's own type.
-        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), marks: marks.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ..Default::default() }
+        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), marker: (marks == 1).then(|| ash::amd::buffer_marker::Device::new(instance, dev)), checkpoints: (marks == 2).then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ..Default::default() }
+    }
+
+    /// A mark of queue `queue`: `over` once all before it is done, else as soon as the queue comes to it.
+    #[inline]
+    pub fn mark(&self, cmd: vk::CommandBuffer, queue: super::Queue, over: bool, n: u32) {
+        if let Some(m) = self.checkpoints.as_ref().filter(|_| !over) {
+            // SAFETY: the recording is under way; the mark is only a number.
+            unsafe { m.cmd_set_checkpoint(cmd, n as usize as *const std::ffi::c_void) };
+        }
+        if let (Some(f), Some(b)) = (&self.marker, self.marks.get()) {
+            let stage = if over { vk::PipelineStageFlags::BOTTOM_OF_PIPE } else { vk::PipelineStageFlags::TOP_OF_PIPE };
+            // SAFETY: the recording is under way; the marks' own buffer, which is never given back.
+            unsafe { f.cmd_write_buffer_marker(cmd, stage, b.raw, (queue as u64 * 2 + over as u64) * APART, n) };
+        }
     }
     pub fn made(&self, address: u64, size: u64, what: &'static str, submitted: u64) {
         if address != 0 {
@@ -91,6 +113,10 @@ impl Gpu {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);
             }
         }
+        // (Several programs that ask for more of the card's memory than it has: the losses of 2026-12-25 and 26 came in such minutes.)
+        if let Some((used, may)) = self.memory_share() {
+            gpu_log!(2, "  this program had {} MiB of the card's memory, {} MiB may it have as things stand", used >> 20, may >> 20);
+        }
         // (Where Windows' log names an address, `ESR 0x40702c=<address / 256>` of a launch the card refused, this tells whose it was.)
         if let Some(f) = std::env::var_os("GPU_LOST_FILE") {
             let mut l: Vec<String> = self.fault.there.lock().iter().map(|(a, (n, w, s))| format!("there {a:x} {n:x} {w} {s}")).collect();
@@ -98,29 +124,31 @@ impl Gpu {
             l.push(format!("submitted {} finished {}", self.submitted.load(Relaxed), self.finished.load(Relaxed)));
             let _ = std::fs::write(f, l.join("\n"));
         }
-        if let Some(m) = &self.fault.marks {
-            let queues = *self.queue.lock();
-            for (k, q) in [super::Queue::Main, super::Queue::Beside].into_iter().zip(queues) {
-                if k != super::Queue::Main && self.there(k) == super::Queue::Main {
-                    continue;
-                }
-                // SAFETY: the queue is held by nobody now (a lost device takes no more work); room for as many as it says.
-                let l = unsafe {
-                    let mut l = vec![vk::CheckpointDataNV::default(); m.get_queue_checkpoint_data_len(q)];
-                    m.get_queue_checkpoint_data(q, &mut l);
-                    l
-                };
-                for c in &l {
-                    let (stage, mark) = (format!("{:?}", c.stage), c.p_checkpoint_marker as u64);
-                    gpu_log!(2, "  the {k:?} queue's {stage} had come to mark {mark:#x}");
-                    self.fault.came_to.lock().push((k, stage, mark));
-                }
-            }
-        }
     }
 
-    /// The marks each queue had come to when the device was lost: the queue, the stage, the mark.
-    pub fn came_to(&self) -> Vec<(super::Queue, String, u64)> {
-        self.fault.came_to.lock().clone()
+    /// From now on recordings leave marks (`MARKS`).
+    pub fn leave_marks(&'static self) -> Result<(), String> {
+        if self.fault.marker.is_some() && self.fault.marks.get().is_none() {
+            let b = self.readback_buffer(6 * APART)?;
+            // SAFETY: mapped, and as long.
+            unsafe { std::ptr::write_bytes(b.ptr(), 0, 6 * APART as usize) };
+            let _ = self.fault.marks.set(b);
+        }
+        Ok(())
+    }
+
+    /// For each queue: the mark it came to last, the last it was through with, and the last of its submissions that is done. (It can be asked while the device stands still and after it was lost.)
+    pub fn came_to(&self) -> Vec<(super::Queue, u32, u32, u64)> {
+        let mut l = Vec::new();
+        for (k, q) in [super::Queue::Main, super::Queue::Beside, super::Queue::Copies].into_iter().enumerate() {
+            if k > 0 && self.there(q) == super::Queue::Main {
+                continue;
+            }
+            // SAFETY: mapped memory of the marks' buffer, which the device may write; its own semaphore.
+            let of = |over: u64| self.fault.marks.get().map_or(0, |b| unsafe { std::ptr::read_volatile(b.ptr().add(((k as u64 * 2 + over) * APART) as usize) as *const u32) });
+            let done = unsafe { self.dev.get_semaphore_counter_value(self.timelines[k]) }.unwrap_or(0);
+            l.push((q, of(0), of(1), done));
+        }
+        l
     }
 }

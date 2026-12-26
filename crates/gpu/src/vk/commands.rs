@@ -91,6 +91,8 @@ struct Held {
     broken: bool,
     /// It was sent once.
     sent: AtomicBool,
+    /// What it names lives as long as it does (`Submission::alone`).
+    alone: AtomicBool,
 }
 unsafe impl Send for Held {}
 unsafe impl Sync for Held {}
@@ -98,6 +100,13 @@ unsafe impl Sync for Held {}
 impl Submission {
     pub fn again(&self) -> bool {
         self.0.r.as_ref().is_some_and(|r| r.again)
+    }
+
+    /// One that is kept for good, to be sent over and over, and whose maker keeps all it names as long: nothing else that is let go waits for it. (What any other that may come again names stays
+    /// until its last copy is gone.)
+    pub fn alone(self) -> Submission {
+        self.0.alone.store(true, Release);
+        self
     }
 
     /// The driver had no memory for all of it. It is left out wherever it is sent (`Gpu::submit`): whoever made it does without its work, or makes it again.
@@ -472,7 +481,10 @@ impl Gpu {
         self.submitted.store(n, Release);
         drop(q);
         for s in &l {
-            if s.0.last.swap(n, AcqRel) == 0 {
+            // (Not `swap`: one that is sent again meanwhile by another thread must not count as done earlier.)
+            // (**What one that may come again names stays until nobody has a copy of it any more** (`Begun`): until 2026-12-26 it counted as over with its first sending. What was let go between that and
+            // the next, a picture in between, was used again or gone when the card came to it.)
+            if s.0.last.fetch_max(n, AcqRel) == 0 && (!s.again() || s.0.alone.load(Acquire)) {
                 self.garbage.end(s.0.begun.1);
             }
         }
@@ -532,7 +544,7 @@ impl Commands {
         if let Err(e) = r {
             self.gpu.short("a recording", e);
         }
-        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun, broken: r.is_err(), sent: AtomicBool::new(false) }))
+        Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun, broken: r.is_err(), sent: AtomicBool::new(false), alone: AtomicBool::new(false) }))
     }
 
     pub fn gpu(&self) -> &'static Gpu {
@@ -541,13 +553,10 @@ impl Commands {
     pub(crate) fn raw(&self) -> vk::CommandBuffer {
         self.cmd
     }
-    /// Leaves `n` as a mark: what comes next was begun (`fault::MARKS`; nothing else).
+    /// Leaves `n` as a mark once the device comes here, or once it is through with all before (`over`; `fault::MARKS`, else nothing).
     #[inline]
-    pub fn mark(&mut self, n: u64) {
-        if let Some(m) = &self.gpu.fault.marks {
-            // SAFETY: the recording is under way; the mark is only a number.
-            unsafe { m.cmd_set_checkpoint(self.cmd, n as *const std::ffi::c_void) };
-        }
+    pub fn mark(&mut self, over: bool, n: u32) {
+        self.gpu.fault.mark(self.cmd, self.queue, over, n);
     }
 
     /// Runs a compute program of the port's own, with `words` as its constants.

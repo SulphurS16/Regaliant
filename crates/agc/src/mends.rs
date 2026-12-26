@@ -103,4 +103,20 @@ pub const MENDS: &[(u64, &[Mend])] = &[
     (0xb9ae_b48c_044f_6a02, &[m(0x194, V + 6, How::Slowed(417)), m(0x19c, V + 6, How::Slowed(417)), m(0x1a0, V + 6, How::Slowed(417))]),
     // particles: stepattack_aoe_burst_flesh_01 and 0 more, ring of dust
     (0xbaa7_b914_ba1d_70e2, &[m(0x194, V + 10, How::Slowed(417)), m(0x198, V + 10, How::Slowed(417)), m(0x1a0, V + 10, How::Slowed(417))]),
+    // particles: magma_drips, a drop on the arm
+    (0x2e76_ccc8_554d_51aa, &[m(0xb10, LIT, How::OverWhere(36))]),
+    // particles: magma_drips, a drop on the arm
+    (0xe555_b869_8200_0da8, &[m(0xacc, LIT, How::OverWhere(36))]),
+    // particles: magma_drips, a drop on the arm
+    (0xf3ba_f950_a03b_b219, &[m(0xba0, LIT, How::OverWhere(0))]),
+    // particles: magma_drips, a drop on the arm
+    (0x03d1_3e1e_1060_5ba3, &[m(0xb34, LIT, How::OverWhere(36))]),
+    // particles: magma_drips, a drop on the arm
+    (0x43d4_81c5_af97_6d05, &[m(0xba0, LIT, How::OverWhere(0))]),
+    // particles: magma_drips, a drop on the arm
+    (0xf0c7_f42d_c380_8be3, &[m(0xb34, LIT, How::OverWhere(36))]),
+    // particles: magma_drips, a drop on the arm
+    (0xa386_b57a_5140_fe73, &[m(0xb34, LIT, How::OverWhere(36))]),
+    // particles: magma_drips, a drop on the arm
+    (0xfb3f_c9e7_bc75_b3b1, &[m(0xae4, LIT, How::OverWhere(36))]),
 ];

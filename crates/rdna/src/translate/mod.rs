@@ -512,6 +512,8 @@ pub enum How {
     /// The same where the console's own losses are to stay: a random part of one, or half of one, by how much shorter the frame is.
     RandomShort { texel: [u8; 2] },
     HalfShort,
+    /// x / k where this register isn't 0, else x: something that begins anew with every step only there.
+    OverWhere(u8),
     /// The frame's time in a step of something that loses so many thousandths d of its speed in one of the console's frames: x (1 - d) / (1 - d k), and as it is where the frame is longer.
     Slowed(u16),
 }
@@ -1533,6 +1535,12 @@ impl<'a> T<'a> {
         };
         let r = match how {
             How::Over => e(self.b.f_div(f, None, x, k))?,
+            How::OverWhere(v) => {
+                let (there, none) = (self.vreg(v as u32)?, self.u(0));
+                let there = e(self.b.i_not_equal(self.t.bool_, None, there, none))?;
+                let o = e(self.b.f_div(f, None, x, k))?;
+                e(self.b.select(f, None, there, o, x))?
+            }
             How::Random { less, texel } => {
                 let r = self.texel_random(pc, texel)?;
                 let less = self.f(less as f32 / 10.0);

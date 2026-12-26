@@ -26,15 +26,16 @@ struct Writes {
     images: Vec<Vec<Prov>>,
 }
 
+/// (Its images and whatever its work needs live as long as the depth image, `Tex::with`, which whoever does that work again holds. Until 2026-12-26 they went with the twin, and a picture in between could
+/// still be on its way to them.)
 struct Twin {
     of: Arc<Tex>,
     /// The numbers of the table it stands at.
     at: Vec<u32>,
-    image: gpu::Image,
-    views: Vec<View>,
-    /// Over into the depth image, a level each: recorded once; what it needs.
+    image: Arc<gpu::Image>,
+    views: Arc<Vec<View>>,
+    /// Over into the depth image, a level each: recorded once.
     over: Vec<Option<Submission>>,
-    kept: Vec<Needs>,
 }
 
 /// What a level's way over needs as long as it is done again: the buffer in between, or where the twin is read and the depth image is drawn to.
@@ -215,7 +216,10 @@ impl Twin {
             }
         }
         gpu::say(0, &format!("depths: programs write the depth target at {:#x} ({}x{}): it has a twin of {} KiB", x.t.base, x.t.width, x.t.height, image.bytes() >> 10));
-        Ok(Twin { of: x.clone(), at: Vec::new(), over: (0..of.mips).map(|_| None).collect(), kept: Vec::new(), image, views })
+        let (image, views) = (Arc::new(image), Arc::new(views));
+        x.with(image.clone());
+        x.with(views.clone());
+        Ok(Twin { of: x.clone(), at: Vec::new(), over: (0..of.mips).map(|_| None).collect(), image, views })
     }
 
     /// Into the table under this number, where images are written.
@@ -253,8 +257,8 @@ impl Twin {
         c.image(depth, Access::CopyTo, Access::Work);
         c.barriers();
         c.label_end();
-        let s = c.finish();
-        self.kept.push(Needs::Buffer(between));
+        let s = c.finish().alone();
+        self.of.with(Arc::new(Needs::Buffer(between)));
         self.over[level as usize] = Some(s.clone());
         Ok(s)
     }
@@ -283,8 +287,8 @@ impl Twin {
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
-        self.kept.push(Needs::Views([from, to], slot));
-        Ok(c.finish())
+        self.of.with(Arc::new(Needs::Views([from, to], slot)));
+        Ok(c.finish().alone())
     }
 }
 

@@ -717,10 +717,14 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
-            let marks = fault::MARKS.load(Relaxed) && dhas(ash::nv::device_diagnostic_checkpoints::NAME);
-            if marks {
-                names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+            let mark = match fault::MARKS.load(Relaxed) {
+                0 => None,
+                2 => Some((2, ash::nv::device_diagnostic_checkpoints::NAME)),
+                _ => Some((1, ash::amd::buffer_marker::NAME)),
             }
+            .filter(|m| dhas(m.1));
+            names.extend(mark.map(|m| m.1.as_ptr()));
+            let marks = mark.map_or(0, |m| m.0);
             // (What the vendors' libraries ask for beyond that, where the device has it.)
             let more: Vec<CString> = extras.map(|e| e.device(instance.handle(), pdev)).unwrap_or_default();
             for e in &more {
@@ -909,6 +913,13 @@ impl Gpu {
     /// Waits until the device has finished submission `n`, which went to `queue`, and all before it there.
     pub fn wait_on(&self, queue: Queue, n: u64) -> bool {
         self.wait_for(n, Some(self.there(queue)))
+    }
+
+    /// Whether the device is through with submission `n`, which went to `queue`, and all before it there within so many milliseconds. True also where it is lost (`wait_on` says so).
+    pub fn done_within(&self, queue: Queue, n: u64, ms: u64) -> bool {
+        // SAFETY: the device's own semaphore.
+        let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timelines[self.there(queue) as usize]]).values(&[n]), ms * 1_000_000) };
+        r != Err(vk::Result::TIMEOUT)
     }
 
     /// The queue asked for, or the first in its place.

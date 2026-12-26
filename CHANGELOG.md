@@ -45,6 +45,8 @@
   often became a step back.
 - Knights and soldiers heal as slowly as on the PS5, and Ed's Grindstone repairs as much. Before, both
   changed with the frame rate.
+- Wet and dirty clothes dry again at high frame rates. Before, they never did above about 120 frames a
+  second.
 - Sliding down steep ground, the ballista, clouds of poison and acid, grass under your feet, water around
   you and tracks in soft ground behave as on the PS5 at every frame rate.
 - The camera turns after you as fast as on the PS5 when you run sideways, and no longer comes too close

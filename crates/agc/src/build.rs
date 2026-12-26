@@ -395,34 +395,38 @@ impl Builder {
         for done_rx in [Some(rx_main), gpu.caps.beside.then_some(rx_beside)].into_iter().flatten() {
             let (h, count, share, covered) = (host.clone(), counts.clone(), shared.clone(), covered.clone());
             let run = move || {
-                let mut told = 0;
-                while let Ok(d) = done_rx.recv() {
-                    let answered = gpu.wait_on(d.queue, d.submission);
-                    if !answered {
-                        // (Which of these commands the queues had come to: `gpu::MARKS`.)
-                        for (q, stage, mark) in gpu.came_to() {
-                            if let Some(s) = d.marked(mark) {
-                                h.say(2, &format!("render: the card had come to this in its {q:?} queue ({stage}), submission {}: {s}", d.submission));
-                            }
-                        }
+                // What the card is at, what the submission it isn't through with holds, and the loop watchdog's record: a program stopped there names itself.
+                let tell = |d: &Done, how: &str| {
+                    let (n, l) = d.said(48, false);
+                    let mut s = format!("render: the card {how} at submission {} of its {:?} queue, which holds {n} commands", d.submission, d.queue);
+                    for (q, came, through, done) in gpu.came_to() {
+                        let of = |m: u32| d.marked(m).unwrap_or_else(|| if m == 0 { "nothing".into() } else { format!("command {} of piece ..{:#x}, not of this submission", m & 0xF_FFFF, m >> 20) });
+                        s += &format!("\n    its {q:?} queue: done with submission {done}, came to {}; through with {}", of(came), of(through));
                     }
-                    if !answered && told < 3 {
-                        // (What it held, and the loop watchdog's record: a program stopped there names itself.)
+                    for (k, d) in l.iter().enumerate() {
+                        s += &format!("\n    {k}: {d}");
+                    }
+                    if n > 48 {
+                        s += &format!("\n    ({} more)", n - 48);
+                    }
+                    // SAFETY: the record's buffer is mapped and lives as long as the builder; the card may write it.
+                    let r: Vec<u32> = (0..rdna::translate::WATCHDOG_DWORDS as usize).map(|k| unsafe { std::ptr::read_volatile((record as *const u32).add(k)) }).collect();
+                    if r[0] != 0 {
+                        s += &format!("\n    the loop watchdog stopped {} invocations, the last of the program at {:#x}, its SGPRs {:x?}", r[0], r[1] as u64 | (r[2] as u64) << 32, &r[rdna::translate::WATCHDOG_SGPRS_AT as usize..]);
+                    }
+                    h.say(2, &s);
+                };
+                let (mut told, mut stood) = (0, 0);
+                while let Ok(d) = done_rx.recv() {
+                    // (**A card that stands still says where before the system takes it away**, which it does after two seconds or ten and then nobody can ask it any more: 2026-12-26.)
+                    if stood < 4 && !gpu.done_within(d.queue, d.submission, STANDS) {
+                        stood += 1;
+                        tell(&d, "has stood still for some seconds");
+                    }
+                    if !gpu.wait_on(d.queue, d.submission) && told < 3 {
                         told += 1;
-                        let (n, l) = d.said(48, false);
-                        let mut s = format!("render: the card stopped answering at submission {}, which holds {n} commands", d.submission);
-                        for (k, d) in l.iter().enumerate() {
-                            s += &format!("\n    {k}: {d}");
-                        }
-                        if n > 48 {
-                            s += &format!("\n    ({} more)", n - 48);
-                        }
-                        // SAFETY: the record's buffer is mapped and lives as long as the builder; the card may write it.
-                        let r: Vec<u32> = (0..rdna::translate::WATCHDOG_DWORDS as usize).map(|k| unsafe { std::ptr::read_volatile((record as *const u32).add(k)) }).collect();
-                        if r[0] != 0 {
-                            s += &format!("\n    the loop watchdog stopped {} invocations, the last of the program at {:#x}, its SGPRs {:x?}", r[0], r[1] as u64 | (r[2] as u64) << 32, &r[rdna::translate::WATCHDOG_SGPRS_AT as usize..]);
-                        }
-                        h.say(2, &s);
+                        tell(&d, "stopped answering");
+                        LOSS_TOLD.store(true, Relaxed);
                     }
                     share.ended(&d.pieces);
                     let stamps: Vec<_> = {
@@ -1983,6 +1987,12 @@ impl Walker {
         }
     }
 }
+
+/// How long a submission may take, in ms, before what it holds is told.
+const STANDS: u64 = 2500;
+
+/// What was to say about a lost device is said: the program may end.
+pub static LOSS_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// When the card worked on what, piece by piece, for a look at where it stands idle: so many pieces more, the file they go to, what is written so far (the control command `spans <pieces> <file>`).
 pub static TRACE: Mutex<Option<(u32, std::path::PathBuf, String)>> = Mutex::new(None);

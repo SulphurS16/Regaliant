@@ -79,6 +79,33 @@ unsafe fn xmm(regs: *const u64, n: u64) -> *mut f32 {
 const RBX: usize = 3;
 const RSI: usize = 6;
 
+/// Before eboot+0xeb0531, `inc eax`: how many frames ago the wet and the dirt on a body last dried by a step (every ninth, one for each body): only frames that stand for one of the console's count.
+/// # Safety
+/// `regs` as a hook gets them.
+pub extern "sysv64" fn wet_count_hook(regs: *const u64, _arg: u32) {
+    if !crate::rates::a_console_frame() {
+        // SAFETY: rax, which goes back into the register.
+        unsafe { *(regs as *mut u64) = (*regs as u32).wrapping_sub(1) as u64 };
+    }
+}
+
+/// Before eboot+0xa4aa85, `vmulss xmm0,xmm1,[r12+204h]`: how many seconds (xmm1) what is wet (+0x204 a second) and dirty (+0x208) on a body changes for, in a picture with 255 steps in all. Where it
+/// dries (below 0), a short frame's came to less than half of one of them, which is none: above 128 frames a second nobody ever got dry, above 67 nobody clean.
+/// # Safety
+/// `regs` as a hook gets them.
+pub extern "sysv64" fn wet_step_hook(regs: *const u64, _arg: u32) {
+    if crate::rates::on() {
+        // SAFETY: as `xmm` says; r12 is what this function reads those two of right behind this.
+        unsafe {
+            let of = *regs.add(12) as *const u8;
+            if [0x204, 0x208].iter().any(|&o| (of.add(o) as *const f32).read_unaligned() < 0.0) {
+                let x = xmm(regs, 1);
+                *x = x.read().max(crate::rates::CONSOLE);
+            }
+        }
+    }
+}
+
 /// So much of the way in this frame, of what is made in one of the console's.
 fn share(x: f32) -> f32 {
     if (0.0..=1.0).contains(&x) { 1.0 - (1.0 - x).powf(k()) } else { x }
