@@ -10,6 +10,34 @@ const LEVELS: u64 = 0x27F_0498;
 const BUSY: u64 = 0x7F4;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// While a place loads the loader may have more on its way than the console's (`faster <resources> <MiB> <a frame>`: to compare; 0: as the game has it): how many resources at a time, how many MiB of
+/// them, how many characters' and objects' resources are made in a frame.
+pub static FASTER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The most the loading thread has read and not yet made, in bytes: what it took from `res_maxLoadingMemoryMiB` (30) when it began (0x8ab340).
+const AHEAD: u64 = 0x2EF_9D88;
+static AHEAD_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// The loader's limits for a place that loads, or as the game has them.
+fn limits(busy: bool) {
+    use crate::pcsettings::convar::want;
+    let [n, mib, each] = std::array::from_fn(|i| if busy { FASTER[i].load(Relaxed) } else { 0 });
+    want("res_maxResourcesToLoadSimaltaneously", (n > 0).then_some(n as u32));
+    want("cp11_characters_maxNumChrResCreationsPerFrame", (each > 0).then_some(each as u32));
+    want("cp11_objects_maxNumObjResCreationsPerFrame", (each > 0).then_some(each as u32));
+    // SAFETY: a number of the game's own, which its loading thread looks at while it works.
+    unsafe {
+        let p = (base() + AHEAD) as *mut u64;
+        let now = p.read_volatile();
+        if AHEAD_OWN.load(Relaxed) == 0 && now == 30 << 20 {
+            AHEAD_OWN.store(now, Relaxed);
+        }
+        let own = AHEAD_OWN.load(Relaxed);
+        if own != 0 {
+            p.write_volatile(if mib > 0 { mib << 20 } else { own });
+        }
+    }
+}
+
 /// (`loadinglimit 1` in the control file: the limit holds while loading too, to compare.)
 pub static KEEP: AtomicBool = AtomicBool::new(false);
 /// Places loaded so far, and the milliseconds they took.
@@ -22,7 +50,8 @@ pub fn on() -> bool {
 
 /// Looked at once a frame, by the game's own thread that steps it.
 pub fn frame() {
-    static SINCE: parking_lot::Mutex<Option<(Instant, u32)>> = parking_lot::Mutex::new(None);
+    static SINCE: parking_lot::Mutex<Option<(Instant, u32, [u64; 9])>> = parking_lot::Mutex::new(None);
+    let files = || std::array::from_fn(|i| crate::hle::libs::ampr::STATS[i].load(Relaxed));
     if base() == 0 {
         return;
     }
@@ -32,21 +61,36 @@ pub fn frame() {
         l > 0x10000 && rd::<i32>(l + BUSY) != 0
     };
     let mut g = SINCE.lock();
-    if let Some((_, n)) = g.as_mut() {
+    if let Some((_, n, _)) = g.as_mut() {
         *n += 1;
     }
     if busy == ON.swap(busy, Relaxed) {
         return;
     }
     if busy {
-        *g = Some((Instant::now(), 0));
-    } else if let Some((since, n)) = g.take() {
+        *g = Some((Instant::now(), 0, files()));
+    } else if let Some((since, n, was)) = g.take() {
         let ms = since.elapsed().as_millis() as u64;
         DONE[0].fetch_add(1, Relaxed);
         DONE[1].fetch_add(ms, Relaxed);
-        crate::info!("loading: a place was there after {:.2} s, {n} frames{}", ms as f32 / 1e3, if KEEP.load(Relaxed) { ", the limit held" } else { "" });
+        let now: [u64; 9] = files();
+        let d = |i: usize| now[i].wrapping_sub(was[i]) as f64;
+        let each = d(0).max(1.0);
+        crate::info!(
+            "loading: a place was there after {:.2} s, {n} frames{}; {} files' parts read, {:.0} MiB, some read under way for {:.2} s of it, {:.2} s in reads all together; {:.1} in line before each, done {:.2} ms after it was asked for, the game's threads waited {:.2} s for them",
+            ms as f32 / 1e3,
+            if KEEP.load(Relaxed) { ", the limit held" } else { "" },
+            d(1) as u64,
+            d(2) / 1048576.0,
+            d(8) / 1e9,
+            d(3) / 1e9,
+            d(4) / each,
+            d(5) / 1e6 / each,
+            d(6) / 1e9
+        );
     }
     drop(g);
+    limits(busy);
     // (The limit steps aside, or holds again.)
     crate::pcsettings::limit(busy && !KEEP.load(Relaxed));
 }

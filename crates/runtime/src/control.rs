@@ -840,6 +840,18 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     _ => Err("usage: tune <switch> <value> (see host::tune)".into()),
                 }
             }
+            // `aprs <n>`: how many of the game's files' parts are read at once in each priority (1: one after the other, as until 2026-12-26).
+            "aprs" => {
+                hle::libs::ampr::AT_ONCE.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(8), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            // `faster <resources> <MiB> <a frame>`: the loader's limits while a place loads (`loading::FASTER`; 0: as the game has them).
+            "faster" => {
+                for x in &crate::loading::FASTER {
+                    x.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            }
             // `areas [<seconds>]`: the game's memory by the areas' names, mapped and in the PC's memory; with a time, what of it is touched meanwhile.
             "areas" => {
                 let after = parts.next().and_then(|v| v.parse().ok());

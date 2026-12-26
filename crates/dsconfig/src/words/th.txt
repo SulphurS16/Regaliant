@@ -42,6 +42,8 @@ Motion Blur Fix	แก้ไขโมชันเบลอ
 No Blur keeps everything sharp while the camera moves.	ไม่มีเบลอช่วยให้ทุกอย่างคมชัดขณะกล้องเคลื่อนไหว
 Bloom	แสงฟุ้ง
 A glow around bright lights.	แสงเรืองรอบบริเวณที่สว่างจ้า
+Depth of Field	ระยะชัดลึก
+Blurs what is out of focus in scenes.	เบลอสิ่งที่อยู่นอกโฟกัสในฉากต่าง ๆ
 Vignette	วิกเนต
 Darker corners of the picture.	ทำให้มุมภาพมืดลง
 Needs HDR turned on in the system.	ต้องเปิดใช้ HDR ในระบบก่อน
@@ -89,6 +91,7 @@ Import PS5 Saves	นำเข้าเซฟ PS5
 Takes the saves in the PS5 Saves folder at the next start.	นำเข้าไฟล์เซฟจากโฟลเดอร์ PS5 Saves เมื่อเปิดครั้งถัดไป
 # What they can be set to
 Off	ปิด
+On	เปิด
 Windowed	หน้าต่าง
 Borderless	หน้าต่างไร้ขอบ
 Fullscreen	เต็มจอ

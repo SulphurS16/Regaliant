@@ -42,6 +42,8 @@ Motion Blur Fix	Liikesumennus
 No Blur keeps everything sharp while the camera moves.	Ilman sumennusta kaikki on terävää kameran liikkuessa.
 Bloom	Bloom
 A glow around bright lights.	Hehku kirkkaiden valojen ympärillä.
+Depth of Field	Syväterävyys
+Blurs what is out of focus in scenes.	Sumentaa kohtauksissa sen, mikä ei ole tarkennettuna.
 Vignette	Vinjetointi
 Darker corners of the picture.	Kuvan kulmat tummempina.
 Needs HDR turned on in the system.	HDR pitää olla päällä järjestelmässä.
@@ -89,6 +91,7 @@ Import PS5 Saves	Tuo PS5-tallennukset
 Takes the saves in the PS5 Saves folder at the next start.	Tuo kansion PS5 Saves tallennukset seuraavassa käynnistyksessä.
 # What they can be set to
 Off	Poissa
+On	Päällä
 Windowed	Ikkunassa
 Borderless	Reunaton
 Fullscreen	Koko näyttö

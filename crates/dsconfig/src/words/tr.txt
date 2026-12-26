@@ -42,6 +42,8 @@ Motion Blur Fix	Bulanıklık Düzeltmesi
 No Blur keeps everything sharp while the camera moves.	Bulanıklık olmadan kamera hareket ederken her şey keskin kalır.
 Bloom	Işık Taşması
 A glow around bright lights.	Parlak ışıkların çevresinde parıltı.
+Depth of Field	Alan Derinliği
+Blurs what is out of focus in scenes.	Sahnelerde odak dışında kalanı bulanıklaştırır.
 Vignette	Kenar Karartma
 Darker corners of the picture.	Görüntünün koyu köşeleri.
 Needs HDR turned on in the system.	Sistemde HDR açık olmalıdır.
@@ -89,6 +91,7 @@ Import PS5 Saves	PS5 Kayıtlarını Al
 Takes the saves in the PS5 Saves folder at the next start.	Sonraki açılışta PS5 Saves klasöründeki kayıtları alır.
 # What they can be set to
 Off	Kapalı
+On	Açık
 Windowed	Pencereli
 Borderless	Çerçevesiz
 Fullscreen	Tam Ekran

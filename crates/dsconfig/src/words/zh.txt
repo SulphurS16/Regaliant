@@ -42,6 +42,8 @@ Motion Blur Fix	動態模糊修正
 No Blur keeps everything sharp while the camera moves.	無模糊可在視角移動時保持一切清晰。
 Bloom	泛光
 A glow around bright lights.	明亮光源周圍的光暈。
+Depth of Field	景深
+Blurs what is out of focus in scenes.	在場景中虛化焦點以外的部分。
 Vignette	暗角
 Darker corners of the picture.	讓畫面四角變暗。
 Needs HDR turned on in the system.	需在系統中開啟 HDR。
@@ -89,6 +91,7 @@ Import PS5 Saves	匯入 PS5 存檔
 Takes the saves in the PS5 Saves folder at the next start.	下次啟動時匯入 PS5 Saves 資料夾中的存檔。
 # What they can be set to
 Off	關閉
+On	開啟
 Windowed	非全螢幕
 Borderless	無邊全螢幕
 Fullscreen	全螢幕

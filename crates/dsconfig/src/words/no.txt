@@ -42,6 +42,8 @@ Motion Blur Fix	Bevegelsesuskarphet
 No Blur keeps everything sharp while the camera moves.	Uten uskarphet er alt skarpt mens kameraet beveger seg.
 Bloom	Bloom
 A glow around bright lights.	En glød rundt sterke lys.
+Depth of Field	Dybdeskarphet
+Blurs what is out of focus in scenes.	Gjør det som er ute av fokus uskarpt i scener.
 Vignette	Vignettering
 Darker corners of the picture.	Mørkere hjørner i bildet.
 Needs HDR turned on in the system.	Krever at HDR er slått på i systemet.
@@ -89,6 +91,7 @@ Import PS5 Saves	Hent PS5-lagringer
 Takes the saves in the PS5 Saves folder at the next start.	Henter lagringene i mappen PS5 Saves ved neste start.
 # What they can be set to
 Off	Av
+On	På
 Windowed	I vindu
 Borderless	Uten ramme
 Fullscreen	Fullskjerm

@@ -42,6 +42,8 @@ Motion Blur Fix	Corrección del desenfoque
 No Blur keeps everything sharp while the camera moves.	Sin desenfoque, todo se ve nítido mientras se mueve la cámara.
 Bloom	Resplandor (bloom)
 A glow around bright lights.	Un halo en las luces intensas.
+Depth of Field	Profundidad de campo
+Blurs what is out of focus in scenes.	Desenfoca lo que está fuera de foco en las escenas.
 Vignette	Viñeteado
 Darker corners of the picture.	Esquinas de la imagen más oscuras.
 Needs HDR turned on in the system.	Requiere activar el HDR en el sistema.
@@ -89,6 +91,7 @@ Import PS5 Saves	Importar de PS5
 Takes the saves in the PS5 Saves folder at the next start.	Toma las partidas de la carpeta PS5 Saves en el próximo inicio.
 # What they can be set to
 Off	No
+On	Sí
 Windowed	En ventana
 Borderless	Sin bordes
 Fullscreen	Pantalla completa

@@ -42,6 +42,8 @@ Motion Blur Fix	Correzione sfocatura
 No Blur keeps everything sharp while the camera moves.	Senza sfocatura tutto resta nitido mentre la visuale si muove.
 Bloom	Bagliore (bloom)
 A glow around bright lights.	Un alone attorno alle luci forti.
+Depth of Field	Profondità di campo
+Blurs what is out of focus in scenes.	Sfoca nelle scene ciò che è fuori fuoco.
 Vignette	Vignettatura
 Darker corners of the picture.	Angoli dell'immagine più scuri.
 Needs HDR turned on in the system.	Richiede l'HDR attivato nel sistema.
@@ -89,6 +91,7 @@ Import PS5 Saves	Importa da PS5
 Takes the saves in the PS5 Saves folder at the next start.	Al prossimo avvio prende i salvataggi dalla cartella PS5 Saves.
 # What they can be set to
 Off	Spento
+On	Acceso
 Windowed	In finestra
 Borderless	Senza bordi
 Fullscreen	Schermo intero

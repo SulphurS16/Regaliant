@@ -269,6 +269,7 @@ pub fn apply() {
     convar::want("doIndexBufferCulling", (!culled).then_some(0));
     convar::want("doSunShadowIndexBufferCulling", (!culled).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
+    convar::want("r_dofEnable", (get("DepthOfField") == Some(0)).then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
     convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));

@@ -82,6 +82,7 @@ pub const DEFS: &[Def] = &[
     // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a player who saw every camera move smear, issue #6, 2026-11-25. The values stay.)
     d("MouseMotionBlur", "Motion Blur Fix", "No Blur keeps everything sharp while the camera moves.", Choice(&["Game's Blur", "Reduced Blur", "No Blur"], 2)),
     d("Bloom", "Bloom", "A glow around bright lights.", Toggle(true)),
+    d("DepthOfField", "Depth of Field", "Blurs what is out of focus in scenes.", Toggle(true)),
     d("Vignette", "Vignette", "Darker corners of the picture.", Toggle(true)),
     d("HdrOutput", "HDR", "Needs HDR turned on in the system.", Choice(&["Automatic", "Off"], 0)),
     d("AspectRatio", "Aspect Ratio", "The shape of the picture, from the next start.", Choice(&["Automatic", "16:9", "16:10", "21:9", "32:9"], 1)),
@@ -120,7 +121,7 @@ pub fn def(id: &str) -> Option<&'static Def> {
 pub const TAB: &[&str] = &["WindowMode", "RenderScale", "AntiAliasing", "UpscaleMode", "FrameLimit", "FrameLimitNumber", "MouseSensitivity"];
 /// The Graphics & Display list.
 pub const GRAPHICS: &[&str] = &[
-    "QualityPreset", "FieldOfView", "CameraDistance", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "LowLatency", "MouseMotionBlur", "Bloom", "Vignette", "HdrOutput",
+    "QualityPreset", "FieldOfView", "CameraDistance", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "LowLatency", "MouseMotionBlur", "Bloom", "DepthOfField", "Vignette", "HdrOutput",
     "AspectRatio", "Monitor", "Resolution", "RefreshRate", "PerfOverlay",
 ];
 /// The Controls, Sound & Saves list.
@@ -147,7 +148,7 @@ pub const PAGES: [Page; 6] = [
     Page { name: "Display", ids: &["FrameLimit", "InBetweenFrames", "FrameGeneration", "LowLatency", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AspectRatio", "HdrOutput"] },
     Page { name: "Graphics", ids: &["QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail"] },
     Page { name: "Image", ids: &["FieldOfView", "CameraDistance", "AntiAliasing", "UpscaleMode", "DlssModel", "RenderScale", "Sharpness", "UiSize", "HudMargin", "HudArea"] },
-    Page { name: "Effects", ids: &["MouseMotionBlur", "Bloom", "Vignette"] },
+    Page { name: "Effects", ids: &["MouseMotionBlur", "Bloom", "DepthOfField", "Vignette"] },
     Page { name: "Controls", ids: &["MouseSensitivity", "MouseSensitivityY", "InvertMouseX", "InvertMouseY", "ButtonPrompts"] },
     Page { name: "General", ids: &["AudioOutput", "AudioDevice", "PadSpeaker", "MuteBackground", "PauseBackground", "PerfOverlay", "SkipIntro", "LanguageRegion"] },
 ];

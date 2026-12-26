@@ -42,6 +42,8 @@ Motion Blur Fix	Correction du flou
 No Blur keeps everything sharp while the camera moves.	Sans flou, tout reste net quand la caméra bouge.
 Bloom	Flou lumineux (bloom)
 A glow around bright lights.	Un halo autour des lumières vives.
+Depth of Field	Profondeur de champ
+Blurs what is out of focus in scenes.	Floute dans les scènes ce qui n'est pas au point.
 Vignette	Vignettage
 Darker corners of the picture.	Coins de l'image assombris.
 Needs HDR turned on in the system.	Le HDR doit être activé dans le système.
@@ -89,6 +91,7 @@ Import PS5 Saves	Importer de la PS5
 Takes the saves in the PS5 Saves folder at the next start.	Reprend au prochain démarrage les sauvegardes du dossier PS5 Saves.
 # What they can be set to
 Off	Sans
+On	Avec
 Windowed	Fenêtré
 Borderless	Sans bordure
 Fullscreen	Plein écran

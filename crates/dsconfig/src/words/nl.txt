@@ -42,6 +42,8 @@ Motion Blur Fix	Bewegingsonscherpte
 No Blur keeps everything sharp while the camera moves.	Zonder onscherpte blijft alles scherp terwijl de camera beweegt.
 Bloom	Bloom
 A glow around bright lights.	Een gloed rond felle lichten.
+Depth of Field	Scherptediepte
+Blurs what is out of focus in scenes.	Vervaagt in scènes wat buiten de focus valt.
 Vignette	Vignettering
 Darker corners of the picture.	Donkerdere hoeken van het beeld.
 Needs HDR turned on in the system.	HDR moet in het systeem aanstaan.
@@ -89,6 +91,7 @@ Import PS5 Saves	PS5-opslag importeren
 Takes the saves in the PS5 Saves folder at the next start.	Neemt bij de volgende start de opslag uit de map PS5 Saves over.
 # What they can be set to
 Off	Uit
+On	Aan
 Windowed	In venster
 Borderless	Randloos
 Fullscreen	Volledig scherm

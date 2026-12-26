@@ -42,6 +42,8 @@ Motion Blur Fix	Correção do desfoque
 No Blur keeps everything sharp while the camera moves.	Sem desfoque, tudo fica nítido enquanto a câmera se move.
 Bloom	Bloom
 A glow around bright lights.	Um brilho em volta das luzes.
+Depth of Field	Profundidade de campo
+Blurs what is out of focus in scenes.	Desfoca nas cenas o que está fora de foco.
 Vignette	Vinheta
 Darker corners of the picture.	Cantos da imagem mais escuros.
 Needs HDR turned on in the system.	Requer o HDR ligado no sistema.
@@ -89,6 +91,7 @@ Import PS5 Saves	Importar do PS5
 Takes the saves in the PS5 Saves folder at the next start.	Traz os saves da pasta PS5 Saves no próximo início.
 # What they can be set to
 Off	Desativado
+On	Ativado
 Windowed	Em janela
 Borderless	Sem bordas
 Fullscreen	Tela cheia

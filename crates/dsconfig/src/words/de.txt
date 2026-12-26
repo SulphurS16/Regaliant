@@ -42,6 +42,8 @@ Motion Blur Fix	Bewegungsunschärfe-Fix
 No Blur keeps everything sharp while the camera moves.	Ohne Unschärfe bleibt alles scharf, während sich die Kamera bewegt.
 Bloom	Bloom
 A glow around bright lights.	Ein Leuchten um helle Lichter.
+Depth of Field	Tiefenschärfe
+Blurs what is out of focus in scenes.	Macht in Szenen unscharf, was nicht im Fokus ist.
 Vignette	Vignettierung
 Darker corners of the picture.	Dunklere Ecken des Bildes.
 Needs HDR turned on in the system.	HDR muss im System eingeschaltet sein.
@@ -89,6 +91,7 @@ Import PS5 Saves	PS5-Spielstände holen
 Takes the saves in the PS5 Saves folder at the next start.	Übernimmt beim nächsten Start die Spielstände aus dem Ordner PS5 Saves.
 # What they can be set to
 Off	Aus
+On	An
 Windowed	Fenster
 Borderless	Randlos
 Fullscreen	Vollbild

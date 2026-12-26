@@ -43,6 +43,8 @@ Motion Blur Fix
 No Blur keeps everything sharp while the camera moves.
 Bloom
 A glow around bright lights.
+Depth of Field
+Blurs what is out of focus in scenes.
 Vignette
 Darker corners of the picture.
 Needs HDR turned on in the system.
@@ -90,6 +92,7 @@ Import PS5 Saves
 Takes the saves in the PS5 Saves folder at the next start.
 # What they can be set to
 Off
+On
 Windowed
 Borderless
 Fullscreen

@@ -12,7 +12,7 @@
 //! own packed encoding (the title never decodes them); records are
 //! self-describing so copies/reuse of buffers by the title stay correct.
 //!
-//! Execution: one in-order worker per submission priority. Interpretations that
+//! Execution: some workers per submission priority, whose reads overlap and whose submissions are done in order (`Line`). Interpretations that
 //! are not confirmed against the title yet are marked "unconfirmed" and their
 //! arguments are logged on first use.
 
@@ -341,29 +341,77 @@ struct Submission {
     cb: u64,
     records: Vec<u8>,
     result: u64,
+    came: std::time::Instant,
 }
 
 struct Queue {
-    pending: Mutex<VecDeque<Submission>>,
+    pending: Mutex<Line>,
+    /// There is something to do; something is done.
     cv: Condvar,
+    done: Condvar,
 }
 
-static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
+/// One priority's submissions. Several are carried out at once (`WORKERS`): their reads overlap, but they are said to be done in the order they were handed over, as if they had been one after the
+/// other. (Until 2026-12-26 they were: each file's part was asked of the disk alone.)
+#[derive(Default)]
+struct Line {
+    waiting: VecDeque<Submission>,
+    /// How many were taken from the line so far, and how many are done.
+    taken: u64,
+    over: u64,
+    /// One that maps memory or waits for something is under way: nothing behind it begins.
+    alone: bool,
+}
+
+/// How many threads a priority has, and how many of them work (`aprs <n>`: to compare).
+const WORKERS: usize = 8;
+pub static AT_ONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(WORKERS);
+
+static QUEUES: Mutex<Vec<Option<&'static Queue>>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static DONE: Mutex<Option<HashMap<u32, (i32, u32)>>> = Mutex::new(None);
 static DONE_CV: Condvar = Condvar::new();
-pub static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3]; // submissions, reads, bytes
+/// Submissions, reads, bytes; nanoseconds in reads; how many stood in line before each submission, all together; nanoseconds from being handed over to being done, all together; nanoseconds the
+/// game's threads waited for them; reads under way now, and the nanoseconds in which there were any (`loading` says what of it falls into a place's loading).
+pub static STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// Since when some read has been under way.
+static BUSY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Notes that a read begins, and that it ends.
+struct Reading(std::time::Instant);
+impl Reading {
+    fn new() -> Reading {
+        let mut g = BUSY.lock();
+        if STATS[7].fetch_add(1, Ordering::Relaxed) == 0 {
+            *g = Some(std::time::Instant::now());
+        }
+        Reading(std::time::Instant::now())
+    }
+}
+impl Drop for Reading {
+    fn drop(&mut self) {
+        STATS[3].fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let mut g = BUSY.lock();
+        if STATS[7].fetch_sub(1, Ordering::Relaxed) == 1 {
+            if let Some(t) = g.take() {
+                STATS[8].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 fn queue(prio: u32) -> &'static Queue {
     let prio = prio.min(15) as usize;
     let mut qs = QUEUES.lock();
-    while qs.len() <= prio {
-        let q: &'static Queue = Box::leak(Box::new(Queue { pending: Mutex::new(VecDeque::new()), cv: Condvar::new() }));
-        let n = qs.len();
-        crate::thread::spawn_host(&format!("apr{n}"), 1 << 20, Box::new(move || worker(n, q))).expect("apr worker thread");
-        qs.push(q);
-    }
-    qs[prio]
+    // (Its threads with its first submission: the game uses a few of them.)
+    qs.resize(16, None);
+    *qs[prio].get_or_insert_with(|| {
+        let q: &'static Queue = Box::leak(Box::new(Queue { pending: Mutex::new(Line::default()), cv: Condvar::new(), done: Condvar::new() }));
+        for k in 0..WORKERS {
+            crate::thread::spawn_host(&format!("apr{prio}-{k}"), 1 << 20, Box::new(move || worker(prio, k, q))).expect("apr worker thread");
+        }
+        q
+    })
 }
 
 fn submit(cb: u64, prio: u32, result: u64) -> Result<u32, i32> {
@@ -382,25 +430,70 @@ fn submit(cb: u64, prio: u32, result: u64) -> Result<u32, i32> {
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let q = queue(prio);
-    q.pending.lock().push_back(Submission { id, cb, records, result });
-    q.cv.notify_one();
+    {
+        let mut g = q.pending.lock();
+        STATS[4].fetch_add(g.waiting.len() as u64 + g.taken - g.over, Ordering::Relaxed);
+        g.waiting.push_back(Submission { id, cb, records, result, came: std::time::Instant::now() });
+    }
+    // (With some of them resting the one woken might be one of those.)
+    if AT_ONCE.load(Ordering::Relaxed) < WORKERS { drop(q.cv.notify_all()) } else { drop(q.cv.notify_one()) }
     Ok(id)
 }
 
-fn worker(n: usize, q: &'static Queue) {
-    crate::log::set_thread_name(&format!("apr{n}"));
+/// Whether nothing of these commands may overlap what stands before and behind them: they map memory, or wait.
+fn stands_alone(r: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < r.len() {
+        let ext = r.get(pos + 1).is_some_and(|b| b & 1 != 0);
+        pos += match r[pos] {
+            op::NOP | op::MARKER => match r.get(pos..pos + 4) {
+                Some(w) => (((u32::from_le_bytes(w.try_into().unwrap()) >> 8) as usize).max(1)) * 4,
+                None => return true,
+            },
+            op::READ => if ext { REC_READ_EXT as usize } else { REC_READ as usize },
+            op::GATHER => if ext { REC_GATHER_EXT as usize } else { REC_GATHER as usize },
+            op::SCATTER => REC_SCATTER as usize,
+            op::GATHER_SCATTER => if ext { REC_GS_EXT as usize } else { REC_GS as usize },
+            op::RESET_GS => REC_RESET_GS as usize,
+            op::WRITE_ADDR | op::WRITE_ADDR_TIME | op::WRITE_ADDR_COUNTER | op::WRITE_ADDR_COUNTER_PAIR | op::WRITE_COUNTER => REC_FIXED as usize,
+            op::KEVENT => REC_KEVENT as usize,
+            _ => return true,
+        };
+    }
+    false
+}
+
+fn worker(n: usize, k: usize, q: &'static Queue) {
+    crate::log::set_thread_name(&format!("apr{n}-{k}"));
     crate::exception::arm_watch_current_thread(false);
     loop {
-        let s = {
+        let (s, ticket, alone) = {
             let mut g = q.pending.lock();
             loop {
-                if let Some(s) = g.pop_front() {
-                    break s;
+                if !g.alone && k < AT_ONCE.load(Ordering::Relaxed).max(1) {
+                    if let Some(s) = g.waiting.pop_front() {
+                        let ticket = g.taken;
+                        g.taken += 1;
+                        g.alone = stands_alone(&s.records);
+                        // (All before it done first.)
+                        while g.alone && g.over < ticket {
+                            q.done.wait(&mut g);
+                        }
+                        break (s, ticket, g.alone);
+                    }
                 }
                 q.cv.wait(&mut g);
             }
         };
-        let (res, err_off) = execute(&s);
+        // What it reads, up to the first thing somebody may see of it; the rest in its turn.
+        let my_turn = || {
+            let mut g = q.pending.lock();
+            while g.over < ticket {
+                q.done.wait(&mut g);
+            }
+        };
+        let (res, err_off) = execute(&s, &my_turn);
+        my_turn();
         if s.result != 0 {
             unsafe {
                 wr32(s.result, res as u32);
@@ -410,8 +503,20 @@ fn worker(n: usize, q: &'static Queue) {
         if res != 0 {
             crate::warn!("apr: submission {} (cb {:#x}) failed {res:#x} at record offset {err_off:#x}", s.id, s.cb);
         }
+        STATS[5].fetch_add(s.came.elapsed().as_nanos() as u64, Ordering::Relaxed);
         DONE.lock().get_or_insert_with(HashMap::new).insert(s.id, (res, err_off));
         DONE_CV.notify_all();
+        {
+            let mut g = q.pending.lock();
+            g.over += 1;
+            if alone {
+                g.alone = false;
+            }
+        }
+        q.done.notify_all();
+        if alone {
+            q.cv.notify_all();
+        }
     }
 }
 
@@ -423,6 +528,7 @@ struct GsState {
 }
 
 fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
+    let _reading = Reading::new();
     let f = file(file_id).ok_or(EBADF)?;
     if offset.checked_add(size).is_none_or(|e| e > f.size) {
         crate::warn!("apr: read of {} [{offset:#x}+{size:#x}] past end of file ({:#x})", f.path, f.size);
@@ -489,8 +595,8 @@ fn compare(value: u64, reference: u64, cmp: u8, bits: u32) -> bool {
     }
 }
 
-/// Runs one submission. Returns (result, failing record offset).
-fn execute(s: &Submission) -> (i32, u32) {
+/// Runs one submission. Returns (result, failing record offset). `my_turn` waits until all handed over before it is done: what isn't a read comes after that.
+fn execute(s: &Submission, my_turn: &dyn Fn()) -> (i32, u32) {
     let r = &s.records;
     let mut pos = 0usize;
     let mut gs = GsState::default();
@@ -498,6 +604,9 @@ fn execute(s: &Submission) -> (i32, u32) {
         let opc = r[pos];
         let at = pos as u32;
         let take = |len: u64| r.get(pos..pos + len as usize).ok_or(EINVAL);
+        if !matches!(opc, op::NOP | op::MARKER | op::READ | op::GATHER | op::SCATTER | op::GATHER_SCATTER | op::RESET_GS) {
+            my_turn();
+        }
         let out: Result<u64, i32> = (|| {
             match opc {
                 op::NOP | op::MARKER => {
@@ -650,10 +759,12 @@ fn execute(s: &Submission) -> (i32, u32) {
 }
 
 fn wait_done(id: u32) -> Result<(i32, u32), i32> {
+    let from = std::time::Instant::now();
     let mut g = DONE.lock();
     let _w = crate::thread::waiting("apr completion", id as u64, None);
     loop {
         if let Some(r) = g.get_or_insert_with(HashMap::new).remove(&id) {
+            STATS[6].fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return Ok(r);
         }
         if id == 0 || id >= NEXT_ID.load(Ordering::Relaxed) {

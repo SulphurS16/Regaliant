@@ -42,6 +42,8 @@ Motion Blur Fix	모션 블러 조정
 No Blur keeps everything sharp while the camera moves.	블러 없음은 카메라가 움직여도 모든 것을 선명하게 유지합니다.
 Bloom	블룸
 A glow around bright lights.	밝은 빛 주위의 번짐.
+Depth of Field	피사계 심도
+Blurs what is out of focus in scenes.	장면에서 초점이 맞지 않는 곳을 흐리게 합니다.
 Vignette	비네팅
 Darker corners of the picture.	화면 모서리를 어둡게 합니다.
 Needs HDR turned on in the system.	시스템에서 HDR을 켜야 합니다.
@@ -89,6 +91,7 @@ Import PS5 Saves	PS5 저장 가져오기
 Takes the saves in the PS5 Saves folder at the next start.	다음 시작 때 PS5 Saves 폴더의 저장 데이터를 가져옵니다.
 # What they can be set to
 Off	끄기
+On	켜기
 Windowed	창 화면
 Borderless	테두리 없음
 Fullscreen	전체 화면

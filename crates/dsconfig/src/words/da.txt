@@ -42,6 +42,8 @@ Motion Blur Fix	Bevægelsessløring
 No Blur keeps everything sharp while the camera moves.	Uden sløring er alt skarpt, mens kameraet bevæger sig.
 Bloom	Bloom
 A glow around bright lights.	En glød omkring stærke lys.
+Depth of Field	Dybdeskarphed
+Blurs what is out of focus in scenes.	Slører det, der er ude af fokus i scener.
 Vignette	Vignettering
 Darker corners of the picture.	Mørkere hjørner i billedet.
 Needs HDR turned on in the system.	Kræver, at HDR er slået til i systemet.
@@ -89,6 +91,7 @@ Import PS5 Saves	Hent PS5-data
 Takes the saves in the PS5 Saves folder at the next start.	Henter de gemte data i mappen PS5 Saves ved næste start.
 # What they can be set to
 Off	Fra
+On	Til
 Windowed	I vindue
 Borderless	Uden ramme
 Fullscreen	Fuld skærm

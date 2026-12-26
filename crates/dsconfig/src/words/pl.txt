@@ -42,6 +42,8 @@ Motion Blur Fix	Poprawka rozmycia
 No Blur keeps everything sharp while the camera moves.	Bez rozmycia wszystko jest ostre, gdy kamera się porusza.
 Bloom	Poświata
 A glow around bright lights.	Poświata wokół jasnych świateł.
+Depth of Field	Głębia ostrości
+Blurs what is out of focus in scenes.	W scenach rozmywa to, co poza ostrością.
 Vignette	Winietowanie
 Darker corners of the picture.	Ciemniejsze rogi obrazu.
 Needs HDR turned on in the system.	Wymaga włączonego HDR w systemie.
@@ -89,6 +91,7 @@ Import PS5 Saves	Import zapisów z PS5
 Takes the saves in the PS5 Saves folder at the next start.	Przy następnym uruchomieniu pobiera zapisy z folderu PS5 Saves.
 # What they can be set to
 Off	Wył.
+On	Wł.
 Windowed	W oknie
 Borderless	Bez ramki
 Fullscreen	Pełny ekran

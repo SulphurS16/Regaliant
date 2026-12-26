@@ -12,13 +12,14 @@
   at high frame rates.
 - Holding a direction in a menu moves as fast as on the PS5. Before, it went up to a quarter faster at
   high frame rates.
-- The frame rate limit steps aside while an area loads.
+- Areas load about a third faster. The game's files are read several at once now, as the PS5 does, and
+  the frame rate limit steps aside meanwhile.
 - When a slow PC can't keep up with the sound, it no longer clicks.
 - What you do shows on the screen sooner. Low Latency is on from the start and works with every
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
 - Up to 2 GB less memory of the graphics card is used, and what is no longer needed is given back.
 - The first start picks the settings that suit your graphics card and screen.
-- Field of View and Camera Distance are new settings, in the game and in the launcher.
+- Field of View, Camera Distance and Depth of Field are new settings, in the game and in the launcher.
 - The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
 - On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66). Not
   yet tested on such a card.

@@ -42,6 +42,8 @@ Motion Blur Fix	Rörelseoskärpa
 No Blur keeps everything sharp while the camera moves.	Utan oskärpa är allt skarpt medan kameran rör sig.
 Bloom	Bloom
 A glow around bright lights.	Ett sken kring starka ljus.
+Depth of Field	Skärpedjup
+Blurs what is out of focus in scenes.	Gör det som är ur fokus suddigt i scener.
 Vignette	Vinjettering
 Darker corners of the picture.	Mörkare hörn i bilden.
 Needs HDR turned on in the system.	Kräver att HDR är på i systemet.
@@ -89,6 +91,7 @@ Import PS5 Saves	Hämta PS5-sparfiler
 Takes the saves in the PS5 Saves folder at the next start.	Hämtar sparfilerna i mappen PS5 Saves vid nästa start.
 # What they can be set to
 Off	Av
+On	På
 Windowed	I fönster
 Borderless	Kantlöst
 Fullscreen	Helskärm

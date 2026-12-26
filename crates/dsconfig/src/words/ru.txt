@@ -42,6 +42,8 @@ Motion Blur Fix	Уменьшение размытия
 No Blur keeps everything sharp while the camera moves.	Без размытия все остается четким при движении камеры.
 Bloom	Свечение
 A glow around bright lights.	Свечение вокруг яркого света.
+Depth of Field	Глубина резкости
+Blurs what is out of focus in scenes.	Размывает в сценах то, что не в фокусе.
 Vignette	Виньетирование
 Darker corners of the picture.	Затемняет углы картинки.
 Needs HDR turned on in the system.	Нужно включить HDR в системе.
@@ -89,6 +91,7 @@ Import PS5 Saves	Импорт с PS5
 Takes the saves in the PS5 Saves folder at the next start.	Берет сохранения из папки PS5 Saves при следующем запуске.
 # What they can be set to
 Off	Откл.
+On	Вкл.
 Windowed	В окне
 Borderless	Без рамки
 Fullscreen	Полный экран

@@ -42,6 +42,8 @@ Motion Blur Fix	モーションブラー調整
 No Blur keeps everything sharp while the camera moves.	ブラーなしでは、カメラが動いても鮮明なままです。
 Bloom	ブルーム
 A glow around bright lights.	明るい光のまわりの輝き。
+Depth of Field	被写界深度
+Blurs what is out of focus in scenes.	場面でピントの外をぼかします。
 Vignette	ビネット
 Darker corners of the picture.	画面の端を暗くします。
 Needs HDR turned on in the system.	システム側でHDRをONにしてください。
@@ -89,6 +91,7 @@ Import PS5 Saves	PS5のセーブを取り込む
 Takes the saves in the PS5 Saves folder at the next start.	次の起動時に、PS5 Savesフォルダのセーブを取り込みます。
 # What they can be set to
 Off	OFF
+On	ON
 Windowed	ウィンドウ
 Borderless	ボーダーレス
 Fullscreen	フルスクリーン
