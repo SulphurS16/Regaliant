@@ -519,6 +519,10 @@ pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
 }
 
 fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
+    // (A test, `rendernull`: nothing is drawn, so the window stands still. It had shown the last pictures by turns for as long, which looks like a camera that jerks in one place.)
+    if agc::build::NULL.load(Relaxed) {
+        return None;
+    }
     let mut g = WINDOW.try_lock_for(Duration::from_millis(1))?;
     let w = g.as_mut()?;
     // (What it is refused is looked into when the next frame asks for room.)

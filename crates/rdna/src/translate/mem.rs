@@ -126,7 +126,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
         }
         Stage::Compute => {
             let lid = tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None);
-            let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
+            let wid = if tr.wg_id.is_none() { Some(tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None)) } else { None };
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
             let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
@@ -184,7 +184,10 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     tr.set_vreg_raw(k, c)?;
                 }
             }
-            let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
+            let w = match (wid, tr.wg_id) {
+                (None, Some(w)) => w,
+                (wid, _) => e(tr.b.load(tr.t.v3u, None, wid.ok_or("a compute program without its group")?, None, []))?,
+            };
             tr.wg_id = Some(w);
             let mut s = tr.spec.user_base as u32 + tr.spec.user_sgprs as u32;
             for k in 0..3 {
@@ -222,6 +225,43 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `Spec::many`: which of the game's dispatches this group belongs to: where that one's SGPR data lies, and the group's number in it.
+pub(super) fn many(tr: &mut T) -> R<()> {
+    let ptr = tr.sgpr_ptr.ok_or("many dispatches as one, without the address of their table")?;
+    let (u, u64t, v3) = (tr.t.u32, tr.t.u64, tr.t.v3u);
+    let wid = tr.input(v3, Some(BuiltIn::WorkgroupId), None);
+    let w = e(tr.b.load(v3, None, wid, None, []))?;
+    let (one, none) = (tr.u64c(1), tr.u64c(0));
+    let low = e(tr.b.bitwise_and(u64t, None, ptr, one))?;
+    let single = e(tr.b.i_not_equal(tr.t.bool_, None, low, none))?;
+    let base = e(tr.b.i_sub(u64t, None, ptr, low))?;
+    // (One command's data: its first row is read as well, and not used.)
+    let x = e(tr.b.composite_extract(u, None, w, [0]))?;
+    let z = tr.u(0);
+    let row = e(tr.b.select(u, None, single, z, x))?;
+    let row = e(tr.b.u_convert(u64t, None, row))?;
+    let four = tr.u64c(4);
+    let off = e(tr.b.shift_left_logical(u64t, None, row, four))?;
+    let at = e(tr.b.i_add(u64t, None, base, off))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.v4u);
+    let p = e(tr.b.convert_u_to_ptr(pt, None, at))?;
+    let r = e(tr.b.load(tr.t.v4u, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(16)]))?;
+    let [lo, hi, xy, gz] = [0, 1, 2, 3].map(|k| tr.b.composite_extract(u, None, r, [k]));
+    let (lo, hi, xy, gz) = (e(lo)?, e(hi)?, e(xy)?, e(gz)?);
+    let data = u64_of(tr, lo, hi)?;
+    tr.sgpr_ptr = Some(e(tr.b.select(u64t, None, single, base, data))?);
+    let (m, k16) = (tr.u(0xFFFF), tr.u(16));
+    let gx = e(tr.b.bitwise_and(u, None, xy, m))?;
+    let gy = e(tr.b.shift_right_logical(u, None, xy, k16))?;
+    let mut g = [gx, gy, gz];
+    for (k, g) in g.iter_mut().enumerate() {
+        let own = e(tr.b.composite_extract(u, None, w, [k as u32]))?;
+        *g = e(tr.b.select(u, None, single, own, *g))?;
+    }
+    tr.wg_id = Some(e(tr.b.composite_construct(v3, None, g))?);
     Ok(())
 }
 
@@ -629,11 +669,13 @@ fn place_load_fixed(tr: &mut T, p: super::Place, w3: u32, addr: Word, n: usize) 
 /// looked up they really come, in steps of 64 KiB of the card's addresses (dword (place >> 16) % `MARK_SLOTS`; 0: nowhere).
 pub static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub const MARK_SLOTS: u32 = 1 << 24;
+/// Only pixel programs note.
+pub static MARKS_PIXELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `bytes` at `off` from a place at `dev` are read or written where `inside` holds (`MARKS`).
 fn mark(tr: &mut T, dev: Word, off: Word, inside: Word, bytes: u32) -> R<()> {
     let m = MARKS.load(std::sync::atomic::Ordering::Relaxed);
-    if m == 0 {
+    if m == 0 || MARKS_PIXELS.load(std::sync::atomic::Ordering::Relaxed) && tr.spec.stage != Stage::Fragment {
         return Ok(());
     }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
@@ -697,6 +739,7 @@ fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
     let entry = e(tr.b.load(v2, None, p, None, []))?;
     let e0 = e(tr.b.composite_extract(u, None, entry, [0]))?;
     let e1 = e(tr.b.composite_extract(u, None, entry, [1]))?;
+    let e0 = if tr.spec.heat { came(tr, w, e0)? } else { e0 };
     let m16 = tr.u(0xFFFF);
     let dhi = e(tr.b.bitwise_and(u, None, e1, m16))?;
     let low = e(tr.b.bitwise_and(u, None, lo, m16))?;
@@ -709,6 +752,46 @@ fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
     let left = e(tr.b.i_sub(u, None, bytes, low))?;
     let left = e(tr.b.select(u, None, some, left, z))?;
     Ok((dev, left))
+}
+
+/// `Spec::heat`: this program comes to window `w` of the table (from its first one on), whose entry begins with `e0`: told where it lies far from the card, else when its turn comes (`native::HEAT_AT`).
+/// Returns the entry's first word without its mark.
+fn came(tr: &mut T, w: Word, e0: Word) -> R<Word> {
+    use super::native::{HEAT_AT, HEAT_FROM, HEAT_TURNS, HEAT_WINDOWS};
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let one = tr.u(1);
+    let far = e(tr.b.bitwise_and(u, None, e0, one))?;
+    let clean = e(tr.b.i_sub(u, None, e0, far))?;
+    let (Some(turn), Some(zero)) = (tr.heat_turn, tr.zero_addr) else { return Ok(clean) };
+    if !tr.spec.tells {
+        return Ok(clean);
+    }
+    let first = tr.u(((HEAT_FROM - super::PT_BASE) >> super::WINDOW_SHIFT) as u32);
+    let k = e(tr.b.i_sub(u, None, w, first))?;
+    let (n, m, z) = (tr.u(HEAT_WINDOWS), tr.u(HEAT_TURNS - 1), tr.u(0));
+    let ours = e(tr.b.u_less_than(b, None, k, n))?;
+    let its = e(tr.b.bitwise_and(u, None, k, m))?;
+    let now = e(tr.b.i_equal(b, None, its, turn))?;
+    let far = e(tr.b.i_not_equal(b, None, far, z))?;
+    let c = e(tr.b.logical_or(b, None, now, far))?;
+    let c = e(tr.b.logical_and(b, None, ours, c))?;
+    let (merge, then) = (tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(c, then, merge, []))?;
+    e(tr.b.begin_block(Some(then)))?;
+    let k2 = tr.u(2);
+    let off = e(tr.b.shift_left_logical(u, None, k, k2))?;
+    let at = tr.u(HEAT_AT);
+    let off = e(tr.b.i_add(u, None, off, at))?;
+    let off = e(tr.b.u_convert(u64t, None, off))?;
+    let a = e(tr.b.i_add(u64t, None, zero, off))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+    let (ma, ops) = aligned(4);
+    ok(tr.b.store(p, one, ma, ops))?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(clean)
 }
 
 /// `v` as looked up in the table of windows at its base {`lo`, `hi`}: nothing of it past the end of that piece
@@ -1165,6 +1248,10 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
     let zlo = tr.addr_header(0)?;
     let mut zhi = tr.addr_header(1)?;
     if tr.spec.numbers {
+        if tr.spec.heat {
+            let k = tr.u(24);
+            tr.heat_turn = Some(e(tr.b.shift_right_logical(tr.t.u32, None, zhi, k))?);
+        }
         // (Above the address: `lod_turn`.)
         let m = tr.u(0xFFFF);
         zhi = e(tr.b.bitwise_and(tr.t.u32, None, zhi, m))?;
@@ -3382,7 +3469,12 @@ pub fn lod_turn(tr: &mut T) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let hi = tr.addr_header(1)?;
     let k16 = tr.u(16);
-    let phase = e(tr.b.shift_right_logical(u, None, hi, k16))?;
+    let mut phase = e(tr.b.shift_right_logical(u, None, hi, k16))?;
+    if tr.spec.heat {
+        // (Above it: `heat_turn`.)
+        let m = tr.u(super::native::LOD_PHASES - 1);
+        phase = e(tr.b.bitwise_and(u, None, phase, m))?;
+    }
     let at: Vec<Word> = match tr.spec.stage {
         Stage::Fragment => {
             let fc = tr.frag_coord.ok_or("a pixel program without its position")?;

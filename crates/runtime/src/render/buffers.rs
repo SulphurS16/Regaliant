@@ -24,7 +24,7 @@
 //! **What the processor uses is lent to it.** Its addresses have nothing behind them otherwise. A touch faults, what the
 //! card holds comes back into memory both can use (`Space::share`, a section by itself: `sections::Loan`), and the access
 //! goes on there. After some quiet it goes back to the card (`tend`); touched again, the quiet asked for grows, and
-//! what keeps coming back stays with the processor, as do its maker's next ones. What the processor is known to fill
+//! what keeps coming back stays with the processor, and a maker many of whose buffers it comes to makes its next ones there (`rather_shared`). What the processor is known to fill
 //! first is lent from the start.
 //!
 //! **They move together** where the card's memory is nearly full (`All::tidy`). An area leaves its pieces of memory with holes everywhere: after some of them 967 of 1,658 MiB were in use (2026-12-25). What
@@ -38,20 +38,20 @@
 //! after they were copied, looked at in every status report.
 
 use super::book::{Book, REST};
+use agc::space::Import;
 use crate::hle::libs::fiber::with_room;
 use crate::sections::Loan;
 use agc::space::Home;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Where they lie: addresses inside the table's span that the game's own mappings don't come near (its highest is
-/// 0x14_7810_0000). Several times as many as there is memory for: a piece what lay in has moved out of keeps its own (`All::away`),
-/// up to `AWAY` of them.
+/// 0x14_7810_0000).
 pub(super) const FROM: u64 = 0x15_8000_0000;
 const UPTO: u64 = 0x17_F000_0000;
-const AWAY: u64 = 5 << 30;
 /// Each takes whole windows of the table, so that one can go back to shared memory without the others. Small ones share
 /// windows with others of the same maker (4,472 of the courtyard's 5,778 hold 96 or 160 bytes).
 const GRAIN: u64 = 1 << rdna::translate::WINDOW_SHIFT;
@@ -59,6 +59,8 @@ const SMALL: u64 = 32 << 10;
 const SMALL_GRAIN: u64 = 256;
 /// The card's memory is taken in pieces of at least this.
 const PIECE: u64 = 32 << 20;
+/// Addresses are reserved so many at a time.
+const ADDRESSES: u64 = 256 << 20;
 
 /// The maker's flags: written by the card's programs; those that change nothing here (0x10 an alignment, 0x100 a V# in
 /// bytes, 0x2000 aligned to 64 KiB); the memory comes along.
@@ -96,6 +98,18 @@ const STREAMS: [u32; 9] = [0xaa0521, 0xaa05ed, 0xaa122e, 0xaa1696, 0xaa1c56, 0x9
 /// four times as long; after so many times it stays.
 const QUIET: Duration = Duration::from_secs(2);
 const TIMES: u32 = 4;
+
+/// How long something taken for the `times`th time stays before it goes back.
+fn lent_for(times: u32) -> Duration {
+    QUIET * 4u32.pow(times.min(TIMES))
+}
+
+/// Whether a maker's next buffers are better made in the PC's memory from the start: the processor came to an eighth of all it was asked for, those made there counted as well, so that one that is left alone
+/// comes back to the card. **A count alone adds up**: until 2026-12-26 three that kept coming back were enough, which three of 71,000 meshes had done after seven and a half minutes. Every later mesh lay in
+/// the PC's memory from then on, and the card took two to four times as long for a frame until the game was started anew.
+fn rather_shared(came: u32, asked: u64) -> bool {
+    came >= 3 && came as u64 * 8 >= asked
+}
 /// How often that is looked after, and how much goes back at a time (the card copies it between two frames).
 const TEND: Duration = Duration::from_millis(20);
 const AT_ONCE: u64 = 4 << 20;
@@ -111,7 +125,7 @@ const SHARED: &[u64] = &[0xa2df52, 0x9f67dc];
 /// work, the decals'.
 const PARTLY: [u64; 5] = [0x902e72, 0xa2a464, 0xa2a432, 0xa2a4be, 0xa5449a];
 /// `DS_RENDER_PART=<n>`: 0 they have all of their memory, 1 a part whatever the card has. Else where the system lets us have less than this.
-const LITTLE: u64 = 10 << 30;
+pub const LITTLE: u64 = 10 << 30;
 
 struct Buf {
     /// What it takes (rounded up).
@@ -119,8 +133,47 @@ struct Buf {
     /// It lies in a window of its maker's.
     small: bool,
     maker: u64,
-    /// Which of the two books its place is in (`All::books`).
+    /// `STAYS` or `WRITTEN`.
+    kind: usize,
+    /// A mesh's streams lie in it (`All::parts`): how many still do.
+    parts: u32,
+}
+
+/// The books: memory of the card's for what stays as it was made, whose pieces can move together (`All::tidy`); for what the card writes, whose can't; and the PC's, for what the card hasn't come to for
+/// long, where it has little memory (`heat`).
+pub(super) const STAYS: usize = 0;
+pub(super) const WRITTEN: usize = 1;
+pub(super) const FAR: usize = 2;
+
+/// Where whole windows lie, those of a large buffer or one of small ones: how many bytes, what they hold, whose they are, and their place in the book of that memory.
+#[derive(Clone, Copy)]
+pub(super) struct Lies {
+    pub size: u64,
+    pub kind: usize,
+    pub maker: u64,
+    pub far: bool,
+    pub place: u64,
+}
+
+/// A place kept for what lies at an address, to move there: its bytes, the book.
+#[derive(Clone, Copy)]
+pub(super) struct Goes {
+    pub at: u64,
+    place: u64,
+    pub size: u64,
     book: usize,
+}
+
+impl Goes {
+    pub fn to(&self) -> (u64, u64) {
+        (self.at, self.place)
+    }
+}
+
+impl Lies {
+    fn book(&self) -> usize {
+        if self.far { FAR } else { self.kind }
+    }
 }
 
 /// Windows lent to the processor (a large buffer's all, or one of small ones): the memory, their place on the card, since
@@ -132,42 +185,50 @@ struct Lent {
     before: u32,
 }
 
-/// What a maker's buffers came to: how many there are now, their bytes, how many it made in all.
+/// What a maker's buffers came to: how many there are now, their bytes, how many came to lie on the card in all, how many it asked for.
 #[derive(Default)]
 struct Made {
     now: u64,
     bytes: u64,
     all: u64,
+    asked: u64,
 }
 
-struct All {
-    /// What stays as it was made, whose pieces can move (`All::tidy`); what the card writes, whose can't.
-    books: [Book; 2],
-    /// Each maker's windows for small ones, in either book.
+pub(super) struct All {
+    /// Addresses of ours nothing lies at.
+    addresses: Book,
+    /// Places in memory (numbers, not addresses), by its kind.
+    books: [Book; 3],
+    /// The memory of the books' pieces, by the first place of each, and its bytes; the number the next one begins with.
+    pieces: BTreeMap<u64, (Arc<Import>, u64)>,
+    next: u64,
+    /// What lies in whole windows, by its address; whose each place is.
+    pub lies: BTreeMap<u64, Lies>,
+    whose: BTreeMap<u64, u64>,
+    /// What is being copied to another place beside the frame's work (`heat`), by its address. Whatever comes to lie there meanwhile, or changes it, takes it out: the copy hasn't got that.
+    pub copying: std::collections::BTreeSet<u64>,
+    /// Places something has moved out of (book, place, bytes), and the flip from which on nothing recorded before reads them any more.
+    left: VecDeque<(usize, u64, u64, u64)>,
+    /// Each maker's windows for small ones, by what they hold.
     small: BTreeMap<(u64, usize), Book>,
+    /// Buffers that lie in one stretch with others, and that stretch's address (a mesh's streams).
+    parts: BTreeMap<u64, u64>,
     live: BTreeMap<u64, Buf>,
     /// Given up, and the flip from which on their places can be used again.
     resting: VecDeque<(u64, Buf, u64)>,
     makers: BTreeMap<u64, Made>,
-    /// What is lent, by its first address; how often each was before; loans whose memory the card may still hold.
+    /// What is lent, by its first address; how often each was before, and when last; loans whose memory the card may still hold.
     lent: BTreeMap<u64, Lent>,
-    before: BTreeMap<u64, u32>,
+    before: BTreeMap<u64, (u32, Instant)>,
     leaving: Vec<Loan>,
     /// Makers whose buffers the processor touched: the first instruction, whether it wrote, how many touches.
     touched: BTreeMap<u64, (u64, bool, u32)>,
-    /// Makers of what kept coming back, and how many of it.
-    stay: BTreeMap<u64, u32>,
     /// How many went back to the card, their bytes.
     returned: (u64, u64),
     /// Pieces of the card's memory given back, their bytes.
     gone: (u64, u64),
-    /// What was moved (a buffer, or a window of small ones): its address, and the places in the book whose memory it has; the same the other way round, with its size.
-    lies: BTreeMap<u64, u64>,
-    guests: BTreeMap<u64, (u64, u64)>,
-    /// Pieces whose memory went back though their addresses still name what was moved out of them: where, how large, how many are left.
-    away: BTreeMap<u64, (u64, u32)>,
-    /// Their memory, until no work recorded before can read it any more.
-    old: Vec<(agc::space::Place, u64)>,
+    /// The memory of pieces that are empty now, until no work recorded before can read it any more.
+    old: Vec<(Arc<Import>, u64)>,
     /// How much was moved, their bytes; one could not be: none are any more.
     moved: (u64, u64),
     stuck: bool,
@@ -180,9 +241,17 @@ struct All {
     full: Option<(String, Instant)>,
 }
 
-static ALL: Mutex<All> = Mutex::new(All {
-    books: [Book::new(), Book::new()],
+pub(super) static ALL: Mutex<All> = Mutex::new(All {
+    addresses: Book::new(),
+    books: [Book::new(), Book::new(), Book::new()],
+    pieces: BTreeMap::new(),
+    next: 1 << 40,
+    lies: BTreeMap::new(),
+    whose: BTreeMap::new(),
+    copying: std::collections::BTreeSet::new(),
+    left: VecDeque::new(),
     small: BTreeMap::new(),
+    parts: BTreeMap::new(),
     live: BTreeMap::new(),
     resting: VecDeque::new(),
     makers: BTreeMap::new(),
@@ -190,12 +259,8 @@ static ALL: Mutex<All> = Mutex::new(All {
     before: BTreeMap::new(),
     leaving: Vec::new(),
     touched: BTreeMap::new(),
-    stay: BTreeMap::new(),
     returned: (0, 0),
     gone: (0, 0),
-    lies: BTreeMap::new(),
-    guests: BTreeMap::new(),
-    away: BTreeMap::new(),
     old: Vec::new(),
     moved: (0, 0),
     stuck: false,
@@ -234,14 +299,65 @@ impl All {
     }
 }
 
+/// Of each maker's buffers: how many MiB there are, and how many of them lie in windows of `came` (`needs`).
+pub fn came(came: &std::collections::BTreeSet<u64>) -> String {
+    let g = ALL.lock();
+    let mut by = BTreeMap::<u64, (u64, u64, u64, u64)>::new();
+    for (&a, b) in &g.live {
+        let n: u64 = (a >> 16..(a + b.size).div_ceil(1 << 16)).filter(|w| came.contains(w)).map(|w| (a + b.size).min((w + 1) << 16) - a.max(w << 16)).sum();
+        let e = by.entry(b.maker).or_default();
+        *e = (e.0 + b.size, e.1 + n, e.2 + 1, e.3 + (n > 0) as u64);
+    }
+    let mut l: Vec<_> = by.into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+    let mib = |n: u64| n as f64 / (1 << 20) as f64;
+    l.iter().take(28).map(|(k, x)| format!("{k:#x} {:.1} of {:.1} MiB ({} of {})", mib(x.1), mib(x.0), x.3, x.2)).collect::<Vec<_>>().join(", ")
+}
+
 /// How far from `a` on the processor has them now.
 pub fn lent_upto(a: u64) -> u64 {
     ALL.lock().lent_upto(a)
 }
 
+/// The meshes' tables of their streams (`STREAMS`) as the processor left them, a window of each: they went back to the card for good, and every draw's recording asks how its mesh's streams are laid out.
+/// (Until 2026-12-26 nobody could read them any more two seconds after a place was there: every draw asked in vain, all recorders for one lock, and drew with the programs that find out by themselves.)
+static KEPT: parking_lot::RwLock<BTreeMap<u64, Arc<Vec<u32>>>> = parking_lot::RwLock::new(BTreeMap::new());
+/// Counts up whenever one of them comes, goes or is written again.
+static CHANGES: AtomicU64 = AtomicU64::new(1);
+
+/// The number `steady` gave is worth something as long as this is the same.
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// What `read` says of `a` stays right as long as `changes` says this number. None: it may change at any time.
+pub fn steady(a: u64) -> Option<u64> {
+    let n = changes();
+    (ours(a) && KEPT.read().contains_key(&(a & !(GRAIN - 1)))).then_some(n)
+}
+
+/// What the window at `lo` holds is kept, or (None) isn't what it was.
+fn keep(lo: u64, words: Option<Vec<u32>>) {
+    let mut g = KEPT.write();
+    match words {
+        Some(w) => drop(g.insert(lo, Arc::new(w))),
+        None if g.remove(&lo).is_none() => return,
+        None => {}
+    }
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// What stands there, for our own threads: only while all of it is lent to the processor (their addresses have nothing behind them otherwise,
-/// though the game's mappings name them all: 2026-12-23, a table read past the last lent window ended a run).
+/// though the game's mappings name them all: 2026-12-23, a table read past the last lent window ended a run), or is one of the tables kept.
 pub fn read(a: u64, out: &mut [u32]) -> bool {
+    let (lo, at) = (a & !(GRAIN - 1), (a & (GRAIN - 1)) as usize / 4);
+    if let Some(w) = KEPT.read().get(&lo).cloned() {
+        // (One that ends in the next window: none of a mesh's does.)
+        return w.get(at..at + out.len()).is_some_and(|w| {
+            out.copy_from_slice(w);
+            true
+        });
+    }
     let g = ALL.lock();
     if g.lent_upto(a) < a + 4 * out.len() as u64 {
         return false;
@@ -274,41 +390,108 @@ fn sum(at: u64, size: u64) -> u64 {
     })
 }
 
-/// `size` bytes in whole windows, and whether anything lay there before.
-fn windows(book: &mut Book, space: &agc::space::Space, size: u64) -> Result<(u64, bool), String> {
-    if let Some(x) = book.take(size) {
-        return Ok(x);
-    }
-    let piece = size.max(PIECE);
-    let at = crate::mem::MEM.lock().alloc_addresses(FROM, UPTO, piece, false, "the card's own buffers").map_err(|e| format!("{piece:#x} bytes of address space: {e:?}"))?;
-    space.own_new(at, piece)?;
-    END.fetch_max(at + piece, Relaxed);
-    book.add(at, piece, false);
-    book.take(size).ok_or_else(|| "a new piece without room".into())
-}
-
 impl All {
+    /// Addresses for `size` bytes, whole windows.
+    fn address(&mut self, size: u64) -> Result<u64, String> {
+        if let Some((at, _)) = self.addresses.take(size) {
+            return Ok(at);
+        }
+        let mut m = crate::mem::MEM.lock();
+        let (n, at) = [size.max(ADDRESSES), size].into_iter().find_map(|n| Some((n, m.alloc_addresses(FROM, UPTO, n, false, "the card's own buffers").ok()?))).ok_or_else(|| format!("{size:#x} bytes of address space"))?;
+        drop(m);
+        END.fetch_max(at + n, Relaxed);
+        self.addresses.add(at, n, false);
+        self.addresses.take(size).map(|x| x.0).ok_or_else(|| "new addresses without room".into())
+    }
+
+    /// A place for `size` bytes in memory of a book's, and whether anything lay there before.
+    fn memory(&mut self, space: &agc::space::Space, size: u64, book: usize) -> Result<(u64, bool), String> {
+        if let Some(x) = self.books[book].take(size) {
+            return Ok(x);
+        }
+        let n = size.max(PIECE);
+        let piece = space.piece(n, book == FAR)?;
+        let first = self.next;
+        self.next += n.next_multiple_of(1 << 30);
+        self.pieces.insert(first, (piece, n));
+        self.books[book].add(first, n, false);
+        self.books[book].take(size).ok_or_else(|| "a new piece without room".into())
+    }
+
+    /// The memory a place lies in, and where in it.
+    fn behind(&self, place: u64) -> Option<(Arc<Import>, u64)> {
+        let (first, (piece, n)) = self.pieces.range(..=place).next_back()?;
+        (place < first + n).then(|| (piece.clone(), place - first))
+    }
+
+    /// `rather_shared`, as things stand now.
+    fn rather_shared(&self, maker: u64) -> bool {
+        self.touched.get(&maker).is_some_and(|t| rather_shared(t.2, self.makers.get(&maker).map_or(0, |m| m.asked)))
+    }
+
+    /// Something is put at `at`: a copy under way of what lies there is worth nothing.
+    fn changed(&mut self, at: u64) {
+        if !self.copying.is_empty()
+            && let Some(a) = self.lies.range(..=at).next_back().map(|x| *x.0)
+        {
+            self.copying.remove(&a);
+        }
+    }
+
+    /// Where the processor can write what lies at address `at` in the PC's memory (`Lies::far`).
+    fn within_reach(&self, at: u64) -> Option<*mut u8> {
+        let (a, l) = self.lies.range(..=at).next_back().filter(|x| x.1.far && at < x.0 + x.1.size)?;
+        let (piece, o) = self.behind(l.place)?;
+        // SAFETY: inside the piece, which is mapped for as long as it is there.
+        Some(unsafe { piece.buffer().ptr().add((o + (at - a)) as usize) })
+    }
+
+    /// Whole windows for `size` bytes, holding zeros or (true) what lay there before.
+    fn whole(&mut self, space: &agc::space::Space, maker: u64, size: u64, kind: usize, far: bool) -> Result<(u64, bool), String> {
+        let book = if far { FAR } else { kind };
+        let (place, used) = self.memory(space, size, book)?;
+        let laid = self.address(size).and_then(|at| {
+            let (piece, o) = self.behind(place).ok_or("a place in no piece")?;
+            space.lay(at, size, &piece, o).map(|_| at)
+        });
+        match laid {
+            Ok(at) => {
+                self.lies.insert(at, Lies { size, kind, maker, far, place });
+                self.whose.insert(place, at);
+                Ok((at, used))
+            }
+            Err(e) => {
+                self.books[book].give(place, size);
+                Err(e)
+            }
+        }
+    }
+
     /// A place for `size` bytes (rounded up already), holding zeros as new memory of the console's would.
-    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, book: usize) -> Result<u64, String> {
+    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, kind: usize) -> Result<u64, String> {
+        let far = super::heat::begins_far(maker);
         let (at, used) = if small {
-            let own = self.small.entry((maker, book)).or_insert_with(Book::new);
-            match own.take(size) {
+            match self.small.entry((maker, kind)).or_insert_with(Book::new).take(size) {
                 Some(x) => x,
                 None => {
-                    let (at, used) = windows(&mut self.books[book], space, GRAIN)?;
+                    let (at, used) = self.whole(space, maker, GRAIN, kind, far)?;
+                    let own = self.small.entry((maker, kind)).or_insert_with(Book::new);
                     own.add(at, GRAIN, used);
                     own.take(size).ok_or("a new window without room")?
                 }
             }
         } else {
-            windows(&mut self.books[book], space, size)?
+            self.whole(space, maker, size, kind, far)?
         };
+        self.changed(at);
         if used {
             let lo = at & !(GRAIN - 1);
-            match self.lent.get(&lo).filter(|_| small) {
+            match (self.lent.get(&lo).filter(|_| small), self.within_reach(at)) {
                 // SAFETY: the loan's view of its whole window, nothing but `at`'s new owner to use that part of it.
-                Some(l) => unsafe { std::ptr::write_bytes((l.loan.host() + (at - lo)) as *mut u8, 0, size as usize) },
-                None => space.clear(at, size)?,
+                (Some(l), _) => unsafe { std::ptr::write_bytes((l.loan.host() + (at - lo)) as *mut u8, 0, size as usize) },
+                // SAFETY: this part of the piece is nobody else's, and the card is through with who had it before.
+                (None, Some(p)) => unsafe { std::ptr::write_bytes(p, 0, size as usize) },
+                (None, None) => space.clear(at, size)?,
             }
         }
         Ok(at)
@@ -317,6 +500,10 @@ impl All {
     /// What has rested long enough can be used again.
     fn wake(&mut self) {
         let flip = crate::host::FRAMES.load(Relaxed);
+        while self.left.front().is_some_and(|x| x.3 <= flip) {
+            let Some((book, place, size, _)) = self.left.pop_front() else { break };
+            self.books[book].give(place, size);
+        }
         while self.resting.front().is_some_and(|x| x.2 <= flip) {
             let Some((at, b, _)) = self.resting.pop_front() else { return };
             if !b.small && self.lent.contains_key(&at) {
@@ -325,14 +512,16 @@ impl All {
                 return;
             }
             if b.small {
-                if let Some(own) = self.small.get_mut(&(b.maker, b.book)) {
+                if let Some(own) = self.small.get_mut(&(b.maker, b.kind)) {
                     own.give(at, b.size);
                     // (Its windows that empty are anybody's again, but for one.)
                     let empty = own.empty(GRAIN);
                     for (w, n) in empty {
+                        // (What comes to lie there next is something else.)
+                        self.before.remove(&w);
                         if !self.lent.contains_key(&w) {
                             self.free(w, n);
-                        } else if let Some(own) = self.small.get_mut(&(b.maker, b.book)) {
+                        } else if let Some(own) = self.small.get_mut(&(b.maker, b.kind)) {
                             own.add(w, n, true);
                         }
                     }
@@ -408,86 +597,136 @@ impl All {
         }
     }
 
-    /// The place at `at` is free again: its own, or the one it was moved to.
+    /// The whole windows at `at` are nobody's any more: their addresses, and the memory behind them.
     fn free(&mut self, at: u64, size: u64) {
+        let Some(space) = super::space() else { return };
         if let Some(k) = self.partly.iter().position(|x| x.0 == at) {
             self.partly.swap_remove(k);
-            if let Some(space) = super::space() {
-                space.unmap(at, size);
-                crate::mem::MEM.lock().free_addresses(at, size);
-            }
+            space.unmap(at, size);
+            crate::mem::MEM.lock().free_addresses(at, size);
             return;
         }
-        let mut give = |at: u64| self.books.iter_mut().filter(|b| b.has(at)).for_each(|b| b.give(at, size));
-        let Some(hole) = self.lies.remove(&at) else { return give(at) };
-        let Some(space) = super::space() else { return };
-        match space.given(at, size, hole) {
-            Ok(()) => give(hole),
-            // (Lost for the rest of the session: nothing else may come to lie there.)
-            Err(e) => return crate::error!("render: buffers: the place of {at:#x}+{size:#x} at {hole:#x} can't be used again: {e}"),
+        let Some(l) = self.lies.remove(&at) else { return crate::error!("render: buffers: nothing lies at {at:#x}+{size:#x}, which was given up") };
+        self.whose.remove(&l.place);
+        self.copying.remove(&at);
+        keep(at, None);
+        space.unmap(at, l.size);
+        self.books[l.book()].give(l.place, l.size);
+        self.addresses.give(at, l.size);
+    }
+
+    /// What lies at these addresses lies at these places of a book from the card's next submission on (`contents`: with what it holds then, else that is there already, `Space::copied`). False: not now,
+    /// something writes there by the card's own address.
+    pub fn shift(&mut self, space: &agc::space::Space, l: &[(u64, u64)], far: bool, contents: bool) -> Result<bool, String> {
+        let mut to = Vec::with_capacity(l.len());
+        for &(at, place) in l {
+            let (piece, o) = self.behind(place).ok_or("a place in no piece")?;
+            to.push((at, self.lies.get(&at).ok_or("nothing lies there")?.size, piece, o));
         }
-        self.guests.remove(&hole);
-        let Some((&piece, left)) = self.away.range_mut(..=at).next_back() else { return };
-        left.1 -= 1;
-        if left.1 == 0 {
-            let n = left.0;
-            self.away.remove(&piece);
-            space.unmap(piece, n);
-            crate::mem::MEM.lock().free_addresses(piece, n);
+        if !space.moved(&to, contents)? {
+            self.busy += 1;
+            return Ok(false);
         }
+        let flip = crate::host::FRAMES.load(Relaxed) + REST;
+        for &(at, place) in l {
+            let Some(x) = self.lies.get_mut(&at) else { continue };
+            let (book, was, size) = (x.book(), x.place, x.size);
+            (x.far, x.place) = (far, place);
+            self.whose.remove(&was);
+            self.whose.insert(place, at);
+            self.left.push_back((book, was, size, flip));
+            self.moved = (self.moved.0 + 1, self.moved.1 + size);
+        }
+        if let Err(e) = space.now() {
+            crate::error!("render: buffers: what moved could not be told to the card: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Places for what lies at these addresses in the memory of another kind (`shift`). None: no room for all of them.
+    pub fn places(&mut self, space: &agc::space::Space, l: &[u64], far: bool) -> Option<Vec<Goes>> {
+        let mut out: Vec<Goes> = Vec::with_capacity(l.len());
+        for &at in l {
+            let Some(x) = self.lies.get(&at).copied() else { continue };
+            let book = if far { FAR } else { x.kind };
+            match self.memory(space, x.size, book) {
+                Ok((place, _)) => out.push(Goes { at, place, size: x.size, book }),
+                Err(e) => {
+                    crate::warn!("render: buffers: no room for {:#x} bytes to move to: {e}", x.size);
+                    self.not_moved(&out);
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Those places aren't needed after all.
+    pub fn not_moved(&mut self, l: &[Goes]) {
+        l.iter().for_each(|g| self.books[g.book].give(g.place, g.size));
+    }
+
+    /// For `Space::copied`: from where to where what lies at these addresses goes.
+    pub fn way(&self, l: &[Goes]) -> Vec<(Arc<Import>, u64, Arc<Import>, u64, u64)> {
+        l.iter()
+            .filter_map(|g| {
+                let ((a, i), (b, j)) = (self.behind(self.lies.get(&g.at)?.place)?, self.behind(g.place)?);
+                Some((a, i, b, j, g.size))
+            })
+            .collect()
+    }
+
+    /// Whether the processor has any of what lies at `at`.
+    pub fn is_lent(&self, at: u64) -> bool {
+        self.lent.contains_key(&at)
+    }
+
+    /// Bytes free in the pieces of a book.
+    pub fn room(&self, book: usize) -> u64 {
+        self.books[book].room()
     }
 
     /// What lies in the emptiest piece of the card's memory goes into the holes of others, and the piece back to the card: one, if there is one like that.
     fn tidy(&mut self, space: &agc::space::Space) -> bool {
-        if self.away.values().map(|a| a.0).sum::<u64>() > AWAY {
-            return false;
-        }
         // (**Only what never changes.** A recording names indices and arguments where they lie on the card, and the programs before them in the same recording write them through the table: one recorded
         // before a move and sent after it would draw with the last frame's. It is little that this leaves: 130 MiB more where the most is in use, 2026-12-25.)
-        let mut l: Vec<_> = (0..if moves() == 4 { 2 } else { 1 }).flat_map(|k| self.books[k].loose().into_iter().map(move |l| (k, l))).collect();
+        let mut l: Vec<_> = [STAYS, FAR].into_iter().chain((moves() == 4).then_some(WRITTEN)).flat_map(|k| self.books[k].loose().into_iter().map(move |l| (k, l))).collect();
         if matches!(moves(), 2 | 3) {
             static TURN: AtomicU64 = AtomicU64::new(0);
             let t = TURN.fetch_add(1, Relaxed) as usize;
             let k = if moves() == 3 { t % 2 } else { 0 };
             l = self.books[k].any(t).map(|x| (k, x)).into_iter().collect();
             // (Room for it, in a piece of its own.)
-            if let Ok((at, _)) = windows(&mut self.books[k], space, PIECE) {
+            if let Ok((at, _)) = self.memory(space, PIECE, k) {
                 self.books[k].give(at, PIECE);
             }
         }
         for (k, (piece, n, used)) in l {
-            // (Not while the processor has some of it.)
-            if self.lent.range(piece..piece + n).next().is_some() || self.guests.range(piece..piece + n).any(|g| self.lent.contains_key(&g.1.0)) {
+            // All that lies there: its place, its address, its size. (Not while the processor has some of it, nor while something that moved out still rests there.)
+            let mut all: Vec<(u64, u64, u64)> = self.whose.range(piece..piece + n).filter_map(|(&p, &a)| Some((p, a, self.lies.get(&a)?.size))).collect();
+            if all.iter().any(|x| self.lent.contains_key(&x.1)) || all.iter().map(|x| x.2).sum::<u64>() != used {
                 continue;
             }
-            // All that lies there: its address, its size, its place in the book.
-            let mut all: Vec<(u64, u64, u64)> = self.live.range(piece..piece + n).filter(|x| !x.1.small).map(|(&a, b)| (a, b.size, a)).collect();
-            all.extend(self.small.values().flat_map(|b| b.within(piece, n)).map(|(a, n)| (a, n, a)));
-            all.extend(self.guests.range(piece..piece + n).map(|(&h, &(a, n))| (a, n, h)));
-            // (Something large that was given up still rests there.)
-            if all.iter().map(|x| x.1).sum::<u64>() != used {
-                continue;
-            }
-            let Some(memory) = all.first().and_then(|x| space.find(x.0)) else { continue };
-            all.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
-            let mut places = Vec::with_capacity(all.len());
+            all.sort_unstable_by_key(|x| std::cmp::Reverse(x.2));
+            let mut to = Vec::with_capacity(all.len());
             for x in &all {
-                match self.books[k].take_beside(x.1, piece) {
-                    Some(h) => places.push(h.0),
+                match self.books[k].take_beside(x.2, piece) {
+                    Some(h) => to.push((x.1, h.0)),
                     None => break,
                 }
             }
-            if places.len() < all.len() {
-                places.iter().zip(&all).for_each(|(&h, x)| self.books[k].give(h, x.1));
+            let give = |me: &mut All, to: &[(u64, u64)]| to.iter().zip(&all).for_each(|(h, x)| me.books[k].give(h.1, x.2));
+            if to.len() < all.len() {
+                give(self, &to);
                 continue;
             }
-            let moves: Vec<(u64, u64, u64)> = all.iter().zip(&places).map(|(x, &h)| (x.0, x.1, h)).collect();
-            match space.moved(&moves) {
-                Ok(true) => {}
+            // (What moves out of a piece rests with it, not by itself.)
+            let resting = self.left.len();
+            match self.shift(space, &to, k == FAR, true) {
+                Ok(true) => self.left.truncate(resting),
                 // (Something on its way writes there at the card's own address: another time.)
                 Ok(false) => {
-                    places.iter().zip(&all).for_each(|(&h, x)| self.books[k].give(h, x.1));
-                    self.busy += 1;
+                    give(self, &to);
                     continue;
                 }
                 Err(e) => {
@@ -496,35 +735,10 @@ impl All {
                     return false;
                 }
             }
-            let mut own = Vec::new();
-            for (&(a, size, was), &h) in all.iter().zip(&places) {
-                self.guests.remove(&was);
-                self.lies.insert(a, h);
-                self.guests.insert(h, (a, size));
-                self.moved = (self.moved.0 + 1, self.moved.1 + size);
-                if was == a {
-                    own.push((a, size));
-                }
-            }
-            if let Err(e) = space.now() {
-                crate::error!("render: buffers: what moved together could not be told to the card: {e}");
-            }
-            // Its addresses show nothing now but where something was that has moved.
-            own.sort_unstable();
-            let mut at = piece;
-            for &(a, size) in own.iter().chain([&(piece + n, 0)]) {
-                if a > at {
-                    space.unmap(at, a - at);
-                }
-                at = a + size;
-            }
             self.books[k].remove(piece);
-            if own.is_empty() {
-                crate::mem::MEM.lock().free_addresses(piece, n);
-            } else {
-                self.away.insert(piece, (n, own.len() as u32));
+            if let Some((memory, _)) = self.pieces.remove(&piece) {
+                self.old.push((memory, crate::host::FRAMES.load(Relaxed) + REST));
             }
-            self.old.push((memory, crate::host::FRAMES.load(Relaxed) + REST));
             self.gone = (self.gone.0 + 1, self.gone.1 + n);
             return true;
         }
@@ -546,10 +760,12 @@ impl All {
         if loan.size() != hi - lo {
             return Err(format!("{lo:#x}: lent before with another size"));
         }
+        keep(lo, None);
+        self.changed(lo);
         // SAFETY: the loan's view, which stays until the card has let go of it (`tend`).
         let home = unsafe { space.share(lo, host, hi - lo, contents, &|| true) }?;
         loan.show()?;
-        let before = self.before.get(&lo).copied().unwrap_or(0);
+        let before = self.before.get(&lo).map_or(0, |x| x.0);
         self.lent.insert(lo, Lent { loan, home, since: Instant::now(), before });
         Ok(())
     }
@@ -562,14 +778,20 @@ impl All {
     /// The loan at `lo` ends: the card has it from its next submission on, with what the processor left there.
     fn end(&mut self, space: &agc::space::Space, lo: u64) -> Result<(), String> {
         // (The static world's records, read here as well: as the processor leaves them.)
-        if !self.lent.get(&lo).is_some_and(|l| super::statics::settled(lo, lo + l.loan.size())) {
+        // SAFETY: the loan's own view, all of it there; what the engine makes of its memory now is another loan's.
+        if !self.lent.get(&lo).is_some_and(|l| unsafe { super::statics::settled(lo, lo + l.loan.size(), l.loan.host() as *const u8) }) {
             return Ok(());
         }
         let Some(mut l) = self.lent.remove(&lo) else { return Ok(()) };
         let n = l.loan.size();
+        if self.lies.get(&lo).is_some_and(|x| STREAMS.iter().any(|&at| at as u64 + 5 == x.maker)) {
+            // SAFETY: the loan's own view of its memory, all of it there.
+            keep(lo, Some(unsafe { std::slice::from_raw_parts(l.loan.host() as *const u32, n as usize / 4) }.to_vec()));
+        }
         l.loan.hide()?;
         if let Err(e) = space.back(lo, n, &l.home) {
             // (Still where it was, for the card and for the processor.)
+            keep(lo, None);
             l.loan.show()?;
             self.lent.insert(lo, l);
             return Err(e);
@@ -595,16 +817,18 @@ fn tend() {
             g.wake();
             // (One of each kind stays, unless the card is nearly full.)
             let spare = if super::gpu().is_some_and(|g| g.tight()) { 0 } else { PIECE };
-            for (at, n) in [0, 1].into_iter().flat_map(|k| g.books[k].empty(spare)).collect::<Vec<_>>() {
-                space.unmap(at, n);
-                crate::mem::MEM.lock().free_addresses(at, n);
+            for (first, n) in [(STAYS, spare), (WRITTEN, spare), (FAR, 0)].into_iter().flat_map(|(k, spare)| g.books[k].empty(spare)).collect::<Vec<_>>() {
+                g.pieces.remove(&first);
                 g.gone = (g.gone.0 + 1, g.gone.1 + n);
             }
+            let mut m = crate::mem::MEM.lock();
+            g.addresses.empty(ADDRESSES).into_iter().for_each(|(at, n)| m.free_addresses(at, n));
         }
         if !g.stuck && (matches!(moves(), 2 | 3) || moves() != 0 && ticks % 10 == 0 && super::gpu().is_some_and(|g| g.tight())) {
             g.wake();
             g.tidy(space);
         }
+        super::heat::tend(&mut g, space);
         if ticks % 5 == 0 && !g.partly.is_empty() {
             if let Some(gpu) = super::gpu() {
                 g.watch(space, gpu);
@@ -620,7 +844,7 @@ fn tend() {
         }
         let now = Instant::now();
         let live = |g: &All, lo: u64, n: u64| g.live.range(lo..lo + n).next().is_some();
-        let due: Vec<(u64, u64)> = g.lent.iter().filter(|&(&lo, l)| !live(&g, lo, l.loan.size()) || l.before < TIMES && now.duration_since(l.since) >= QUIET * 4u32.pow(l.before)).map(|(&lo, l)| (lo, l.loan.size())).collect();
+        let due: Vec<(u64, u64)> = g.lent.iter().filter(|&(&lo, l)| !live(&g, lo, l.loan.size()) || l.before < TIMES && now.duration_since(l.since) >= lent_for(l.before)).map(|(&lo, l)| (lo, l.loan.size())).collect();
         let mut sent = 0;
         for (lo, n) in due {
             if sent > 0 && sent + n > AT_ONCE {
@@ -690,13 +914,14 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     let small = bytes <= SMALL;
     let size = bytes.next_multiple_of(if small { SMALL_GRAIN } else { GRAIN });
     let mut g = ALL.lock();
-    if g.full.as_ref().is_some_and(|f| f.1.elapsed() < LATER) || g.stay.get(&maker).is_some_and(|&n| n >= 3) {
+    g.makers.entry(maker).or_default().asked += 1;
+    if g.full.as_ref().is_some_and(|f| f.1.elapsed() < LATER) || g.rather_shared(maker) {
         return None;
     }
     g.wake();
-    let book = !fixed as usize;
+    let kind = if fixed { STAYS } else { WRITTEN };
     let part = PARTLY.contains(&maker) && size >= 12 << 20 && part_on();
-    let at = match part.then(|| g.part(space, size)).flatten().map_or_else(|| g.place(space, maker, size, small, book), Ok) {
+    let at = match part.then(|| g.part(space, size)).flatten().map_or_else(|| g.place(space, maker, size, small, kind), Ok) {
         Ok(at) => at,
         Err(e) => {
             crate::warn!("render: buffers: no more of the card's own memory for the game's buffers, the next ones are made in shared memory: {e}");
@@ -717,7 +942,7 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
         let from: Vec<String> = crate::exception::current_guest_returns(4, &crate::exception::readable).iter().map(|a| format!("{:#x}", a.wrapping_sub(crate::own::base()))).collect();
         crate::info!("render: buffers: {:.1} MiB at {at:#x} made by {}", size as f64 / 1048576.0, from.join(" from "));
     }
-    g.live.insert(at, Buf { size, small, maker, book });
+    g.live.insert(at, Buf { size, small, maker, kind, parts: 0 });
     noted(|t| format!("{t} + {at:x} {size:x} {maker:x} {}", fixed as u8));
     let m = g.makers.entry(maker).or_default();
     (m.now, m.bytes, m.all) = (m.now + 1, m.bytes + size, m.all + 1);
@@ -730,23 +955,112 @@ extern "sysv64" fn make(object: u64, format: u32, stride: u32, count: u32, flags
     let bytes = stride.wrapping_mul(count) as u64;
     let kind = flags & !PLAIN;
     let fixed = data != 0 && matches!(kind, 0 | CARD_WRITES | COMES_ALONG);
+    if kind == COMES_ALONG && fixed && bytes != 0 {
+        // (One of a mesh's streams, in its place beside the others.)
+        if let Some(at) = part_of(object, bytes) {
+            with_room(|| put(at, data, bytes, true));
+            return made(game, object, format, stride, count, flags, at);
+        }
+    }
     if on() && bytes != 0 && (fixed || kind == CARD_WRITES) {
         let maker = caller().filter(|&m| kind != COMES_ALONG || m == MESHES);
         if let Some(at) = maker.and_then(|m| with_room(|| take(m, bytes, false, fixed && kind & CARD_WRITES == 0))) {
             if fixed {
                 with_room(|| put(at, data, bytes, kind == COMES_ALONG));
             }
-            let r = game(object, format, stride, count, flags | COMES_ALONG, at);
-            // (As the engine would have left it: its memory's address, for whoever reads or frees it, and its own flags.)
-            // SAFETY: the object the engine's function has just filled in.
-            unsafe {
-                std::ptr::write_unaligned((object + 0x10) as *mut u64, at);
-                std::ptr::write_unaligned((object + 0x18) as *mut u32, flags);
-            }
-            return r;
+            return made(game, object, format, stride, count, flags, at);
         }
     }
+    // (Out of a file shown in the game's memory, `filemap`, which the card doesn't see: a copy of the buffer's own, as the engine makes one of any other data.)
+    let flags = if flags & COMES_ALONG != 0 && crate::filemap::is_ours(data) { flags & !COMES_ALONG } else { flags };
     game(object, format, stride, count, flags, data)
+}
+
+/// The engine's object for a buffer whose memory is at `at`.
+fn made(game: extern "sysv64" fn(u64, u32, u32, u32, u32, u64) -> u64, object: u64, format: u32, stride: u32, count: u32, flags: u32, at: u64) -> u64 {
+    let r = game(object, format, stride, count, flags | COMES_ALONG, at);
+    // (As the engine would have left it: its memory's address, for whoever reads or frees it, and its own flags.)
+    // SAFETY: the object the engine's function has just filled in.
+    unsafe {
+        std::ptr::write_unaligned((object + 0x10) as *mut u64, at);
+        std::ptr::write_unaligned((object + 0x18) as *mut u32, flags);
+    }
+    r
+}
+
+/// A mesh being made: its object, where its next stream goes, where its stretch ends and begins.
+struct Mesh {
+    object: u64,
+    next: u64,
+    end: u64,
+    at: u64,
+}
+
+static MAKING: Mutex<Vec<Mesh>> = Mutex::new(Vec::new());
+
+/// The meshes' maker: the object, the vertices' parts, the indices. **A mesh's streams lie side by side**, as in its file. (Each by itself until 2026-12-26: 28,181 buffers in the courtyard, whose larger
+/// ones took whole windows, 1,045 MiB for 766 MiB of data.)
+/// A mesh's parts: how many, then 24 bytes for each (its name, its format, where it lies, its bytes). Its indices: how wide they are (0 four bytes, 1 two), how many, where.
+extern "sysv64" fn mesh(object: u64, vertices: u64, indices: u64) {
+    let Some(game) = own::mesh() else { return };
+    use crate::own::rd;
+    // (The maker's own streams end here in its object, 11 of 40 bytes each and the indices.)
+    let of = || -> Option<u64> {
+        // SAFETY: what the engine is about to read itself.
+        let (parts, wide, n, data) = unsafe { (rd::<u64>(vertices), rd::<u32>(indices), rd::<u32>(indices + 4) as u64, rd::<u64>(indices + 8)) };
+        let mut all = if data != 0 { (n.next_multiple_of(2) * if wide == 1 { 2 } else { 4 }).next_multiple_of(16) } else { 0 }.next_multiple_of(BESIDE);
+        // SAFETY: the same.
+        let count = unsafe { rd::<u32>(parts) } as u64;
+        for k in 0..count.min(32) {
+            // SAFETY: the same.
+            all += unsafe { rd::<u32>(parts + 8 + 24 * k + 0x10) as u64 }.next_multiple_of(16).next_multiple_of(BESIDE);
+        }
+        (count > 0 && all < 1 << 30).then_some(all)
+    };
+    let at = if on() && vertices != 0 && indices != 0 { of().and_then(|n| Some((with_room(|| take(MESHES, n, false, true))?, n))) } else { None };
+    if let Some((at, n)) = at {
+        if let Some(b) = ALL.lock().live.get_mut(&at) {
+            // (One more than its streams until all of them are there.)
+            b.parts = 1;
+        }
+        MAKING.lock().push(Mesh { object, next: at, end: at + n, at });
+    }
+    game(object, vertices, indices);
+    if let Some((at, _)) = at {
+        MAKING.lock().retain(|m| m.at != at);
+        with_room(|| part_gone(at));
+    }
+}
+
+/// Streams of a mesh begin at multiples of this.
+const BESIDE: u64 = 64;
+
+/// The place of a stream of the mesh whose object this buffer's is a part of.
+fn part_of(object: u64, bytes: u64) -> Option<u64> {
+    let mut g = MAKING.lock();
+    let m = g.iter_mut().find(|m| object >= m.object && object < m.object + 0x300)?;
+    let at = m.next;
+    if at + bytes > m.end {
+        return None;
+    }
+    m.next = at + bytes.next_multiple_of(BESIDE);
+    let whole = m.at;
+    drop(g);
+    let mut g = ALL.lock();
+    g.parts.insert(at, whole);
+    g.live.get_mut(&whole)?.parts += 1;
+    Some(at)
+}
+
+/// One stream fewer lies in the stretch at `at`; the last one gives it up.
+fn part_gone(at: u64) {
+    let mut g = ALL.lock();
+    let Some(b) = g.live.get_mut(&at) else { return };
+    b.parts = b.parts.saturating_sub(1);
+    if b.parts == 0 {
+        drop(g);
+        given_up(at);
+    }
 }
 
 /// Fixed data into the card's memory at `at`; of a `mesh`: the processor keeps it too.
@@ -755,10 +1069,11 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
     let r = loop {
         // (Out of another buffer of ours: lent first, not by a fault in the middle of the copy, under the locks here.)
         system(data, bytes);
-        let g = ALL.lock();
+        let mut g = ALL.lock();
         if !g.here(data, bytes) {
             continue;
         }
+        g.changed(at);
         let lo = at & !(GRAIN - 1);
         // SAFETY: what the engine's maker was given to copy, or to lay its buffer over; the loan's view of its whole
         // window, of which this part is `at`'s alone.
@@ -769,7 +1084,14 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
                     std::ptr::copy_nonoverlapping(data as *const u8, (l.loan.host() + (at - lo)) as *mut u8, bytes as usize);
                     Ok(())
                 }
-                None => space.put(at, data as *const u8, bytes),
+                None => match g.within_reach(at) {
+                    // (In the PC's memory: no copy of the card's. Nothing it does yet reads there.)
+                    Some(p) => {
+                        std::ptr::copy_nonoverlapping(data as *const u8, p, bytes as usize);
+                        Ok(())
+                    }
+                    None => space.put(at, data as *const u8, bytes),
+                },
             }
         };
     };
@@ -816,13 +1138,18 @@ pub fn calls() -> Vec<crate::own::Call> {
 
 /// Whether `memory`, which the engine frees, is ours: then it is given up here.
 fn given_up(memory: u64) -> bool {
-    if super::pixels::gone(memory) {
+    if super::pixels::gone(memory) || crate::filemap::gone(memory) {
         return true;
     }
     if !ours(memory) {
         return false;
     }
     let mut g = ALL.lock();
+    if let Some(whole) = g.parts.remove(&memory) {
+        drop(g);
+        part_gone(whole);
+        return true;
+    }
     let Some(b) = g.live.remove(&memory) else {
         crate::error!("render: buffers: {memory:#x} given up, which is no buffer of ours");
         return true;
@@ -849,6 +1176,7 @@ extern "sysv64" fn give_up(backend: u64, memory: u64) -> u64 {
 
 /// The heaps' free: the memory, how.
 extern "sysv64" fn free(memory: u64, how: u32) -> u64 {
+    crate::heapwho::freed(memory);
     if with_room(|| given_up(memory)) { 0 } else { own::free().map_or(0, |game| game(memory, how)) }
 }
 
@@ -887,18 +1215,16 @@ fn shared(addr: u64, write: bool, rip: u64) -> bool {
         return false;
     }
     let times = {
-        let x = g.before.entry(lo).or_insert(0);
-        *x += 1;
-        *x
+        let x = g.before.entry(lo).or_insert((0, t));
+        // (Left alone for much longer than it was lent: it begins anew.)
+        if t.duration_since(x.1) > lent_for(x.0) * 5 {
+            x.0 = 0;
+        }
+        *x = (x.0 + 1, t);
+        x.0
     };
     if let Some(l) = g.lent.get_mut(&lo) {
         l.before = times;
-    }
-    if times >= TIMES {
-        *g.stay.entry(maker).or_insert(0) += 1;
-    }
-    if write {
-        super::statics::touched(lo, hi);
     }
     let n = {
         let x = g.touched.entry(maker).or_insert((rip, write, 0));
@@ -906,6 +1232,10 @@ fn shared(addr: u64, write: bool, rip: u64) -> bool {
         x.2
     };
     drop(g);
+    if write {
+        // (Without the lock: who works with one of the sets may be waiting for it, at a touch of its own.)
+        super::statics::touched(lo, hi);
+    }
     if n <= 3 || times >= TIMES {
         let by = if rip == 0 { "the system".into() } else { crate::exception::describe_guest(rip) };
         crate::info!("render: buffers: the processor {} {addr:#x} on the card, in {size} bytes made at eboot+{maker:#x}, by {by}: lent in {:.1} ms{}", if write { "writes" } else { "reads" }, t.elapsed().as_secs_f64() * 1e3, if times >= TIMES { ", for good" } else { "" });
@@ -917,6 +1247,7 @@ crate::own::own! {
     make (also): 0x909460, fn(u64, u32, u32, u32, u32, u64) -> u64, make;
     give_up (also): 0x903460, fn(u64, u64) -> u64, give_up;
     free (also): 0x7fa380, fn(u64, u32) -> u64, free;
+    mesh (also): 0xaa06a0, fn(u64, u64, u64), mesh;
 }
 
 /// What `mark` leaves where nothing is.
@@ -1002,7 +1333,22 @@ pub fn status() -> String {
         s += &format!("    render: buffers: of {} meshes' streams copied to the card, {} still readable where they came from, {} hold something else there now (first {:x?})\n", l.len(), there.len(), other.len(), other.iter().take(4).map(|(_, x)| (x.0, x.1)).collect::<Vec<_>>());
     }
     for (m, (rip, write, n)) in &g.touched {
-        s += &format!("    render: buffers: the processor came {n} times to those made at eboot+{m:#x}, first {} by {}{}\n", if *write { "writing" } else { "reading" }, crate::exception::describe_guest(*rip), g.stay.get(m).map(|n| format!("; {n} stay with it")).unwrap_or_default());
+        s += &format!("    render: buffers: the processor came {n} times to those made at eboot+{m:#x}, first {} by {}{}\n", if *write { "writing" } else { "reading" }, crate::exception::describe_guest(*rip), if g.rather_shared(*m) { ", its next ones are made in the PC's memory" } else { "" });
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A maker loses its place on the card by the share of its buffers the processor comes to, never by a count that adds up over the hours.
+    #[test]
+    fn a_few_that_are_read_never_take_a_maker_off_the_card() {
+        // (The meshes and the light probes' tables of two rounds through all places; the meshes after ten hours of that.)
+        assert!(!rather_shared(281, 71_467) && !rather_shared(38, 2_421) && !rather_shared(281 * 60, 71_467 * 60));
+        // (Small ones that are read every time, and what becomes of one that no longer is.)
+        assert!(rather_shared(6, 6) && rather_shared(3, 24) && !rather_shared(3, 25) && !rather_shared(2, 2));
+        assert_eq!([1, 2, 3].map(|n| lent_for(n).as_secs()), [8, 32, 128]);
+    }
 }

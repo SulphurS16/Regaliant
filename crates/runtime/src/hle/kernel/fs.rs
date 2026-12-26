@@ -148,6 +148,17 @@ fn ro_dir(dir: &Path) -> Option<Arc<std::collections::HashMap<String, CachedMeta
     Some(d)
 }
 
+/// The listings go: a folder that is asked about after this is listed again.
+pub fn forget_listings() {
+    let gone = RO_DIRS.lock().take();
+    drop(gone);
+}
+
+/// Where a guest path's file may lie in the game's folders, the first that has it first in line. (None in its archive.)
+pub fn hosts(guest: &str) -> Vec<PathBuf> {
+    resolve(guest).map_or(Vec::new(), |r| r.candidates)
+}
+
 /// Cached metadata of a host path on a read-only mount (mount roots included).
 pub fn ro_meta(host: &Path) -> Option<CachedMeta> {
     match (host.parent(), host.file_name()) {

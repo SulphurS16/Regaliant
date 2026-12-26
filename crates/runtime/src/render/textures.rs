@@ -158,7 +158,9 @@ pub fn created(t: u64, usage: u32, name: &str) {
     // (The arrays the engine fills from files, a slice as an effect or a light comes up: `into_pool`. And its lamps' shadows, a slice for each lamp whose shadow it draws once: room for 80, 320 MiB, of
     // which a place uses some ten.)
     let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
-    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices }, 0, if name.is_empty() { "a texture" } else { name });
+    // (Where the card has little memory the effects' largest pictures do without their largest level: room for 256 of 1024x1024 takes 342 MiB, 86 without it.)
+    let missing = u32::from(by_slices && kind == Kind::Sampled && super::small_card() && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| TDesc::decode(&w).width >= 1024));
+    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices }, missing, if name.is_empty() { "a texture" } else { name });
 }
 
 /// The descriptor of a texture object `tex` the engine changed (a streamed part raised or lowered):
@@ -185,6 +187,10 @@ pub fn filed(tex: u64) {
     let resident = rd::<u32>(tex + 0x27c).unwrap_or(0) as u64;
     let missing = rd::<[u32; 8]>(tex + DESCRIPTOR).map_or(0, |w| first_loaded(&TDesc::decode(&w), resident));
     let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None, by_slices: false }, missing, "a texture file") else { return };
+    if x.bytes() >= 48 << 20 {
+        let t = &x.t;
+        crate::info!("render: textures: a large one from a file: {} MiB, {}x{}, {} slices, {} levels ({} not there), format {}, {resident} bytes resident in {} parts", x.bytes() >> 20, t.width, t.height, x.layers, x.levels, x.drop, t.format, rd::<[u64; 2]>(tex + 0x70).map_or(0, |p| p[1].saturating_sub(p[0]) / 0x48));
+    }
     upload(&x, 0, resident, None);
     super::memory::uploaded(x.t.base, resident);
 }
@@ -316,10 +322,31 @@ fn pixels(x: &Tex, from: u64, to: u64, slices: Option<(u32, u32)>) -> Option<Vec
             let m = &lay.mips[k];
             let mut px = vec![0u8; (m.width as usize * m.height as usize) << el];
             lay.detile_slice(&src[(at - first) as usize..], k, s, &mut px);
+            if x.packed {
+                px = packed(px, m.width as usize, m.height as usize);
+            }
             l.push((k as u32, s, px));
         }
     }
     (!l.is_empty()).then_some(l)
+}
+
+/// Pixels of a texture whose image is packed (`agc::images::Images::packs`). `DS_PACK_CHECK=1`: how far off they are afterwards.
+fn packed(px: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let t = std::time::Instant::now();
+    let p = agc::bc7::packed(&px, w, h);
+    if *CHECK.get_or_init(|| std::env::var("DS_PACK_CHECK").is_ok_and(|v| v.trim() == "1")) {
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let now = agc::bc7::unpacked(&p, w, h);
+        let (mean, most) = agc::bc7::off(&px, &now);
+        // (As it shows: by how much of it is seen.)
+        let seen = |l: &[u8]| -> Vec<u8> { l.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255].map(|c| (c as u32 * p[3] as u32 / 255) as u8)).collect() };
+        let (a, b) = (seen(&px), seen(&now));
+        let far = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x.iter().zip(*y).any(|(x, y)| x.abs_diff(*y) > 24)).count();
+        crate::info!("render: textures: {w}x{h} packed in {ms:.0} ms, {mean:.2} of 255 off on the mean, {most} at the most; as seen {:.2}, {far} texels by more than 24", agc::bc7::off(&a, &b).0);
+    }
+    p
 }
 
 /// The bytes the memory of texture `t` takes, by its layout (0: a layout not known here).

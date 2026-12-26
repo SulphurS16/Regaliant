@@ -261,6 +261,8 @@ struct Run {
     pool: Vec<u32>,
     /// Those of them a submission asks for by themselves (`Op::noted`).
     noted: Vec<u32>,
+    /// Those whose values it has to read in the title's memory (`Op::titles`): looked for among all of them, half a millisecond of every frame of the thread that submits went into it.
+    asks: Vec<u32>,
 }
 
 impl Run {
@@ -274,6 +276,9 @@ impl Run {
         }
         if e.op.noted() {
             self.noted.push(self.entries.len() as u32);
+        }
+        if e.op.titles(0).is_some() {
+            self.asks.push(self.entries.len() as u32);
         }
         self.entries.push(e);
         // (What comes next is written where another processor read last: asked for ahead, a sixth of a pass's job went into waiting for it, 2026-12-25.)
@@ -318,7 +323,7 @@ impl Clone for Run {
         let (mut e, mut w) = room(self.entries.len(), self.pool.len());
         e.extend_from_slice(&self.entries);
         w.extend_from_slice(&self.pool);
-        Run { entries: e, pool: w, noted: self.noted.clone() }
+        Run { entries: e, pool: w, noted: self.noted.clone(), asks: self.asks.clone() }
     }
 }
 
@@ -414,6 +419,7 @@ impl Seg {
         let k = self.open.entries.partition_point(|e| e.at < at);
         self.open.entries.truncate(k);
         self.open.noted.retain(|&i| (i as usize) < k);
+        self.open.asks.retain(|&i| (i as usize) < k);
         if k == 0 {
             while let Some((r, n, _)) = self.taken.last_mut() {
                 *n = r.entries[..*n].partition_point(|e| e.at < at);
@@ -540,6 +546,8 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
             // Written over in the middle, or begun anew at its start.
             let mut g = s.lock();
             if g.start == at {
+                // (A thread that wrote here last may still name it: with this end nothing continues it.)
+                g.end = u64::MAX;
                 drop(g);
                 index.remove(&at);
             } else if g.end > at {
@@ -552,7 +560,9 @@ fn put_elsewhere(cb: u64, e: Entry, words: &[u32]) {
     // Segments this command writes over end, and the next one's start bounds this one's writer.
     let over: Vec<u64> = index.range(at + 1..end).map(|(&k, _)| k).collect();
     for k in over {
-        index.remove(&k);
+        if let Some(s) = index.remove(&k) {
+            s.lock().end = u64::MAX;
+        }
     }
     let limit = index.range(at + 1..).next().map_or(u64::MAX, |(&k, _)| k);
     {
@@ -652,8 +662,53 @@ const SUBMITTED_KEPT: usize = 256;
 /// Registers added to lists of submissions already taken, for the next submission of that queue.
 static LATE: Mutex<Vec<(u32, Entry)>> = Mutex::new(Vec::new());
 
+/// Command buffers that go on from where another was full: where each begins, that one's address and dwords.
+static GOES_ON: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+
+/// What is submitted from `at` on has these commands before it (address, dwords), after `begins`.
+pub fn goes_on(at: u64, before: (u64, u32)) {
+    GOES_ON.lock().insert(at, before);
+}
+
+/// A command buffer begins in [at, at + bytes): what lay there is over, and nobody goes on with it. (Without a word of it a list was over only once a command came to lie at its very beginning. One that
+/// ended where the new buffer begins, by chance, went on with that one's commands, and all of it went when its own beginning was written over.)
+pub fn begins(at: u64, bytes: u64) {
+    GOES_ON.lock().remove(&at);
+    let mut index = INDEX.lock();
+    if let Some((_, s)) = index.range(..at).next_back() {
+        let mut g = s.lock();
+        if g.end >= at {
+            if g.end > at {
+                g.cut(at);
+            }
+            g.end = u64::MAX;
+        }
+    }
+    let over: Vec<u64> = index.range(at..at + bytes).map(|(&k, _)| k).collect();
+    // (Let go outside the index's lock.)
+    let gone: Vec<SegRef> = over.iter().filter_map(|k| index.remove(k)).inspect(|s| s.lock().end = u64::MAX).collect();
+    drop(index);
+    drop(gone);
+}
+
+/// `ranges` with those each goes on from in front of it.
+fn whole(ranges: &[(u64, u32)]) -> Vec<(u64, u32)> {
+    let g = GOES_ON.lock();
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let at = out.len();
+        out.push(*r);
+        // (None goes round in a circle: each begins in memory given out after the one before it was full. A bound all the same.)
+        while let Some(b) = g.get(&out[at].0).filter(|_| out.len() - at < 1024) {
+            out.insert(at, *b);
+        }
+    }
+    out
+}
+
 /// `snapshot` of a submission to `queue`, with what came late for one before it (`late`) at its beginning.
 pub fn submitted(queue: u32, ranges: &[(u64, u32)], read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Snapshot {
+    let ranges = &whole(ranges)[..];
     {
         let mut g = SUBMITTED.lock();
         while g.len() >= SUBMITTED_KEPT {
@@ -726,6 +781,10 @@ pub fn replace(at: u64, dwords: u32, op: Op, words: &[u32]) -> bool {
     if e.op.noted() && !r.noted.contains(&(k as u32)) {
         r.noted.push(k as u32);
         r.noted.sort_unstable();
+    }
+    if e.op.titles(0).is_some() && !r.asks.contains(&(k as u32)) {
+        r.asks.push(k as u32);
+        r.asks.sort_unstable();
     }
     r.entries[k] = e;
     if last {
@@ -1038,14 +1097,19 @@ fn valued(mut s: Snapshot, read: &mut dyn FnMut(u64, &mut [u32]) -> bool) -> Sna
     let Snapshot { lists, unread, .. } = &mut s;
     for l in lists {
         // (Room for all of them at once: grown as they came, a third of a submission's time went into copying what was there already, 2026-12-25.)
-        let each = |p: &Part| p.run.entries[p.from..p.to].iter().filter_map(|e| e.op.titles(e.at)).fold((0, 0), |a, (_, n)| (a.0 + 1, a.1 + n as usize));
+        // (Those of a part, in order: `Run::asks`.)
+        fn asked(p: &Part) -> impl Iterator<Item = (u64, u32)> + '_ {
+            let k = p.run.asks.partition_point(|&i| (i as usize) < p.from);
+            p.run.asks[k..].iter().map(|&i| i as usize).take_while(|&i| i < p.to).filter_map(|i| p.run.entries[i].op.titles(p.run.entries[i].at))
+        }
+        let each = |p: &Part| asked(p).fold((0, 0), |a, (_, n)| (a.0 + 1, a.1 + n as usize));
         let (many, all) = l.parts.iter().map(each).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         if many == 0 {
             continue;
         }
         let (mut pool, mut values) = (Vec::<u32>::with_capacity(all), Vec::with_capacity(many));
         for p in &l.parts {
-            for (a, n) in p.run.entries[p.from..p.to].iter().filter_map(|e| e.op.titles(e.at)) {
+            for (a, n) in asked(p) {
                 let start = pool.len();
                 pool.resize(start + n as usize, 0);
                 if n > 0 && !read(a, &mut pool[start..]) {
@@ -1074,6 +1138,7 @@ fn commands_after(first: Vec<Entry>, ranges: &[(u64, u32)]) -> Snapshot {
     }
     if let (Some(&i), false) = (s.top.first(), first.is_empty()) {
         let mut r = Run::default();
+        r.asks = first.iter().enumerate().filter(|(_, e)| e.op.titles(e.at).is_some()).map(|(k, _)| k as u32).collect();
         r.entries = first;
         let n = r.entries.len();
         s.lists[i].parts.insert(0, Part { run: Arc::new(r), from: 0, to: n });
@@ -1163,6 +1228,55 @@ mod tests {
 
     fn words(l: &List) -> Vec<Vec<u32>> {
         l.iter().map(|x| x.1.to_vec()).collect()
+    }
+
+    /// A list is written, then another in the same memory for an object at the same address, begun by one thread and gone on with by the one that wrote the first: all of the second one is there.
+    /// (Until 2026-12-26 that thread went on with the first, which nobody asks for any more. The game stood still while 4-1 loaded: a label that one of the card's queues waited for was among what was lost.)
+    #[test]
+    fn a_thread_never_goes_on_with_a_list_that_was_written_over() {
+        let base = 0x7000_00A0_0000u64;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (done, seen) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            put(9, base, 3, regs(), &[1]);
+            put(9, base + 12, 3, regs(), &[2]);
+            done.send(()).unwrap();
+            wait.recv().unwrap();
+            put(9, base + 24, 3, regs(), &[5]);
+        });
+        seen.recv().unwrap();
+        assert_eq!(words(&snapshot(&[(base, 6)], &mut none).lists[0]), [[1], [2]]);
+        put(9, base, 3, regs(), &[3]);
+        put(9, base + 12, 3, regs(), &[4]);
+        go.send(()).unwrap();
+        other.join().unwrap();
+        let s = snapshot(&[(base, 9)], &mut none);
+        assert_eq!((words(&s.lists[0]), s.lists[0].gaps), (vec![vec![3], vec![4], vec![5]], 0));
+        // The same where the first one's memory was begun a little before the second's.
+        let base = base + 0x1_0000;
+        put(9, base + 12, 3, regs(), &[1]);
+        put(8, base, 6, regs(), &[2]);
+        put(9, base + 24, 3, regs(), &[3]);
+        assert_eq!(words(&snapshot(&[(base, 9)], &mut none).lists[0]), [[2], [3]]);
+        // A buffer that begins right where an older list ends, and then one where that list began.
+        let base = base + 0x1_0000;
+        put(9, base, 3, regs(), &[1]);
+        begins(base + 12, 0x1000);
+        put(8, base + 12, 3, regs(), &[2]);
+        put(8, base + 24, 3, regs(), &[3]);
+        begins(base, 12);
+        put(7, base, 3, regs(), &[4]);
+        assert_eq!(words(&snapshot(&[(base + 12, 6)], &mut none).lists[0]), [[2], [3]]);
+        assert_eq!(words(&snapshot(&[(base, 3)], &mut none).lists[0]), [[4]]);
+        // One that is full goes on elsewhere: what is submitted from there has the first part in front.
+        goes_on(base + 0x2000, (base + 12, 6));
+        put(8, base + 0x2000, 3, regs(), &[5]);
+        let s = submitted(79, &[(base + 0x2000, 3)], &mut none);
+        assert_eq!(s.top.iter().flat_map(|&i| words(&s.lists[i])).collect::<Vec<_>>(), [[2], [3], [5]]);
+        begins(base + 0x2000, 0x100);
+        put(8, base + 0x2000, 3, regs(), &[6]);
+        let s = submitted(79, &[(base + 0x2000, 3)], &mut none);
+        assert_eq!(s.top.iter().flat_map(|&i| words(&s.lists[i])).collect::<Vec<_>>(), [[6]]);
     }
 
     #[test]

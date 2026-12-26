@@ -31,6 +31,7 @@ pub struct Facts {
     pub copies: bool,
     pub notes: bool,
     pub mended: bool,
+    pub many: bool,
     pub nothing: bool,
     /// Where a geometry stage has to put the corners' values for a pixel program that reads them (`programs::Corners::Stage`).
     pub corners: Option<BaryIo>,
@@ -46,6 +47,7 @@ pub struct Entry {
 /// Which translator, and for what device: another one's programs differ.
 pub fn mark(c: &gpu::Caps, windows: bool) -> [u8; 16] {
     let s = format!("{} {:?} {:?}", env!("AGC_SOURCES"), (c.lanes, c.usual_lanes, c.lanes_seen, c.reconverge, c.nan_widths), (c.barycentric, c.quads, c.geometry, c.flush_denormals, c.group_memory, windows));
+    let s = if rdna::translate::native::HEAT.load(std::sync::atomic::Ordering::Relaxed) { s + " heat" } else { s };
     crate::programs::digest(s.as_bytes()).to_le_bytes()
 }
 
@@ -123,7 +125,7 @@ fn write(digest: u128, e: &Entry) -> Vec<u8> {
     o.bytes(&e.name);
     o.u32(e.facts.is_some() as u32);
     if let Some(f) = &e.facts {
-        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1 | (f.notes as u32) << 2 | (f.mended as u32) << 3 | (f.nothing as u32) << 4, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
+        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1 | (f.notes as u32) << 2 | (f.mended as u32) << 3 | (f.nothing as u32) << 4 | (f.many as u32) << 5, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
         o.u32(f.corners.as_ref().map_or(0, |c| 1 + c.per_vertex.len() as u32));
         if let Some(c) = &f.corners {
             c.bary.iter().for_each(|&x| o.u32(x));
@@ -151,7 +153,7 @@ fn read(i: &mut In) -> Option<(u128, Entry)> {
         return Some((digest, Entry { name, facts: None }));
     }
     let [sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, bits, n] = [i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?];
-    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, notes: bits & 4 != 0, mended: bits & 8 != 0, nothing: bits & 16 != 0, corners: None, res: Vec::new() };
+    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, notes: bits & 4 != 0, mended: bits & 8 != 0, nothing: bits & 16 != 0, many: bits & 32 != 0, corners: None, res: Vec::new() };
     if let Some(k) = i.u32()?.checked_sub(1) {
         let bary = [i.u32()?, i.u32()?];
         let per_vertex = (0..k).map(|_| Some((i.u32()?, [i.u32()?, i.u32()?]))).collect::<Option<Vec<_>>>()?;
@@ -228,7 +230,7 @@ mod tests {
         let chain = Ptr::Mem(Box::new(Ptr::Mem(Box::new(Ptr::User(4)), 0x30)), 0x110);
         let all = [Prov::Unknown, Prov::User(7), Prov::Const(9), Prov::Mem(chain.clone(), 12), Prov::PtrLo(chain, 1), Prov::PtrHi(Ptr::Pc(0x1234_5678_9abc), 2), Prov::Table(0x44, 3)];
         let r = Resource { kind: ResKind::ImageTable, dwords: all.to_vec(), written: true, read: false, formatted: true, atomic: false, table: Some(0), extent: None };
-        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, notes: true, mended: true, nothing: true, corners: Some(BaryIo { per_vertex: vec![(1, [4, 5]), (2, [6, 8])], bary: [9, 10] }), res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
+        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, notes: true, mended: true, many: true, nothing: true, corners: Some(BaryIo { per_vertex: vec![(1, [4, 5]), (2, [6, 8])], bary: [9, 10] }), res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
         let pipeline = Entry { name: vec![1, 2, 3], facts: None };
         let (a, b) = (1u128 << 100 | 5, 6u128);
         let m = Made::default();

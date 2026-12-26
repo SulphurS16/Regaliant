@@ -468,6 +468,7 @@ fn vblank_thread() {
                     (show_tag, ticket) = (f.tag, f.ticket);
                 }
                 crate::host::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
+                crate::render::heat::frame();
                 crate::host::pacing::note_flip(p.count as u64, p.process_time);
                 FLIP_CV.notify_all();
             }

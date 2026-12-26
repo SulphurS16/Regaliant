@@ -27,6 +27,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::time::Instant;
 
 use crate::own::{rd, wr};
 
@@ -108,8 +109,12 @@ const LEVELS: usize = 9;
 
 /// A set of objects as it is here.
 struct Set {
-    /// The engine's data of it (the set's +0x38).
+    /// The engine's data of it (the set's +0x38). Read only while the engine uses the set.
     data: u64,
+    /// Where the engine has the objects' records and the instances', as last seen: asked of sets that may be gone, too.
+    places: [u64; 2],
+    /// When it was last drawn, or taken in.
+    used: Instant,
     instances: usize,
     /// The engine's records of the objects and of the instances as they were taken in, and whether the processor may have
     /// changed them since: both are the card's a while after they were made, and until then, or when something writes
@@ -428,6 +433,8 @@ impl Set {
         let state = |(a, b): (&[f32; 8], &[f32; 2])| State { now: b[0], before: b[1], there: std::array::from_fn(|k| a[k]), changed: a[6] };
         Set {
             data,
+            places: [0; 2],
+            used: Instant::now(),
             instances: instances.len(),
             records: [objects.to_vec(), instances.to_vec()],
             loose: [true; 2],
@@ -438,10 +445,19 @@ impl Set {
         }
     }
 
-    /// Takes the engine's records again where the processor may have changed them.
+    /// Takes the engine's records again where the processor may have changed them. (Of a set in use.)
     fn again(&mut self) {
+        // SAFETY: the engine's data of a set it uses.
+        let places = unsafe { [rd::<u64>(self.data), rd::<u64>(self.data + 0x30)] };
+        (0..2).for_each(|k| self.loose[k] |= places[k] != self.places[k]);
+        self.places = places;
         // SAFETY: the set's own arrays, as long as when they were taken in.
-        let now = [0usize, 1].map(|k| if self.loose[k] { Some(unsafe { std::slice::from_raw_parts(self.place(k) as *const [u32; 16], self.records[k].len()) }) } else { None });
+        let now = [0usize, 1].map(|k| if self.loose[k] { Some(unsafe { std::slice::from_raw_parts(places[k] as *const [u32; 16], self.records[k].len()) }) } else { None });
+        self.are(now);
+    }
+
+    /// These are its records now, those that are given.
+    fn are(&mut self, now: [Option<&[[u32; 16]]>; 2]) {
         let mut other = false;
         for (k, r) in now.into_iter().enumerate() {
             if let Some(r) = r.filter(|r| **r != self.records[k][..]) {
@@ -454,12 +470,6 @@ impl Set {
             self.sorted = Sorted::of(&self.records[0], &self.records[1]);
             DID[5].fetch_add(1, Relaxed);
         }
-    }
-
-    /// Where the engine has the objects' records (0) and the instances' (1).
-    fn place(&self, k: usize) -> u64 {
-        // SAFETY: the engine's data of a set it uses.
-        unsafe { rd::<u64>(self.data + [0x00, 0x30][k]) }
     }
 
     fn object(r: &[u32; 16]) -> Object {
@@ -520,6 +530,7 @@ struct Decals {
     list: u64,
     records: Vec<Decal>,
     loose: bool,
+    used: Instant,
 }
 
 impl Decals {
@@ -543,14 +554,15 @@ unsafe fn decals_of(set: u64) -> Option<Arc<Mutex<Decals>>> {
         return None;
     }
     if let Some(d) = DECALS.read().as_ref().and_then(|g| g.get(&set)) {
-        let g = d.lock();
+        let mut g = d.lock();
         if g.list == list && g.records.len() == n {
+            g.used = Instant::now();
             drop(g);
             return Some(d.clone());
         }
     }
     // SAFETY: the engine's records, as many as it says.
-    let d = Arc::new(Mutex::new(Decals { list, records: unsafe { records(list, n) }, loose: true }));
+    let d = Arc::new(Mutex::new(Decals { list, records: unsafe { records(list, n) }, loose: true, used: Instant::now() }));
     DECALS.write().get_or_insert_default().insert(set, d.clone());
     Some(d)
 }
@@ -566,12 +578,28 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Masks that weren't the same and were said one by one.
 static SAID: AtomicU64 = AtomicU64::new(0);
-/// Masks used; nanoseconds for all views' and for the levels; sets taken in; views; sets whose records had changed.
-static DID: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Masks used; nanoseconds for all views' and for the levels; sets taken in; views; sets whose records had changed; sets let go.
+static DID: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 thread_local! {
     /// The job under way uses these masks (`begin`): the same for all of a frame.
     static NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A new place begins: sets nobody has drawn for a while are of one before it, and go. (Until 2026-12-26 all stayed for good, some 40 MiB more with every place. One that is wanted after all is taken in
+/// again, `update`.)
+pub fn place() {
+    let idle = |t: Instant| t.elapsed() > std::time::Duration::from_secs(20);
+    let mut gone = 0;
+    if let Some(g) = SETS.write().as_mut() {
+        let n = g.len();
+        g.retain(|_, s| s.try_lock().is_none_or(|s| !idle(s.used)));
+        gone += n - g.len();
+    }
+    if let Some(g) = DECALS.write().as_mut() {
+        g.retain(|_, d| d.try_lock().is_none_or(|d| !idle(d.used)));
+    }
+    DID[6].fetch_add(gone as u64, Relaxed);
 }
 
 /// The memory [lo, hi) is the processor's from now on (`buffers`): records of a set there may change from here on.
@@ -587,21 +615,35 @@ pub fn touched(lo: u64, hi: u64) {
     for s in l {
         let mut s = s.lock();
         for k in 0..2 {
-            if (lo..hi).contains(&s.place(k)) {
+            if (lo..hi).contains(&s.places[k]) {
                 s.loose[k] = true;
             }
         }
     }
 }
 
-/// The memory [lo, hi) is about to be the card's alone: a set's records there are taken in as they are now. False: one is being
+/// The memory [lo, hi), which the processor has at `held` as well, is about to be the card's alone: a set's records there are taken in as they are now. False: one is being
 /// worked with, not now.
-pub fn settled(lo: u64, hi: u64) -> bool {
+///
+/// **Read only through `held`, never past it.** Whoever asks has the buffers' lock, and a touch of memory that lies on the card waits for that lock for ever. Until 2026-12-26 the records were read where the
+/// engine has them: both of a set's as one was given back, and those of sets that are gone, whose places name another buffer by then, as many as there had been. The game stood still while a place loaded,
+/// twice that day in some 250 loads.
+///
+/// # Safety
+/// [held, held + hi - lo) can be read, and nobody writes it any more.
+pub unsafe fn settled(lo: u64, hi: u64, held: *const u8) -> bool {
+    // What lies at `a`, `n` records of it, if all of them are in there.
+    fn there<'a, T>((lo, hi, held): (u64, u64, *const u8), a: u64, n: usize) -> Option<&'a [T]> {
+        let whole = a >= lo && a < hi && (n * std::mem::size_of::<T>()) as u64 <= hi - a && a % std::mem::align_of::<T>() as u64 == 0;
+        // SAFETY: inside what the caller holds, plain records.
+        whole.then(|| unsafe { std::slice::from_raw_parts(held.add((a - lo) as usize) as *const T, n) })
+    }
+    let here = (lo, hi, held);
     let l: Vec<_> = DECALS.read().as_ref().map(|g| g.values().cloned().collect()).unwrap_or_default();
     for d in l {
         let Some(mut d) = d.try_lock() else { return false };
-        if d.loose && (lo..hi).contains(&d.list) {
-            d.again();
+        if d.loose && let Some(r) = there(here, d.list, d.records.len()) {
+            d.records = r.to_vec();
             d.loose = false;
         }
     }
@@ -609,11 +651,12 @@ pub fn settled(lo: u64, hi: u64) -> bool {
     for s in l {
         // (Never waited for: who works with it may be waiting for this memory.)
         let Some(mut s) = s.try_lock() else { return false };
-        let here = [0usize, 1].map(|k| s.loose[k] && (lo..hi).contains(&s.place(k)));
-        if here.contains(&true) {
-            s.again();
+        let now = [0usize, 1].map(|k| if s.loose[k] { there(here, s.places[k], s.records[k].len()) } else { None });
+        let taken = now.map(|r| r.is_some());
+        if taken.contains(&true) {
+            s.are(now);
             for k in 0..2 {
-                s.loose[k] &= !here[k];
+                s.loose[k] &= !taken[k];
             }
         }
     }
@@ -668,7 +711,7 @@ fn learn(set: u64) {
         if [0x00, 0x18, 0x28, 0x30].iter().any(|&o| at(o) == 0) {
             return;
         }
-        Set::of(data, &records(at(0), objects), &records(at(0x30), instances), &records(at(0x18), objects), &records(at(0x28), objects))
+        Set { places: [at(0), at(0x30)], ..Set::of(data, &records(at(0), objects), &records(at(0x30), instances), &records(at(0x18), objects), &records(at(0x28), objects)) }
     };
     SETS.write().get_or_insert_default().insert(set, Arc::new(Mutex::new(new)));
     DID[3].fetch_add(1, Relaxed);
@@ -778,6 +821,7 @@ fn update(over: f32, set: u64, x: u64) {
     };
     let mut s = known.lock();
     let s = &mut *s;
+    s.used = Instant::now();
     s.again();
     step(&s.objects, &mut s.states, &c, &l);
 }
@@ -1105,9 +1149,11 @@ pub fn status() -> String {
     }
     let views = c(4).max(1) as f64;
     format!(
-        "    render: masks: {} sets taken in ({} times again); {}{} masks worked out here and used; {} views, {:.1} us each, and {:.1} us for the levels; {}\n",
+        "    render: masks: {} sets taken in ({} times again, {} let go, {} there); {}{} masks worked out here and used; {} views, {:.1} us each, and {:.1} us for the levels; {}\n",
         c(3),
         c(5),
+        c(6),
+        SETS.read().as_ref().map_or(0, |g| g.len()),
         if NEVER.load(Relaxed) { "the card's are used; " } else if USED.load(Relaxed) { "" } else { "still compared; " },
         c(0),
         c(4),

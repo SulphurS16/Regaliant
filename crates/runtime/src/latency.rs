@@ -140,8 +140,16 @@ fn begun(came: Instant) {
         Way::Own => {
             if let Some(ms) = own(n, came) {
                 let until = came + Duration::from_secs_f64(ms / 1e3);
+                // (A longer wait, as at a frame rate limit: the engine's idle workers rest meanwhile.)
+                let rest = ms > 3.0;
+                if rest {
+                    crate::jobidle::quiet(true);
+                }
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| *l > Duration::from_micros(50)) {
                     crate::thread::short_sleep(left);
+                }
+                if rest {
+                    crate::jobidle::quiet(false);
                 }
             }
         }

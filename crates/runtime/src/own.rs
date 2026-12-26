@@ -42,6 +42,8 @@ pub fn all() -> Vec<Replace> {
     t.extend(crate::attacks::table());
     t.extend(crate::rates::table());
     t.extend(crate::films::table());
+    t.extend(crate::heapwho::hooks());
+    t.extend(crate::filemap::functions());
     // (Tests only.)
     if crate::fence::wanted() != 0 || crate::fence::held() != 0 {
         t.extend(crate::fence::table());

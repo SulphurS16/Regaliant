@@ -115,8 +115,8 @@ impl<T> Known<T> {
     }
 }
 
-/// Mappings looked up lately (`Walker::near`), by 4 MiB pieces of the game's addresses.
-const NEAR: usize = 64;
+/// Mappings looked up lately (`Recorder::near`), by windows of the game's addresses: each mesh is one by itself, and a frame draws some thousand of them, the same in the next.
+const NEAR: usize = 2048;
 struct Near {
     /// The space's version it is right for, the recording that holds its import.
     version: u64,
@@ -153,15 +153,19 @@ struct Asked {
     turn: u64,
 }
 
-/// So many states of draws are kept within a piece.
-const STATES: usize = 256;
+/// So many states of draws are kept, from piece to piece and frame to frame: a frame has some thousand of them, nearly the same as the one before.
+const STATES: usize = 2048;
 
 impl Asked {
+    /// The same but for the submission: its programs are looked at again then (`Recorder::still`).
+    fn like(&self, o: &Asked) -> bool {
+        *self == Asked { turn: self.turn, ..*o }
+    }
     /// Where such a state is kept (`Recorder::known`).
     fn place(&self) -> usize {
         let p = self.programs;
-        let x = self.context ^ (p[0].0 >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p[1].0 >> 8).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (self.uconfig[0] as u64) << 40 ^ (self.uconfig[1] as u64) << 50 ^ self.indexed as u64;
-        (x ^ x >> 32) as usize % STATES
+        let x = self.context ^ (self.queue as u64) << 56 ^ (p[0].0 >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p[1].0 >> 8).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (self.uconfig[0] as u64) << 40 ^ (self.uconfig[1] as u64) << 50 ^ self.indexed as u64;
+        (x ^ x >> 32 ^ x >> 13) as usize % STATES
     }
 }
 
@@ -184,6 +188,8 @@ struct Ready {
     /// The general programs' pipeline's key, and the formats of the last draw's buffers, which `pipe` may be made for (`Recorder::pipe`).
     key: GfxKey,
     formats: Formats,
+    /// `pipe` is made for these formats, or none are known: nothing better is to come.
+    made: bool,
     /// The pass it draws in, and the number of the one that was.
     pass: PassNow,
     pass_no: u64,
@@ -1000,7 +1006,10 @@ impl Shared {
                                 if g.1 {
                                     return;
                                 }
-                                me.go.wait(&mut g);
+                                if me.go.wait_for(&mut g, std::time::Duration::from_millis(250)).timed_out() && g.0.is_empty() {
+                                    // (With nothing to do it still lets go of targets that are no more.)
+                                    parking_lot::MutexGuard::unlocked(&mut g, || r.refresh());
+                                }
                             }
                         };
                         let f = r.run(p);
@@ -1256,6 +1265,17 @@ impl Shared {
     }
 }
 
+/// A dispatch of so many groups or fewer waits for others of its program (`Recorder::job`).
+const JOB_GROUPS: u64 = 1024;
+
+/// Small dispatches of one program that go to the card as one: a row for each group (`rdna::translate::Spec::many`), and how many dispatches they are.
+struct Jobs {
+    prog: Arc<Program>,
+    program: u64,
+    rows: Vec<[u32; 4]>,
+    n: u32,
+}
+
 /// Counts of one recording, told to `Counts` at its end.
 #[derive(Default)]
 struct Tally {
@@ -1270,6 +1290,9 @@ struct Tally {
     shown: u64,
     again: u64,
     copies: u64,
+    jobs: u64,
+    /// States of draws worked out, those known already not counted.
+    states: u64,
     clears: u64,
     reports: u64,
     skipped: u64,
@@ -1311,7 +1334,9 @@ pub(crate) struct Recorder {
     /// (`Piece::round`, `rdna::translate::native::LOD_PHASES`).
     header: [u32; 4],
     round: u32,
-    near: [Option<Near>; NEAR],
+    near: Vec<Option<Near>>,
+    /// The imports the recording under way holds already, some of them (by where they are: a slot each).
+    has: (u64, [usize; 64]),
     near_version: u64,
     /// Programs known by their place: compute (address, RSRC2, threads), graphics (address, RSRC2, the start instance's
     /// SGPR, a pixel program's facts); pipelines.
@@ -1322,15 +1347,18 @@ pub(crate) struct Recorder {
     fixed: Map<(GfxKey, Formats), Arc<gpu::Pipeline>>,
     /// Those it asked for (`Programs::ask_fixed`): once is enough.
     wanted: Set<(GfxKey, Formats)>,
+    /// How many places there were when it last forgot them (`Programs::place`).
+    places: u32,
     /// The last commands it went through, for whoever asks what came before one (`AGC_TRAIL=1`).
     trail: Option<std::collections::VecDeque<String>>,
     formats: Map<(u64, u64), (u64, Formats)>,
     starts: Map<u64, u32>,
     /// The last draw's state.
     last: Option<Box<Ready>>,
-    /// The states before it in this piece, by a number made of what they were asked by (`Asked::place`), and which places are taken.
+    /// The states before it, of this piece and those before, by a number made of what they were asked by (`Asked::place`).
     known: Vec<Option<Box<Ready>>>,
-    known_at: Vec<u16>,
+    /// What they hold for: the targets there are, the place.
+    states_of: (u64, u32),
     /// Passes begun so far; those whose draws read arguments.
     pass_no: u64,
     indirect_passes: Set<PassNow>,
@@ -1354,6 +1382,8 @@ pub(crate) struct Recorder {
     sync: Order,
     /// The engine's small copies since the last barrier, not in the recording yet (`Recorder::moved`): `rdna::kernels::copies`' items.
     gathered: Vec<[u32; 6]>,
+    /// Small dispatches of programs that do many as one (`Program::many`), gathered the same way: each program with a row for every group.
+    jobs: Vec<Jobs>,
     // --- What looks at commands one by one (no crew then) ---
     /// The first commands that do work still to say (`Host::trace`).
     pub trace: u64,
@@ -1412,19 +1442,21 @@ impl Recorder {
             turn: 0,
             header: shared.space.header(),
             round: 0,
-            near: std::array::from_fn(|_| None),
+            near: std::iter::repeat_with(|| None).take(NEAR).collect(),
+            has: (0, [0; 64]),
             near_version: 0,
             compute: Map::default(),
             shaders: Map::default(),
             pipelines: Map::default(),
             fixed: Map::default(),
             wanted: Set::default(),
+            places: 0,
             trail: std::env::var("AGC_TRAIL").is_ok_and(|v| v == "1").then(Default::default),
             formats: Map::default(),
             starts: Map::default(),
             last: None,
             known: Vec::new(),
-            known_at: Vec::new(),
+            states_of: (0, 0),
             pass_no: 0,
             indirect_passes: Set::default(),
             wide: None,
@@ -1440,6 +1472,7 @@ impl Recorder {
             span: None,
             sync: Order::default(),
             gathered: Vec::new(),
+            jobs: Vec::new(),
             trace: 0,
             watch: Vec::new(),
             watch_said: 0,
@@ -1497,6 +1530,16 @@ impl Recorder {
             b.2 = false;
         }
         self.sync = Order { work: !p.clean, pass: !p.clean, ..Order::default() };
+        // (A new place: what this one draws with is looked up anew, so that what nobody asks for any more can go, `Programs::sweep`.)
+        let places = self.programs.places();
+        if self.places != places {
+            self.places = places;
+            self.last = None;
+            self.compute.clear();
+            self.shaders.clear();
+            self.pipelines.clear();
+            self.fixed.clear();
+        }
         let steps = crate::build::STEPS.load(Relaxed);
         if steps {
             self.times.get_or_insert_default();
@@ -1535,10 +1578,10 @@ impl Recorder {
         if let Some(k) = &mut f.kept {
             (k.before, k.came, k.mark, k.clean, k.apart) = (p.before, p.came, p.mark, p.clean, p.apart);
         }
-        // (Nothing here keeps what others let go: whoever records next may be another.)
-        self.last = None;
-        self.forget_states();
-        self.near.fill_with(|| None);
+        // (Nothing here keeps memory others let go: whoever records next may be another. The states of draws stay for the next frame's, `refresh`.)
+        if let Some(l) = self.last.take() {
+            self.keep_state(l);
+        }
         self.queues.fill_with(|| None);
         let (mut t, c) = (std::mem::take(&mut self.tally), &self.shared.counts);
         if self.copy {
@@ -1555,6 +1598,8 @@ impl Recorder {
             (&c.told, t.told),
             (&c.again, t.again),
             (&c.copies, t.copies),
+            (&c.jobs, t.jobs),
+            (&c.states, t.states),
             (&c.clears, t.clears),
             (&c.reports, t.reports),
             (&c.skipped, t.skipped),
@@ -1570,7 +1615,9 @@ impl Recorder {
     /// Another eighth of the lanes measures from here on.
     fn measure(&mut self, round: u32) {
         self.round = round;
-        self.header[1] = self.header[1] & 0xFFFF | round << 16;
+        // (And whose turn it is to be told of: `rdna::translate::native::HEAT_AT`.)
+        let heat = if crate::space::heat() { self.space.heat_turn() << 24 } else { 0 };
+        self.header[1] = self.header[1] & 0xFFFF | round << 16 | heat;
     }
 
     /// Ends the recording: its labels, once everything is done; `closes`: behind a barrier whatever it holds.
@@ -1828,9 +1875,36 @@ impl Recorder {
 
     /// None of the states kept is known any more.
     fn forget_states(&mut self) {
-        while let Some(at) = self.known_at.pop() {
-            self.known[at as usize] = None;
+        self.known.fill_with(|| None);
+    }
+
+    /// Kept for the next draw that asks for the same.
+    fn keep_state(&mut self, l: Box<Ready>) {
+        let at = l.asked.place();
+        if self.known.is_empty() {
+            self.known.resize_with(STATES, || None);
         }
+        self.known[at] = Some(l);
+    }
+
+    /// Whether a state of another submission's is this one's as well: the same programs still lie where they did (the first words of each looked at once a submission). A pipeline made for how its buffers
+    /// are read may be there now that wasn't then.
+    fn still(&mut self, l: &mut Ready) -> bool {
+        let (vs, told) = self.shader(&l.g.vs, None, l.start);
+        if !Arc::ptr_eq(&vs, &l.vs.0) || told != l.vs.1 {
+            return false;
+        }
+        if let Some(p) = &l.ps {
+            let (ps, told) = self.shader(&l.g.ps, Some(&l.g.pixel), None);
+            if !Arc::ptr_eq(&ps, &p.0) || told != p.1 {
+                return false;
+            }
+        }
+        if !l.made && let Ok((p, made)) = self.pipe(&l.key, &l.vs.0, l.ps.as_ref().map(|p| &p.0), &l.formats) {
+            (l.pipe, l.made) = (p, made);
+        }
+        l.asked.turn = self.turn;
+        true
     }
 
     /// What was looked up of the game's memory and targets goes once they changed: nothing here keeps what others let go.
@@ -1840,15 +1914,23 @@ impl Recorder {
             self.near_version = v;
             self.near.fill_with(|| None);
         }
-        if self.last.as_ref().is_some_and(|l| l.images != self.images.version()) {
+        // (And the programs a place before drew with, `Programs::sweep`.)
+        let now = (self.images.version(), self.programs.places());
+        if self.states_of != now {
+            self.states_of = now;
             self.last = None;
+            self.forget_states();
         }
+    }
+
+    fn near_at(a: u64) -> usize {
+        (a >> 16 ^ a >> 27) as usize % NEAR
     }
 
     /// Where game address `a` lies, held by the recording from here on.
     fn near(&mut self, a: u64) -> Option<Spot> {
         self.space.uses(a, 12);
-        let k = (a >> 22) as usize % NEAR;
+        let k = Self::near_at(a);
         let version = self.space.version();
         let old = self.near[k].as_ref().is_some_and(|x| x.version == version && a.wrapping_sub(x.place.guest) < x.place.size);
         if !old {
@@ -1857,7 +1939,16 @@ impl Recorder {
         let x = self.near[k].as_mut().unwrap();
         if x.recording != self.recording {
             x.recording = self.recording;
-            self.held.push(x.place.import.clone());
+            if self.has.0 != self.recording {
+                self.has = (self.recording, [0; 64]);
+            }
+            // (Many windows lie in one import.)
+            let it = Arc::as_ptr(&x.place.import) as usize;
+            let slot = &mut self.has.1[it >> 6 & 63];
+            if *slot != it {
+                *slot = it;
+                self.held.push(x.place.import.clone());
+            }
         }
         Some(Spot { import: Arc::as_ptr(&x.place.import), at: x.place.offset + (a - x.place.guest), left: x.place.guest + x.place.size - a })
     }
@@ -1867,7 +1958,7 @@ impl Recorder {
         loop {
             let v = self.space.version();
             let s = self.near(a)?;
-            let i = self.near[(a >> 22) as usize % NEAR].as_ref()?.place.import.clone();
+            let i = self.near[Self::near_at(a)].as_ref()?.place.import.clone();
             if self.writes_to(&i, v) {
                 return Some(s);
             }
@@ -2306,6 +2397,12 @@ impl Recorder {
             self.inventory_lines.push(format!("dispatch of {:#x} ({groups:?} groups, indirect {indirect:x?}): {t}", r.address));
         }
         // The command's SGPR data: user data, the program's address, the address block's header.
+        let small = prog.many.then_some(groups).flatten().map(|g| g.map(|x| x as u64).iter().product::<u64>()).filter(|&n| n <= JOB_GROUPS);
+        if small == Some(0) {
+            self.tally.dispatches += 1;
+            self.did.push(Did::Dispatch { program: r.address, groups: groups.unwrap_or_default() });
+            return;
+        }
         let mut last = Vec::new();
         if prog.notes {
             // (None: where it would note them there is nothing.)
@@ -2319,6 +2416,15 @@ impl Recorder {
         self.end_pass();
         self.before_work(arguments.is_some());
         let q = self.q.id;
+        if let (Some(_), Some(g)) = (small, groups) {
+            self.job(&prog, r.address, address, g);
+            if let Some(l) = &mut self.order {
+                l.push(format!("{q:x} dispatch {:#x} {g:?}", r.address));
+            }
+            return;
+        }
+        // (`Spec::many`: one command's data by itself.)
+        let address = address | prog.many as u64;
         let times = prog.times;
         self.traced(|| format!("queue {q:#x}: dispatch of the program at {:#x} ({:?} groups, indirect {indirect:x?}, {} user SGPRs {:x?}, threads {:?}; translated in {} us, made in {} us), its SGPR data at {address:#x}", r.address, groups, r.user_sgprs(), &r.user[..user], r.threads, times.0, times.1));
         self.cmd();
@@ -2367,9 +2473,74 @@ impl Recorder {
         }
     }
 
+    /// A small dispatch waits for others of its program, up to the next barrier (`Program::many`).
+    fn job(&mut self, prog: &Arc<Program>, program: u64, data: u64, g: [u32; 3]) {
+        self.tally.dispatches += 1;
+        self.did.push(Did::Dispatch { program, groups: g });
+        let k = match self.jobs.iter().position(|j| Arc::ptr_eq(&j.prog, prog)) {
+            Some(k) => k,
+            None => {
+                self.jobs.push(Jobs { prog: prog.clone(), program, rows: Vec::new(), n: 0 });
+                self.jobs.len() - 1
+            }
+        };
+        let j = &mut self.jobs[k];
+        j.n += 1;
+        for z in 0..g[2] {
+            for y in 0..g[1] {
+                j.rows.extend((0..g[0]).map(|x| [data as u32, (data >> 32) as u32, x | y << 16, z]));
+            }
+        }
+    }
+
+    /// The gathered dispatches go into the recording, those of a program as one: no barrier stood between any of them.
+    fn jobs(&mut self) {
+        /// As many as one block of `data` holds, and as any device takes in a row (65,535).
+        const MOST: usize = (BLOCK / 16) as usize - 1;
+        if self.jobs.iter().all(|j| j.rows.is_empty()) {
+            return;
+        }
+        self.end_pass();
+        let mut l = std::mem::take(&mut self.jobs);
+        for j in l.iter_mut().filter(|j| !j.rows.is_empty()) {
+            let Some(pipe) = j.prog.pipeline.as_ref() else { continue };
+            for rows in j.rows.chunks(MOST) {
+                let at = self.data(16 * rows.len() as u64);
+                // SAFETY: the blocks' buffer, mapped; this stretch of it is this recorder's (`data`), and as long.
+                unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr() as *const u8, self.shared.data.ptr().add(at as usize), 16 * rows.len()) };
+                let a = self.shared.data.address + at;
+                let here = mark(self.recording, self.did.len().saturating_sub(1));
+                let named = self.named;
+                let c = self.cmd();
+                c.barriers();
+                if named {
+                    c.label(&format!("{} dispatches of {:x}", j.n, j.program));
+                }
+                c.mark(false, here);
+                c.pipeline(pipe);
+                c.words(0, &[a as u32, (a >> 32) as u32]);
+                c.dispatch(rows.len() as u32, 1, 1);
+                c.mark(true, here);
+                if named {
+                    c.label_end();
+                }
+            }
+            self.tally.jobs += 1;
+            self.timed(|| format!("dispatch of {:#x}|{}", j.program, j.n));
+            j.rows.clear();
+            j.n = 0;
+        }
+        // (Their lists stay for the next ones. A frame has some twenty such programs.)
+        if l.len() > 64 {
+            l.clear();
+        }
+        self.jobs = l;
+    }
+
     /// The gathered copies go into the recording, all in one dispatch: nothing between them and here waited for them, and they
     /// don't wait for each other.
     fn gathered(&mut self) {
+        self.jobs();
         /// As many as one block of `data` holds.
         const MOST: usize = (BLOCK / 24) as usize - 1;
         if self.gathered.is_empty() {
@@ -2640,29 +2811,30 @@ impl Recorder {
         let mut ready = match self.last.take() {
             Some(l) if l.asked == asked && l.images == images && !self.said_draws() => l,
             other => {
-                // (Or one before it: some passes go back and forth between a few.)
+                // (Or one before it: some passes go back and forth between a few, and the next frame asks for nearly all of them again.)
                 if let Some(l) = other {
-                    let at = l.asked.place();
-                    self.known.resize_with(STATES, || None);
-                    self.known[at] = Some(l);
-                    self.known_at.push(at as u16);
+                    self.keep_state(l);
                 }
-                match self.known.get_mut(asked.place()).and_then(|k| k.take_if(|l| l.asked == asked && l.images == images)).filter(|_| !self.said_draws()) {
+                let known = self.known.get_mut(asked.place()).and_then(|k| k.take_if(|l| l.asked.like(&asked) && l.images == images)).filter(|_| !self.said_draws());
+                match known.and_then(|mut l| (l.asked.turn == asked.turn || self.still(&mut l)).then_some(l)) {
                     Some(l) => l,
-                    None => match self.ready(asked, kind, count) {
-                        Some(l) => Box::new(l),
-                        None => return,
-                    },
+                    None => {
+                        self.tally.states += 1;
+                        match self.ready(asked, kind, count) {
+                            Some(l) => Box::new(l),
+                            None => return,
+                        }
+                    }
                 }
             }
         };
         // (The same state, but another mesh, whose buffers may be read in another way.)
         if !ready.vs.0.typed.is_empty() {
-            let f = self.formats(&ready.vs.0.clone(), &vs.user);
+            let f = self.formats(&ready.vs.0, &vs.user);
             if f != ready.formats {
                 ready.formats = f;
-                if let Ok(p) = self.pipe(&ready.key, &ready.vs.0, ready.ps.as_ref().map(|p| &p.0), &f) {
-                    ready.pipe = p;
+                if let Ok((p, made)) = self.pipe(&ready.key, &ready.vs.0, ready.ps.as_ref().map(|p| &p.0), &f) {
+                    (ready.pipe, ready.made) = (p, made);
                 }
             }
         }
@@ -2677,28 +2849,34 @@ impl Recorder {
         if self.programs.fixes.load(Relaxed) == 0 {
             return Formats::default();
         }
+        /// Beside a number of the host's (`Host::steady`): it isn't a submission's.
+        const STEADY: u64 = 1 << 63;
         let (host, id, turn, seen) = (&self.host, vs.id, self.turn, &mut self.formats);
         if seen.len() > 1 << 16 {
             seen.clear();
         }
+        let steady = host.changes() | STEADY;
         vs.typed.read(user, &|a, out| host.read(a, out), &mut |table, f| match f {
             Some(f) => {
-                seen.insert((id, table), (turn, *f));
+                // (A mesh's table stays as it is for as long as the mesh is there. Asked for before it was read: what changed in between is another number.)
+                let as_of = if host.steady(table).is_some() { steady } else { turn };
+                seen.insert((id, table), (as_of, *f));
                 None
             }
-            None => seen.get(&(id, table)).filter(|x| x.0 == turn).map(|x| x.1),
+            None => seen.get(&(id, table)).filter(|x| x.0 == turn || x.0 == steady).map(|x| x.1),
         })
     }
 
     /// The pipeline of `key` for a draw with such buffers: with the vertex program made for them where that is there, the general one's otherwise.
-    fn pipe(&mut self, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Result<Arc<gpu::Pipeline>, String> {
+    /// Whether nothing better is to come.
+    fn pipe(&mut self, key: &GfxKey, vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, formats: &Formats) -> Result<(Arc<gpu::Pipeline>, bool), String> {
         if formats.any() {
             if let Some(p) = self.fixed.get(&(*key, *formats)) {
-                return Ok(p.clone());
+                return Ok((p.clone(), true));
             }
             if let Some(p) = self.programs.fixed(key, vs, ps, formats) {
                 self.fixed.insert((*key, *formats), p.clone());
-                return Ok(p);
+                return Ok((p, true));
             }
         }
         let p = match self.pipelines.get(key) {
@@ -2712,7 +2890,7 @@ impl Recorder {
         if formats.any() && self.wanted.insert((*key, *formats)) {
             self.programs.ask_fixed(key, vs, ps, formats);
         }
-        Ok(p)
+        Ok((p, !formats.any()))
     }
 
     /// Whether draws are looked at one by one (`Host::dump`, `Host::frame`).
@@ -2900,7 +3078,7 @@ impl Recorder {
             key.depth = tex.image.desc.format.depth().0;
         }
         let read_as = if vs.typed.is_empty() { Formats::default() } else { self.formats(&vs, &g.vs.user) };
-        let pipe = match self.pipe(&key, &vs, ps.as_ref().map(|p| &p.0), &read_as) {
+        let (pipe, made) = match self.pipe(&key, &vs, ps.as_ref().map(|p| &p.0), &read_as) {
             Ok(p) => p,
             Err(e) => {
                 self.once(&format!("pipe-{:x}-{:x}", g.vs.address, g.ps.address), 1, &format!("render: the pipeline of the programs at {:#x} and {:#x} refused: {e}", g.vs.address, g.ps.address));
@@ -2951,7 +3129,7 @@ impl Recorder {
             }
         }
         let state = DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size: depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m)) };
-        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, pass, pass_no: 0, state, state_at: None })
+        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, made, pass, pass_no: 0, state, state_at: None })
     }
 
     /// Begins `r`'s pass, unless it is the one under way. `indirect`: the draw reads its arguments from memory.

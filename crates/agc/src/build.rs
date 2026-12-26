@@ -113,6 +113,13 @@ const WIDE: u64 = 2048;
 pub trait Host: Send + Sync {
     /// Reads the game's memory (false where it can't).
     fn read(&self, addr: u64, out: &mut [u32]) -> bool;
+    /// What `read` says of the table at `addr` stays as it is for as long as `changes` says this number. None: it may change at any time.
+    fn steady(&self, _addr: u64) -> Option<u64> {
+        None
+    }
+    fn changes(&self) -> u64 {
+        0
+    }
     /// Whether the display takes the picture of the display buffer the words name (handle, index) now: a flip waits until it does.
     fn room(&self, _words: &[u32]) -> bool {
         true
@@ -335,6 +342,10 @@ pub struct Counts {
     pub shown: AtomicU64,
     pub again: AtomicU64,
     pub copies: AtomicU64,
+    /// Dispatches that do many of the game's (`Program::many`).
+    pub jobs: AtomicU64,
+    /// States of draws worked out (`Recorder::ready`).
+    pub states: AtomicU64,
     pub flips: AtomicU64,
     /// Clears of targets the engine asked for (`tape::CLEAR_COLOR`, `CLEAR_DEPTH`).
     pub clears: AtomicU64,
@@ -497,15 +508,17 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect; small ones as {} together), {} draws ({} drawn; {} times a state for them worked out), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.held),
             l(&c.commands),
             l(&c.dispatches),
             l(&c.indirect),
+            l(&c.jobs),
             l(&c.draws),
             l(&c.drawn),
+            l(&c.states),
             l(&c.labels),
             l(&c.waits),
             l(&c.waits_parked),

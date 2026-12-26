@@ -45,6 +45,8 @@ values! {
     job_idle = "DS_JOB_IDLE", 50;
     /// Microseconds it sleeps then.
     job_sleep = "DS_JOB_SLEEP", 200;
+    /// How long idle job workers sleep while the main thread waits for its moment, us (`jobidle::quiet`; 0: as ever).
+    job_quiet = "DS_JOB_QUIET", 2000;
     /// Microseconds one of them at a time looks without sleeping (0: none).
     job_watch = "DS_JOB_WATCH", 0;
     /// Out of Windows' power throttling, with a timer of 1 ms (`thread::apply_power_optout`).

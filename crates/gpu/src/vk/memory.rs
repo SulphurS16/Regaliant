@@ -10,9 +10,20 @@ use ash::vk;
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
-const BLOCK: u64 = 128 << 20;
-/// The same for images; larger ones than a quarter of it have a block of their own.
-const IMAGES: u64 = 64 << 20;
+/// How large a block is, and from how many bytes on a piece has one of its own: data, in the card's memory and in the PC's; images that are only read, which come and go with the player's way; those the
+/// device writes.
+///
+/// (On 2026-12-26 blocks of 64 MiB for images, those of a quarter of it and more by themselves, held 5,440 MiB for 3,230 in the first area, and a gigabyte too much as on a small card. Large ones lie alone now
+/// and go when they are given up, small ones leave small holes. After another port of the owner's, which do it so on small cards, and found by trying it on what a run asked
+/// for: local-data/scripts/newr/memsim.py on `GPU_MEMORY_LOG`.)
+fn shares(linear: bool, card: bool, written: bool) -> (u64, u64) {
+    match (linear, card, written) {
+        (true, true, _) => (32 << 20, 8 << 20),
+        (true, false, _) => (32 << 20, 16 << 20),
+        (false, _, false) => (8 << 20, 1 << 20),
+        (false, _, true) => (16 << 20, 2 << 20),
+    }
+}
 /// What shares a block: data; images of about one size, and those the device writes apart from those it only reads.
 fn class(size: u64, linear: bool, written: bool) -> u8 {
     let size = match size {
@@ -97,7 +108,7 @@ struct Block {
 
 /// How long a block with nothing in it rests before the system gets it back (the PC's memory, the card's, what is written directly into the card's): a call into the driver for one
 /// takes milliseconds, and it is often wanted again soon. (After another port of the owner's. Until 2026-12-24 it went back at once, with everybody who needed memory waiting.)
-const REST: [Duration; 3] = [Duration::from_secs(20), Duration::from_secs(10), Duration::from_secs(3)];
+const REST: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(3)];
 
 pub(crate) struct Allocator {
     props: vk::PhysicalDeviceMemoryProperties,
@@ -215,9 +226,9 @@ impl Allocator {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
         let mut blocks = self.blocks.lock();
-        let (block, class) = (if linear { BLOCK } else { IMAGES }, class(size, linear, written));
-        // (A quarter of it and more: so the engine's buffers, in pieces of 32 MiB, go back one by one.)
-        let big = size >= block / 4;
+        let card = self.props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let ((block, alone), class) = (shares(linear, card, written), class(size, linear, written));
+        let big = size >= alone;
         if big {
             // One of about that size that rests: the smallest.
             let fits = |x: &Block| x.whole && x.empty.is_some() && x.ty == ty && x.class == class && x.size >= size && x.size - size <= size / 4;

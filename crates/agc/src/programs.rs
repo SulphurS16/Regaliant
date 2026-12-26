@@ -55,6 +55,8 @@ pub struct Program {
     pub notes: bool,
     /// Some of its numbers stand for a frame of the console's (`known::MENDS`): its data ends with how many of them the frame lasts.
     pub mended: bool,
+    /// One dispatch of it does many of the game's (`rdna::translate::Spec::many`): it is handed a table of them, or one command's data with the lowest bit of its address set.
+    pub many: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -395,6 +397,25 @@ impl<K: std::hash::Hash + Eq + Copy, V: Clone> Once<K, V> {
     fn new() -> Once<K, V> {
         Once { map: Mutex::default(), made: Condvar::new() }
     }
+    /// It goes, if `idle` says nobody holds it.
+    fn let_go(&self, k: &K, idle: impl Fn(&V) -> bool) {
+        let gone = {
+            let mut g = self.map.lock();
+            if g.get(k).is_some_and(|v| v.as_ref().is_some_and(idle)) { g.remove(k) } else { None }
+        };
+        drop(gone);
+    }
+    /// Those that `idle` says nobody holds go: how many went, how many stay.
+    fn drop_idle(&self, idle: impl Fn(&V) -> bool) -> (usize, usize) {
+        let gone: Vec<V> = {
+            let mut g = self.map.lock();
+            let l: Vec<K> = g.iter().filter(|x| x.1.as_ref().is_some_and(&idle)).map(|x| *x.0).collect();
+            l.iter().filter_map(|k| g.remove(k).flatten()).collect()
+        };
+        // (What letting go of one takes, nobody waits for.)
+        (gone.len(), self.map.lock().len())
+    }
+
     /// The thing for `k`, and whether `make` made it now.
     fn get(&self, k: K, make: impl FnOnce() -> V) -> (V, bool) {
         let mut g = self.map.lock();
@@ -724,6 +745,9 @@ pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool
         crate::known::apply(code, &insts, &mut spec);
     }
     spec.mends = crate::known::mends(code);
+    spec.many = crate::known::many(code);
+    // (The large ones light, gather and sort: none of what may leave the card is read there, and the driver took 40 to 80 s for the largest with a branch at each of their many looks.)
+    spec.tells = spec.heat && code.len() <= 3000;
     // (Experiments, `rdna::translate::X`.)
     use rdna::translate::x;
     if x(16) {
@@ -826,6 +850,12 @@ pub struct Programs {
     weights: [AtomicU64; 2],
     /// Nothing more is begun ahead (`stop`).
     stopped: std::sync::atomic::AtomicBool,
+    /// What is finished on the disk stays there until something is drawn or run with it (`rests`; `AGC_RESTS=0`: all of it is made at the start). How many places there were (`place`), how many of
+    /// them are left on the disk, how many went again (`sweep`); microseconds taking one from there, all and the longest.
+    rests: bool,
+    places: std::sync::atomic::AtomicU32,
+    pub resting: [AtomicU64; 2],
+    pub woken: [AtomicU64; 3],
     /// What each program and pipeline took to make (for tools): its kind (compute, vertex, pixel, pipeline), its number, words, microseconds
     /// translating and in the driver.
     pub took: Mutex<Vec<(&'static str, u64, u32, u64, u64)>>,
@@ -870,6 +900,10 @@ impl Programs {
             warmed: Default::default(),
             weights: Default::default(),
             stopped: Default::default(),
+            rests: std::env::var("AGC_RESTS").map_or(true, |v| v.trim() != "0"),
+            places: Default::default(),
+            resting: Default::default(),
+            woken: Default::default(),
             took: Mutex::default(),
             store: Mutex::new(None),
             stored: Mutex::default(),
@@ -990,6 +1024,19 @@ impl Programs {
         let left_out = before - pipelines.len();
         self.warmed[0].fetch_add(left_out, Relaxed);
         self.weights[0].fetch_add(left_out as u64 * weight(&[PIPELINE as u8]), Relaxed);
+        // (What is finished on the disk waits there: `rests`.)
+        let mut programs = programs;
+        let mut rest = |l: &mut Vec<Vec<u8>>| l.retain(|r| {
+            let there = self.on_disk(r);
+            if there {
+                self.warmed[0].fetch_add(1, Relaxed);
+                self.weights[0].fetch_add(weight(r), Relaxed);
+                self.resting[0].fetch_add(1, Relaxed);
+            }
+            !there
+        });
+        rest(&mut programs);
+        rest(&mut pipelines);
         // (Those whose compiling needs much memory by themselves: each begins when there is room for it, the others go on meanwhile.)
         let (large, programs): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| need(r) > 0 && self.made.get(digest(r)).is_none());
         let large = (Mutex::new(large.into_iter().peekable()), Room::default());
@@ -1003,6 +1050,7 @@ impl Programs {
                         me.make_record(r);
                         // (Into the store once made: a start that ends early leaves the rest to the next one.)
                         me.met(r);
+                        me.rest(r);
                     }
                     me.warmed[0].fetch_add(1, Relaxed);
                     me.weights[0].fetch_add(weight(r), Relaxed);
@@ -1063,6 +1111,64 @@ impl Programs {
     /// Nothing more is made ahead: what is under way ends, the rest is left to the next start.
     pub fn stop(&self) {
         self.stopped.store(true, Relaxed);
+    }
+
+    /// Whether a compute program or a pipeline is finished on the disk, and is to stay there until it is wanted. (NVIDIA's driver keeps some 350 KB of the PC's memory for each one it has: 3 GB for the
+    /// 8,758 of all places, of which one place draws with a tenth, 2026-12-26. After another port of the owner's.)
+    fn on_disk(&self, r: &[u8]) -> bool {
+        self.rests && r.first() != Some(&(SHADER as u8)) && self.made_before(Some(digest(r))).is_some_and(|e| self.gpu.keeps(&e.name))
+    }
+
+    /// One just made ahead goes again, now that it is on the disk, unless somebody draws with it already.
+    fn rest(&self, r: &[u8]) {
+        if !self.on_disk(r) {
+            return;
+        }
+        let mut i = In(r);
+        match i.u32() {
+            Some(COMPUTE) => self.compute_made.let_go(&digest(r), |p| Arc::strong_count(p) == 1),
+            Some(PIPELINE) => {
+                if let Some(k) = read_pipeline(&mut i) {
+                    self.pipelines.let_go(&k, |p| p.as_ref().is_some_and(|p| Arc::strong_count(p) == 1));
+                }
+            }
+            _ => return,
+        }
+        self.resting[0].fetch_add(1, Relaxed);
+    }
+
+    /// A new place is on its way: whoever keeps programs at hand forgets them (`places`), and what nobody has come back to a while after goes (`sweep`).
+    pub fn place(&self) {
+        if self.rests {
+            self.places.fetch_add(1, Relaxed);
+            self.compute.lock().clear();
+            self.shaders.lock().clear();
+        }
+    }
+
+    /// How many places there were.
+    pub fn places(&self) -> u32 {
+        self.places.load(Relaxed)
+    }
+
+    /// Compute programs and pipelines nobody has used since the last place began go; the disk has them.
+    pub fn sweep(&self) {
+        if !self.rests {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let kept = |n: Option<&[u8]>| n.is_some_and(|n| self.gpu.keeps(n));
+        let a = self.compute_made.drop_idle(|p| Arc::strong_count(p) == 1 && kept(p.pipeline.as_ref().and_then(|p| p.name())));
+        let b = self.pipelines.drop_idle(|p| p.as_ref().is_some_and(|p| Arc::strong_count(p) == 1 && kept(p.name())));
+        self.resting[1].fetch_add((a.0 + b.0) as u64, Relaxed);
+        gpu::say(0, &format!("programs: {} compute programs and {} pipelines this place doesn't use went back to the disk in {:.1} ms, {} and {} stay, with {} programs that several share", a.0, b.0, t.elapsed().as_secs_f64() * 1e3, a.1, b.1, self.gpu.shared_programs()));
+    }
+
+    /// One was taken from the disk in so many microseconds.
+    fn woke(&self, us: u64) {
+        self.woken[0].fetch_add(1, Relaxed);
+        self.woken[1].fetch_add(us, Relaxed);
+        self.woken[2].fetch_max(us, Relaxed);
     }
 
     fn make_record(&self, r: &[u8]) {
@@ -1179,7 +1285,7 @@ impl Programs {
     /// words always, the rest only to make it.
     pub fn compute(&self, address: u64, threads: [u32; 3], rsrc2: u32, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Program> {
         let Some(lies) = Lies::now(address, readable, read) else {
-            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false, mended: false });
+            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false, mended: false, many: false });
         };
         let key = Key { address, rsrc2, threads };
         let before = self.compute.lock().get(&key).cloned();
@@ -1264,7 +1370,7 @@ impl Programs {
         let t0 = std::time::Instant::now();
         // (One of an experiment is neither looked for nor kept.)
         let of = of.filter(|_| experiments(code) == 0);
-        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false, mended: false };
+        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false, mended: false, many: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
         }
@@ -1275,7 +1381,8 @@ impl Programs {
         if let Some(e) = self.made_before(of) {
             if let Some((f, p)) = e.facts.as_ref().and_then(|f| self.gpu.compute_known(&e.name, at_once).map(|p| (f, p))) {
                 self.counts[5].fetch_add(1, Relaxed);
-                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies, notes: f.notes, mended: f.mended };
+                self.woke(t0.elapsed().as_micros() as u64);
+                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies, notes: f.notes, mended: f.mended, many: f.many };
             }
         }
         let (out, insts, plan) = match self.translated(address, code, || compute_module(code, threads, rsrc2, self.windows, wave, self.gpu.caps.lanes_seen, probe)) {
@@ -1292,14 +1399,14 @@ impl Programs {
         let mended = out.mended;
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan) + more, rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
-        let copies = digest_words(code) == crate::known::COPY;
+        let (copies, many) = (digest_words(code) == crate::known::COPY, crate::known::many(code));
         if let (Some(d), Some(name)) = (of, made.as_ref().ok().and_then(|p| p.name())) {
-            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, notes, mended, res: res.clone(), ..Default::default() };
+            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, notes, mended, many, res: res.clone(), ..Default::default() };
             self.made.put(d, crate::made::Entry { name: name.to_vec(), facts: Some(facts) });
         }
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies, notes, mended },
-            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false, notes: false, mended: false },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies, notes, mended, many },
+            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false, notes: false, mended: false, many: false },
         }
     }
 
@@ -1347,6 +1454,15 @@ impl Programs {
         };
         if let Some(p) = there(self) {
             return p;
+        }
+        // (Finished on the disk: taken from there now, a millisecond. The general one needn't be there at all, `covered`.)
+        let id = self.fixed.lock().get(&(vs.id, *formats)).copied();
+        if self.rests && let Some(id) = id {
+            let k = GfxKey { vs: id, ..*key };
+            let sh = self.by_id.lock().get(&id).cloned();
+            if let Some(sh) = sh.filter(|_| self.on_disk(&pipeline_record(&k))) {
+                return self.pipeline(&k, &sh, ps.map(|p| &**p)).ok();
+            }
         }
         if how >= 2 {
             self.make_fixed(&Asked { key: *key, vs: vs.clone(), ps: ps.cloned(), formats: *formats });
@@ -1463,6 +1579,7 @@ impl Programs {
             copies: false,
             notes: false,
             mended: false,
+            many: false,
             nothing: out.nothing,
             corners: out.bary_gs.clone(),
             res: plan.resources.clone(),
@@ -1551,6 +1668,7 @@ impl Programs {
                 match self.gpu.graphics_known(&e.name, &d, stages, again == 0) {
                     Ok(p) => {
                         self.counts[5].fetch_add(1, Relaxed);
+                        self.woke(t.elapsed().as_micros() as u64);
                         took(t);
                         return Ok(p);
                     }
@@ -1606,6 +1724,7 @@ impl Programs {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (has, all) = LOADED.lock().as_ref().map_or((0, 0), |l| (self.firsts.lock().iter().filter(|f| l.contains(*f)).count(), l.len()));
         let (done, of) = (self.warmed[0].load(Relaxed), self.warmed[1].load(Relaxed));
+        let w = |i: usize| self.woken[i].load(Relaxed);
         let (asked, waiting) = { let g = self.asked.lock(); (g.1.len(), g.0.len()) };
         format!(
             "{} programs made, {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{}); {} came to lie where another had that begins with the same words, {} kept pipelines refused for good",
@@ -1618,7 +1737,7 @@ impl Programs {
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
             c(4) as f64 / 1e6,
-            if of > 0 { format!("; {done} of the store's {of} made ahead; the engine has loaded {all} programs, {has} of the store's {} among them", self.firsts.lock().len()) } else { String::new() },
+            if of > 0 { format!("; {done} of the store's {of} made ahead or finished on the disk, {} taken from there in {:.1} ms on the mean and {:.1} at the most, {} gone back; the engine has loaded {all} programs, {has} of the store's {} among them", w(0), w(1) as f64 / 1e3 / w(0).max(1) as f64, w(2) as f64 / 1e3, self.resting[1].load(Relaxed), self.firsts.lock().len()) } else { String::new() },
             self.alike.load(Relaxed),
             self.gpu.refused()
         )
@@ -1719,6 +1838,10 @@ pub fn plain_spec(stage: Stage) -> Spec {
         pt_linear: false,
         fixed: Vec::new(),
         mends: Vec::new(),
+        many: false,
+        heat: rdna::translate::native::HEAT.load(Relaxed),
+        // (Pixel programs can't without giving up their early depth test.)
+        tells: rdna::translate::native::HEAT.load(Relaxed) && stage == Stage::Vertex,
         numbers: true,
     }
 }

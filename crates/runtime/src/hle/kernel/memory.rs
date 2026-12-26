@@ -205,7 +205,10 @@ sysv! {
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        *out = FLEXIBLE_TOTAL.saturating_sub(MEM.lock().flexible_used);
+        // (The engine takes all of it but 30 MiB in one piece at its start, 531 MiB at the most, and what of that it never uses stays in the PC's memory all the same: the card sees it whole. What doesn't fit
+        // there it takes from direct memory as it needs it, a piece at a time.)
+        static POOL: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("DS_FLEXIBLE_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(FLEXIBLE_TOTAL, |n| (n + 30) << 20));
+        *out = FLEXIBLE_TOTAL.saturating_sub(MEM.lock().flexible_used).min(*POOL);
         0
     }
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {

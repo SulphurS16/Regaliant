@@ -974,33 +974,37 @@ pub fn commit_census() -> String {
     )
 }
 
+/// How many bytes of [start, start + size), whole pages, lie in the PC's memory as this process sees it.
+pub fn resident(start: u64, size: u64) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut n = 0u64;
+    let mut l: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::with_capacity(1 << 16);
+    let mut at = start;
+    while at < start + size {
+        l.clear();
+        while at < start + size && l.len() < 1 << 16 {
+            // SAFETY: plain data, all zeros is a value of it.
+            let mut p: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+            p.VirtualAddress = at as *mut _;
+            l.push(p);
+            at += 0x1000;
+        }
+        // SAFETY: the list is as long as said.
+        if unsafe { QueryWorkingSetEx(GetCurrentProcess(), l.as_mut_ptr() as *mut _, (l.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } != 0 {
+            // SAFETY: the flags are a number in every form of the union.
+            n += l.iter().filter(|p| unsafe { p.VirtualAttributes.Flags } & 1 != 0).count() as u64;
+        }
+    }
+    n << 12
+}
+
 /// The game's areas by name: how many MiB each has mapped, and how many of them lie in the PC's memory now. With `after`, the program's pages are put out of its working set first and counted again that
 /// many seconds later: what the game (and the port) really touches meanwhile. (`dsport-control: areas [seconds]`.)
 pub fn areas(after: Option<u64>) -> String {
-    use windows_sys::Win32::System::ProcessStatus::{EmptyWorkingSet, PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let all: Vec<(u64, u64, String)> = MEM.lock().vmas.values().filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.size, format!("{:?} {}", v.kind, v.name))).collect();
-    let resident = |start: u64, size: u64| -> u64 {
-        let mut n = 0u64;
-        let mut l: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::with_capacity(1 << 16);
-        let mut at = start;
-        while at < start + size {
-            l.clear();
-            while at < start + size && l.len() < 1 << 16 {
-                // SAFETY: plain data, all zeros is a value of it.
-                let mut p: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
-                p.VirtualAddress = at as *mut _;
-                l.push(p);
-                at += 0x1000;
-            }
-            // SAFETY: the list is as long as said.
-            if unsafe { QueryWorkingSetEx(GetCurrentProcess(), l.as_mut_ptr() as *mut _, (l.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } != 0 {
-                // SAFETY: the flags are a number in every form of the union.
-                n += l.iter().filter(|p| unsafe { p.VirtualAttributes.Flags } & 1 != 0).count() as u64;
-            }
-        }
-        n << 12
-    };
     let count = || -> std::collections::BTreeMap<String, (u64, u64)> {
         let mut m = std::collections::BTreeMap::new();
         for (start, size, name) in &all {
@@ -1011,6 +1015,29 @@ pub fn areas(after: Option<u64>) -> String {
         m
     };
     let now = count();
+    // (Pages that hold nothing but zeros: nobody has used them yet.)
+    let mut empty = std::collections::BTreeMap::<String, u64>::new();
+    let mut each: Vec<(u64, u64, u64, u64)> = Vec::new();
+    for (start, size, name) in all.iter().filter(|x| x.2.starts_with("Direct") || x.2.starts_with("Flexible")) {
+        let mut at = *start;
+        let (mut none, mut whole) = (0u64, 0u64);
+        while at < start + size {
+            let n = (start + size - at).min(1 << 20);
+            if resident(at, n) == n {
+                // SAFETY: there just now; the game may write there meanwhile, and only whether anything stands there is asked.
+                let w = unsafe { std::slice::from_raw_parts(at as *const u64, n as usize / 8) };
+                let zeros = w.chunks(512).filter(|p| p.iter().all(|&x| x == 0)).count() as u64 * 0x1000;
+                *empty.entry(name.clone()).or_default() += zeros;
+                (none, whole) = (none + zeros, whole + if zeros == n { n } else { 0 });
+            }
+            at += n;
+        }
+        each.push((*start, *size, none, whole));
+    }
+    // (The mappings with the most of them, and how much of that comes in whole MiB.)
+    each.sort_by_key(|x| std::cmp::Reverse(x.2));
+    let l: Vec<String> = each.iter().take(14).map(|(a, n, z, w)| format!("{a:#x}+{} MiB: {} ({})", n >> 20, z >> 20, w >> 20)).collect();
+    crate::info!("the game's areas, zeros: {} mappings, {} MiB in whole ones: {}", each.len(), each.iter().map(|x| x.3).sum::<u64>() >> 20, l.join(", "));
     let then = after.map(|s| {
         // SAFETY: takes no pointers; the pages come back as they are touched.
         unsafe { EmptyWorkingSet(GetCurrentProcess()) };
@@ -1028,6 +1055,9 @@ pub fn areas(after: Option<u64>) -> String {
         s += &format!("\n  {:6} MiB, {:6} there", v.0 >> 20, v.1 >> 20);
         if let Some(t) = &then {
             s += &format!(", {:6} touched", t.get(*name).map_or(0, |v| v.1) >> 20);
+        }
+        if let Some(n) = empty.get(*name) {
+            s += &format!(", {:6} of zeros", n >> 20);
         }
         s += &format!("  {name}");
     }
@@ -1274,6 +1304,7 @@ static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic
 pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
     crate::render::buffers::system(base, len);
+    crate::filemap::system(base, len);
     crate::sections::loose_here(base, len);
     const TRIES: u32 = 8;
     let mut tries = 0;

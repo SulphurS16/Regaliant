@@ -126,6 +126,10 @@ impl Book {
     pub fn bytes(&self) -> u64 {
         self.pieces.values().sum()
     }
+    /// How much of them is free.
+    pub fn room(&self) -> u64 {
+        self.room.values().sum()
+    }
 }
 
 #[cfg(test)]

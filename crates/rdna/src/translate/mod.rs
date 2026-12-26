@@ -480,6 +480,13 @@ pub struct Spec {
     pub quads: bool,
     /// Operands that stand for a frame of the console's: the command's data ends with [`MEND_WORDS`] more dwords then (`Output::mended`).
     pub mends: Vec<Mend>,
+    /// Compute (`Spec::numbers`): one dispatch does many of the game's (`mem::many`). The address in the push constants is that of a table with a row of four dwords for each group: the address of its
+    /// command's SGPR data, the group's number in x and y (16 bits each) and in z. With its lowest bit set it is one command's SGPR data, as without this.
+    pub many: bool,
+    /// The table's entries may have their lowest bit set (`native::HEAT_AT`).
+    pub heat: bool,
+    /// With `heat`: this program tells which windows of the card's own buffers it comes to.
+    pub tells: bool,
 }
 
 /// One operand of one instruction whose value stands for a frame of the console's (`Spec::mends`).
@@ -1034,6 +1041,8 @@ pub(crate) struct T<'a> {
     /// load and store (the gate ran 35% slower, GPU-bound).
     pub addr_vals: HashMap<usize, (Word, Word)>,
     pub zero_addr: Option<Word>,
+    /// `Spec::heat`: whose turn it is to be told of.
+    pub heat_turn: Option<Word>,
     /// GPU-resolved chains: the guest page table's device address (loaded
     /// in the entry block), the V# of the buffer instruction being
     /// translated when its resource is GPU-resolved (resource, base u64,
@@ -3111,6 +3120,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         addr_info_at: addr_info_offset(plan),
         addr_vals: HashMap::default(),
         zero_addr: None,
+        heat_turn: None,
         pt_addr: None,
         rt_vsharp: None,
         consts64: HashMap::default(),
@@ -3422,6 +3432,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let z = tr.u(0);
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_ptr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if spec.many && spec.stage == Stage::Compute {
+            mem::many(&mut tr)?;
+        }
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
@@ -4862,6 +4875,9 @@ mod tests {
             smem_groups: false,
             fixed: Vec::new(),
             mends: Vec::new(),
+            many: false,
+            heat: false,
+            tells: false,
             numbers: false,
             quads: false,
         }

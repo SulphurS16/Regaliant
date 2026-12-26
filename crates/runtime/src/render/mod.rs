@@ -24,9 +24,11 @@ pub mod between;
 pub mod book;
 pub mod buffers;
 pub mod chosen;
+pub mod contexts;
 pub mod drain;
 pub mod files;
 pub mod generate;
+pub mod heat;
 pub mod helpers;
 #[cfg(windows)]
 pub mod lost;
@@ -35,6 +37,7 @@ mod room;
 pub mod made;
 pub mod makers;
 pub mod memory;
+pub mod needs;
 pub mod particles;
 pub mod pixelform;
 pub mod pixels;
@@ -59,6 +62,7 @@ pub fn tables() -> Vec<crate::own::Replace> {
     t.extend(files::table());
     t.extend(makers::table());
     t.extend(buffers::table());
+    t.extend(contexts::table());
     t.extend(statics::rows());
     t.extend(registers::table());
     if !memory::import_all() {
@@ -70,6 +74,7 @@ pub fn tables() -> Vec<crate::own::Replace> {
 /// Single calls of the game's that come here (`own::all_calls`).
 pub fn calls() -> Vec<crate::own::Call> {
     let mut l = pixels::calls();
+    l.extend(crate::filemap::calls());
     l.extend(buffers::calls());
     l.extend(results::calls());
     l.extend(rays::calls());
@@ -119,6 +124,18 @@ pub fn memory_left() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullAvailPhys.min(m.ullAvailPageFile) >> 20 }
 }
 
+/// What the PC has left of its own memory now, in MiB, and what it had when this was asked first (as the program began): the plainest word of how much of it the game takes, other programs aside.
+pub fn pc_left() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static FIRST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // SAFETY: plain numbers, zero in all of them is one of its values.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: as large as it says.
+    let now = if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullAvailPhys >> 20 };
+    (now, *FIRST.get_or_init(|| now))
+}
+
 /// The last flip's picture went to the window.
 static DREW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -137,6 +154,12 @@ impl agc::build::Host for GameHost {
         // SAFETY: readable memory of the game's; its words its own to change meanwhile.
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, out.as_mut_ptr(), out.len()) };
         true
+    }
+    fn steady(&self, addr: u64) -> Option<u64> {
+        buffers::steady(addr)
+    }
+    fn changes(&self) -> u64 {
+        buffers::changes()
     }
     fn room(&self, w: &[u32]) -> bool {
         present::room(w[1] as i32)
@@ -508,7 +531,12 @@ pub fn init() {
         default_samplers(gpu)?;
         // (`DS_RENDER_TABLE=1`: every access looked up in a table of 4 KiB pages, to compare with the windows.)
         let table = std::env::var("DS_RENDER_TABLE").is_ok_and(|v| v.trim() == "1");
-        agc::space::Space::new(gpu, table).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
+        if !table {
+            heat::start(gpu);
+        }
+        let space = agc::space::Space::new(gpu, table)?;
+        needs::start(gpu, &space)?;
+        Ok(space).map(|space| Parts { gpu, space, images: agc::images::Images::new(gpu), samplers: agc::samplers::Samplers::new(gpu) })
     });
     match made {
         Ok(p) => {
@@ -518,6 +546,11 @@ pub fn init() {
                 p.images.without.store(n.min(4), std::sync::atomic::Ordering::Relaxed);
                 crate::info!("render: textures from files are made without their {n} largest levels (DS_RENDER_DROP)");
             }
+            // (The interface's sheets take 320 MiB as they come: too much for one texture where the whole card has 4 or 6 GB.)
+            if small(p.gpu) {
+                p.images.most.store(96 << 20, std::sync::atomic::Ordering::Relaxed);
+            }
+            p.images.packs.store(p.gpu.memory_share().is_some_and(|m| m.1 < buffers::LITTLE), std::sync::atomic::Ordering::Relaxed);
             let c = &p.gpu.caps;
             if let Some(l) = c.luid {
                 crate::hostload::set_adapter_luid(l);
@@ -534,6 +567,11 @@ pub fn init() {
             );
             if c.name.is_empty() || p.gpu.table_size() < rdna::translate::native::NUMBERS_IMAGE_ENTRIES || p.gpu.samplers_size() < rdna::translate::native::NUMBERS_SAMPLER_ENTRIES {
                 crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
+            }
+            // (Where the card has little memory for us its large arrays have memory for the slices that hold something, whatever small pages cost there: 450 MiB of the lamps' shadows and the effects' pictures
+            // are never filled. A card with more has them whole: read in small pages 8-1's scenery took longer, AGC.md 34.)
+            if std::env::var_os("GPU_PAGES_MOST").is_none() && p.gpu.memory_share().is_some_and(|m| m.1 < buffers::LITTLE) {
+                gpulayer::PAGES_MOST.store(1 << 30, std::sync::atomic::Ordering::Relaxed);
             }
             p.space.watch(Box::new(crate::sections::written));
             p.space.in_use(Box::new(memory::in_use));
@@ -617,6 +655,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     }
     let Some(b) = BUILDER.get() else { return };
     let host = GameHost;
+    buffers.iter().for_each(|b| contexts::submitted(b.1));
     let mut snap = agc::tape::submitted(queue, buffers, &mut |a, out| agc::build::Host::read(&host, a, out));
     // (The camera's view it was drawn for: an upscaler wants to know how that was moved.)
     snap.tag = crate::jitter::mark();
@@ -624,7 +663,34 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     b.submit(queue, snap);
 }
 
-/// For the status report.
+/// Whether the card has less than 6.5 GiB for us, as those with 4 and 6 GB: what a larger one hardly notices is worth saving there.
+pub fn small_card() -> bool {
+    gpu().is_some_and(small)
+}
+fn small(g: &gpulayer::Gpu) -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| g.memory_share().is_some_and(|m| m.1 < 13 << 29))
+}
+
+/// A place is on its way (`begins`), or there: the programs the one before drew with can go once this one has been drawn for a while (`agc::programs::Programs::place`, `sweep`).
+pub fn place(begins: bool) {
+    let Some(b) = BUILDER.get() else { return };
+    if begins {
+        statics::place();
+        // (What the place that ends didn't draw with goes now, should it have been left before that: ten minutes of new places every half minute kept 7,800 pipelines, 2.4 GB.)
+        b.programs.sweep();
+        b.programs.place();
+        return;
+    }
+    let n = b.programs.places();
+    let _ = std::thread::Builder::new().name("programs-rest".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        if b.programs.places() == n {
+            b.programs.sweep();
+        }
+    });
+}
+
 /// Whether draws use vertex programs made for their buffers' formats (`agc::programs::Programs::fixed`), to compare in one run.
 pub fn formats(yes: bool) {
     if let Some(b) = BUILDER.get() {
@@ -633,6 +699,7 @@ pub fn formats(yes: bool) {
     }
 }
 
+/// For the status report.
 pub fn status() -> String {
     let mut s = format!("    render: {} submissions taken\n", SUBMITS.load(std::sync::atomic::Ordering::Relaxed));
     if let Some(b) = BUILDER.get() {
@@ -655,9 +722,12 @@ pub fn status() -> String {
     s += &pool::status();
     s += &gpu().map(|g| format!("    render: the memory: {}\n", g.memory_told())).unwrap_or_default();
     s += &textures::shared();
+    s += &images().map(|i| format!("    render: the memory: files' textures by their longer side now: {}\n", i.files())).unwrap_or_default();
     s += &images().map(|i| i.largest(24).iter().map(|l| format!("    render: the memory: images {l}\n")).collect::<String>()).unwrap_or_default();
     s += &makers::status();
+    s += &contexts::status();
     s += &buffers::status();
+    s += &heat::status();
     s += &pixels::status();
     s += &results::status();
     s += &rays::status();

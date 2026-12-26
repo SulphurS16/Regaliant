@@ -36,11 +36,18 @@ use std::sync::Arc;
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 
 /// Bytes the zero page's buffer holds: the page, programs' LOD statistics past it
-/// (`rdna::translate::native::NATIVE_LOD_STATS_AT`), rounded up.
+/// (`rdna::translate::native::NATIVE_LOD_STATS_AT`), rounded up; and which of the card's own buffers they came to (`HEAT_AT`), where they tell.
 const ZERO_BYTES: u64 = {
     use rdna::translate::native::{LOD_PHASE_DWORDS, LOD_PHASES, NATIVE_LOD_STATS_AT};
     (NATIVE_LOD_STATS_AT as u64 + (LOD_PHASES * LOD_PHASE_DWORDS) as u64 * 4).next_multiple_of(64 << 10)
 };
+const HEAT_BYTES: u64 = rdna::translate::native::HEAT_WINDOWS as u64 * 4;
+const _: () = assert!(ZERO_BYTES <= rdna::translate::native::HEAT_AT as u64);
+
+/// Whether programs tell which of the card's own buffers they come to (`rdna::translate::Spec::heat`).
+pub fn heat() -> bool {
+    rdna::translate::native::HEAT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Game addresses programs that lie outside the table's span are seen at (`Space::shadow`): the last
 /// 64 MiB of the span, which the game's memory never reaches (its highest address seen: 0x14_7810_0000).
@@ -63,6 +70,8 @@ pub struct Import {
     closing: std::sync::atomic::AtomicU32,
     /// Where only a part of it has memory (`Space::own_part`).
     grown: Mutex<Option<gpu::Grown>>,
+    /// In the PC's memory though only the card uses it (`Space::piece`): programs always tell that they come to it.
+    far: bool,
 }
 
 /// Memory of the card's own stays where it is while this is there: whoever records something that writes to it at the card's own address holds one until that is on its way (`Space::to_write`). What
@@ -239,6 +248,9 @@ pub struct Space {
     left: std::sync::OnceLock<(Arc<Import>, Arc<Import>)>,
     watch: std::sync::OnceLock<Watch>,
     in_use: std::sync::OnceLock<InUse>,
+    /// `heat`: whose windows' turn it is to be told of, and the windows the recorder itself hands to the card since the last look.
+    heat_turn: std::sync::atomic::AtomicU32,
+    handed: Vec<std::sync::atomic::AtomicU8>,
     /// (A test, `frame --needs`: the 64 KiB windows of the game's addresses the recorder itself hands to the card; None: nobody asks.)
     pub used: Mutex<Option<std::collections::HashSet<u64>>>,
     asks: std::sync::atomic::AtomicBool,
@@ -248,6 +260,8 @@ pub struct Space {
     pub nobodys: std::sync::atomic::AtomicU64,
     /// Times that was looked for, microseconds, stretches of memory, bytes (`told_looks`).
     looked: [std::sync::atomic::AtomicU64; 4],
+    /// Bytes of the twins' pieces in use at the last look, and the most since it was asked for (`Space::pieces`).
+    pieces: [std::sync::atomic::AtomicU64; 2],
     zero: Buffer,
     /// Where programs store what goes nowhere (the table of windows: `mem::place_store`); never read.
     sink: Buffer,
@@ -292,8 +306,8 @@ impl Space {
         };
         // (In the card's own memory: nearly every program that reads a texture counts what level it needed behind the
         // zeros, with atomics, which wait for the bus elsewhere.)
-        let zero = gpu.buffer(ZERO_BYTES)?;
-        c.fill_buffer(&zero, 0, ZERO_BYTES, 0);
+        let zero = gpu.buffer(if heat() { rdna::translate::native::HEAT_AT as u64 + HEAT_BYTES } else { ZERO_BYTES })?;
+        c.fill_buffer(&zero, 0, zero.size, 0);
         c.buffers(Access::CopyTo, Access::Work);
         c.barriers();
         gpu.submit(vec![c.finish()], &[], None)?;
@@ -307,11 +321,14 @@ impl Space {
             left: std::sync::OnceLock::new(),
             watch: std::sync::OnceLock::new(),
             in_use: std::sync::OnceLock::new(),
+            heat_turn: Default::default(),
+            handed: if heat() { (0..rdna::translate::native::HEAT_WINDOWS).map(|_| Default::default()).collect() } else { Vec::new() },
             used: Mutex::new(None),
             asks: Default::default(),
             sent: Default::default(),
             nobodys: Default::default(),
             looked: Default::default(),
+            pieces: Default::default(),
             hold: Default::default(),
             zero,
             sink: gpu.buffer(64 << 10)?,
@@ -335,12 +352,54 @@ impl Space {
         self.asks.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The recorder hands the card `bytes` at `guest` (`used`).
+    /// The recorder hands the card `bytes` at `guest` (`used`, `heat`).
     pub fn uses(&self, guest: u64, bytes: u64) {
+        use rdna::translate::native::{HEAT_FROM, HEAT_WINDOWS};
+        if guest >= HEAT_FROM && !self.handed.is_empty() {
+            let (a, b) = ((guest - HEAT_FROM) >> WINDOW_SHIFT, (guest + bytes.max(1) - 1 - HEAT_FROM) >> WINDOW_SHIFT);
+            for w in a..=b.min(a + 8).min(HEAT_WINDOWS as u64 - 1) {
+                self.handed[w as usize].store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if self.asks.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(l) = self.used.lock().as_mut()
         {
             l.extend(guest >> WINDOW_SHIFT..=(guest + bytes.max(1) - 1) >> WINDOW_SHIFT);
+        }
+    }
+
+    /// `heat`: which 64th of the windows programs tell of in the frame that begins.
+    pub fn next_heat_turn(&self) {
+        self.heat_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn heat_turn(&self) -> u32 {
+        self.heat_turn.load(std::sync::atomic::Ordering::Relaxed) % rdna::translate::native::HEAT_TURNS
+    }
+
+    /// `heat`: what programs came to since the last look, on its way into memory of the processor's, and the submission that brings it: a dword for each window from `HEAT_FROM` on. It begins anew.
+    pub fn look_at_heat(&self) -> Result<(Buffer, u64), Said> {
+        let at = rdna::translate::native::HEAT_AT as u64;
+        let back = self.gpu.readback_buffer(HEAT_BYTES)?;
+        let mut c = self.gpu.commands()?;
+        c.buffers(Access::Work, Access::CopyFrom);
+        c.buffers(Access::Work, Access::CopyTo);
+        c.barriers();
+        c.copy_buffer(&self.zero, at, &back, 0, HEAT_BYTES);
+        c.buffers(Access::CopyFrom, Access::CopyTo);
+        c.barriers();
+        c.fill_buffer(&self.zero, at, HEAT_BYTES, 0);
+        c.buffers(Access::CopyTo, Access::Work);
+        c.barriers();
+        let n = self.gpu.submit(vec![c.finish()], &[], None)?;
+        Ok((back, n))
+    }
+    /// The same for what the recorder handed over itself: the windows, each once.
+    pub fn handed(&self, came: &mut dyn FnMut(usize)) {
+        for (k, w) in self.handed.iter().enumerate() {
+            if w.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                w.store(0, std::sync::atomic::Ordering::Relaxed);
+                came(k);
+            }
         }
     }
 
@@ -380,7 +439,8 @@ impl Space {
                 c.fill_buffer(table, to, n * 8, 0);
                 continue;
             };
-            let first = imp.buffer.address + offset;
+            // (The lowest bit: `rdna::translate::native::HEAT_AT`.)
+            let first = imp.buffer.address + offset | (imp.far && heat()) as u64;
             for k in 0..n {
                 // (How many windows from this one on lie in one piece: `rdna::translate::NUMBERS_WINDOWS`.)
                 let more = if shift == WINDOW_SHIFT { (n - k).min(WINDOWS_MOST) << 48 } else { 0 };
@@ -530,6 +590,9 @@ impl Space {
         if let Some(f) = self.in_use.get() {
             f(&mut named);
         }
+        let used: u64 = named.iter().map(|x| x.1 * x.2.count_ones() as u64).sum();
+        self.pieces[0].store(used, Relaxed);
+        self.pieces[1].fetch_max(used, Relaxed);
         let g = self.twins.read();
         let (Some(watch), false) = (self.watch.get(), g.is_empty()) else { return Ok(None) };
         let (mut all, mut runs) = (Vec::new(), Vec::new());
@@ -587,6 +650,12 @@ impl Space {
         self.sent[2].fetch_add(1, Relaxed);
         self.sent[3].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
         Ok(Some(s))
+    }
+
+    /// Bytes of the twins' pieces in use now, and the most since this was asked last.
+    pub fn pieces(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.pieces[0].load(Relaxed), self.pieces[1].swap(0, Relaxed))
     }
 
     /// What was mapped and unmapped since the last call, for the card's table: to be submitted in front of the
@@ -686,7 +755,7 @@ impl Space {
                 return Err(e);
             }
         };
-        let imp = Arc::new(Import { host, size, buffer: std::mem::ManuallyDrop::new(b), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
+        let imp = Arc::new(Import { host, size, buffer: std::mem::ManuallyDrop::new(b), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far: false });
         let mut g = self.imports.lock();
         if let Some((&s, x)) = g.range(..host + size).next_back() {
             if s + x.size > host {
@@ -739,7 +808,7 @@ impl Space {
         if size == 0 || (guest | size) % grain != 0 || guest < PT_BASE || guest + size > SHADOW {
             return Err(format!("{guest:#x}+{size:#x} is not in whole windows of the table"));
         }
-        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far: false });
         let mut g = self.change();
         if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
             return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
@@ -752,6 +821,53 @@ impl Space {
         Ok(())
     }
 
+    /// Memory for what only the card uses, in one piece, zeros, shown nowhere yet (`lay`): the card's own, or `far` from it, the PC's, which the card reads over the bus.
+    pub fn piece(&self, size: u64, far: bool) -> Result<Arc<Import>, Said> {
+        let buffer = if far { self.gpu.staging_buffer(size)? } else { self.gpu.buffer(size)? };
+        let ptr = buffer.ptr();
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far });
+        if far {
+            // SAFETY: ours, mapped, as large, nobody else's yet.
+            unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+        } else {
+            self.pending.lock().zeros.push((new.clone(), 0, size));
+        }
+        Ok(new)
+    }
+
+    /// Game addresses [guest, guest + size), whole windows where nothing is mapped, show `piece` from `at` on from the next submission on, with what it holds.
+    pub fn lay(&self, guest: u64, size: u64, piece: &Arc<Import>, at: u64) -> Result<(), Said> {
+        let grain = 1u64 << self.table().1;
+        if size == 0 || (guest | size | at) % grain != 0 || guest < PT_BASE || guest + size > SHADOW || at + size > piece.size {
+            return Err(format!("{guest:#x}+{size:#x} at {at:#x} of {:#x} is not in whole windows of the table", piece.size));
+        }
+        let mut g = self.change();
+        if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
+            return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
+        }
+        if !self.show(guest - PT_BASE, size, piece, at) {
+            return Err(format!("{guest:#x}+{size:#x}: the table can't show memory at {:#x}", piece.buffer.address));
+        }
+        g.insert(guest, Place { guest, size, import: piece.clone(), offset: at });
+        Ok(())
+    }
+
+    /// What never changes is copied from one piece to another beside the frame's work, for `moved` without contents: (from, where in it, to, where in it, bytes). The submission after which it is there.
+    pub fn copied(&self, l: &[(Arc<Import>, u64, Arc<Import>, u64, u64)]) -> Result<u64, Said> {
+        // (What waits to go there comes first: `put`.)
+        self.flush()?;
+        let s = self.gpu.surely(Queue::Copies, &|c| {
+            c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyFrom);
+            c.barriers();
+            for (from, a, to, b, n) in l {
+                c.copy_buffer(&from.buffer, *a, &to.buffer, *b, *n);
+            }
+            c.buffers(Access::CopyTo, if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo });
+            c.barriers();
+        })?;
+        self.gpu.submit_on(Queue::Copies, vec![s], 0, None)
+    }
+
     /// The same for what may need `size` bytes and hardly ever does (a list as long as its longest): only the first `first` have memory of their own, until `grow`. (`gpu::Gpu::buffer_in_pages`.)
     pub fn own_part(&self, guest: u64, size: u64, first: u64) -> Result<(), Said> {
         let grain = 1u64 << self.table().1;
@@ -760,7 +876,7 @@ impl Space {
         }
         let (buffer, grown) = self.gpu.buffer_in_pages(size, first)?;
         let has = grown.has;
-        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Mutex::new(Some(grown)) });
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Mutex::new(Some(grown)), far: false });
         let mut g = self.change();
         if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
             return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
@@ -986,7 +1102,7 @@ impl Space {
         if size == 0 || (guest | size) % grain != 0 {
             return Err(format!("{guest:#x}+{size:#x} is not in whole windows"));
         }
-        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
+        let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(self.gpu.buffer(size)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far: false });
         let mut g = self.change();
         let x = self.cut(&mut g, guest, size)?;
         self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((new.clone(), 0)), from: Some((x.import.clone(), x.offset + (guest - x.guest))), _was: None });
@@ -1007,10 +1123,10 @@ impl Space {
         }
     }
 
-    /// Stretches of the game's memory (address, size, hole), whole windows of the card's own, lie from the next submission on in the memory behind the free windows from `hole` on, with what they hold then;
-    /// those show nothing any more. All or none: false where something on its way writes to one of them at the card's own address (`Writes`). All work submitted before is done with them by then, in every
-    /// queue. (Work recorded with the card's address and submitted later still reads the old place: the caller keeps that for a while.) Before anything else is put there: `now`.
-    pub fn moved(&self, l: &[(u64, u64, u64)]) -> Result<bool, Said> {
+    /// Stretches of the game's memory (address, size, a piece, where in it), whole windows of the card's own, each mapped by itself (`lay`), lie there from the next submission on: with what they hold then
+    /// (`contents`), or with what is there already (`copied`). All or none: false where something on its way writes to one of them at the card's own address (`Writes`). All work submitted before is done
+    /// with them by then, in every queue. (Work recorded with the card's address and submitted later still reads the old place: the caller keeps that for a while.) Before anything else is put there: `now`.
+    pub fn moved(&self, l: &[(u64, u64, Arc<Import>, u64)], contents: bool) -> Result<bool, Said> {
         // (What waits to go into them comes first: `put`, `clear`.)
         self.flush()?;
         let grain = 1u64 << self.table().1;
@@ -1019,26 +1135,21 @@ impl Space {
             Some(x) => Ok((x.import.clone(), x.offset + (a - x.guest))),
             None => Err(format!("{a:#x}+{n:#x} is no memory of the card's own")),
         };
-        let mut from_to = Vec::with_capacity(l.len());
-        for &(guest, size, hole) in l {
-            if size == 0 || (guest | size | hole) % grain != 0 || guest < hole + size && hole < guest + size {
-                return Err(format!("{guest:#x}+{size:#x} to {hole:#x}: not whole windows apart from one another"));
+        let mut from = Vec::with_capacity(l.len());
+        for (guest, size, to, at) in l {
+            if *size == 0 || (guest | size | at) % grain != 0 || at + size > to.size {
+                return Err(format!("{guest:#x}+{size:#x} to {at:#x} of {:#x}: not whole windows", to.size));
             }
-            let ((own, at), (free, to)) = (place(guest, size)?, place(hole, size)?);
-            if own.writers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let own = place(*guest, *size)?;
+            if own.0.writers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return Ok(false);
             }
-            from_to.push(((own, at), (free, to)));
+            from.push(own);
         }
-        for (&(guest, size, hole), ((own, at), (free, to))) in l.iter().zip(from_to) {
-            self.cut(&mut g, guest, size)?;
-            self.cut(&mut g, hole, size)?;
-            let mut l = self.changes.lock();
-            l.push(Change { at: hole - PT_BASE, size, to: None, from: None, _was: Some(free.clone()) });
-            l.push(Change { at: guest - PT_BASE, size, to: Some((free.clone(), to)), from: Some((own, at)), _was: None });
-            drop(l);
-            g.insert(guest, Place { guest, size, import: free, offset: to });
-            self.join(&mut g, guest);
+        for ((guest, size, to, at), own) in l.iter().zip(from) {
+            self.cut(&mut g, *guest, *size)?;
+            self.changes.lock().push(Change { at: guest - PT_BASE, size: *size, to: Some((to.clone(), *at)), from: contents.then(|| own.clone()), _was: Some(own.0) });
+            g.insert(*guest, Place { guest: *guest, size: *size, import: to.clone(), offset: *at });
         }
         Ok(true)
     }
@@ -1056,26 +1167,11 @@ impl Space {
         }
     }
 
-    /// The memory [guest, guest + size) has in the card's own shows behind the free windows from `hole` on again (`moved`), and nothing behind those of `guest`: nobody uses it any more.
-    pub fn given(&self, guest: u64, size: u64, hole: u64) -> Result<(), Said> {
-        let (own, at) = self.owned(guest, size)?;
-        let mut g = self.change();
-        if g.range(..hole + size).next_back().is_some_and(|x| x.1.guest + x.1.size > hole) {
-            return Err(format!("{hole:#x}+{size:#x}: something is mapped there"));
-        }
-        self.cut(&mut g, guest, size)?;
-        self.changes.lock().push(Change { at: guest - PT_BASE, size, to: None, from: None, _was: Some(own.clone()) });
-        self.show(hole - PT_BASE, size, &own, at);
-        g.insert(hole, Place { guest: hole, size, import: own, offset: at });
-        self.join(&mut g, hole);
-        Ok(())
-    }
-
     /// An experiment (`frame --flat`): all of the game's memory in one buffer of the card's as large as the table's span, each
     /// address where it lies in that; the windows `not` stay where they were for whoever asks `find`.
     pub fn flat(&self, not: &std::collections::HashSet<u64>) -> Result<u64, Said> {
         let g = self.places();
-        let all = Arc::new(Import { host: 0, size: PT_END - PT_BASE, buffer: std::mem::ManuallyDrop::new(self.gpu.span(PT_END - PT_BASE)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default() });
+        let all = Arc::new(Import { host: 0, size: PT_END - PT_BASE, buffer: std::mem::ManuallyDrop::new(self.gpu.span(PT_END - PT_BASE)?), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far: false });
         let parts: Vec<(u64, u64)> = g.iter().map(|p| (p.guest - PT_BASE, p.size.next_multiple_of(64 << 10))).collect();
         self.gpu.fill(&all.buffer, &parts)?;
         let mut c = self.gpu.commands()?;

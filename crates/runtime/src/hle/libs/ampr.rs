@@ -186,9 +186,10 @@ fn valid_range(dest: u64, size: u64) -> bool {
 // File ids (APR resolves paths up front; reads refer to ids)
 
 struct AprFile {
-    path: String,
-    /// Its host file, or its node in the game's archive.
-    at: crate::hle::kernel::fs::Found,
+    path: Arc<str>,
+    /// Its node in the game's archive. None: a file of the game's folder, found by its path as it is opened (`fs::hosts`). (The engine names all of its 224,000 files as it starts: with each one's whole path,
+    /// written three times, and the listings of their folders they took 120 MiB until 2026-12-26.)
+    zar: Option<(Arc<dsconfig::zar::Archive>, u32)>,
     size: u64,
     handle: Mutex<Option<Arc<File>>>,
     /// Content the port serves from memory (`crate::pcsettings`: title files it extends).
@@ -199,7 +200,7 @@ struct AprFile {
 #[derive(Default)]
 struct FileTable {
     files: Vec<Arc<AprFile>>,
-    by_path: HashMap<String, u32>,
+    by_path: HashMap<Arc<str>, u32>,
 }
 
 static FILES: Mutex<Option<FileTable>> = Mutex::new(None);
@@ -231,9 +232,15 @@ fn resolve_path(guest: &str) -> Result<(u32, u64), i32> {
     if let Some(d) = &mem {
         crate::info!("apr: '{guest}' served from the port's extended copy ({} bytes)", d.len());
     }
-    t.files.push(Arc::new(AprFile { path: guest.to_string(), at, size: md.size, handle: Mutex::new(None), mem }));
+    // (`DS_LARGE_FILES=<MiB>`, diagnosis: which files are at least that large.)
+    static LARGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if md.size >= *LARGE.get_or_init(|| std::env::var("DS_LARGE_FILES").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |n| n << 20)) {
+        crate::info!("apr: a large file: {guest}, {:.1} MiB", md.size as f64 / 1048576.0);
+    }
+    let (path, zar): (Arc<str>, _) = (guest.into(), if let crate::hle::kernel::fs::Found::Zar(a, n) = at { Some((a, n)) } else { None });
+    t.files.push(Arc::new(AprFile { path: path.clone(), zar, size: md.size, handle: Mutex::new(None), mem }));
     let id = t.files.len() as u32;
-    t.by_path.insert(guest.to_string(), id);
+    t.by_path.insert(path, id);
     Ok((id, md.size))
 }
 
@@ -245,6 +252,11 @@ fn file(id: u32) -> Option<Arc<AprFile>> {
 /// read left open that came to 12.8 GiB after twenty places, 2026-12-25, and the PC ran short of memory.)
 static OPEN: Mutex<std::collections::VecDeque<Arc<AprFile>>> = Mutex::new(std::collections::VecDeque::new());
 const OPEN_MOST: usize = 48;
+
+/// The file with this number, open for reading.
+pub fn opened(id: u32) -> Option<Arc<File>> {
+    open_handle(&file(id)?).ok()
+}
 
 fn open_handle(f: &Arc<AprFile>) -> Result<Arc<File>, i32> {
     let gone = {
@@ -261,11 +273,16 @@ fn open_handle(f: &Arc<AprFile>) -> Result<Arc<File>, i32> {
     if let Some(x) = h.as_ref() {
         return Ok(x.clone());
     }
-    let crate::hle::kernel::fs::Found::Host(host) = &f.at else { return Err(EIO) };
-    let file = Arc::new(File::open(host).map_err(|e| {
-        crate::warn!("apr: open {} ({}) failed: {e}", f.path, host.display());
-        EIO
-    })?);
+    if f.zar.is_some() {
+        return Err(EIO);
+    }
+    // (The first folder that has it: an update's before the game's.)
+    let mut why = None;
+    let there = crate::hle::kernel::fs::hosts(&f.path).iter().find_map(|p| File::open(p).map_err(|e| _ = why.get_or_insert((p.clone(), e))).ok());
+    let Some(file) = there.map(Arc::new) else {
+        crate::warn!("apr: open {} failed: {}", f.path, why.map_or("it lies nowhere".into(), |(p, e)| format!("{}: {e}", p.display())));
+        return Err(EIO);
+    };
     *h = Some(file.clone());
     Ok(file)
 }
@@ -325,6 +342,10 @@ unsafe fn resolve_list(prefix: Option<&str>, paths: *const u64, count: u32, ids:
                 }
             }
         }
+    }
+    // (All of the game's files at once, as it starts: how their folders look isn't asked again.)
+    if count >= 1024 {
+        crate::hle::kernel::fs::forget_listings();
     }
     // The *ForEach variants report per-path results and succeed overall.
     let _ = first_err;
@@ -546,7 +567,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         STATS[2].fetch_add(size, Ordering::Relaxed);
         return Ok(());
     }
-    if let crate::hle::kernel::fs::Found::Zar(a, node) = &f.at {
+    if let Some((a, node)) = &f.zar {
         if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
             crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x} (archive)", f.path);
         }
@@ -554,6 +575,15 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         match crate::hle::kernel::fs::read_archive_into(&f.path, a, *node, buf, offset) {
             Ok(n) if n as u64 == size => {}
             _ => return Err(EIO),
+        }
+        STATS[1].fetch_add(1, Ordering::Relaxed);
+        STATS[2].fetch_add(size, Ordering::Relaxed);
+        return Ok(());
+    }
+    // (A whole file into a piece of its own: the file itself is shown there, `filemap`.)
+    if crate::filemap::read(file_id, f.size, dest, size, offset, &|| open_handle(&f).ok()) {
+        if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
+            crate::info!("apr: {} [{offset:#x}+{size:#x}] is shown at {dest:#x}", f.path);
         }
         STATS[1].fetch_add(1, Ordering::Relaxed);
         STATS[2].fetch_add(size, Ordering::Relaxed);
@@ -1081,9 +1111,9 @@ sysv! {
         let Some(f) = file(id) else { return crate::hle::kernel::posix_ret(sce(EBADF)) };
         // (The file as the game tree has it: the host file's metadata, or the archive's entry as
         // the folder's would be.)
-        let stat = match &f.at {
-            crate::hle::kernel::fs::Found::Host(host) => std::fs::metadata(host).ok().map(|md| crate::hle::kernel::fs::fill_stat(&md)),
-            crate::hle::kernel::fs::Found::Zar(a, n) => Some(crate::hle::kernel::fs::archive_stat(a, *n)),
+        let stat = match &f.zar {
+            None => crate::hle::kernel::fs::hosts(&f.path).iter().find_map(|p| std::fs::metadata(p).ok()).map(|md| crate::hle::kernel::fs::fill_stat(&md)),
+            Some((a, n)) => Some(crate::hle::kernel::fs::archive_stat(a, *n)),
         };
         match stat {
             Some(s) if !st.is_null() => { std::ptr::write_unaligned(st, s); 0 }

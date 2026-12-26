@@ -363,6 +363,8 @@ pub struct Tex {
     pub stencil: Option<u64>,
     /// Its programs may write it (`How::written`).
     pub written: bool,
+    /// Its image is packed, though its descriptor names four bytes a texel (`Images::packs`): so must its pixels be (`bc7::packed`).
+    pub packed: bool,
     /// Largest levels its image lacks: those of a file's texture the game hasn't loaded (`Images::grow` brings them),
     /// or that a test run leaves out.
     pub drop: u32,
@@ -525,6 +527,9 @@ impl Tex {
         if g.all.len() >= 512 {
             return Err("more than 512 ways to read one image".into());
         }
+        if self.packed && packed_as(look.format).is_none() {
+            return Err(format!("a packed texture as {:?}", look.format));
+        }
         let gpu = self.image.gpu();
         let slots = slots(gpu, look.last_level.min(self.levels - 1) + 1, at, self.kind == Kind::Depth && !stencil)?;
         let e = entries(&self.image, &look, self.levels, self.layers, slots, self.drop, u32::MAX)?;
@@ -555,6 +560,11 @@ fn slots(gpu: &'static Gpu, count: u32, at: Option<u32>, depth: bool) -> Result<
 fn entries(image: &Image, look: &Look, levels: u32, layers: u32, slots: Arc<Slots>, drop: u32, upto: u32) -> Result<Entries, String> {
     let gpu = image.gpu();
     let d = &image.desc;
+    // (A packed one, `Images::packs`: read as what it is. No other has the one format and is asked for as the other: a block is as large as four of these texels.)
+    let look = &match packed_as(look.format) {
+        Some(p) if d.format.is_block() => Look { format: p, ..*look },
+        _ => *look,
+    };
     let last = look.last_level.min(levels - 1);
     if look.first_slice >= layers {
         return Err(format!("slice {} of {layers}", look.first_slice));
@@ -608,6 +618,15 @@ fn entries(image: &Image, look: &Look, levels: u32, layers: u32, slots: Arc<Slot
     Ok(Entries { first, views, put, slots })
 }
 
+/// What a texture of this format is packed as (`Images::packs`): of four bytes a texel, a quarter of its memory.
+fn packed_as(f: Format) -> Option<Format> {
+    match f {
+        Format::RGBA8 => Some(Format(98)),
+        Format::RGBA8_SRGB => Some(Format(99)),
+        _ => None,
+    }
+}
+
 pub struct Images {
     gpu: &'static Gpu,
     /// By the memory they stand for, the newest first (targets may share memory: the engine makes
@@ -627,13 +646,26 @@ pub struct Images {
     /// How many of their largest levels textures from files are made without (test runs beside other
     /// programs: a quarter of the card's memory for each), 0 none.
     pub without: std::sync::atomic::AtomicU32,
+    /// The most bytes one of them may take (its largest levels are left out), where the card has little memory; 0 any.
+    pub most: AtomicU64,
+    /// Textures from files that come with four bytes a texel are packed (`bc7`), where the card has little memory: the interface's sheets take 320 MiB as they are.
+    pub packs: AtomicBool,
 }
 
 /// How many of its largest levels texture `t` is made without where `drop` are to go: none of what the card
-/// writes, of volumes, of small ones.
-fn left_out(t: &TDesc, written: bool, drop: u32) -> u32 {
-    let small = written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
-    if small { 0 } else { drop }
+/// writes, of volumes, of small ones. And as many as it takes for no more than `most` bytes (0: whatever it is).
+fn left_out(t: &TDesc, written: bool, drop: u32, most: u64) -> u32 {
+    let stays = |drop: u32| written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
+    let mut drop = if stays(drop) { 0 } else { drop };
+    if let (Some(f), true) = (format_of(t.format), most > 0) {
+        // (Four thirds of the largest level it has, for each slice. A block of a compressed one is 4x4 texels.)
+        let each = if f.is_block() { 16 } else { 1 };
+        let bytes = |d: u32| (t.width as u64 >> d) * (t.height as u64 >> d) * t.layers() as u64 * f.bytes() as u64 / each * 4 / 3;
+        while bytes(drop) > most && !stays(drop + 1) {
+            drop += 1;
+        }
+    }
+    drop
 }
 
 impl Images {
@@ -642,7 +674,7 @@ impl Images {
         if none.is_none() {
             gpu::say(1, "images: the table's first entries were taken before: a descriptor without a number may name an image");
         }
-        Images { gpu, by_base: Mutex::new(BTreeMap::new()), past: Default::default(), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default() }
+        Images { gpu, by_base: Mutex::new(BTreeMap::new()), past: Default::default(), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default(), most: Default::default(), packs: Default::default() }
     }
 
     /// Changes whenever a target is made, replaced or let go: what `target_at` said before is right as long as this, read
@@ -786,7 +818,7 @@ impl Images {
     /// (a file's texture): the image is made without them, and `grow` brings them.
     pub fn make(&self, w: &[u32; 8], how: How, missing: u32) -> Result<Arc<Tex>, String> {
         let t = TDesc::decode(w);
-        let drop = left_out(&t, how.written, self.without.load(Relaxed)).max(missing).min(t.levels().saturating_sub(1));
+        let drop = left_out(&t, how.written, self.without.load(Relaxed), self.most.load(Relaxed)).max(missing).min(t.levels().saturating_sub(1));
         self.make_at(w, how, None, drop)
     }
 
@@ -795,7 +827,7 @@ impl Images {
     /// (the engine's descriptors begin at a loaded level); the entries of the levels `old` holds stay with it, since work
     /// under way may be reading them, so that `old` stays too.
     pub fn grow(&self, old: &Arc<Tex>, drop: u32, levels: &[(u32, u32, u32, &[u8])]) -> Result<Arc<Tex>, String> {
-        let drop = drop.max(left_out(&old.t, old.written, self.without.load(Relaxed)));
+        let drop = drop.max(left_out(&old.t, old.written, self.without.load(Relaxed), self.most.load(Relaxed)));
         // (Whole levels only, one after another from those it holds.)
         let whole = |m: &u32| levels.iter().filter(|l| l.0 == *m).map(|l| l.2).sum::<u32>() >= old.layers.max(1);
         let drop = (drop..old.drop).rev().take_while(whole).last().unwrap_or(old.drop);
@@ -844,7 +876,7 @@ impl Images {
         self.counts[2].fetch_add(new.len() as u64, Relaxed);
         self.counts[3].fetch_add(at, Relaxed);
         self.counts[6].fetch_add(1, Relaxed);
-        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
+        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, packed: old.packed, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
         self.replace(old, &tex);
         Ok(tex)
     }
@@ -898,6 +930,7 @@ impl Images {
             target: old.target,
             stencil: old.stencil,
             written: old.written,
+            packed: old.packed,
             drop,
             under: None,
             slices: None,
@@ -997,7 +1030,7 @@ impl Images {
     /// A kept frame's image made again, with its numbers (`keep`; its pixels come after). `drop`: a file's
     /// texture without that many of its largest levels, where it has more and is large.
     pub fn restore(&self, k: &crate::keep::KeptImage, drop: u32) -> Result<Arc<Tex>, String> {
-        let drop = left_out(&TDesc::decode(&k.t), k.written, drop).max(k.drop);
+        let drop = left_out(&TDesc::decode(&k.t), k.written, drop, 0).max(k.drop);
         let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
         let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil), by_slices: false }, Some(k.first), drop)?;
         for (w, stencil, n) in &k.looks {
@@ -1034,6 +1067,13 @@ impl Images {
             return Err("multisampled textures are not made yet".into());
         }
         let (levels, layers) = (t.levels(), t.layers());
+        let packed = packed_as(format).filter(|p| {
+            // (Pictures: large and with one level. The smaller ones with four bytes a texel hold numbers, noise or directions, which come out coarser.)
+            let picture = levels == 1 && t.width as u64 * t.height as u64 >= 1 << 21;
+            picture && self.packs.load(Relaxed) && how.kind == Kind::Sampled && !how.written && !t.three_d() && self.gpu.supports(*p, usage::SAMPLED)
+        });
+        format = packed.unwrap_or(format);
+        let packed = packed.is_some();
         let block = format.is_block();
         let mut use_ = usage::SAMPLED;
         let mut recast = false;
@@ -1109,7 +1149,7 @@ impl Images {
         })?;
         own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, packed, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements
@@ -1177,6 +1217,16 @@ impl Images {
             .collect()
     }
 
+    /// The files' textures by the longer side they have here (their largest levels may be missing): how many, MiB.
+    pub fn files(&self) -> String {
+        let mut l = std::collections::BTreeMap::<u32, (u32, u64)>::new();
+        for x in self.all().iter().filter(|x| !x.written && !x.target) {
+            let e = l.entry(x.image.desc.width.max(x.image.desc.height)).or_default();
+            *e = (e.0 + 1, e.1 + x.bytes());
+        }
+        l.iter().rev().map(|(w, (n, b))| format!("{w}: {n} with {} MiB", b >> 20)).collect::<Vec<_>>().join(", ")
+    }
+
     pub fn line(&self) -> String {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (mut live, mut looks, mut bytes) = (0, 0, [0u64; 2]);
@@ -1218,6 +1268,26 @@ mod tests {
 
     /// What a descriptor reads tells its look: the slices, the levels and the format; not the level it
     /// starts at (the entry's), nor the number it carries.
+    #[test]
+    fn a_texture_too_large_for_a_small_card_does_without_its_largest_levels() {
+        // (4096x4096 in BC7, 15 slices with all levels: 320 MiB; a 2048 one of its own: 5.3.)
+        let t = |width: u32, height: u32, slices: u32, levels: u32| {
+            let mut w = [0u32; 8];
+            w[1] = 182 << 20 | ((width - 1) & 3) << 30;
+            w[2] = (width - 1) >> 2 | (height - 1) << 14;
+            w[3] = 0xFAC | (levels - 1) << 16 | 13 << 28;
+            w[4] = slices - 1;
+            TDesc::decode(&w)
+        };
+        let large = t(4096, 4096, 15, 13);
+        assert_eq!((large.width, large.height, large.layers(), large.levels()), (4096, 4096, 15, 13));
+        assert!(format_of(large.format).is_some_and(|f| f.is_block() && f.bytes() == 16));
+        assert_eq!([0, 400 << 20, 96 << 20, 48 << 20].map(|most| left_out(&large, false, 0, most)), [0, 0, 1, 2]);
+        assert_eq!((left_out(&t(2048, 2048, 1, 12), false, 0, 96 << 20), left_out(&t(2048, 2048, 1, 12), false, 1, 96 << 20)), (0, 1));
+        // What the card writes and what has one level stay whole.
+        assert_eq!((left_out(&large, true, 0, 96 << 20), left_out(&t(4096, 4096, 15, 1), false, 0, 96 << 20)), (0, 0));
+    }
+
     #[test]
     fn a_descriptors_look() {
         // (An array of 256 slices and 8 levels, 128x128.)

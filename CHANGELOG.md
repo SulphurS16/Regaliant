@@ -17,7 +17,10 @@
 - When a slow PC can't keep up with the sound, it no longer clicks.
 - What you do shows on the screen sooner. Low Latency is on from the start and works with every
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
-- Up to 2 GB less memory of the graphics card is used, and what is no longer needed is given back.
+- The game needs about half as much of the PC's memory and some of the graphics card's less, and gives
+  back what it no longer needs. Cards with 4 and 6 GB hold only what is in use.
+- At the same frame rate it takes about 40 percent less of the processor, so more is left for other
+  programs.
 - The first start picks the settings that suit your graphics card and screen.
 - Field of View, Camera Distance and Depth of Field are new settings, in the game and in the launcher.
 - The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.

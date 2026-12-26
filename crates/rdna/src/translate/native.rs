@@ -459,6 +459,16 @@ pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
 pub const LOD_PHASES: u32 = 8;
 pub const LOD_PHASE_DWORDS: u32 = 512;
 
+/// `Spec::heat`: which windows of the card's own buffers programs came to, a dword for each from game address `HEAT_FROM` on (1: somebody did), so many bytes past the zero page. A program tells at each
+/// look into the table: always where the entry has its lowest bit set (that memory lies far from the card), else in one of `HEAT_TURNS` turns, the window's number's own, so that it costs next to nothing.
+/// The turn stands in the address block's header (dword 1 from bit 24 on), another one each frame.
+pub const HEAT_AT: u32 = 128 << 10;
+pub const HEAT_FROM: u64 = 0x15_8000_0000;
+pub const HEAT_WINDOWS: u32 = 0x2_7000;
+pub const HEAT_TURNS: u32 = 64;
+/// Whether programs are made so (`Spec::heat`): said before the first is.
+pub static HEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
 /// left without the statistics as their tests run after them] (diagnosis).
 pub static LOD_TRANSLATIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];

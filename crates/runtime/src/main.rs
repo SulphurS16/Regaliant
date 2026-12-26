@@ -28,6 +28,9 @@ mod gamestep;
 mod guestprof;
 mod heap;
 mod heapsites;
+mod heapcount;
+mod heapwho;
+mod filemap;
 mod hle;
 mod host;
 mod hostload;
@@ -703,6 +706,8 @@ fn build_id() -> String {
 /// The command line, the memory and Windows' build (the run's log, for a player's report).
 fn system_line() -> String {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    render::pc_left();
+    heapcount::start();
     let mem = {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };

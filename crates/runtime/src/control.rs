@@ -300,6 +300,12 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 crate::camhook::say(parts.next().and_then(|v| v.parse().ok()).unwrap_or(5.0));
                 Ok(())
             }
+            // `camfilm <name> <seconds>`: every update of the play camera meanwhile, to cam-<name>.txt in the run's folder (`camhook::film`).
+            "camfilm" => {
+                let name = parts.next().unwrap_or("x").to_string();
+                crate::camhook::film(&name, parts.next().and_then(|v| v.parse().ok()).unwrap_or(5.0));
+                Ok(())
+            }
             // `buffers held|mark|marked [<MiB>]`: how much of the engine's largest buffers is ever used (`render::buffers::held`).
             "buffers" => {
                 let what = parts.next().unwrap_or("held").to_string();
@@ -310,7 +316,8 @@ pub fn poll(path: &Path, offset: &mut u64) {
             // `memory [<name>]`: where the card's memory goes now, in one line.
             "memory" => {
                 let used = render::gpu().map(|g| (g.memory_share().map_or(0, |m| m.0 >> 20), g.memory_told())).unwrap_or_default();
-                info!("memory {}: {} MiB of the card's: {}", parts.next().unwrap_or("now"), used.0, used.1);
+                let pieces = render::space().map_or((0, 0), |s| s.pieces());
+                info!("memory {}: {} MiB of the card's: {}; of the frames' blocks {} MiB in use, {} at the most; the PC has {} MiB of its own memory left, {} as the game began", parts.next().unwrap_or("now"), used.0, used.1, pieces.0 >> 20, pieces.1 >> 20, render::pc_left().0, render::pc_left().1);
                 Ok(())
             }
             // `keep <name> [<frames>] [<x> <y> <z>]`: the renderer's next frames (two) kept in local-data/frames/<name>,
@@ -866,6 +873,23 @@ pub fn poll(path: &Path, offset: &mut u64) {
             "areas" => {
                 let after = parts.next().and_then(|v| v.parse().ok());
                 let _ = std::thread::Builder::new().name("areas".into()).spawn(move || info!("{}; {}", mem::areas(after), mem::commit_census()));
+                Ok(())
+            }
+            // `needs <name>`: which of the game's memory the card came to since the last time (`render::needs`, with DS_RENDER_NEEDS=1).
+            "needs" => {
+                let name = parts.next().unwrap_or("x").to_string();
+                let _ = std::thread::Builder::new().name("needs".into()).spawn(move || render::needs::tell(&name));
+                Ok(())
+            }
+            // `hostheap`: what holds the memory of our own heap, with DS_HOST_HEAP (`heapcount`).
+            "hostheap" => {
+                crate::heapcount::report();
+                Ok(())
+            }
+            // `heapwho [<seconds>]`: who in the game holds its memory, with DS_GAME_HEAP (`heapwho`).
+            "heapwho" => {
+                let after = parts.next().and_then(|v| v.parse().ok());
+                let _ = std::thread::Builder::new().name("heapwho".into()).spawn(move || crate::heapwho::report(after));
                 Ok(())
             }
             "vmas" => {

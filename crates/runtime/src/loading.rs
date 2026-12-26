@@ -39,6 +39,7 @@ pub fn frame() {
     if busy == ON.swap(busy, Relaxed) {
         return;
     }
+    crate::render::place(busy);
     if busy {
         *g = Some((Instant::now(), 0, files()));
     } else if let Some((since, n, was)) = g.take() {

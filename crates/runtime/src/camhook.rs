@@ -106,6 +106,46 @@ pub fn near_player(at: [f32; 3]) -> bool {
     (at[0].abs() - p[0].abs()).abs() < 0.6 && (at[2].abs() - p[2].abs()).abs() < 0.6 && (at[1] - p[1]).abs() < 3.0
 }
 
+/// Tests: every update of the play camera for a while (`film`), written to cam-<name>.txt in the run's folder: the frame's seconds, yaw and pitch (degrees), its place, the player's, how far it is from
+/// him and how far it wants to be, and since when (ms).
+struct Film {
+    name: String,
+    /// What is left of it, in the game's own seconds.
+    left: f32,
+    lines: Vec<[f32; 12]>,
+}
+static FILM: parking_lot::Mutex<Option<Film>> = parking_lot::Mutex::new(None);
+
+pub fn film(name: &str, seconds: f32) {
+    let before = FILM.lock().replace(Film { name: name.to_string(), left: seconds, lines: Vec::with_capacity(4096) });
+    before.into_iter().for_each(filmed);
+}
+
+/// A film that is over.
+fn filmed(f: Film) {
+    let _ = std::thread::Builder::new().name("cam-film".into()).spawn(move || {
+        let text: String = f.lines.iter().map(|l| l.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(" ") + "\n").collect();
+        if let Some(d) = crate::run_dir() {
+            let _ = std::fs::write(d.join(format!("cam-{}.txt", f.name)), text);
+        }
+        crate::info!("camhook: {} updates of the camera in cam-{}.txt", f.lines.len(), f.name);
+    });
+}
+
+fn films(ctx: u64, ctl: u64) {
+    let Some(mut g) = FILM.try_lock() else { return };
+    let Some(f) = g.as_mut() else { return };
+    let (v, dt) = (|o: u64| rdf(ctl + o), rdf(ctx + CTX_SECONDS));
+    f.left -= dt.max(0.0);
+    if f.left >= 0.0 {
+        f.lines.push([dt, v(YAW).to_degrees(), v(PITCH).to_degrees(), v(0xE0), v(0xE4), v(0xE8), v(0x90), v(0x94), v(0x98), v(0x174), v(0x178), now_ms() as f32]);
+        return;
+    }
+    let done = g.take();
+    drop(g);
+    done.into_iter().for_each(filmed);
+}
+
 fn says(ctx: u64, ctl: u64) {
     let now = now_ms();
     if now > SAYS.load(Ordering::Relaxed) {
@@ -278,6 +318,7 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
     let dt = rdf(ctx + CTX_SECONDS);
     if ctl != 0 {
         says(ctx, ctl);
+        films(ctx, ctl);
     }
     if ctl != 0 && dt > 0.0 {
         // Two of its numbers stand for a frame of the console's, and are read later in this frame (`rates`).

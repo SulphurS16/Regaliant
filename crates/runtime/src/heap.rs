@@ -143,27 +143,24 @@ unsafe impl GlobalAlloc for HostAlloc {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         unsafe {
-            if mode() == SYSTEM {
-                System.alloc(l)
-            } else {
-                mimalloc::MiMalloc.alloc(l)
-            }
+            let p = if mode() == SYSTEM { System.alloc(l) } else { mimalloc::MiMalloc.alloc(l) };
+            crate::heapcount::came(p, l.size());
+            p
         }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         unsafe {
-            if mode() == SYSTEM {
-                System.alloc_zeroed(l)
-            } else {
-                mimalloc::MiMalloc.alloc_zeroed(l)
-            }
+            let p = if mode() == SYSTEM { System.alloc_zeroed(l) } else { mimalloc::MiMalloc.alloc_zeroed(l) };
+            crate::heapcount::came(p, l.size());
+            p
         }
     }
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        crate::heapcount::went(p, l.size());
         unsafe {
             if mode() == SYSTEM {
                 System.dealloc(p, l)
@@ -175,12 +172,12 @@ unsafe impl GlobalAlloc for HostAlloc {
 
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        crate::heapcount::went(p, l.size());
         unsafe {
-            if mode() == SYSTEM {
-                System.realloc(p, l, n)
-            } else {
-                mimalloc::MiMalloc.realloc(p, l, n)
-            }
+            let q = if mode() == SYSTEM { System.realloc(p, l, n) } else { mimalloc::MiMalloc.realloc(p, l, n) };
+            // (Refused, it is still there.)
+            if q.is_null() { crate::heapcount::came(p, l.size()) } else { crate::heapcount::came(q, n) };
+            q
         }
     }
 }

@@ -57,6 +57,26 @@ const FORMS: [(u64, Form); 7] = [
 /// copy by itself.
 pub const COPY: u128 = 0x5d522caa68d3a65a84693680d2bfe6f9;
 
+/// The engine's many small jobs, by [`id`]: a frame of the courtyard has some 1,270 dispatches of which these are 690, most of them of one to forty groups in rows of up to 128 without a barrier between
+/// them. The recorder gathers those of a program up to the next barrier and has the card do them as one (`rdna::translate::Spec::many`): each costs the card half a microsecond and more to begin and end,
+/// whatever it does, and its commands as much as a large one's. (The owner's other ports do the same.)
+const MANY: [u64; 23] = [
+    // How large the particles' indirect dispatches are; their lists cleared, and what sorting them needs.
+    0xc670_b7e0_e9eb_4552, 0x0f28_4aca_7109_9213, 0x682a_c920_b605_9195,
+    // Particles against the world: which triangles are near, and those one by one.
+    0xb9da_726a_15fd_f855, 0xcca8_de48_5a4b_b557,
+    // Skins, and what else gives meshes their shape; the directions of surfaces after that.
+    0x14c5_fcdc_e630_60fc, 0xb4e6_5aa1_682c_5b9b, 0xbd5f_7d3e_544b_34cb, 0xfbb5_8b62_141c_be22, 0x7378_180a_550a_36aa, 0x98fd_9a7c_5b6e_658f,
+    0x1d91_0888_28a4_a2ec, 0xa240_7c24_1e3b_2667, 0x7b23_5da7_7e83_50a6, 0xb559_ac01_196f_e5b0, 0xc2b0_896e_fdb3_94dd,
+    // Which of a mesh's instances are drawn; the decals; hairs.
+    0x4a38_2e13_87a3_6657, 0xa451_ee41_2d10_a29e, 0xcff6_9411_f7bc_7f7c, 0x2b34_9d15_b02c_e00e, 0xba3c_8ba8_5510_a636, 0x344e_573f_1c14_1b55, 0x7c54_da50_8f52_90a4,
+];
+
+/// Whether the program is made to do many dispatches as one.
+pub fn many(code: &[u32]) -> bool {
+    MANY.contains(&id(code))
+}
+
 /// A program's name in the lists here: FNV-1a of its bytes up to its first s_endpgm (the released renderer's names).
 pub fn id(code: &[u32]) -> u64 {
     let n = code.iter().position(|&w| w == 0xBF81_0000).map_or(code.len(), |i| i + 1);

@@ -47,7 +47,7 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 /// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead), wakes
 /// sent at a job's run, at a label, sleeps ended by a wake, and wakes left
 /// out while a worker was looking (`wake_idle`)].
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The workers looking for work, awake: in a streak without work that has not
 /// slept yet (its first `job_idle` us).
@@ -123,6 +123,21 @@ fn wake_one(why: usize) {
         }
     }
 }
+
+/// The main thread waits for its moment, some milliseconds yet (a frame rate limit, `latency::begin`), or (false) goes on. While it waits hardly anything new comes: all but two of the idle workers sleep
+/// long (`tune job_quiet`), instead of each looking some 2,500 times a second. A job that is run or a label that lands wakes one as ever, and as the frame begins some are woken, each of which wakes the next
+/// as it finds work.
+pub fn quiet(on: bool) {
+    let was = QUIET.swap(on && crate::host::tune::job_quiet() != 0, Ordering::AcqRel);
+    if was && !on {
+        for _ in 0..3 {
+            wake_one(11);
+        }
+    }
+}
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// Idle workers that keep to the short sleeps.
+static KEEN: AtomicU32 = AtomicU32::new(0);
 
 /// The GPU's results landed in guest memory (a label, `cp::native_guest_write`):
 /// a job waiting on them may run now.
@@ -206,7 +221,17 @@ fn nothing_found() {
         LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
-    let d = std::time::Duration::from_micros(crate::host::tune::job_sleep().max(1));
+    // (`quiet`: two of them keep to the short sleeps.)
+    let quiet = QUIET.load(Ordering::Relaxed);
+    let keen = quiet && {
+        let first = KEEN.fetch_add(1, Ordering::AcqRel) < 2;
+        if !first {
+            KEEN.fetch_sub(1, Ordering::AcqRel);
+        }
+        first
+    };
+    let us = if quiet && !keen { crate::host::tune::job_quiet() } else { crate::host::tune::job_sleep() };
+    let d = std::time::Duration::from_micros(us.max(1));
     match my_slot().filter(|_| wake_mode() > 0) {
         Some(s) => {
             ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
@@ -217,6 +242,9 @@ fn nothing_found() {
             }
         }
         None => crate::thread::short_sleep(d),
+    }
+    if keen {
+        KEEN.fetch_sub(1, Ordering::AcqRel);
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
