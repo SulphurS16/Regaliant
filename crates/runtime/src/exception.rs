@@ -1440,6 +1440,14 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
         }
+        // (With the card lost, what it was asked for isn't there and the game trips over that: the end is under way, and the player is told of the card, not of this. Until 2026-12-26 such a fault came
+        // first and the report of the loss was cut off.)
+        if crate::render::gpu().is_some_and(|g| g.is_lost()) {
+            crate::log::write(crate::log::Level::Warn, format_args!("fault {code:#010x} at {} [{}] with the card lost: this thread waits for the end", describe(rip), crate::log::thread_name()));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
         if IN_HANDLER.swap(true, Ordering::SeqCst) {
             if REPORTER.load(Ordering::SeqCst) == me {

@@ -60,13 +60,8 @@ pub const VARS: &[Var] = &[
     v("r_tessellationSmallestEdgeLength", 0x24bc7b7, 0x2f2bd88, Kind::Float),
     // The budget of the texture streaming in MiB, read at each of its rounds (`render::pool`).
     v("texturePoolSizeMiBs", 0x24a0ee1, 0x2f69838, Kind::Int),
-    // The world isn't drawn, only the interface (`loading`).
+    // The world isn't drawn, only the interface (tests: loads without it took some less, but a place that appears is black for a moment then).
     v("disableWorldRender", 0x24a943a, 0x2f15d40, Kind::Bool),
-    // How many resources the loading thread has on their way at a time (7, asked for each time round: 0x8ab340), and how many characters' and objects' resources are made in a frame (1 each):
-    // `loading`.
-    v("res_maxResourcesToLoadSimaltaneously", 0x24cf165, 0x2ef93b8, Kind::Int),
-    v("cp11_characters_maxNumChrResCreationsPerFrame", 0x24bb053, 0x27cd460, Kind::Int),
-    v("cp11_objects_maxNumObjResCreationsPerFrame", 0x2478191, 0x27e3b38, Kind::Int),
     // Enums (ints): EParticleResolution High 0, Low 1 (half the size), Dynamic 2 (by the time the frame before's particles took on the card: 0xa92400).
     v("particleResolution", 0x24a95f5, 0x2f27898, Kind::Int),
     v("particleDistortionResolution", 0x24c5f0e, 0x2f27998, Kind::Int),

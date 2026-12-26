@@ -18,8 +18,12 @@
 //!
 //! Only with `DS_RENDERER=new`: the table is not put in otherwise.
 
-use super::textures::number_at;
+use crate::hle::libs::fiber::with_room;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+fn number_at(at: u64, what: &str, make: bool) {
+    with_room(|| super::textures::number_at(at, what, make));
+}
 
 /// Samplers asked for; descriptors formed by the library's makers; textures over another's memory;
 /// textures of one value; textures given up; movies opened, pictures decoded; clears of colour and
@@ -47,7 +51,7 @@ extern "sysv64" fn sampler(bias: f32, x: u64, filter: u32, u: u32, v: u32, w: u3
     COUNTS[0].fetch_add(1, Relaxed);
     let words = [s.lo as u32, (s.lo >> 32) as u32, s.hi as u32, (s.hi >> 32) as u32];
     let Some(all) = super::samplers() else { return s };
-    match all.number_for(&words) {
+    match with_room(|| all.number_for(&words)) {
         Ok(n) => {
             let w = agc::samplers::numbered(&words, n);
             Sixteen { lo: s.lo, hi: w[2] as u64 | (w[3] as u64) << 32 }
@@ -106,14 +110,14 @@ extern "sysv64" fn default_texture(kind: u32) -> u64 {
     let t = game(kind);
     if t != 0 {
         COUNTS[3].fetch_add(1, Relaxed);
-        super::textures::filled(t);
+        with_room(|| super::textures::filled(t));
     }
     t
 }
 
 extern "sysv64" fn gone(t: u64) {
     COUNTS[4].fetch_add(1, Relaxed);
-    super::textures::gone(t);
+    with_room(|| super::textures::gone(t));
     if let Some(game) = own::gone() {
         game(t);
     }

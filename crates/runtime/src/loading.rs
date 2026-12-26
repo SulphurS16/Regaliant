@@ -10,34 +10,6 @@ const LEVELS: u64 = 0x27F_0498;
 const BUSY: u64 = 0x7F4;
 
 static ON: AtomicBool = AtomicBool::new(false);
-/// While a place loads the loader may have more on its way than the console's (`faster <resources> <MiB> <a frame>`: to compare; 0: as the game has it): how many resources at a time, how many MiB of
-/// them, how many characters' and objects' resources are made in a frame.
-pub static FASTER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// The most the loading thread has read and not yet made, in bytes: what it took from `res_maxLoadingMemoryMiB` (30) when it began (0x8ab340).
-const AHEAD: u64 = 0x2EF_9D88;
-static AHEAD_OWN: AtomicU64 = AtomicU64::new(0);
-
-/// The loader's limits for a place that loads, or as the game has them.
-fn limits(busy: bool) {
-    use crate::pcsettings::convar::want;
-    let [n, mib, each] = std::array::from_fn(|i| if busy { FASTER[i].load(Relaxed) } else { 0 });
-    want("res_maxResourcesToLoadSimaltaneously", (n > 0).then_some(n as u32));
-    want("cp11_characters_maxNumChrResCreationsPerFrame", (each > 0).then_some(each as u32));
-    want("cp11_objects_maxNumObjResCreationsPerFrame", (each > 0).then_some(each as u32));
-    // SAFETY: a number of the game's own, which its loading thread looks at while it works.
-    unsafe {
-        let p = (base() + AHEAD) as *mut u64;
-        let now = p.read_volatile();
-        if AHEAD_OWN.load(Relaxed) == 0 && now == 30 << 20 {
-            AHEAD_OWN.store(now, Relaxed);
-        }
-        let own = AHEAD_OWN.load(Relaxed);
-        if own != 0 {
-            p.write_volatile(if mib > 0 { mib << 20 } else { own });
-        }
-    }
-}
-
 /// (`loadinglimit 1` in the control file: the limit holds while loading too, to compare.)
 pub static KEEP: AtomicBool = AtomicBool::new(false);
 /// Places loaded so far, and the milliseconds they took.
@@ -90,7 +62,6 @@ pub fn frame() {
         );
     }
     drop(g);
-    limits(busy);
     // (The limit steps aside, or holds again.)
     crate::pcsettings::limit(busy && !KEEP.load(Relaxed));
 }

@@ -13,7 +13,7 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     TELL_WAITS, WAITS, WINDOW_TRY,
-    MARKS, PAGES_MOST,
+    IDLE_MS, KEEP_BEGUN, LOST_FILE, MARKS, PAGES_MOST,
     BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
@@ -372,6 +372,15 @@ pub struct Region {
 /// Called once should the device be lost, after what is known of it was logged: nothing is drawn any more. (From whichever thread met it, with locks of this
 /// layer's held: whoever ends the program does it on a thread of its own.)
 pub static ON_LOST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Told whenever this layer is about to call the driver, and for what (test runs: whether there is room on the stack).
+pub static ENTERED: std::sync::OnceLock<fn(&'static str)> = std::sync::OnceLock::new();
+#[inline]
+pub(crate) fn entered(what: &'static str) {
+    if let Some(f) = ENTERED.get() {
+        f(what);
+    }
+}
 
 /// Where messages of this crate go.
 pub type Log = fn(level: u8, text: &str);

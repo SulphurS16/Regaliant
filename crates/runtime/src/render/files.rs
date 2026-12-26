@@ -12,6 +12,7 @@
 //! A CTexture keeps (0x288 bytes): its parts at +0x70 (begin) and +0x78 (end), 0x48 bytes each (+4 size, +8 offset from the texture's
 //! memory), its memory at +0x98, the part in effect at +0xb8, its descriptor at +0xbc, its sizes at +0x264, the bytes resident at +0x27c.
 
+use crate::hle::libs::fiber::with_room;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Textures made from files; parts raised, bytes; parts lowered; files put into a slice of an array.
@@ -37,7 +38,7 @@ extern "sysv64" fn from_file(build: u64, end: u64, x: u64, tag: u64) -> u64 {
     let tex = game(build, end, x, tag);
     if tex != 0 {
         COUNTS[0].fetch_add(1, Relaxed);
-        super::textures::filed(tex);
+        with_room(|| super::textures::filed(tex));
     }
     tex
 }
@@ -50,7 +51,7 @@ extern "sysv64" fn into_pool(pool: u64, stream: u64, slice: i32, desc: u64) {
     let Some(kind) = rd::<u8>(pool + 0x61) else { return };
     let faces = if kind & 3 == 1 { 6 } else { 1 };
     if slice >= 0 {
-        super::textures::into_pool(pool, slice as u32 * faces, faces);
+        with_room(|| super::textures::into_pool(pool, slice as u32 * faces, faces));
         COUNTS[4].fetch_add(1, Relaxed);
     }
 }
@@ -63,12 +64,12 @@ extern "sysv64" fn set_chunk(tex: u64, k: i32) {
     let Some((off, size)) = part(tex, after) else { return };
     if after > before {
         // Raised: the part `after` was committed and its pixels copied in.
-        super::textures::raised(tex, base, off, size);
+        with_room(|| super::textures::raised(tex, base, off, size));
         COUNTS[1].fetch_add(1, Relaxed);
         COUNTS[2].fetch_add(size, Relaxed);
     } else if after < before {
         // Lowered: the memory above the new part's end is gone.
-        super::textures::lowered(tex, base, off + size);
+        with_room(|| super::textures::lowered(tex, base, off + size));
         COUNTS[3].fetch_add(1, Relaxed);
     }
 }

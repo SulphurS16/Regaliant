@@ -1,5 +1,6 @@
 //! Recording and submitting. One recording has one thread; different ones are made in parallel.
 
+use super::diary::{self, Step};
 use super::pipeline::{compare_index, stencil_op};
 use super::resources::{Buffer, Image, View, compare};
 use super::{Gpu, Pipeline, err};
@@ -27,7 +28,9 @@ pub(crate) struct Recorder {
 /// Recorders nobody asked for this long go. **The driver keeps what a recording took of the card's memory for the next one with the same recorder, for good**: with small and large ones taken
 /// out of one heap each came to hold as much as the largest it ever had, and the hundreds a loading screen asks for at once stayed (2026-12-25: 1.2 to 1.9 GiB after a few places; what a recorder
 /// that goes held is used again for others, `examples/lists.rs`).
-const IDLE: Duration = Duration::from_secs(3);
+pub static IDLE_MS: AtomicU64 = AtomicU64::new(3000);
+/// Tests: they go as they went until 2026-12-26, begun already, and the device is lost with them (`examples/stress.rs`).
+pub static KEEP_BEGUN: AtomicBool = AtomicBool::new(false);
 
 /// A recording's number among those begun (`rest`), until it is sent or thrown away.
 struct Begun(&'static Gpu, u64);
@@ -118,6 +121,7 @@ impl Submission {
 impl Drop for Held {
     fn drop(&mut self) {
         if let Some(r) = self.r.take() {
+            diary::step(r.pool, Step::LetGo, self.last.load(Acquire));
             self.gpu.free_commands.lock().push((self.last.load(Acquire), r));
         }
     }
@@ -229,7 +233,7 @@ impl Gpu {
     pub fn surely(&'static self, queue: Queue, f: &dyn Fn(&mut Commands)) -> Result<Submission, String> {
         let from = Instant::now();
         loop {
-            // (Small ones of the first queue have recorders of their own: `IDLE`.)
+            // (Small ones of the first queue have recorders of their own: `IDLE_MS`.)
             let mut c = self.recording(queue, false, queue != Queue::Main)?;
             f(&mut c);
             let s = c.finished(true, true);
@@ -259,6 +263,7 @@ impl Gpu {
     }
 
     fn recording(&'static self, queue: Queue, again: bool, large: bool) -> Result<Commands, String> {
+        crate::entered("a recording begun");
         let queue = self.there(queue);
         let ready = {
             let mut g = self.ready_commands.lock();
@@ -281,6 +286,7 @@ impl Gpu {
         // (**The table is bound as it is now, not when the recording was begun ahead**: a set changed since would make that void. Until 2026-12-25 it was bound then, and every change, a texture put
         // in another's place, had all that waited begun again. While textures came in after a load that was up to 2,400 of them a few dozen times a second: the cleaner's thread never got through,
         // more were made in their place, and the card, whose memory for commands went back and forth, took up to three times as long for a frame.)
+        diary::step(r.pool, Step::Taken, again as u64 | (large as u64) << 1 | (queue as u64) << 2);
         let (table, copy) = self.table.set();
         r.copy = copy;
         for &p in points(queue) {
@@ -308,14 +314,24 @@ impl Gpu {
         });
         let gone: Vec<Recorder> = {
             let mut g = self.ready_commands.lock();
-            let idle = |r: &Recorder| r.used.elapsed() > IDLE;
+            let most = Duration::from_millis(IDLE_MS.load(Relaxed));
+            let idle = |r: &Recorder| r.used.elapsed() > most;
             let old = (0..g.len()).filter(|&i| idle(&g[i])).take(32).collect::<Vec<_>>();
             old.into_iter().rev().map(|i| g.remove(i)).collect()
         };
         for r in gone {
             self.recorders.fetch_sub(1, Relaxed);
+            diary::step(r.pool, Step::Gone, done);
+            // (**First its memory back, then the pool**: it waits here begun already. NVIDIA's driver, 621.40, gives the memory of a pool that goes with a recording under way to others while it
+            // is still in use: some launch of a program elsewhere holds nothing but zeros then, and the device is lost, `SKEDCHECK16_CTA_THREAD_DIMENSION_ZERO` in Windows' log or a write to address
+            // 0. Vulkan allows it. That was behind all the losses of 2026-12-25 and 26: `examples/stress.rs` lost the device in six runs of six, after 2 to 64 seconds, and never so.)
             // SAFETY: the device is done with it, and nobody records into it.
-            unsafe { self.dev.destroy_command_pool(r.pool, None) };
+            unsafe {
+                if !KEEP_BEGUN.load(Relaxed) {
+                    let _ = self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::RELEASE_RESOURCES);
+                }
+                self.dev.destroy_command_pool(r.pool, None);
+            }
         }
         let l: Vec<_> = free.into_iter().filter_map(|r| { let (q, again, large) = (r.queue, r.again, r.large); self.begin(Some(r), q, again, large) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);
@@ -327,6 +343,7 @@ impl Gpu {
         unsafe {
             let mut r = match free {
                 Some(r) => {
+                    diary::step(r.pool, Step::Begun, self.finished.load(Acquire));
                     self.patient("reset commands", || self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
                     r
                 }
@@ -335,6 +352,7 @@ impl Gpu {
                     let family = self.families[queue as usize];
                     let pool = self.patient("command pool", || self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = self.patient("commands", || self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
+                    diary::step(pool, Step::Made, vk::Handle::as_raw(raw));
                     Recorder { pool, raw, copy: 0, queue, again, large, used: Instant::now() }
                 }
             };
@@ -413,6 +431,7 @@ impl Gpu {
     }
 
     fn sent_to(&self, queue: Queue, mut l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
+        crate::entered("work sent");
         // (**One the driver had no memory for must not be sent**: it holds launches of programs without what they need, and the card is lost with them, a write at address 0 and
         // `CTA_THREAD_DIMENSION_ZERO` in Windows' log. 2026-12-25.)
         l.retain(|s| !s.0.broken);
@@ -459,6 +478,7 @@ impl Gpu {
         // SAFETY: the queue is held; the recordings are finished, and submitted once but for those begun for more.
         l.iter().for_each(|s| self.table.used(s.0.r.as_ref().unwrap().copy, n));
         self.work[queue as usize].fetch_add(1, Relaxed);
+        l.iter().for_each(|s| diary::step(s.0.r.as_ref().unwrap().pool, Step::Sent, n));
         let mut r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
         // (No memory for it: nothing happened, and it may be asked again.)
         let from = Instant::now();
@@ -535,6 +555,7 @@ impl Commands {
     }
 
     fn finished(mut self, breakable: bool, sure: bool) -> Submission {
+        crate::entered("a recording ended");
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let mut r = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
@@ -543,6 +564,9 @@ impl Commands {
         }
         if let Err(e) = r {
             self.gpu.short("a recording", e);
+        }
+        if let Some(x) = &self.r {
+            diary::step(x.pool, Step::Ended, r.is_err() as u64);
         }
         Submission(Arc::new(Held { r: self.r.take(), gpu: self.gpu, last: AtomicU64::new(0), begun: self.begun, broken: r.is_err(), sent: AtomicBool::new(false), alone: AtomicBool::new(false) }))
     }
@@ -571,6 +595,9 @@ impl Commands {
     pub fn lend(&mut self, f: impl FnOnce(vk::CommandBuffer)) {
         self.barriers();
         f(self.cmd);
+        // (**What was set is asked for anew**: the library bound its own programs. Until 2026-12-26 the program that had been bound before counted as bound still, and the next launch of it was one of the
+        // library's.)
+        self.set = Set::default();
         for &p in points(self.queue) {
             // SAFETY: as when the recording was begun.
             unsafe { self.gpu.dev.cmd_bind_descriptor_sets(self.cmd, p, self.gpu.layout, 0, &[self.gpu.table.copy(self.r.as_ref().map_or(0, |r| r.copy))], &[]) };
@@ -877,11 +904,31 @@ impl Commands {
         // SAFETY: recording.
         unsafe { if indexed { self.gpu.dev.cmd_draw_indexed_indirect_count(self.cmd, b.raw, offset, counts.raw, at, most, stride) } else { self.gpu.dev.cmd_draw_indirect_count(self.cmd, b.raw, offset, counts.raw, at, most, stride) } };
     }
+    /// Whether a program is bound for launches (`compute`), or draws. Without one the driver writes a launch full of zeros and the device is lost with it: such work is left out, and it is said.
+    #[inline]
+    fn bound(&self, compute: bool) -> bool {
+        let there = self.set.pipelines[compute as usize] != vk::Pipeline::null();
+        if !there {
+            static TIMES: AtomicU64 = AtomicU64::new(0);
+            let n = TIMES.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                crate::gpu_log!(2, "work without a program was left out ({n} times so far): {}", std::backtrace::Backtrace::force_capture());
+            }
+        }
+        there
+    }
+
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        if !self.bound(true) {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_dispatch(self.cmd, x, y, z) };
     }
     pub fn dispatch_indirect(&mut self, b: &Buffer, offset: u64) {
+        if !self.bound(true) {
+            return;
+        }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_dispatch_indirect(self.cmd, b.raw, offset) };
     }

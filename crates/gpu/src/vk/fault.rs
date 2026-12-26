@@ -69,6 +69,10 @@ impl Fault {
             }
         }
     }
+    /// A buffer by its address, in words.
+    pub fn of(&self, address: u64) -> String {
+        self.there.lock().get(&address).map_or_else(String::new, |(n, w, s)| format!("a buffer ({w}) of {n} bytes at {address:#x} made after submission {s}"))
+    }
     fn what(&self, a: u64) -> String {
         let l = self.there.lock();
         let before = l.range(..=a).next_back().map(|(b, (n, w, s))| (*b, *n, *w, *s));
@@ -84,10 +88,19 @@ impl Fault {
 }
 
 impl Gpu {
+    /// The device is lost: nothing it was asked for comes any more.
+    pub fn is_lost(&self) -> bool {
+        self.fault.said.load(Relaxed) || self.gone.load(Relaxed)
+    }
+
     /// The device is lost: says what it knows of it, once.
     pub(crate) fn lost(&self) {
         if self.fault.said.swap(true, Relaxed) {
             return;
+        }
+        // (At once, before anything else is asked: where each queue was.)
+        for (q, came, through, _) in self.came_to() {
+            gpu_log!(2, "the device is lost: its {q:?} queue came to mark {came:#x} and was through with {through:#x}, {} submissions had been made", self.submitted.load(Relaxed));
         }
         self.say_lost();
         if let Some(f) = crate::ON_LOST.get() {
@@ -113,6 +126,7 @@ impl Gpu {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);
             }
         }
+        super::diary::write();
         // (Several programs that ask for more of the card's memory than it has: the losses of 2026-12-25 and 26 came in such minutes.)
         if let Some((used, may)) = self.memory_share() {
             gpu_log!(2, "  this program had {} MiB of the card's memory, {} MiB may it have as things stand", used >> 20, may >> 20);
@@ -124,6 +138,11 @@ impl Gpu {
             l.push(format!("submitted {} finished {}", self.submitted.load(Relaxed), self.finished.load(Relaxed)));
             let _ = std::fs::write(f, l.join("\n"));
         }
+    }
+
+    /// (Tests: the diary as it stands now, into `LOST_FILE`.)
+    pub fn write_diary(&self) {
+        super::diary::write();
     }
 
     /// From now on recordings leave marks (`MARKS`).
@@ -146,7 +165,7 @@ impl Gpu {
             }
             // SAFETY: mapped memory of the marks' buffer, which the device may write; its own semaphore.
             let of = |over: u64| self.fault.marks.get().map_or(0, |b| unsafe { std::ptr::read_volatile(b.ptr().add(((k as u64 * 2 + over) * APART) as usize) as *const u32) });
-            let done = unsafe { self.dev.get_semaphore_counter_value(self.timelines[k]) }.unwrap_or(0);
+            let done = self.through(k).unwrap_or(0);
             l.push((q, of(0), of(1), done));
         }
         l

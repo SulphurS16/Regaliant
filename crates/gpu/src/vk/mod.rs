@@ -3,7 +3,9 @@
 mod anti_lag;
 mod binary;
 mod commands;
+mod diary;
 mod fault;
+mod graves;
 mod latency;
 mod memory;
 mod pages;
@@ -16,6 +18,8 @@ mod swapchain;
 pub use anti_lag::Step as LagStep;
 pub use binary::Unkept;
 pub use commands::{Commands, Pass, Submission};
+pub use commands::{IDLE_MS, KEEP_BEGUN};
+pub use diary::LOST_FILE;
 pub use fault::MARKS;
 pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
@@ -109,6 +113,9 @@ pub struct Gpu {
     /// Bytes of the images whose memory comes in pages, by their whole size (`pages::MOST`).
     pub(crate) paged: AtomicU64,
     pub(crate) pool: pages::Pool,
+    pub(crate) graves: graves::Graves,
+    /// A queue's count says that the device is lost.
+    gone: std::sync::atomic::AtomicBool,
     binds: Option<Mutex<vk::Queue>>,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
@@ -267,7 +274,9 @@ impl Gpu {
             // (`GPU_LABELS=1`: the frame's passes and levels named for frame debuggers and Nsight's GPU Trace, without validation.)
             let labels = has(ash::ext::debug_utils::NAME) && (validate || std::env::var("GPU_LABELS").is_ok_and(|v| v != "0"));
             let debug = has(ash::ext::debug_utils::NAME) && validate;
-            if labels {
+            // (Test runs that leave marks keep a diary too: which object each address belongs to, by the driver's own word.)
+            let diary = fault::MARKS.load(Relaxed) != 0 && has(ash::ext::debug_utils::NAME) && !without("diary");
+            if labels || diary {
                 exts.push(ash::ext::debug_utils::NAME.as_ptr());
             }
             let more: Vec<CString> = extras.map(|e| e.instance()).unwrap_or_default();
@@ -294,6 +303,13 @@ impl Gpu {
                     .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
                     .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
                     .pfn_user_callback(Some(on_message));
+                d.create_debug_utils_messenger(&info, None).ok().map(|m| (d, m))
+            } else if diary {
+                let d = ash::ext::debug_utils::Instance::new(&entry, &instance);
+                let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                    .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::INFO)
+                    .message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING)
+                    .pfn_user_callback(Some(diary::on_binding));
                 d.create_debug_utils_messenger(&info, None).ok().map(|m| (d, m))
             } else {
                 None
@@ -724,6 +740,13 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
+            // (Which object an address belongs to: `diary`.)
+            let mut w_binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
+            if diary && dhas(ash::ext::device_address_binding_report::NAME) {
+                names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
+                info = info.push_next(&mut w_binding);
+            }
+            diary::ON.store(diary, Relaxed);
             let mark = match fault::MARKS.load(Relaxed) {
                 0 => None,
                 2 => Some((2, ash::nv::device_diagnostic_checkpoints::NAME)),
@@ -837,6 +860,8 @@ impl Gpu {
                 pages_on,
                 paged: AtomicU64::new(0),
                 pool: Default::default(),
+                graves: Default::default(),
+                gone: Default::default(),
                 binds,
                 binaries,
                 guard,
@@ -851,6 +876,15 @@ impl Gpu {
                 gpu_log!(1, "this device can't make entries of the table that name nothing (VK_EXT_robustness2's null descriptors): a program that reads an entry no image is in may fail");
             }
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
+            // (`GPU_IDLE_MS=<n>`: recorders nobody asked for so long go, 3000 by itself.)
+            if let Some(n) = std::env::var("GPU_IDLE_MS").ok().and_then(|v| v.trim().parse().ok()) {
+                IDLE_MS.store(n, Relaxed);
+            }
+            // (`GPU_GRAVES=<MiB>`: what is let go of is looked at before anything else gets it.)
+            if let Some(n) = std::env::var("GPU_GRAVES").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
+                graves::MOST.store(n << 20, Relaxed);
+                std::thread::Builder::new().name("graves".into()).spawn(move || g.keep_graves()).map_err(|e| e.to_string())?;
+            }
             Ok(g)
         }
     }
@@ -891,17 +925,27 @@ impl Gpu {
         self.submitted.load(Acquire) + 1
     }
 
+    /// The last submission a queue is through with, by its own count. None: the device is lost. (**A lost device says that everything is done**, the highest number there is, on NVIDIA's driver: whoever
+    /// waited went on as if nothing had happened, and until 2026-12-26 nobody said where the card had been.)
+    pub(crate) fn through(&self, queue: usize) -> Option<u64> {
+        // SAFETY: the device's own semaphore.
+        let n = unsafe { self.dev.get_semaphore_counter_value(self.timelines[queue]) }.unwrap_or(0);
+        if n == u64::MAX {
+            self.gone.store(true, Release);
+        }
+        (n != u64::MAX).then_some(n)
+    }
+
     /// The last submission that is finished with all before it, whichever queue they went to.
     pub fn finished(&self) -> u64 {
         // (Every submission up to this one is among the open ones, or finished.)
         let mut v = self.submitted.load(Acquire);
         let mut open = self.open.lock();
-        for (l, &s) in open.iter_mut().zip(&self.timelines) {
+        for (k, l) in open.iter_mut().enumerate() {
             if l.is_empty() {
                 continue;
             }
-            // SAFETY: the device's own semaphore.
-            let done = unsafe { self.dev.get_semaphore_counter_value(s) }.unwrap_or(0);
+            let done = self.through(k).unwrap_or(0);
             while l.front().is_some_and(|&n| n <= done) {
                 l.pop_front();
             }
@@ -925,6 +969,7 @@ impl Gpu {
 
     /// Whether the device is through with submission `n`, which went to `queue`, and all before it there within so many milliseconds. True also where it is lost (`wait_on` says so).
     pub fn done_within(&self, queue: Queue, n: u64, ms: u64) -> bool {
+        crate::entered("a wait for some time");
         // SAFETY: the device's own semaphore.
         let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timelines[self.there(queue) as usize]]).values(&[n]), ms * 1_000_000) };
         r != Err(vk::Result::TIMEOUT)
@@ -936,6 +981,7 @@ impl Gpu {
     }
 
     fn wait_for(&self, n: u64, one: Option<Queue>) -> bool {
+        crate::entered("a wait");
         if self.finished.load(Acquire) >= n {
             return true;
         }
@@ -954,6 +1000,10 @@ impl Gpu {
             if e == vk::Result::ERROR_DEVICE_LOST {
                 self.lost();
             }
+            return false;
+        }
+        if (0..self.timelines.len()).any(|k| self.through(k).is_none()) {
+            self.lost();
             return false;
         }
         if one.is_none() {
@@ -1048,6 +1098,9 @@ impl Gpu {
                 f();
                 self.work[i].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             };
+            if self.gone.load(Acquire) {
+                self.lost();
+            }
             timed(13, &mut || drop(self.turn()));
             timed(14, &mut || self.make_ready());
             timed(15, &mut || self.free_garbage());
@@ -1071,7 +1124,7 @@ impl Gpu {
         self.freed.load(Acquire)
     }
 
-    fn free_garbage(&self) {
+    fn free_garbage(&'static self) {
         let done = self.finished();
         let rest::Due { over: mut due, through, lost } = self.garbage.due(&self.submitted, done, std::time::Instant::now());
         if let Some(n) = lost {
@@ -1088,7 +1141,10 @@ impl Gpu {
                 match g {
                     Garbage::Image(i, m) => {
                         self.dev.destroy_image(i, None);
-                        self.memory.free(&self.dev, m);
+                        let what = if graves::on() { self.graves.named(vk::Handle::as_raw(i)) } else { String::new() };
+                        if !self.to_grave(&m, || what) {
+                            self.memory.free(&self.dev, m);
+                        }
                     }
                     Garbage::View(v) => self.dev.destroy_image_view(v, None),
                     Garbage::Slots(first, count) => {
@@ -1096,10 +1152,14 @@ impl Gpu {
                         self.table.free(first, count)
                     }
                     Garbage::Buffer(b, m, address) => {
+                        let what = if graves::on() { self.fault.of(address) } else { String::new() };
                         self.fault.freed(address);
                         self.dev.destroy_buffer(b, None);
-                        self.memory.free(&self.dev, m);
+                        if address == graves::HERE || !self.to_grave(&m, || what) {
+                            self.memory.free(&self.dev, m);
+                        }
                     }
+                    Garbage::Pages(l) if graves::on() => self.pages_to_graves(l),
                     Garbage::Pages(l) => self.pool.give(&l),
                     Garbage::Pipeline(p, parts) => {
                         self.dev.destroy_pipeline(p, None);

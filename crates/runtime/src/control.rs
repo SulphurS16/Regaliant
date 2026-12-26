@@ -819,6 +819,13 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 }
                 Ok(())
             }
+            // `pushes [<name>]`: what the graphics driver wrote for the card, as it stands now (`render::lost::pushes`).
+            "pushes" => {
+                let name = parts.next().unwrap_or("x").to_string();
+                #[cfg(windows)]
+                let _ = std::thread::Builder::new().name("pushes".into()).spawn(move || RUN_DIR.get().map(|d| render::lost::pushes(d, &name)));
+                Ok(())
+            }
             // `work [<name>]`: what the renderer did beside the drawing since the last time it was asked (`gpu::Gpu::told_work`).
             "work" => {
                 info!("work {}: {}; {}; {}", parts.next().unwrap_or("now"), render::gpu().map_or(String::new(), |g| g.told_work()), render::present::lacked(), render::space().map_or(String::new(), |s| s.told_looks()));
@@ -843,13 +850,6 @@ pub fn poll(path: &Path, offset: &mut u64) {
             // `aprs <n>`: how many of the game's files' parts are read at once in each priority (1: one after the other, as until 2026-12-26).
             "aprs" => {
                 hle::libs::ampr::AT_ONCE.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(8), std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            // `faster <resources> <MiB> <a frame>`: the loader's limits while a place loads (`loading::FASTER`; 0: as the game has them).
-            "faster" => {
-                for x in &crate::loading::FASTER {
-                    x.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-                }
                 Ok(())
             }
             // `areas [<seconds>]`: the game's memory by the areas' names, mapped and in the PC's memory; with a time, what of it is touched meanwhile.

@@ -51,7 +51,7 @@ pub struct Memory {
     pub(crate) offset: u64,
     pub(crate) size: u64,
     pub(crate) ptr: *mut u8,
-    block: u32,
+    pub(super) block: u32,
 }
 
 impl Memory {
@@ -345,6 +345,12 @@ impl Allocator {
             b.empty = Some(Instant::now());
             b.closing = false;
         }
+    }
+
+    /// The kind of memory a piece of a block is of.
+    pub fn type_of(&self, m: &Memory) -> Option<u32> {
+        let b = m.block()?;
+        self.blocks.lock().get(b as usize)?.as_ref().map(|b| b.ty)
     }
 
     /// The block of images the device only reads that has the least in it, where the others of its kind have room for that: from now on nothing new comes into it. Its number, and the bytes in

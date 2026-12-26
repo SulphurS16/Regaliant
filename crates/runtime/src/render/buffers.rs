@@ -38,6 +38,7 @@
 //! after they were copied, looked at in every status report.
 
 use super::book::{Book, REST};
+use crate::hle::libs::fiber::with_room;
 use crate::sections::Loan;
 use agc::space::Home;
 use parking_lot::Mutex;
@@ -731,9 +732,9 @@ extern "sysv64" fn make(object: u64, format: u32, stride: u32, count: u32, flags
     let fixed = data != 0 && matches!(kind, 0 | CARD_WRITES | COMES_ALONG);
     if on() && bytes != 0 && (fixed || kind == CARD_WRITES) {
         let maker = caller().filter(|&m| kind != COMES_ALONG || m == MESHES);
-        if let Some(at) = maker.and_then(|m| take(m, bytes, false, fixed && kind & CARD_WRITES == 0)) {
+        if let Some(at) = maker.and_then(|m| with_room(|| take(m, bytes, false, fixed && kind & CARD_WRITES == 0))) {
             if fixed {
-                put(at, data, bytes, kind == COMES_ALONG);
+                with_room(|| put(at, data, bytes, kind == COMES_ALONG));
             }
             let r = game(object, format, stride, count, flags | COMES_ALONG, at);
             // (As the engine would have left it: its memory's address, for whoever reads or frees it, and its own flags.)
@@ -783,7 +784,7 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
 /// In place of the heap's allocate at `HEAP`, `FILLED` and `STREAMS`.
 extern "sysv64" fn allocate(size: u64, tag: u64, align: u32, flags: u32) -> u64 {
     let filled = |m: u64| FILLED.iter().chain(&STREAMS).any(|&at| at as u64 + 5 == m);
-    if let Some(at) = caller().filter(|_| size > 0).and_then(|m| take(m, size, filled(m), false)) {
+    if let Some(at) = caller().filter(|_| size > 0).and_then(|m| with_room(|| take(m, size, filled(m), false))) {
         return at;
     }
     // SAFETY: the engine's function at its place in the module, as these calls name it.
@@ -843,12 +844,12 @@ fn given_up(memory: u64) -> bool {
 
 /// The engine's delayed free: its backend, the memory (of buffers and textures).
 extern "sysv64" fn give_up(backend: u64, memory: u64) -> u64 {
-    if given_up(memory) { 0 } else { own::give_up().map_or(0, |game| game(backend, memory)) }
+    if with_room(|| given_up(memory)) { 0 } else { own::give_up().map_or(0, |game| game(backend, memory)) }
 }
 
 /// The heaps' free: the memory, how.
 extern "sysv64" fn free(memory: u64, how: u32) -> u64 {
-    if given_up(memory) { 0 } else { own::free().map_or(0, |game| game(memory, how)) }
+    if with_room(|| given_up(memory)) { 0 } else { own::free().map_or(0, |game| game(memory, how)) }
 }
 
 /// The processor at instruction `rip` reads or writes `addr`, where nothing is (the exception handler asks). True: it was

@@ -213,6 +213,18 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
     }
 }
 
+/// Runs `f` where there is room: on the fiber's host stack, when this was entered on a fiber's own. For functions of the engine that ours stand for and that call the graphics driver: a job's stack has
+/// 16 KiB, some 11 of them left by then, and what a driver takes, or an overlay that puts itself in between, nobody promises. (Until 2026-12-26 it ran on the job's own. NVIDIA's driver got by with it;
+/// under Vulkan's checks the stack ran over.)
+#[inline]
+pub fn with_room<R>(f: impl FnOnce() -> R) -> R {
+    match on_fiber_stack() {
+        // SAFETY: the fiber this thread runs, which goes on here only once `f` is through.
+        Some(fiber) => unsafe { on_host_stack(fiber, f) },
+        None => f(),
+    }
+}
+
 /// The guest stack words above the current HLE call (`n` qwords from the
 /// fiber-stack pointer recorded when it moved to the host stack), when the
 /// call came from a fiber (diagnostics: saved registers of guest frames).

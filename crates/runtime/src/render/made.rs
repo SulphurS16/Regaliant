@@ -35,7 +35,7 @@ extern "sysv64" fn create(w: i32, h: i32, d: i32, a4: i32, a5: i32, format: u32,
         CALLS[1].fetch_add(1, Relaxed);
         return 0;
     }
-    super::textures::created(t, usage, &name_of(name));
+    crate::hle::libs::fiber::with_room(|| super::textures::created(t, usage, &name_of(name)));
     t
 }
 

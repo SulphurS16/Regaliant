@@ -28,6 +28,10 @@ pub mod drain;
 pub mod files;
 pub mod generate;
 pub mod helpers;
+#[cfg(windows)]
+pub mod lost;
+#[cfg(windows)]
+mod room;
 pub mod made;
 pub mod makers;
 pub mod memory;
@@ -463,6 +467,12 @@ pub fn init() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
+            #[cfg(windows)]
+            if gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed) != 0
+                && let Some(d) = crate::RUN_DIR.get()
+            {
+                lost::look(d);
+            }
             crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics device was lost")
         });
     });
@@ -485,6 +495,12 @@ pub fn init() {
     }
     // (`DS_RENDER_MARKS=1`: the card leaves a mark at each command, so that one that stands still or is lost says which one it was in. In every test run.)
     gpulayer::MARKS.store(std::env::var("DS_RENDER_MARKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        room::listen();
+    }
+    // (And what each of its addresses and recordings went through, should it be lost: lost.txt in the run's folder.)
+    *gpulayer::LOST_FILE.lock() = crate::RUN_DIR.get().map(|d| d.join("lost.txt"));
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = device(&compiled, validate).and_then(|gpu| {
         upscale::opened(gpu);

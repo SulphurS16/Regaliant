@@ -162,6 +162,13 @@ impl Pool {
         }
     }
 
+    /// Where such a run lies, and the kind of memory it is of.
+    pub fn memory_of(&self, r: &Run) -> (Memory, u32) {
+        let g = self.blocks.lock();
+        let b = g[r.block as usize].as_ref().unwrap();
+        (Memory { raw: b.raw, offset: r.first as u64 * PAGE, size: r.count as u64 * PAGE, ..Memory::NONE }, b.ty)
+    }
+
     fn raw(&self, block: u32) -> vk::DeviceMemory {
         self.blocks.lock()[block as usize].as_ref().unwrap().raw
     }
@@ -206,6 +213,7 @@ impl Gpu {
 
     /// An image like `image` makes, without memory: `fill_image` brings it, for the levels and slices named. What has none reads as zeros. Err: not for such an image, or not on this device.
     pub fn image_in_pages(&'static self, d: &ImageDesc) -> Result<Image, String> {
+        crate::entered("an image in pages");
         // (Depths as well, but without a stencil plane, which would have pages of its own.)
         let depth = d.usage & usage::DEPTH != 0;
         if !self.pages_on || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & usage::COLOR != 0 || depth && !matches!(d.format.depth().0, 40 | 55) {
@@ -322,6 +330,7 @@ impl Gpu {
     }
 
     fn lay(&self, b: &Buffer, binds: &[vk::SparseMemoryBind]) -> Result<(), String> {
+        crate::entered("pages behind a buffer");
         let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(binds)];
         // SAFETY: a buffer made for it, whole pages inside it, memory of ours; the call waited for.
         unsafe {
@@ -338,6 +347,7 @@ impl Gpu {
     /// Memory of its own behind the levels and slices named of an image made by `image_in_pages`, whatever lay there before; the device sees it when this returns. (The smallest levels lie together
     /// and come with the first of them.)
     pub fn fill_image(&'static self, i: &Image, levels: Range<u32>, slices: Range<u32>) -> Result<Pages, String> {
+        crate::entered("pages behind an image");
         let p = i.paged.as_ref().ok_or("an image whose memory doesn't come in pages")?;
         let (levels, slices) = (levels.start..levels.end.min(i.desc.mips.max(1)), slices.start..slices.end.min(i.desc.layers.max(1)));
         let size = |m: u32| [(i.desc.width >> m).max(1), (i.desc.height >> m).max(1)];

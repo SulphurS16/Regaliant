@@ -65,9 +65,9 @@ pub struct Slots {
 }
 
 pub struct Buffer {
-    gpu: &'static Gpu,
+    pub(super) gpu: &'static Gpu,
     pub(crate) raw: vk::Buffer,
-    memory: Memory,
+    pub(super) memory: Memory,
     pub size: u64,
     /// Where it lies for programs, which read every buffer by address.
     pub address: u64,
@@ -78,6 +78,9 @@ unsafe impl Sync for Buffer {}
 
 impl Drop for Image {
     fn drop(&mut self) {
+        if super::graves::on() {
+            self.gpu.graves.name(vk::Handle::as_raw(self.raw), format!("an image, {:?}", self.desc));
+        }
         self.gpu.retire(Garbage::Image(self.raw, self.memory));
     }
 }
@@ -287,6 +290,7 @@ impl Table {
 impl Gpu {
     /// A row of `count` entries of the table of images, empty.
     pub fn slots(&'static self, count: u32) -> Result<Slots, String> {
+        crate::entered("places in the table");
         let mut p = self.table.images.lock();
         let first = p.take(count).ok_or_else(|| format!("the table of images is full ({} entries)", p.max))?;
         Ok(Slots { gpu: self, first, count })
@@ -439,6 +443,7 @@ impl Gpu {
     }
 
     pub fn image(&'static self, d: &ImageDesc) -> Result<Image, String> {
+        crate::entered("an image");
         self.made_image(d, false)
     }
 
@@ -537,6 +542,7 @@ impl Gpu {
     }
 
     pub fn view(&'static self, i: &Image, d: &ViewDesc) -> Result<View, String> {
+        crate::entered("a view");
         let depth = i.desc.usage & usage::DEPTH != 0;
         let format = if depth { i.format } else { vk_format(d.format) };
         if format == vk::Format::UNDEFINED {
@@ -588,6 +594,7 @@ impl Gpu {
     /// Puts views into entries of the table: (entry, view, to be written). An entry must not be in use by the device with
     /// another view.
     pub fn put(&self, l: &[(u32, &View, bool)]) {
+        crate::entered("the table");
         let l = told(l);
         let mut w = self.table.writes.lock();
         w.over(|e, b| l.iter().any(|x| (x.0, x.2) == (e, b)));
@@ -669,6 +676,7 @@ impl Gpu {
     }
 
     fn buffer_in(&'static self, size: u64, kind: Kind) -> Result<Buffer, String> {
+        crate::entered("a buffer");
         use vk::BufferUsageFlags as U;
         let mut usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER;
         if kind != Kind::Readback {
@@ -721,6 +729,7 @@ impl Gpu {
     /// # Safety
     /// `ptr` is valid for `size` bytes for the buffer's whole life.
     pub unsafe fn import(&'static self, ptr: *mut u8, size: u64) -> Result<Buffer, String> {
+        crate::entered("an import");
         use vk::BufferUsageFlags as U;
         let f = self.host_memory.as_ref().ok_or("the device can't use the process's own memory")?;
         let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -753,6 +762,7 @@ impl Gpu {
     /// # Safety
     /// As for `import`.
     pub unsafe fn import_padded(&'static self, ptr: *mut u8, n: u64, size: u64) -> Result<Buffer, String> {
+        crate::entered("an import with nothing behind");
         use vk::BufferUsageFlags as U;
         let f = self.host_memory.as_ref().ok_or("the device can't use the process's own memory")?;
         if !self.sparse {
@@ -798,6 +808,7 @@ impl Gpu {
 
     /// The table's place of a sampler, made on first use and kept.
     pub fn sampler(&self, d: &SamplerDesc) -> Result<u32, String> {
+        crate::entered("a sampler");
         let mut g = self.table.samplers.lock();
         if let Some(&i) = g.1.get(d) {
             return Ok(i);
