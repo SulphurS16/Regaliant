@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const PAGE: u64 = 64 << 10;
-/// Pages of a block of the device's memory.
-const BLOCK: u32 = 1024;
+/// Pages of a block of the device's memory: 8 MiB, as the other images' blocks are (`memory::shares`). With 64 MiB a few slices of a place left long ago held a block each: 589 MiB in 832 in the
+/// Nexus after nine other places (run 20261226-172856).
+const BLOCK: u32 = 128;
 /// How much the images in pages may come to in all, by their whole size: a card reads some 400 MiB of small pages as fast as any other memory, and 1 GiB 17 times slower (`examples/pagetime.rs`, an
 /// RTX 4090). What comes after that gets ordinary memory for all of it.
 pub static MOST: AtomicU64 = AtomicU64::new(400 << 20);
@@ -134,7 +135,7 @@ impl Pool {
     }
 
     fn add(&self, raw: vk::DeviceMemory, ty: u32, pages: u32) {
-        let b = Block { raw, ty, pages, free: vec![(0, pages)], left: pages, empty: None };
+        let b = Block { raw, ty, pages, free: vec![(0, pages)], left: pages, empty: Some(Instant::now()) };
         let mut g = self.blocks.lock();
         match g.iter().position(|b| b.is_none()) {
             Some(i) => g[i] = Some(b),
@@ -173,16 +174,24 @@ impl Pool {
         self.blocks.lock()[block as usize].as_ref().unwrap().raw
     }
 
-    /// A block that rested long enough, or any that rests where the device's memory is `tight` (one a call).
+    /// A block that rested long enough, or any that rests where the device's memory is `tight` (one a call). One always stays where others of its kind are in use (`wants`).
     pub fn rested(&self, tight: bool) -> Option<vk::DeviceMemory> {
         let mut g = self.blocks.lock();
-        let i = g.iter().position(|b| b.as_ref().is_some_and(|b| b.empty.is_some_and(|t| tight || t.elapsed() >= REST)))?;
+        let last = |b: &Block| g.iter().flatten().filter(|x| x.ty == b.ty && x.empty.is_some()).count() == 1 && g.iter().flatten().any(|x| x.ty == b.ty && x.empty.is_none());
+        let i = g.iter().position(|b| b.as_ref().is_some_and(|b| b.empty.is_some_and(|t| tight || t.elapsed() >= REST) && !last(b)))?;
         g[i].take().map(|b| b.raw)
+    }
+
+    /// The kind of memory whose blocks all have pages in use: one more is to be made ahead, or whoever brings a slice next, often a thread that draws, waits for the driver (3 to 5 ms with
+    /// other games on the card).
+    pub fn wants(&self) -> Option<u32> {
+        let g = self.blocks.lock();
+        g.iter().flatten().map(|b| b.ty).find(|&t| !g.iter().flatten().any(|b| b.ty == t && b.empty.is_some()))
     }
 
     /// Whether a block rests that `rested` may give back.
     pub fn rests(&self) -> bool {
-        self.blocks.lock().iter().flatten().any(|b| b.empty.is_some())
+        self.blocks.lock().iter().flatten().filter(|b| b.empty.is_some()).count() > 1
     }
 
     /// Blocks, their bytes, those in use.
@@ -290,18 +299,24 @@ impl Gpu {
             if left == 0 {
                 break;
             }
-            let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
-            // (For buffers as well, which programs read by address.)
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let mut info = vk::MemoryAllocateInfo::default().allocation_size(BLOCK as u64 * PAGE).memory_type_index(ty).push_next(&mut flags);
-            if self.memory.ranked() {
-                info = info.push_next(&mut rank);
-            }
-            // SAFETY: a plain allocation.
-            let raw = err("memory for pages", unsafe { self.dev.allocate_memory(&info, None) })?;
-            self.pool.add(raw, ty, BLOCK);
+            self.block_of_pages(ty)?;
         }
         Ok(p)
+    }
+
+    /// One more block for pages of kind `ty`.
+    pub(crate) fn block_of_pages(&self, ty: u32) -> Result<(), String> {
+        let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.4);
+        // (For buffers as well, which programs read by address.)
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(BLOCK as u64 * PAGE).memory_type_index(ty).push_next(&mut flags);
+        if self.memory.ranked() {
+            info = info.push_next(&mut rank);
+        }
+        // SAFETY: a plain allocation.
+        let raw = err("memory for pages", unsafe { self.dev.allocate_memory(&info, None) })?;
+        self.pool.add(raw, ty, BLOCK);
+        Ok(())
     }
 
     /// A buffer for what may take `size` bytes and hardly ever does, filled from its beginning: the first `first` have memory of their own, more once `more` is called, and all behind them lies over the same
@@ -486,7 +501,7 @@ mod tests {
     fn pages_are_handed_out_once_and_come_back_whole() {
         let p = pool(2);
         let mut seen = std::collections::HashSet::new();
-        let l: Vec<Vec<Run>> = [1u32, 21, 64, 700, 5, 300, 1000].iter().map(|&n| p.take(0, n)).collect();
+        let l: Vec<Vec<Run>> = [1u32, 3, 8, 87, 1, 38, 125].iter().map(|&n| p.take(0, n)).collect();
         for r in l.iter().flatten() {
             (r.first..r.first + r.count).for_each(|k| assert!(seen.insert((r.block, k)), "page {k} of block {} twice", r.block));
         }
@@ -498,17 +513,26 @@ mod tests {
         assert!(g.iter().flatten().all(|b| b.free == [(0, BLOCK)] && b.left == BLOCK && b.empty.is_some()));
         drop(g);
         assert!(p.rested(false).is_none() && p.rested(true).is_some() && p.told().0 == 1);
+        // (The last one goes too while no page of its kind is in use, and stays once there is: it is there for the next to come.)
+        assert!(p.wants().is_none() && p.rested(true).is_some() && p.told().0 == 0);
+        p.add(vk::DeviceMemory::null(), 0, BLOCK);
+        let r = p.take(0, 5);
+        assert_eq!(p.wants(), Some(0));
+        p.add(vk::DeviceMemory::null(), 0, BLOCK);
+        assert!(p.wants().is_none() && p.rested(true).is_none());
+        p.give(&r);
+        assert!(p.rested(true).is_some() && p.told().0 == 1);
     }
 
     #[test]
     fn the_fullest_block_is_filled_first() {
         let p = pool(2);
-        let (a, b) = (p.take(0, 1000), p.take(0, 1000));
-        assert_eq!((a[0].block, b.iter().map(|r| r.count).sum::<u32>()), (0, 1000));
+        let (a, b) = (p.take(0, 125), p.take(0, 125));
+        assert_eq!((a[0].block, b.iter().map(|r| r.count).sum::<u32>()), (0, 125));
         // (Two pages go back to each: the next go into the one with less room, and one of them runs empty in the end.)
         p.give(&b);
-        let c = p.take(0, 30);
-        assert_eq!(c.iter().map(|r| (r.block, r.count)).collect::<Vec<_>>(), [(0, 24), (1, 6)]);
+        let c = p.take(0, 9);
+        assert_eq!(c.iter().map(|r| (r.block, r.count)).collect::<Vec<_>>(), [(0, 3), (1, 6)]);
     }
 
     #[test]
