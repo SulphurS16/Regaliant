@@ -19,6 +19,7 @@ mod cpucheck;
 mod display;
 mod displayclock;
 mod dispmode;
+mod effects;
 mod ehframe;
 mod exception;
 mod game;
@@ -586,6 +587,7 @@ fn thread_summary_ex(with_stacks: bool) -> String {
     s.push_str(&render::status());
     s.push_str(&render::generate::status());
     s.push_str(&titlefix::status());
+    s.push_str(&effects::status());
     s.push_str(&titlemem::status());
     s.push_str(&displayclock::status_line());
     s.push_str(&hle::libs::agc_cmd::emit_status());

@@ -17,6 +17,7 @@
 - When a slow PC can't keep up with the sound, it no longer clicks.
 - What you do shows on the screen sooner. Low Latency is on from the start and works with every
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
+- The picture no longer turns black for a moment as an area begins to load.
 - The game needs less than half as much of the PC's memory and some of the graphics card's less, and
   gives back what it no longer needs. Cards with 4 and 6 GB hold only what is in use.
 - At the same frame rate it takes about 40 percent less of the processor, so more is left for other
