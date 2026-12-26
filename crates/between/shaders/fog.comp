@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+// The fog as another camera sees it, close to the one it was lit for: for each place of the volume in front of the picture's camera, what the frame's own volume holds there. (The game lights
+// the volume anew in every frame, lamp by lamp with their shadows: a picture between two frames needs none of it.)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture3D images[];
+layout(set = 0, binding = 1) uniform writeonly image3D stores[];
+layout(push_constant) uniform Constants {
+    // From the picture's view into the frame's: to the right, up, ahead (three rows).
+    vec4 rows[3];
+    // How far to the side and up a metre ahead a column lies, by its number and a half (times xy, plus zw): the picture's, the frame's.
+    vec4 ray, was;
+    // How far ahead slice k begins: y * x^k + z.
+    float base, scale, start;
+    // Columns, rows and slices, ten bits each; the frame's volume, the picture's.
+    uint size, from, to;
+};
+
+// (Where nothing of the scene lies the game writes "no number".)
+bool number(vec4 x) {
+    return (floatBitsToUint(x.a) & 0x7F800000u) != 0x7F800000u;
+}
+
+void main() {
+    ivec3 n = ivec3(size & 1023u, size >> 10 & 1023u, size >> 20);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, n.xy))) return;
+    vec2 aside = ray.xy * (vec2(p) + 0.5) + ray.zw;
+    float each = log2(base);
+    // (Behind what the frame saw, in a column that has come free: as it was last.)
+    vec4 last = vec4(0.0);
+    for (int k = 0; k < n.z; k++) {
+        float ahead = scale * exp2(each * float(k)) + start;
+        vec4 here = vec4(aside * ahead, ahead, 1.0);
+        vec3 there = vec3(dot(rows[0], here), dot(rows[1], here), dot(rows[2], here));
+        // (Right before the lens the two cameras' places say nothing any more: the column itself.)
+        vec3 at = vec3(p, k);
+        if (there.z > 0.05 && ahead > 0.05) {
+            at.xy = (there.xy / there.z - was.zw) / was.xy - 0.5;
+            at.z = log2(max((there.z - start) / scale, 1.0)) / each;
+        }
+        at = clamp(at, vec3(0.0), vec3(n - 1));
+        ivec3 low = ivec3(at);
+        vec3 part = at - vec3(low);
+        vec4 sum = vec4(0.0);
+        float share = 0.0;
+        for (int i = 0; i < 8; i++) {
+            ivec3 off = ivec3(i & 1, i >> 1 & 1, i >> 2);
+            vec3 w3 = mix(1.0 - part, part, vec3(off));
+            float w = w3.x * w3.y * w3.z;
+            if (w <= 0.0) continue;
+            vec4 x = texelFetch(images[from], min(low + off, n - 1), 0);
+            if (number(x)) {
+                sum += w * x;
+                share += w;
+            }
+        }
+        if (share > 0.01) last = sum / share;
+        imageStore(stores[to], ivec3(p, k), last);
+    }
+}

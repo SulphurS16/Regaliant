@@ -310,6 +310,27 @@ pub const LEAP_STEP: u64 = 16;
 pub const CARDS: &[u8] = include_bytes!("../shaders/cards.comp.spv");
 /// Bytes of what it finds: how many, and 63 of them.
 pub const CARDS_FOUND: u64 = 4 + 63 * 76;
+
+/// The program that takes the fog over from the frame's own volume, as a picture's camera sees it (`shaders/fog.comp`, made as `ONWARD`): its constants are `fog_seen`, the volume's columns, rows
+/// and slices (ten bits each), the numbers of the frame's volume and of the one to write.
+pub const FOG_SEEN: &[u8] = include_bytes!("../shaders/fog.comp.spv");
+
+/// Whether this one of `REPEATS` lights the volume of fog: what `FOG_SEEN` does without. (From where that is marched through it comes again.)
+pub fn lights_fog(which: usize) -> bool {
+    REPEATS[which].starts_with("fog") && REPEATS[which] != "fograymarch"
+}
+
+/// For a picture from `to`, what a frame from `from` has of its fog's volume: the way from the one view into the other, how far aside a column lies a metre ahead (its number and a half times the first
+/// two, plus the others: `ray`, as the step that lights the volume has it at +0x40) for the picture, which sees `wider` as far, and for the frame; how far ahead the slices begin (`depth`, +0x70).
+pub fn fog_seen(ray: [f32; 4], depth: [f32; 3], from: &Rows, to: &Rows, wider: f32) -> [f32; 23] {
+    let way = times(&turned_back(&whole(from)), &whole(to));
+    std::array::from_fn(|k| match k {
+        0..12 => way[k / 4][k % 4] as f32,
+        12..16 => ray[k - 12] * wider,
+        16..20 => ray[k - 16],
+        _ => depth[k - 20],
+    })
+}
 /// The program that moves the other particles on (`shaders/ways.comp`, made as `ONWARD`): its constants are three addresses (the records, the ways the game's own programs noted beside them
 /// (`rdna::translate::notes`), what it keeps meanwhile), how many records, the frame's mark, how far on, what to do, how far ahead of the frame's camera and of the picture's a place is (`ahead`).
 pub const WAYS: &[u8] = include_bytes!("../shaders/ways.comp.spv");
@@ -1070,6 +1091,29 @@ mod tests {
         }
         let ((d1, t1), (d2, t2)) = (apart(&a, &m), apart(&m, &b));
         assert!((d1 - d2).abs() < 1e-4 && (t1 - t2).abs() < 0.02 && (t1 - 3.0).abs() < 0.03, "{d1} {t1} {d2} {t2}");
+    }
+
+    #[test]
+    fn fog_is_found_where_the_frame_lit_it() {
+        let a: Rows = [[0.8, 0.0, 0.6, 210.0], [0.0, 1.0, 0.0, 14.0], [-0.6, 0.0, 0.8, -95.0]];
+        let (s, c) = 0.05f32.sin_cos();
+        let b: Rows = [[c, 0.0, s, 210.4], [0.0, 1.0, 0.0, 14.1], [-s, 0.0, c, -95.3]];
+        let (ray, depth) = ([0.01, -0.01, -1.07, 0.6], [1.06, 0.8, -0.3]);
+        // (The same camera: each place is itself.)
+        let same = fog_seen(ray, depth, &a, &a, 1.0);
+        for k in 0..12 {
+            assert!((same[k] - [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0][k]).abs() < 1e-5, "{same:?}");
+        }
+        // A place in the world, as the picture has it and as the program finds it in the frame's view.
+        let v = fog_seen(ray, depth, &a, &b, 1.1);
+        assert!((v[12] - 0.011).abs() < 1e-6 && v[16] == 0.01 && v[20..] == depth);
+        let here = [0.4f64, -0.2, 7.0];
+        let world: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| b[r][k] as f64 * here[k]).sum::<f64>() + b[r][3] as f64);
+        let there: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| v[4 * r + k] as f64 * here[k]).sum::<f64>() + v[4 * r + 3] as f64);
+        let back: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| a[r][k] as f64 * there[k]).sum::<f64>() + a[r][3] as f64);
+        assert!((0..3).all(|k| (world[k] - back[k]).abs() < 1e-3), "{world:?} {back:?}");
+        let lit: Vec<&str> = REPEATS.iter().enumerate().filter(|(i, _)| lights_fog(*i)).map(|(_, r)| *r).collect();
+        assert_eq!(lit, ["fogmedia", "fogmediacull", "fogscatter", "fogscatterclear"]);
     }
 
     #[test]

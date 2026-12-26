@@ -16,6 +16,10 @@ Mouse Sensitivity	Muskänslighet
 How fast the mouse turns the camera.	Hur snabbt musen vrider kameran.
 Quality Preset	Kvalitetsförval
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	Ställer in detaljer, skuggor, filtrering och skala tillsammans. Hög är som på PS5.
+Field of View	Synfält
+How wide the camera sees. The game's own is 70.	Hur brett kameran ser. Spelets eget är 70.
+Camera Distance	Kameraavstånd
+How far the camera stays behind you.	Hur långt bakom dig kameran håller sig.
 Geometry Detail	Geometridetaljer
 How finely stone and walls are shaped.	Hur fint sten och murar är formade.
 Shadow Distance	Skuggavstånd

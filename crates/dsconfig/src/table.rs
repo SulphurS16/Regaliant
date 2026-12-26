@@ -49,6 +49,10 @@ use Kind::{Choice, Number, Slider, Toggle};
 /// The Render Scale choice's percentages (of the window's or screen's resolution), its options 1 to 9; option 0, the default, is the title's own render size (the Visual
 /// Mode's).
 pub const RENDER_SCALES: [u32; 9] = [50, 60, 67, 75, 85, 100, 125, 150, 200];
+/// Field of View's angles, in degrees from side to side on a 16:9 picture (its options from 1 on; option 0 is the game's own, 70).
+pub const FIELDS_OF_VIEW: [u32; 8] = [75, 80, 85, 90, 95, 100, 105, 110];
+/// Camera Distance's percentages of the game's own, some four metres (its options from 1 on).
+pub const CAMERA_DISTANCES: [u32; 7] = [75, 90, 110, 125, 150, 175, 200];
 /// Menu & HUD Size's percentages (option 0 the original's).
 pub const UI_SIZES: [u32; 4] = [100, 90, 80, 70];
 
@@ -63,6 +67,8 @@ pub const DEFS: &[Def] = &[
     d("MouseSensitivity", "Mouse Sensitivity", "How fast the mouse turns the camera.", Slider(0.1, 3.0, 1.0)),
 
     d("QualityPreset", "Quality Preset", "Sets detail, shadows, filtering and scale together. High is as on the PS5.", Kind::Preset),
+    d("FieldOfView", "Field of View", "How wide the camera sees. The game's own is 70.", Choice(&["Default", "75", "80", "85", "90", "95", "100", "105", "110"], 0)),
+    d("CameraDistance", "Camera Distance", "How far the camera stays behind you.", Choice(&["Default", "75%", "90%", "110%", "125%", "150%", "175%", "200%"], 0)),
     d("GeometryDetail", "Geometry Detail", "How finely stone and walls are shaped.", Choice(&["Visual Mode", "Low", "Standard", "High", "Very High", "Ultra"], 0)),
     d("ShadowDistance", "Shadow Distance", "How far away the sun's shadows reach.", Choice(&["Full", "60 m", "40 m", "25 m"], 0)),
     d("TextureFiltering", "Texture Filtering", "Keeps textures sharp at an angle.", Choice(&["PS5", "8x", "16x"], 0)),
@@ -114,7 +120,7 @@ pub fn def(id: &str) -> Option<&'static Def> {
 pub const TAB: &[&str] = &["WindowMode", "RenderScale", "AntiAliasing", "UpscaleMode", "FrameLimit", "FrameLimitNumber", "MouseSensitivity"];
 /// The Graphics & Display list.
 pub const GRAPHICS: &[&str] = &[
-    "QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "LowLatency", "MouseMotionBlur", "Bloom", "Vignette", "HdrOutput",
+    "QualityPreset", "FieldOfView", "CameraDistance", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail", "Sharpness", "DlssModel", "FrameGeneration", "InBetweenFrames", "LowLatency", "MouseMotionBlur", "Bloom", "Vignette", "HdrOutput",
     "AspectRatio", "Monitor", "Resolution", "RefreshRate", "PerfOverlay",
 ];
 /// The Controls, Sound & Saves list.
@@ -140,7 +146,7 @@ pub struct Page {
 pub const PAGES: [Page; 6] = [
     Page { name: "Display", ids: &["FrameLimit", "InBetweenFrames", "FrameGeneration", "LowLatency", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AspectRatio", "HdrOutput"] },
     Page { name: "Graphics", ids: &["QualityPreset", "GeometryDetail", "ShadowDistance", "TextureFiltering", "TextureDetail"] },
-    Page { name: "Image", ids: &["AntiAliasing", "UpscaleMode", "DlssModel", "RenderScale", "Sharpness", "UiSize", "HudMargin", "HudArea"] },
+    Page { name: "Image", ids: &["FieldOfView", "CameraDistance", "AntiAliasing", "UpscaleMode", "DlssModel", "RenderScale", "Sharpness", "UiSize", "HudMargin", "HudArea"] },
     Page { name: "Effects", ids: &["MouseMotionBlur", "Bloom", "Vignette"] },
     Page { name: "Controls", ids: &["MouseSensitivity", "MouseSensitivityY", "InvertMouseX", "InvertMouseY", "ButtonPrompts"] },
     Page { name: "General", ids: &["AudioOutput", "AudioDevice", "PadSpeaker", "MuteBackground", "PauseBackground", "PerfOverlay", "SkipIntro", "LanguageRegion"] },

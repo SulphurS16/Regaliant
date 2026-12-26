@@ -16,6 +16,10 @@ Mouse Sensitivity	마우스 감도
 How fast the mouse turns the camera.	마우스로 카메라가 도는 속도.
 Quality Preset	품질 프리셋
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	디테일, 그림자, 필터링, 배율을 함께 설정합니다. 높음은 PS5와 같습니다.
+Field of View	시야각
+How wide the camera sees. The game's own is 70.	카메라가 보는 너비. 게임 기본값은 70입니다.
+Camera Distance	카메라 거리
+How far the camera stays behind you.	카메라가 뒤에서 떨어진 거리.
 Geometry Detail	지형 디테일
 How finely stone and walls are shaped.	돌과 벽이 얼마나 섬세한지 정합니다.
 Shadow Distance	그림자 거리

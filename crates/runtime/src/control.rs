@@ -840,6 +840,12 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     _ => Err("usage: tune <switch> <value> (see host::tune)".into()),
                 }
             }
+            // `areas [<seconds>]`: the game's memory by the areas' names, mapped and in the PC's memory; with a time, what of it is touched meanwhile.
+            "areas" => {
+                let after = parts.next().and_then(|v| v.parse().ok());
+                let _ = std::thread::Builder::new().name("areas".into()).spawn(move || info!("{}; {}", mem::areas(after), mem::commit_census()));
+                Ok(())
+            }
             "vmas" => {
                 // Debug: guest address space layout.
                 let m = crate::mem::MEM.lock();

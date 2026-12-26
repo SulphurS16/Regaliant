@@ -17,6 +17,10 @@ Mouse Sensitivity
 How fast the mouse turns the camera.
 Quality Preset
 Sets detail, shadows, filtering and scale together. High is as on the PS5.
+Field of View
+How wide the camera sees. The game's own is 70.
+Camera Distance
+How far the camera stays behind you.
 Geometry Detail
 How finely stone and walls are shaped.
 Shadow Distance

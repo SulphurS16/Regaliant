@@ -16,6 +16,10 @@ Mouse Sensitivity	ความไวของเมาส์
 How fast the mouse turns the camera.	ความเร็วในการหมุนมุมกล้องด้วยเมาส์
 Quality Preset	พรีเซ็ตคุณภาพ
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	ตั้งรายละเอียด เงา การกรอง และสเกลพร้อมกัน สูงเท่ากับบน PS5
+Field of View	ขอบเขตการมองเห็น
+How wide the camera sees. The game's own is 70.	กล้องมองเห็นได้กว้างแค่ไหน ค่าเดิมของเกมคือ 70
+Camera Distance	ระยะกล้อง
+How far the camera stays behind you.	กล้องอยู่ห่างจากด้านหลังแค่ไหน
 Geometry Detail	รายละเอียดรูปทรง
 How finely stone and walls are shaped.	ความละเอียดของรูปทรงหินและกำแพง
 Shadow Distance	ระยะแสดงเงา

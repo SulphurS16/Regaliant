@@ -456,7 +456,12 @@ impl Builder {
                     for &(a, b) in &d.between {
                         if let (Some(a), Some(b)) = (gpu.answer(gpu::Query::Time, a), gpu.answer(gpu::Query::Time, b)) {
                             count.pictures.fetch_add(1, Relaxed);
-                            count.between.fetch_add((b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns) as u64, Relaxed);
+                            let ns = b.saturating_sub(a) as f64 * gpu.caps.timestamps_ns;
+                            count.between.fetch_add(ns as u64, Relaxed);
+                            let mut l = BETWEEN.lock();
+                            if l.len() < 4096 {
+                                l.push((ns / 1e6) as f32);
+                            }
                         }
                     }
                     drop(d);
@@ -595,6 +600,7 @@ impl Walker {
             parked: Arc::default(),
             queues: Vec::new(),
             labels: Map::default(),
+            waited_at: 0,
             turn: 1,
             _gds: gds,
             _formats: formats,
@@ -682,6 +688,8 @@ struct Under {
     tickets: Vec<u64>,
     /// `Piece::again`, `Piece::came`, `Piece::mark`; None: nothing in it was asked for yet (`Host::repeats`).
     kind: Option<(Again, u64, u64)>,
+    /// (`TRACE`.) The labels that made it come after pieces of the other queue: where, which piece, for which of the game's queues.
+    whys: Vec<(u64, u64, u32)>,
 }
 
 struct Walker {
@@ -714,6 +722,8 @@ struct Walker {
     /// Labels the recorded work writes, by dword address: the value (None: not known until it is done, a copy), the piece that
     /// writes it, its queue.
     labels: Map<u64, (Option<u32>, u64, usize)>,
+    /// The label the last wait for a piece of the other queue was for (`TRACE`).
+    waited_at: u64,
     /// The game's submissions begun, counted.
     turn: u64,
     _gds: gpu::Buffer,
@@ -962,6 +972,14 @@ impl Walker {
             self.once("kind", 1, "render: work that nobody asked about: if it belongs to the picture, pictures in between go without it");
         }
         let (again, came, mark) = u.kind.unwrap_or_default();
+        if let Some(t) = TRACE.lock().as_mut() {
+            // (A piece: its number, the card's queue, the piece before it there, the one of the other it comes after, how much is in it, whether it ends behind a barrier | which of the game's
+            // queues' lists | the labels that made it wait.)
+            let mut of: Vec<String> = u.parts.iter().map(|p| format!("{:#x}:{}", self.queues[p.queue].state.id, p.turn)).collect();
+            of.dedup();
+            let whys: Vec<String> = u.whys.iter().map(|w| format!("{:#x}:{}:{:#x}", w.0, w.1, w.2)).collect();
+            t.2 += &format!("p {} {k} {} {} {} {} | {} | {}\n", u.number, u.before, u.after, u.work, closes as u32, of.join(" "), whys.join(" "));
+        }
         let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark, cut: Some(std::time::Instant::now()) };
         if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open && !d.numbers.is_empty()) {
             // (What came after something behind the pictures can't be waited for by them.)
@@ -1582,6 +1600,7 @@ impl Walker {
                                 from = at;
                             }
                             self.under[k].after = n;
+                            self.under[k].whys.push((self.waited_at, n, self.queues[i].state.id));
                             up(&self.counts.across, 1);
                         }
                         at += 1;
@@ -1910,7 +1929,15 @@ impl Walker {
                         self.taken += 1;
                         self.shared.came.fetch_add(1, Release);
                     }
+                    // (`TRACE`: what it would wait for in the same queue too, where the order alone sees to it.)
+                    if let Some(x) = self.labels.get(&addr).filter(|x| x.2 == k && x.1 != self.under[k].number && !self.shared.over(x.1)).copied()
+                        && TRACE.lock().is_some()
+                    {
+                        let id = self.queues[i].state.id;
+                        self.under[k].whys.push((addr, x.1, id));
+                    }
                     if let Some(n) = self.comes_after(k, addr, wide) {
+                        self.waited_at = addr;
                         if self.under[1 - k].number == n {
                             // (Its label is written where it ends.)
                             self.cut(1 - k, true);
@@ -1996,6 +2023,9 @@ pub static LOSS_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// When the card worked on what, piece by piece, for a look at where it stands idle: so many pieces more, the file they go to, what is written so far (the control command `spans <pieces> <file>`).
 pub static TRACE: Mutex<Option<(u32, std::path::PathBuf, String)>> = Mutex::new(None);
+
+/// What the card took for each picture in between since this was emptied last, in milliseconds (4,096 of them at the most; `latency` says it).
+pub static BETWEEN: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 
 /// With it, each step by itself: a barrier behind each of them, so that none overlaps the next (`spans <pieces> <file> steps`).
 pub static STEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

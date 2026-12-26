@@ -217,6 +217,16 @@ const FIXES: &[Fix] = &[
         why: "a worker that runs a job is busy again",
         only_with: None,
     },
+    // The player's field of view and camera distance (`camhook::lens_hook`).
+    Fix {
+        name: "field of view, camera distance",
+        offset: 0x18b739,
+        from: (6, 0x6b325d5679ef4d6f),
+        change: Change::Hook { at: 0, handler: crate::camhook::lens_hook },
+        kind: "PC settings, Field of View and Camera Distance",
+        why: "the game has one angle of view and one distance",
+        only_with: None,
+    },
     // Raw mouse look (`camhook`, FINDINGS.md 2026-10-21 evening): the camera
     // stick reader (eboot+0x18bd60) after it loaded the stick into rdx: `mov
     // edi,[rbx+74h]; mov rsi,[rbx]` (rbx the camera's work context).

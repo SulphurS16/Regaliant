@@ -16,6 +16,10 @@ Mouse Sensitivity	حساسية الماوس
 How fast the mouse turns the camera.	سرعة تدوير الكاميرا بالماوس.
 Quality Preset	إعداد الجودة المسبق
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	يضبط التفاصيل والظلال والتصفية والمقياس معا. عالية كما في PS5.
+Field of View	مجال الرؤية
+How wide the camera sees. The game's own is 70.	مدى اتساع ما تراه الكاميرا. قيمة اللعبة الأصلية 70.
+Camera Distance	مسافة الكاميرا
+How far the camera stays behind you.	بُعد الكاميرا خلفك.
 Geometry Detail	تفاصيل الأشكال
 How finely stone and walls are shaped.	مدى دقة أشكال الحجارة والجدران.
 Shadow Distance	مسافة الظلال

@@ -16,6 +16,10 @@ Mouse Sensitivity	Hiiren herkkyys
 How fast the mouse turns the camera.	Kuinka nopeasti hiiri kääntää kameraa.
 Quality Preset	Laatuasetus
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	Säätää yksityiskohdat, varjot, suodatuksen ja skaalan yhdessä. Korkea vastaa PS5-konsolia.
+Field of View	Näkökenttä
+How wide the camera sees. The game's own is 70.	Kuinka leveästi kamera näkee. Pelin oma on 70.
+Camera Distance	Kameran etäisyys
+How far the camera stays behind you.	Kuinka kaukana takanasi kamera pysyy.
 Geometry Detail	Geometrian tarkkuus
 How finely stone and walls are shaped.	Kuinka hienoksi kivet ja muurit on muotoiltu.
 Shadow Distance	Varjojen etäisyys

@@ -450,6 +450,10 @@ impl Gpu {
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             // (Images whose memory comes in pages: read where there is none, they give zeros as well.)
             let pages_on = sparse && f.sparse_residency_image2_d != 0 && !offline && !without("pages");
+            // (`GPU_PAGES_MOST=<MiB>`: another bound for all of them, to compare.)
+            if let Some(n) = std::env::var("GPU_PAGES_MOST").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                pages::MOST.store(n << 20, Relaxed);
+            }
             let aliased = sparse && f.sparse_residency_aliased != 0 && !offline && !without("parts");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [

@@ -16,6 +16,10 @@ Mouse Sensitivity	滑鼠靈敏度
 How fast the mouse turns the camera.	滑鼠轉動視角的速度。
 Quality Preset	畫質預設
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	一併設定細節、陰影、過濾和比例。高與 PS5 相同。
+Field of View	視野範圍
+How wide the camera sees. The game's own is 70.	鏡頭能看到的寬度。遊戲原本為70。
+Camera Distance	鏡頭距離
+How far the camera stays behind you.	鏡頭離角色背後的距離。
 Geometry Detail	幾何細節
 How finely stone and walls are shaped.	石頭和牆面形狀的精細程度。
 Shadow Distance	陰影距離

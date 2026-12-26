@@ -974,6 +974,66 @@ pub fn commit_census() -> String {
     )
 }
 
+/// The game's areas by name: how many MiB each has mapped, and how many of them lie in the PC's memory now. With `after`, the program's pages are put out of its working set first and counted again that
+/// many seconds later: what the game (and the port) really touches meanwhile. (`dsport-control: areas [seconds]`.)
+pub fn areas(after: Option<u64>) -> String {
+    use windows_sys::Win32::System::ProcessStatus::{EmptyWorkingSet, PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let all: Vec<(u64, u64, String)> = MEM.lock().vmas.values().filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.size, format!("{:?} {}", v.kind, v.name))).collect();
+    let resident = |start: u64, size: u64| -> u64 {
+        let mut n = 0u64;
+        let mut l: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::with_capacity(1 << 16);
+        let mut at = start;
+        while at < start + size {
+            l.clear();
+            while at < start + size && l.len() < 1 << 16 {
+                // SAFETY: plain data, all zeros is a value of it.
+                let mut p: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+                p.VirtualAddress = at as *mut _;
+                l.push(p);
+                at += 0x1000;
+            }
+            // SAFETY: the list is as long as said.
+            if unsafe { QueryWorkingSetEx(GetCurrentProcess(), l.as_mut_ptr() as *mut _, (l.len() * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } != 0 {
+                // SAFETY: the flags are a number in every form of the union.
+                n += l.iter().filter(|p| unsafe { p.VirtualAttributes.Flags } & 1 != 0).count() as u64;
+            }
+        }
+        n << 12
+    };
+    let count = || -> std::collections::BTreeMap<String, (u64, u64)> {
+        let mut m = std::collections::BTreeMap::new();
+        for (start, size, name) in &all {
+            let e: &mut (u64, u64) = m.entry(name.clone()).or_default();
+            e.0 += size;
+            e.1 += resident(*start, *size);
+        }
+        m
+    };
+    let now = count();
+    let then = after.map(|s| {
+        // SAFETY: takes no pointers; the pages come back as they are touched.
+        unsafe { EmptyWorkingSet(GetCurrentProcess()) };
+        std::thread::sleep(std::time::Duration::from_secs(s));
+        count()
+    });
+    let mut l: Vec<_> = now.iter().collect();
+    l.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+    let sum = |m: &std::collections::BTreeMap<String, (u64, u64)>| (m.values().map(|v| v.0).sum::<u64>() >> 20, m.values().map(|v| v.1).sum::<u64>() >> 20);
+    let mut s = format!("the game's areas: {} MiB mapped, {} in the PC's memory", sum(&now).0, sum(&now).1);
+    if let (Some(t), Some(n)) = (&then, after) {
+        s += &format!(", {} touched within {n} s", sum(t).1);
+    }
+    for (name, v) in l.iter().filter(|(_, v)| v.0 >= 4 << 20) {
+        s += &format!("\n  {:6} MiB, {:6} there", v.0 >> 20, v.1 >> 20);
+        if let Some(t) = &then {
+            s += &format!(", {:6} touched", t.get(*name).map_or(0, |v| v.1) >> 20);
+        }
+        s += &format!("  {name}");
+    }
+    s
+}
+
 /// `commit_census` every two minutes (a thread of its own; nothing else waits for it).
 pub fn start_commit_census() {
     let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {

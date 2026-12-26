@@ -16,6 +16,10 @@ Mouse Sensitivity	Mausempfindlichkeit
 How fast the mouse turns the camera.	Wie schnell die Maus die Kamera dreht.
 Quality Preset	Qualitätsvoreinstellung
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	Stellt Details, Schatten, Filterung und Skalierung zusammen ein. Hoch ist wie auf der PS5.
+Field of View	Sichtfeld
+How wide the camera sees. The game's own is 70.	Wie weit die Kamera zur Seite sieht. Das Spiel selbst hat 70.
+Camera Distance	Kameraabstand
+How far the camera stays behind you.	Wie weit die Kamera hinter dir bleibt.
 Geometry Detail	Geometriedetails
 How finely stone and walls are shaped.	Wie fein Steine und Mauern geformt sind.
 Shadow Distance	Schattendistanz

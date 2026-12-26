@@ -16,6 +16,10 @@ Mouse Sensitivity	Fare Hassasiyeti
 How fast the mouse turns the camera.	Farenin kamerayı döndürme hızı.
 Quality Preset	Kalite Ön Ayarı
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	Ayrıntı, gölge, filtreleme ve ölçeği birlikte ayarlar. Yüksek, PS5'teki gibidir.
+Field of View	Görüş Alanı
+How wide the camera sees. The game's own is 70.	Kameranın ne kadar geniş gördüğü. Oyunun kendi değeri 70.
+Camera Distance	Kamera Mesafesi
+How far the camera stays behind you.	Kameranın arkanda ne kadar uzakta durduğu.
 Geometry Detail	Geometri Ayrıntısı
 How finely stone and walls are shaped.	Taşların ve duvarların ne kadar ince işlendiği.
 Shadow Distance	Gölge Uzaklığı

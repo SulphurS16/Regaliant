@@ -65,7 +65,8 @@ fn patient(each: Duration, n: usize, card: f64) -> Duration {
 /// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
 /// (18, 19: made between two known poses; the microseconds they waited for what they were made from.)
 /// (27, 28: pieces of the interface put where they belong in a picture; those whose corners lie where they can't be.)
-static COUNTS: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
+/// (29: pictures whose fog was taken over from the frame's.)
+static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -518,9 +519,45 @@ struct Seen {
     drawn: Vec<Drawn>,
     /// The corners of all of these, one after another.
     corners: Vec<u32>,
+    /// Whether the fog's volume isn't lit anew for this frame's pictures (asked where the first step comes that does so); that volume.
+    takes_fog: Option<bool>,
+    fog: Option<Fog>,
     /// What all of these held when the frame's commands were gone through, by where it lies. (The pictures are made after the frame's flip. The engine may have written
     /// something else there by then.)
     words: HashMap<u64, Vec<u32>>,
+}
+
+/// The volume a frame's fog is lit into, as the step that does it has it in its table (`between::FOG_SEEN`): how its columns and slices lie before the camera (`between::fog_seen`), how many there
+/// are; the numbers of the image it writes and of the one with the frame before's, which takes turns with it; the memory of what is in the air, that is drawn into slice by slice.
+#[derive(Clone, Copy, Debug)]
+struct Fog {
+    ray: [f32; 4],
+    depth: [f32; 3],
+    size: [u32; 3],
+    now: u32,
+    past: u32,
+    media: u64,
+}
+
+/// That step.
+const SCATTER: &str = "fogscatter/cs_scatter";
+
+impl Fog {
+    fn of(table: u64) -> Option<Fog> {
+        use agc::images::{TDesc, number};
+        let mut w = [0u32; 0x1c0 / 4];
+        if !read(table, &mut w) {
+            return None;
+        }
+        let [media, past, now] = [0xf0, 0x110, 0x1a0].map(|at: usize| -> [u32; 8] { std::array::from_fn(|k| w[at / 4 + k]) });
+        let (images, t, before) = (super::images()?, TDesc::decode(&now), TDesc::decode(&past));
+        let (a, b) = (images.named(&now)?, images.named(&past)?);
+        let f = |at: usize| f32::from_bits(w[at / 4]);
+        let fog = Fog { ray: [f(0x40), f(0x44), f(0x48), f(0x4c)], depth: [f(0x70), f(0x74), f(0x78)], size: [t.width, t.height, t.depth], now: number(&now), past: number(&past), media: TDesc::decode(&media).base };
+        let turns = !Arc::ptr_eq(&a, &b) && a.image.desc == b.image.desc && a.storage && t.three_d() && before.three_d() && fog.now != 0 && fog.past != 0 && fog.size.iter().all(|n| *n < 1024);
+        let known = fog.ray.iter().chain(&fog.depth).all(|x| x.is_finite()) && fog.ray[0] != 0.0 && fog.ray[1] != 0.0 && fog.depth[0] > 1.0 && fog.depth[1] > 0.0;
+        (turns && known).then_some(fog)
+    }
 }
 
 /// A piece of the interface, a card as a rule (a draw holds many: all that has the same texture): what it is drawn by and with and how far it reaches; where its corners lie, bytes from one to the
@@ -710,6 +747,9 @@ struct State {
     spans: Option<Buffer>,
     /// Particles that belong to the camera: the program for them, and what it finds.
     cards: Option<(Pipeline, Buffer)>,
+    /// The fog's volume as the last frame had it (none: there was none, or it can't be taken over), and the program that takes it over.
+    fog: Option<Fog>,
+    fogs: Option<Pipeline>,
     room: Room,
 }
 
@@ -854,10 +894,15 @@ fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], next: &
     use agc::draws::cx;
     let mut g = STATE.lock();
     let state = g.get_or_insert_default();
-    let (s, written, shadows) = (&mut state.seen, &mut state.written, &mut state.shadows);
+    let (s, written, shadows, fog) = (&mut state.seen, &mut state.written, &mut state.shadows, &mut state.fog);
     let watched = super::watching::on();
+    // The fog isn't lit anew for a picture: it takes over what the frame has (`between::FOG_SEEN`), where the last frame's could be.
+    let had = *fog;
+    let takes = |s: &mut Seen| *s.takes_fog.get_or_insert_with(|| had.is_some() && !without("fogwarp"));
     let target = |s: &mut Seen, base: u64, size: (u32, u32), depth: bool, shadow: bool| {
         let again = shadow || s.size.0 != 0 && between::of_the_picture(size, s.size) && (base == 0 || base != LAYER.load(Relaxed));
+        // (What is in the air, slice by slice: only the fog's light asks for it.)
+        let again = again && !(base != 0 && had.is_some_and(|f| f.media == base && (f.size[0], f.size[1]) == size) && takes(s));
         if watched {
             let was = s.said.0 != 0 && between::of_the_picture(size, s.said) && (base == 0 || base != LAYER.load(Relaxed));
             s.judged(Judged::Target { size, depth, again, other: again != was });
@@ -952,8 +997,9 @@ fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], next: &
                     again
                 }
                 What::Again(which, step) => {
+                    let taken = between::lights_fog(which as usize) && takes(s);
                     if watched {
-                        s.judged(Judged::Step { which, again: true });
+                        s.judged(Judged::Step { which, again: !taken });
                     }
                     let mut u = [0u32; 4];
                     if read(pointer(&r.user, 0), &mut u) {
@@ -970,12 +1016,16 @@ fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], next: &
                             for at in known.hands_on.iter().flat_map(|h| [Some(h.0), h.1]).flatten() {
                                 s.keep(table + at, 8);
                             }
-                            if let Some((kind, at)) = known.holds {
+                            if let Some((kind, at)) = known.holds.filter(|_| !taken) {
                                 s.keep_kind(kind, table + at);
+                            }
+                            if known.name == SCATTER {
+                                *fog = Fog::of(table);
+                                s.fog = fog.filter(|_| taken);
                             }
                         }
                     }
-                    true
+                    !taken
                 }
             }
         }
@@ -1891,6 +1941,12 @@ impl State {
         COUNTS[13].fetch_add(skins.iter().filter(|s| s.goes != Goes::Not).map(|s| s.count as u64 / 3).sum::<u64>(), Relaxed);
         COUNTS[14].fetch_add(skins.iter().filter(|s| s.goes == Goes::Not).count() as u64, Relaxed);
         let carried = if without("carried") { Vec::new() } else { self.carried(p)? };
+        // (The frame's fog stands in the other image of the two while the pictures are made: `aside`.)
+        let fog = p.seen.fog.filter(|f| carried.iter().any(|c| c.tex.has_number(f.now) && c.past.as_ref().is_ok_and(|b| b.has_number(f.past))));
+        if fog.is_some() && self.fogs.is_none() {
+            let words: Vec<u32> = between::FOG_SEEN.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            self.fogs = Some(gpu.compute(&gpu.module(&words)?, 0)?);
+        }
         let part = |k: usize| k as f32 / (p.n + 1) as f32;
         let there_at = |f: f32| There { from, to: between::between(&from, b, f), f, wider: 1.0 + (wider - 1.0) * f, later: step * f };
         // (What hangs on the world in the interface: where each of its pieces is in each picture. One that moves in any of them is put in its place in all.)
@@ -1956,6 +2012,12 @@ impl State {
             }
             self.onward(&mut c, &skins, f, if k == 1 { 1 } else { 0 });
             self.throw(&mut c, &thrown, f * on, if k == 1 { 1 } else { 0 }, far);
+            if let Some((v, program)) = fog.zip(self.fogs.as_ref()) {
+                let mut w: Vec<u32> = between::fog_seen(v.ray, v.depth, &from, &now.to, now.wider).iter().map(|x| x.to_bits()).collect();
+                w.extend([v.size[0] | v.size[1] << 10 | v.size[2] << 20, v.past, v.now]);
+                c.compute(program, &w, v.size[0].div_ceil(8), v.size[1].div_ceil(8), 1);
+                COUNTS[29].fetch_add(1, Relaxed);
+            }
             if k == 1 {
                 self.spans(&mut c, &skins, number, true);
             }
@@ -2593,6 +2655,7 @@ pub fn status() -> String {
     let (number, own, work) = STATE.lock().as_ref().map_or((0, 0.0, (0.0, 0.0)), |s| (s.room.number, s.room.own, s.room.work));
     let w = |i: usize| WENT[i].load(Relaxed);
     let went = if w(0) > 0 { format!("; {:.0} particles moved on in each, {:.0} pieces of ribbons with them, {:.0} stand, the longest step {:.2} m, {:.0} seen from so much nearer or further that they are dimmed otherwise", w(1) as f64 / w(0) as f64, w(2) as f64 / w(0) as f64, w(4) as f64 / w(0) as f64, w(3) as f64 / 1e3, w(5) as f64 / w(0) as f64) } else { String::new() };
+    let went = if c(29) > 0 { format!("{went}; the fog taken over from the frame in {} pictures", c(29)) } else { went };
     let went = if c(20) > 0 { format!("{went}, {:.2} records a picture that the next frame has for another thing", c(20) as f64 / made) } else { went };
     let went = if c(24) > 0 { format!("{went}, room for {:.0} stones a picture", c(24) as f64 / made) } else { went };
     let went = if c(21) > 0 { format!("{went}, {:.1} figures' parts written over the same corners again", c(21) as f64 / made) } else { went };

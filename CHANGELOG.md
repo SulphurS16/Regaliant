@@ -18,6 +18,7 @@
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
 - Up to 2 GB less memory of the graphics card is used, and what is no longer needed is given back.
 - The first start picks the settings that suit your graphics card and screen.
+- Field of View and Camera Distance are new settings, in the game and in the launcher.
 - The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
 - On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66). Not
   yet tested on such a card.

@@ -16,6 +16,10 @@ Mouse Sensitivity	Чувствительность мыши
 How fast the mouse turns the camera.	Как быстро мышь поворачивает камеру.
 Quality Preset	Общее качество
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	Задает вместе детали, тени, фильтрацию и масштаб. Высокое соответствует PS5.
+Field of View	Поле зрения
+How wide the camera sees. The game's own is 70.	Как широко видит камера. В самой игре 70.
+Camera Distance	Удаление камеры
+How far the camera stays behind you.	Как далеко камера позади героя.
 Geometry Detail	Детали геометрии
 How finely stone and walls are shaped.	Насколько тонко вылеплены камни и стены.
 Shadow Distance	Дальность теней

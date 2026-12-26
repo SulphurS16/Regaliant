@@ -16,6 +16,10 @@ Mouse Sensitivity	マウス感度
 How fast the mouse turns the camera.	マウスでカメラが回る速さ。
 Quality Preset	画質プリセット
 Sets detail, shadows, filtering and scale together. High is as on the PS5.	細部、影、フィルタリング、スケールをまとめて設定します。高はPS5と同じです。
+Field of View	視野角
+How wide the camera sees. The game's own is 70.	カメラに映る広さ。ゲーム本来の値は70です。
+Camera Distance	カメラの距離
+How far the camera stays behind you.	背後からのカメラの距離。
 Geometry Detail	ジオメトリの細かさ
 How finely stone and walls are shaped.	石や壁の形の細かさ。
 Shadow Distance	影の描画距離

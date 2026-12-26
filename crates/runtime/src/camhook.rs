@@ -148,6 +148,51 @@ const CHASE: u64 = 0x1AC;
 /// For how long no mouse count came, in the game's seconds (f32 bits).
 static QUIET: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
+/// The play camera's controller: its angle of view (from top to bottom, radians), set once when it is made. Everything goes by it from then on: the picture, how far the lens keeps from walls
+/// (0x196d40 works that out in every frame), the sun's shadows (0x9e15c0 fits them to any angle, a degree at a time). The context: how far the camera wants to be from the player (metres, 4 as a
+/// rule), new in every frame.
+const VIEW: u64 = 0x50;
+const CTX_WANTED: u64 = 0x13C;
+/// The player's choices: the angle (f32 bits, 0: the game's own), the distance as a part of the game's. What the game's own angle is, and what was put in its place.
+static ANGLE: AtomicU32 = AtomicU32::new(0);
+static FARTHER: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static OWN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Field of View in degrees from side to side of a 16:9 picture (on wider screens the same from top to bottom, and more at the sides), Camera Distance in percent. None: the game's own.
+pub fn choose(degrees: Option<u32>, percent: Option<u32>) {
+    let angle = degrees.map_or(0.0, |d| 2.0 * (((d as f32).to_radians() * 0.5).tan() * 9.0 / 16.0).atan());
+    ANGLE.store(angle.to_bits(), Ordering::Relaxed);
+    FARTHER.store((percent.unwrap_or(100) as f32 / 100.0).to_bits(), Ordering::Relaxed);
+}
+
+/// At eboot+0x18b739, `mov rax,[rdi]; mov rbx,rdi`: where the play camera goes towards its distance (rdi the context), once a frame. The aim's camera, a talk's close one and the cutscenes' have
+/// numbers of their own.
+pub extern "sysv64" fn lens_hook(regs: *const u64, _arg: u32) {
+    // SAFETY: the registers the hook puts back; the game's camera context and its controller.
+    unsafe {
+        let ctx = *regs.add(7);
+        let ctl = (ctx as *const u64).read_volatile();
+        if ctl == 0 {
+            return;
+        }
+        let farther = f32::from_bits(FARTHER.load(Ordering::Relaxed));
+        if farther != 1.0 {
+            ((ctx + CTX_WANTED) as *mut f32).write_volatile(rdf(ctx + CTX_WANTED) * farther);
+        }
+        let (now, want) = (rd32(ctl + VIEW), ANGLE.load(Ordering::Relaxed));
+        // (Not what was put there last: a camera just made, with the game's own.)
+        if now != OWN[1].load(Ordering::Relaxed) {
+            OWN[0].store(now, Ordering::Relaxed);
+        }
+        let own = OWN[0].load(Ordering::Relaxed);
+        let to = if want == 0 { own } else { want };
+        if to != now && (0.1..2.5).contains(&f32::from_bits(own)) {
+            ((ctl + VIEW) as *mut u32).write_volatile(to);
+            OWN[1].store(to, Ordering::Relaxed);
+        }
+    }
+}
+
 /// How long ago the eight frames a talk's close camera looks back on went on by one (f32 bits, the game's seconds).
 static TALK: AtomicU32 = AtomicU32::new(0);
 
@@ -359,7 +404,7 @@ pub extern "sysv64" fn rig_hook(regs: *const u64, _arg: u32) {
 /// fields +0x124..+0x13c (debug `cam`).
 pub fn describe() -> String {
     let q = |a: u64| unsafe { (a as *const u64).read_volatile() };
-    let parts: Vec<String> = SEEN.lock().iter().map(|&c| format!("{c:#x} pitch {:.5} yaw {:.5}", rdf(c + PITCH), rdf(c + YAW))).collect();
+    let parts: Vec<String> = SEEN.lock().iter().map(|&c| format!("{c:#x} pitch {:.5} yaw {:.5}, sees {:.2} degrees from top to bottom, {:.3} m from the player (wants {:.3})", rdf(c + PITCH), rdf(c + YAW), rdf(c + VIEW).to_degrees(), rdf(c + 0x174), rdf(c + 0x178))).collect();
     let rigs: Vec<String> = RIGS
         .lock()
         .iter()
