@@ -7,7 +7,7 @@
 //! renderer: per lane the lighting takes half the registers and a fifth less time. These forms rely on what the driver does with lanes
 //! that are off (reads of them, votes), so they are taken only where that was seen right (`gpu::Caps::lanes_seen`).
 
-use rdna::translate::{How, Mend, Spec};
+use rdna::translate::{Mend, Spec};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A form a compute program can be translated in instead of the one its code asks for.
@@ -70,26 +70,8 @@ pub fn id(code: &[u32]) -> u64 {
 ///   240 frames a second they snapped flat, and swung back wider.
 /// - **Water** (`water-simulation/cs_update_*`, six of them): the wet line above it, its height, its speed and what pushes it are kept in few bits and cut off, so something is lost in every step. At
 ///   240 the line went down twice as fast, and the water rose around whatever stood still in it. The last program is the tracks in soft ground, which filled up more than twice as fast.
-const MENDS: &[(u64, &[Mend])] = &[
-    (0xa495_6e38_2357_40fa, &[m(0x1a8, LIT, How::Share), m(0x458, LIT, How::Kept), m(0x464, LIT, How::Share), m(0x4a0, LIT, How::Share), m(0x4a8, LIT, How::Share)]),
-    (0x7ba5_7fa2_370e_2615, &[m(0x5ec, VCC_HI, How::Over), m(0x6f0, V + 12, WET3), m(0x704, V + 10, How::HalfShort), m(0x6cc, V + 13, ROUGH), m(0x6b0, V + 14, ROUGH)]),
-    (0x95ae_6a24_51fb_3bdd, &[m(0x5ec, VCC_HI, How::Over), m(0x6f4, V + 12, WET5), m(0x708, V + 10, How::HalfShort), m(0x6d0, V + 13, ROUGH), m(0x6b4, V + 14, ROUGH)]),
-    (0xa7dd_5191_6563_0c54, &[m(0xe68, VCC_HI, How::Over), m(0xf64, V + 6, WET5), m(0xfb0, V + 13, How::HalfShort), m(0xf38, V + 11, ROUGH), m(0xf3c, V + 12, ROUGH)]),
-    (0x7976_2f2f_32d0_e44d, &[m(0xe68, VCC_HI, How::Over), m(0xf60, V + 6, WET3), m(0xfa8, V + 13, How::HalfShort), m(0xf34, V + 11, ROUGH), m(0xf38, V + 12, ROUGH)]),
-    (0x2809_d5a1_d313_47d9, &[m(0x410, V + 15, How::HalfShort), m(0x4d8, V + 10, ROUGH), m(0x4a8, V + 10, ROUGH)]),
-    (0x5d99_544f_321d_de5e, &[m(0x4c8, V + 13, WET5)]),
-];
-const LIT: u16 = rdna::OP_LITERAL;
-const VCC_HI: u16 = rdna::OP_VCC_HI;
-const V: u16 = rdna::OP_VGPR0;
-/// (The texel's place is in v4 and v5 at every one of the water's instructions.)
-const TEXEL: [u8; 2] = [4, 5];
-const WET3: How = How::Random { less: 3, texel: TEXEL };
-const WET5: How = How::Random { less: 5, texel: TEXEL };
-const ROUGH: How = How::RandomShort { texel: TEXEL };
-const fn m(pc: u32, operand: u16, how: How) -> Mend {
-    Mend { pc, operand, how }
-}
+/// - **Birds** (`crow_swarm`, those of the opening scene, `oldone_birds_01`): their wings went on by so much a frame, four times as fast at 240. **The ring of dust** of a body that falls went up to 1.7 times as far.
+use crate::mends::MENDS;
 
 /// How many of the console's frames the one under way lasts (f32 bits), told by the game's side.
 static FRAME: AtomicU32 = AtomicU32::new(0x3F80_0000);

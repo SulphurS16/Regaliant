@@ -241,6 +241,8 @@ struct Write {
     vals: Words,
     /// The process's own memory behind it, where the card has a copy (`Space::twin`): the processor reads that.
     behind: Option<(Arc<crate::space::Import>, u64)>,
+    /// The processor may wait for it, and read what the card left as soon as it is there.
+    asked: bool,
 }
 
 /// A write's dwords: nearly always one or two, in place.
@@ -304,6 +306,16 @@ pub(crate) fn next_round(n: u32) -> u32 {
 fn clock_100mhz() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     (START.get_or_init(std::time::Instant::now).elapsed().as_nanos() / 10) as u64
+}
+
+/// `AGC_LABELS=1` (tests): the kinds of labels the game writes: whether in another queue than the first, the packet's first dword (its event and cache actions), what is written; how many, the last one's address.
+static LABEL_KINDS: parking_lot::Mutex<std::collections::BTreeMap<(bool, u32, u32), (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+fn label_kinds_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AGC_LABELS").is_ok_and(|v| v.trim() == "1"))
+}
+pub fn label_kinds() -> String {
+    LABEL_KINDS.lock().iter().map(|((other, w, sel), (n, a))| format!("{n} {} queue, first dword {w:#x} (caches written back {}), select {sel}, the last at {a:#x}\n", if *other { "another" } else { "the first" }, w >> 21 & 1)).collect()
 }
 
 /// What a command of synchronization or memory work asks (`Op::Effect`), for the builder and for who records it alike.
@@ -642,6 +654,7 @@ impl Finished {
         let work = label_place(space, addr, vals.len()).map_err(str::to_string).and_then(|p| {
             let mut c = gpu.commands()?;
             c.buffers(Access::All, Access::CopyTo);
+            c.buffers(Access::All, Access::Host);
             c.barriers();
             f.writes.push(crate::space::Writes::new(&p.import));
             c.write_buffer(p.import.buffer(), p.offset + (addr - p.guest), vals);
@@ -1252,6 +1265,8 @@ struct Tally {
     draws: u64,
     drawn: u64,
     barriers: u64,
+    /// Those that show the processor what the card wrote, before a label.
+    told: u64,
     shown: u64,
     again: u64,
     copies: u64,
@@ -1537,6 +1552,7 @@ impl Recorder {
             (&c.drawn, t.drawn),
             (&c.barriers, t.barriers),
             (&c.shown, t.shown),
+            (&c.told, t.told),
             (&c.again, t.again),
             (&c.copies, t.copies),
             (&c.clears, t.clears),
@@ -1574,9 +1590,9 @@ impl Recorder {
             }
         }
         if !self.sync.late.is_empty() || !self.sync.early.is_empty() || !self.sync.left.is_empty() {
-            self.barrier();
-            self.bring();
             let l: Vec<Write> = self.sync.early.drain(..).chain(self.sync.late.drain(..)).collect();
+            self.barrier(l.iter().any(|w| w.asked));
+            self.bring();
             for w in l {
                 self.put(w);
             }
@@ -1584,7 +1600,7 @@ impl Recorder {
             c.buffers(Access::CopyTo, Access::Work);
             c.barriers();
         } else if closes && self.sync.work {
-            self.barrier();
+            self.barrier(false);
         }
         let mut span = None;
         if self.span.is_some() {
@@ -1743,17 +1759,24 @@ impl Recorder {
                 _ => format!("{q:x} op {op:#x}"),
             });
         }
+        if op == 0x49 && label_kinds_wanted() {
+            let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+            let w = |k: usize| p.get(k).copied().unwrap_or(0);
+            let mut g = LABEL_KINDS.lock();
+            let e = g.entry((self.q.id != 0, w(0), w(1) >> 29 & 7)).or_default();
+            (e.0, e.1) = (e.0 + 1, a64(w(2) & !3, w(3)));
+        }
         match Effect::of(op, p) {
             // (A release: once the work before is done, a value.)
-            Effect::Label(a, v) => self.write(a, &v, true),
+            Effect::Label(a, v) => self.write(a, &v, true, true),
             Effect::Clock(a) => {
                 // (The GPU's clock, 100 MHz on the console: the time the work is recorded, until the card's own timestamps are
                 // copied there.)
                 self.once("timestamp", 0, "render: a RELEASE_MEM of a timestamp: the recording's time written");
                 let t = clock_100mhz();
-                self.write(a, &[t as u32, (t >> 32) as u32], true);
+                self.write(a, &[t as u32, (t >> 32) as u32], true, false);
             }
-            Effect::Write(a, v) => self.write(a, &v, false),
+            Effect::Write(a, v) => self.write(a, &v, false, false),
             Effect::Wait { addr, .. } => self.waited(addr),
             Effect::Copy { src, dst, bytes, fill } => self.copy(src, dst, bytes, fill),
             // (Cache actions, partial flushes.)
@@ -1931,12 +1954,14 @@ impl Recorder {
     fn settle(&mut self, arguments: bool) {
         let early = !self.sync.early.is_empty();
         let mut late = Vec::new();
-        if self.sync.work && (self.sync.wanted || early) {
-            self.barrier();
-            // (Of a piece that is done again the labels wait for its end: they are written once.)
-            if !self.twice {
-                late = std::mem::take(&mut self.sync.late);
-            }
+        let stops = self.sync.work && (self.sync.wanted || early);
+        // (Of a piece that is done again the labels wait for its end: they are written once.)
+        if stops && !self.twice {
+            late = std::mem::take(&mut self.sync.late);
+        }
+        let asked = late.iter().any(|w: &Write| w.asked);
+        if stops {
+            self.barrier(asked);
         }
         // (Any label may be the one that says to the processor that it is there: until 2026-12-22 those its command
         // processor writes went out first, and the game read masks that had not come over yet.)
@@ -1968,14 +1993,21 @@ impl Recorder {
         }
     }
 
-    /// Everything before is done before everything after.
-    fn barrier(&mut self) {
+    /// Everything before is done before everything after. `asked`: and the processor sees all of it before anything written behind this. (Vulkan shows the processor nothing unless a barrier names it.
+    /// Until 2026-12-26 none did: on the card's second queue a label was there before all of what it stood for in 3 of 100 tries, by up to 0.9 ms, `gpu`'s examples/label.rs, and the game's collision read
+    /// half an answer: a crash now and then where a level loaded beside other programs. It costs an RTX 4090 some 6 us in place of 1. A frame has some 50 labels with a value, which have it, and 160
+    /// notes of the card's clock, which don't. Nothing in the game's packets tells which of its labels the processor waits for: it flushes the card's caches by packets of their own.)
+    fn barrier(&mut self, asked: bool) {
         self.gathered();
         self.tally.barriers += 1;
         let all = if self.whole { Access::All } else { Access::Work };
         let c = self.cmd();
         c.buffers(all, all);
+        if asked {
+            c.buffers(all, Access::Host);
+        }
         c.barriers();
+        self.tally.told += asked as u64;
         (self.sync.work, self.sync.other, self.sync.pass) = (false, false, false);
         self.sync.moved.clear();
         self.sync.barriers += 1;
@@ -1997,7 +2029,9 @@ impl Recorder {
         let c = self.cmd();
         c.copy_buffer_parts(there.buffer(), here.buffer(), &parts);
         c.buffers(Access::CopyTo, Access::CopyTo);
+        c.buffers(Access::CopyTo, Access::Host);
         c.barriers();
+        self.tally.told += 1;
     }
 
     fn put(&mut self, w: Write) {
@@ -2020,6 +2054,7 @@ impl Recorder {
         self.once("no-memory", 2, &format!("render: the driver had no memory for a part of a frame, which lacks its work; {} labels are written without it", wrote.len()));
         let labels = |c: &mut Commands| {
             c.buffers(Access::All, Access::CopyTo);
+            c.buffers(Access::All, Access::Host);
             c.barriers();
             for w in &wrote {
                 c.write_buffer(w.import.buffer(), w.at, &w.vals);
@@ -2058,7 +2093,8 @@ impl Recorder {
 
     /// Writes dwords at game address `addr`: a `label`, once everything recorded before is done; else as the command
     /// processor's own writes, for the work after it to see.
-    fn write(&mut self, addr: u64, vals: &[u32], label: bool) {
+    /// `asked`: the processor is to see what that work left as soon as it sees the value.
+    fn write(&mut self, addr: u64, vals: &[u32], label: bool, asked: bool) {
         let p = loop {
             let v = self.space.version();
             match label_place(self.space, addr, vals.len()) {
@@ -2071,7 +2107,7 @@ impl Recorder {
         self.traced(|| format!("label write at {addr:#x}: {vals:x?}"));
         let s = &mut self.sync;
         let label = label || vals.len() <= 2 && self.shared.waited.read().contains(&addr);
-        s.write(Write { addr, import: p.import.clone(), at, vals: Words::of(vals), behind: self.space.behind(addr) }, label);
+        s.write(Write { addr, import: p.import.clone(), at, vals: Words::of(vals), behind: self.space.behind(addr), asked }, label);
         if s.work {
             s.open.insert(addr, s.barriers);
         } else {

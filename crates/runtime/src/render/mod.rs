@@ -636,6 +636,7 @@ pub fn status() -> String {
     s += &pixels::status();
     s += &results::status();
     s += &rays::status();
+    s += &agc::build::label_kinds().lines().map(|l| format!("    render: labels: {l}\n")).collect::<String>();
     s += &particles::status();
     s += &statics::status();
     s += &present::status();

@@ -53,6 +53,8 @@
   game's folder or in a folder of its own. Releases from Japan and Asia are not yet tested.
 - At high frame rates the game no longer gives memory back too early while an area loads. That could
   crash it.
+- A rare crash shortly after an area loads is fixed. The game could read what the graphics card had
+  worked out before all of it was there.
 - Settings, controls and saves are safe when Windows can't open their file for a moment.
 
 ## 0.2.3

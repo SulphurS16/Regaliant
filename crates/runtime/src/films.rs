@@ -46,7 +46,7 @@ extern "sysv64" fn step(film: u64, context: u64) {
     unsafe {
         let bink = rd::<u64>(film + 0x28);
         let display = rd::<u64>(crate::own::base() + DISPLAY);
-        if crate::rates::on() && bink != 0 && display != 0 && rd::<i32>(film + 0x1C) == 1 {
+        if bink != 0 && display != 0 && rd::<i32>(film + 0x1C) == 1 {
             let (at, rate, by) = (rd::<u32>(bink + 0x0C), rd::<u32>(bink + 0x14), rd::<u32>(bink + 0x18));
             let now = Instant::now();
             let mut g = OPEN.lock();
@@ -72,11 +72,16 @@ extern "sysv64" fn step(film: u64, context: u64) {
                 x.at = at;
                 let (show, left) = due(x.waited + frame, frame, each);
                 x.waited = left;
-                DID[!show as usize].fetch_add(1, Relaxed);
                 drop(g);
-                wr(film + 0x84, rd::<u32>(display + 0x30));
-                wr(film + 0x88, if show { 0i32 } else { i32::MAX });
-                wr(film + 0x8C, 0u32);
+                if crate::rates::on() {
+                    DID[!show as usize].fetch_add(1, Relaxed);
+                    wr(film + 0x84, rd::<u32>(display + 0x30));
+                    wr(film + 0x88, if show { 0i32 } else { i32::MAX });
+                    wr(film + 0x8C, 0u32);
+                } else if rd::<i32>(film + 0x88) == i32::MAX {
+                    // (`rates off`: the engine works its own out again.)
+                    wr(film + 0x84, u32::MAX);
+                }
             }
         }
     }

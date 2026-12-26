@@ -27,6 +27,7 @@ pub mod images;
 pub mod keep;
 pub mod known;
 pub mod made;
+mod mends;
 pub mod outline;
 pub mod places;
 pub mod programs;

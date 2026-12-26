@@ -512,6 +512,8 @@ pub enum How {
     /// The same where the console's own losses are to stay: a random part of one, or half of one, by how much shorter the frame is.
     RandomShort { texel: [u8; 2] },
     HalfShort,
+    /// The frame's time in a step of something that loses so many thousandths d of its speed in one of the console's frames: x (1 - d) / (1 - d k), and as it is where the frame is longer.
+    Slowed(u16),
 }
 
 /// `Spec::fixed`: the order of the components and the format, of a V#'s fourth word; and the bit that says it is known.
@@ -1543,6 +1545,15 @@ impl<'a> T<'a> {
                 let s = short(self)?;
                 let r = e(self.b.f_mul(f, None, r, s))?;
                 e(self.b.f_add(f, None, x, r))?
+            }
+            How::Slowed(d) => {
+                let d = d as f32 / 1000.0;
+                let (one, d, left) = (self.f(1.0), self.f(d), self.f(1.0 - d));
+                let k = self.glsl2(f, spirv::GlslStd450Op::FMin, k, one)?;
+                let l = e(self.b.f_mul(f, None, d, k))?;
+                let by = e(self.b.f_sub(f, None, one, l))?;
+                let r = e(self.b.f_mul(f, None, x, left))?;
+                e(self.b.f_div(f, None, r, by))?
             }
             How::HalfShort => {
                 let (h, s) = (self.f(0.5), short(self)?);

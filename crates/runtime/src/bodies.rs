@@ -30,7 +30,7 @@ pub fn frame() {
 /// Code that needs rax for the address of a number of ours, with everything else as it was. (The console's rules let a function keep values below its stack.)
 fn with_number(which: usize, f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
     let mut a = CodeAssembler::new(64).unwrap();
-    let mut all = || -> Result<Vec<u8>, IcedError> {
+    let all = || -> Result<Vec<u8>, IcedError> {
         a.lea(rsp, ptr(rsp - 0x80))?;
         a.push(rax)?;
         a.mov(rax, OF[which].as_ptr() as u64)?;

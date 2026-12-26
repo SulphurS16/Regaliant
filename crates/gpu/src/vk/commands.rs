@@ -155,6 +155,7 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
             L::GENERAL,
         ),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
+        Access::Host => (S::HOST, A::HOST_READ, L::GENERAL),
     }
 }
 
@@ -168,15 +169,16 @@ fn layers(i: &Image, r: &Region, aspect: vk::ImageAspectFlags) -> vk::ImageSubre
 
 /// What a queue that only copies knows of stages and accesses, and one that computes too.
 const COPIES: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
-    vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()),
-    vk::AccessFlags2::from_raw(vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw()),
+    vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlags2::HOST.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()),
+    vk::AccessFlags2::from_raw(vk::AccessFlags2::HOST_READ.as_raw() | vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw()),
 );
 const BESIDE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
     vk::PipelineStageFlags2::from_raw(
-        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+        vk::PipelineStageFlags2::HOST.as_raw() | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
     ),
     vk::AccessFlags2::from_raw(
-        vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        vk::AccessFlags2::HOST_READ.as_raw()
+            | vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
             | vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
             | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
             | vk::AccessFlags2::UNIFORM_READ.as_raw()

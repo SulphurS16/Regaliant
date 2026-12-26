@@ -329,6 +329,8 @@ pub struct Counts {
     /// Waits of one of the card's queues for work of the other.
     pub across: AtomicU64,
     pub barriers: AtomicU64,
+    /// Those that show the processor what the card wrote, before a label.
+    pub told: AtomicU64,
     /// Barriers that show what was written to those who read arguments; passes begun again for one.
     pub shown: AtomicU64,
     pub again: AtomicU64,
@@ -369,6 +371,11 @@ fn hands(host: &Arc<dyn Host>) -> usize {
         return 0;
     }
     host.crew().unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 8))
+}
+
+/// `AGC_LABELS=1` (tests): the kinds of labels the game writes (`record::label_kinds`).
+pub fn label_kinds() -> String {
+    crate::record::label_kinds()
 }
 
 impl Builder {
@@ -481,7 +488,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect), {} draws ({} drawn), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.held),
@@ -496,6 +503,7 @@ impl Builder {
             l(&c.across),
             l(&c.waits_ours),
             l(&c.barriers),
+            l(&c.told),
             l(&c.shown),
             l(&c.again),
             l(&c.copies),

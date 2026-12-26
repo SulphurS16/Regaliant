@@ -186,6 +186,8 @@ pub enum Access {
     Indices,
     /// Everything work does but reading its arguments.
     Work,
+    /// Read by the processor out of the PC's memory, told by a word the card writes there next (`examples/label.rs`). Vulkan makes nothing seen by the processor that no barrier names it for.
+    Host,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

@@ -227,7 +227,7 @@ mod tests {
         let chain = Ptr::Mem(Box::new(Ptr::Mem(Box::new(Ptr::User(4)), 0x30)), 0x110);
         let all = [Prov::Unknown, Prov::User(7), Prov::Const(9), Prov::Mem(chain.clone(), 12), Prov::PtrLo(chain, 1), Prov::PtrHi(Ptr::Pc(0x1234_5678_9abc), 2), Prov::Table(0x44, 3)];
         let r = Resource { kind: ResKind::ImageTable, dwords: all.to_vec(), written: true, read: false, formatted: true, atomic: false, table: Some(0), extent: None };
-        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, notes: true, corners: Some(BaryIo { per_vertex: vec![(1, [4, 5]), (2, [6, 8])], bary: [9, 10] }), res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
+        let program = Entry { name: vec![7; 20], facts: Some(Facts { sgpr_dwords: 40, code_at: 1, header_at: 2, param_mask: 3, mrt_mask: 4, in_mask: 5, writes: true, copies: false, notes: true, mended: true, corners: Some(BaryIo { per_vertex: vec![(1, [4, 5]), (2, [6, 8])], bary: [9, 10] }), res: vec![r.clone(), Resource { extent: Some(64), table: None, ..r }] }) };
         let pipeline = Entry { name: vec![1, 2, 3], facts: None };
         let (a, b) = (1u128 << 100 | 5, 6u128);
         let m = Made::default();
