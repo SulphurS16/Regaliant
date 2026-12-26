@@ -1268,6 +1268,13 @@ impl Shared {
 /// A dispatch of so many groups or fewer waits for others of its program (`Recorder::job`).
 const JOB_GROUPS: u64 = 1024;
 
+/// A rectangle of a target in one that is as much smaller (`images::How::real`): every point it reaches there.
+fn smaller(r: gpu::Rect, k: (f32, f32)) -> gpu::Rect {
+    let (x, y) = ((r.x as f32 * k.0).floor() as i32, (r.y as f32 * k.1).floor() as i32);
+    let (far, low) = (((r.x as f32 + r.width as f32) * k.0).ceil() as i32, ((r.y as f32 + r.height as f32) * k.1).ceil() as i32);
+    gpu::Rect { x, y, width: (far - x).max(0) as u32, height: (low - y).max(0) as u32 }
+}
+
 /// Small dispatches of one program that go to the card as one: a row for each group (`rdna::translate::Spec::many`), and how many dispatches they are.
 struct Jobs {
     prog: Arc<Program>,
@@ -2947,7 +2954,7 @@ impl Recorder {
             me.leave(why);
             None
         };
-        let Ok(g) = Gfx::of(&self.q.regs) else { return left(self, "draw of a state not drawn here") };
+        let Ok(mut g) = Gfx::of(&self.q.regs) else { return left(self, "draw of a state not drawn here") };
         if g.compression_only {
             // (Nothing to do: no target here is compressed. What it drew into is read after the barrier its pass's end makes.)
             self.count("(the library's passes over compression data, nothing to do)");
@@ -3010,6 +3017,11 @@ impl Recorder {
         if attachless && !self.shared.attachless_on {
             self.say_targetless(&g, kind, count);
             return left(self, "draw with no target (off)");
+        }
+        // (Into a target that is smaller here than the engine knows, `images::How::real`: what the draw asks for, as much smaller, and a program that goes by its place there is told the engine's.)
+        let by = colors.iter().flatten().next().and_then(|(t, ..)| t.scale());
+        if let Some(k) = by.filter(|_| g.pixel.input_addr & 0x300 != 0) {
+            g.pixel.place = [1.0 / k.0, 1.0 / k.1].map(f32::to_bits);
         }
         // The programs and the pipeline.
         // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
@@ -3099,13 +3111,15 @@ impl Recorder {
         }
         let pass = PassNow { colors: std::array::from_fn(|m| ident(&colors[m])), depth: ident(&depth), width, height };
         // The state set while recording.
-        let sc = g.scissor;
+        let sc = by.map_or(g.scissor, |k| smaller(g.scissor, k));
         let (x0, y0) = (sc.x.max(0), sc.y.max(0));
         let x1 = (sc.x + sc.width as i32).min(width as i32);
         let y1 = (sc.y + sc.height as i32).min(height as i32);
         let scissor = gpu::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
         // (No viewport transform: the whole target. Nothing for the rasterizer: both faces culled.)
-        let viewport = if g.whole { gpu::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min: 0.0, max: 1.0 } } else { g.viewport };
+        let viewport = if g.whole { gpu::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min: 0.0, max: 1.0 } } else {
+            by.map_or(g.viewport, |k| gpu::Viewport { x: g.viewport.x * k.0, y: g.viewport.y * k.1, width: g.viewport.width * k.0, height: g.viewport.height * k.1, ..g.viewport })
+        };
         let raster = gpu::RasterState { cull_front: g.raster.cull_front || g.undrawn, cull_back: g.raster.cull_back || g.undrawn, ..g.raster };
         let mut formats = [0u8; 9];
         formats[..8].copy_from_slice(&key.colors);
@@ -3553,4 +3567,19 @@ impl Recorder {
         self.host.say(0, &text);
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a draw may reach of a target that is as large as a 1080p screen instead of 4K: whole, a list's window in a menu, one that begins outside, the largest there is.
+    #[test]
+    fn a_smaller_target_is_reached_where_the_larger_was() {
+        let r = |x: i32, y: i32, width: u32, height: u32| gpu::Rect { x, y, width, height };
+        assert_eq!(smaller(r(0, 0, 3840, 2160), (0.5, 0.5)), r(0, 0, 1920, 1080));
+        assert_eq!(smaller(r(101, 33, 700, 501), (0.5, 0.5)), r(50, 16, 351, 251));
+        assert_eq!(smaller(r(-10, 0, 100, 3), (0.5, 0.5)), r(-5, 0, 50, 2));
+        assert_eq!(smaller(r(0, 0, 16384, 16384), (2.0 / 3.0, 2.0 / 3.0)).width, 10923);
+    }
 }

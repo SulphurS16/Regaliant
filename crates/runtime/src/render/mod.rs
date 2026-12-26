@@ -672,6 +672,31 @@ fn small(g: &gpulayer::Gpu) -> bool {
     *IS.get_or_init(|| g.memory_share().is_some_and(|m| m.1 < 13 << 29))
 }
 
+/// How large the finished frame and the interface are drawn: as the largest screen there is, or as the scene where that is larger. The engine makes both at 3840x2160 whatever the screen has: the scene was
+/// blown up to that and shrunk again for the window, softer than it was drawn, over 160 MiB of the card's that are filled twice in every frame. None: as the engine has them.
+/// `DS_RENDER_SHOWN=<w>x<h>`: so large; 0: as the engine has them.
+pub fn shown_at() -> Option<(u32, u32)> {
+    static TOLD: std::sync::OnceLock<Option<Option<(u32, u32)>>> = std::sync::OnceLock::new();
+    static SCREEN: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let whole = crate::dispmode::output_size();
+    if let Some(told) = TOLD.get_or_init(|| std::env::var("DS_RENDER_SHOWN").ok().map(|v| v.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))) {
+        return told.and_then(|s| fitted(whole, s));
+    }
+    // (Of several screens the largest: the window may go there. In exclusive fullscreen the resolution set there.)
+    let mut screen = *SCREEN.get_or_init(|| crate::display::monitors().iter().filter_map(|m| crate::display::current_mode(&m.device)).map(|m| (m.w, m.h)).max_by_key(|s| s.0 as u64 * s.1 as u64).unwrap_or(whole));
+    if let Some(w) = present::window() {
+        screen = if crate::host::window::window_mode() == 2 { w } else { (screen.0.max(w.0), screen.1.max(w.1)) };
+    }
+    let scene = crate::dispmode::upscale_output().unwrap_or_else(crate::dispmode::render_size);
+    fitted(whole, (screen.0.max(scene.0), screen.1.max(scene.1)))
+}
+
+/// `whole` as large as it fits a screen. None: it does as it is, or nearly.
+fn fitted(whole: (u32, u32), screen: (u32, u32)) -> Option<(u32, u32)> {
+    let k = (screen.0 as f32 / whole.0 as f32).min(screen.1 as f32 / whole.1 as f32);
+    (k > 0.1 && k < 0.95).then(|| ((whole.0 as f32 * k).round() as u32, (whole.1 as f32 * k).round() as u32))
+}
+
 /// A place is on its way (`begins`), or there: the programs the one before drew with can go once this one has been drawn for a while (`agc::programs::Programs::place`, `sweep`).
 pub fn place(begins: bool) {
     let Some(b) = BUILDER.get() else { return };
@@ -739,4 +764,16 @@ pub fn status() -> String {
     s += &upscale::status();
     s += &watching::status();
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_is_no_larger_than_the_screen() {
+        assert_eq!([(1920, 1080), (2560, 1440), (1366, 768), (1920, 1200), (3840, 2160), (5120, 1440)].map(|s| fitted((3840, 2160), s)), [Some((1920, 1080)), Some((2560, 1440)), Some((1365, 768)), Some((1920, 1080)), None, Some((2560, 1440))]);
+        // (A wide screen's output, and one that isn't there.)
+        assert_eq!((fitted((5120, 2160), (3440, 1440)), fitted((3840, 2160), (0, 0))), (Some((3413, 1440)), None));
+    }
 }

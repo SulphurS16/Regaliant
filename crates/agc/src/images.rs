@@ -286,6 +286,9 @@ pub struct How {
     pub stencil: Option<u64>,
     /// Its slices get their memory one by one, as something is put into them.
     pub by_slices: bool,
+    /// How large its image is, where that isn't what its descriptor says: a colour target that is read by shares of its size only (`image_sample`) and drawn into without a program that goes by its place in
+    /// it. Views into it are smaller by as much (`Tex::scale`).
+    pub real: Option<(u32, u32)>,
 }
 
 /// Slices get their memory so many at a time: the driver takes milliseconds each time it is told. Large ones (the lamps' shadows, 4 MiB each) fewer.
@@ -365,6 +368,8 @@ pub struct Tex {
     pub written: bool,
     /// Its image is packed, though its descriptor names four bytes a texel (`Images::packs`): so must its pixels be (`bc7::packed`).
     pub packed: bool,
+    /// Its image's own size (`How::real`).
+    pub real: Option<(u32, u32)>,
     /// Largest levels its image lacks: those of a file's texture the game hasn't loaded (`Images::grow` brings them),
     /// or that a test run leaves out.
     pub drop: u32,
@@ -467,7 +472,13 @@ impl Tex {
 
     /// The size of level `mip`.
     pub fn size(&self, mip: u32) -> (u32, u32) {
-        ((self.t.width >> mip).max(1), (self.t.height >> mip).max(1))
+        let (w, h) = self.real.unwrap_or((self.t.width, self.t.height));
+        ((w >> mip).max(1), (h >> mip).max(1))
+    }
+
+    /// How much smaller its image is than its descriptor says (`How::real`), across and down. None: it isn't.
+    pub fn scale(&self) -> Option<(f32, f32)> {
+        self.real.map(|(w, h)| (w as f32 / self.t.width as f32, h as f32 / self.t.height as f32))
     }
 
     /// Its texels are whole numbers (a clear takes them as such).
@@ -876,7 +887,7 @@ impl Images {
         self.counts[2].fetch_add(new.len() as u64, Relaxed);
         self.counts[3].fetch_add(at, Relaxed);
         self.counts[6].fetch_add(1, Relaxed);
-        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, packed: old.packed, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
+        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, packed: old.packed, real: old.real, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
         self.replace(old, &tex);
         Ok(tex)
     }
@@ -931,6 +942,7 @@ impl Images {
             stencil: old.stencil,
             written: old.written,
             packed: old.packed,
+            real: old.real,
             drop,
             under: None,
             slices: None,
@@ -1032,7 +1044,7 @@ impl Images {
     pub fn restore(&self, k: &crate::keep::KeptImage, drop: u32) -> Result<Arc<Tex>, String> {
         let drop = left_out(&TDesc::decode(&k.t), k.written, drop, 0).max(k.drop);
         let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
-        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil), by_slices: false }, Some(k.first), drop)?;
+        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil), by_slices: false, real: None }, Some(k.first), drop)?;
         for (w, stencil, n) in &k.looks {
             x.number(w, *stencil, Some(*n))?;
         }
@@ -1096,6 +1108,8 @@ impl Images {
             }
         }
         let depth = use_ & usage::DEPTH != 0;
+        let real = how.real.filter(|_| how.kind == Kind::Color && levels == 1 && layers == 1 && !t.three_d());
+        let (wide, high) = real.unwrap_or((t.width, t.height));
         if !self.gpu.supports(format, use_ & !usage::STORAGE) {
             return Err(format!("the device can't sample format {}", t.format));
         }
@@ -1104,8 +1118,8 @@ impl Images {
         let d = ImageDesc {
             kind: if t.three_d() { ImageKind::D3 } else { ImageKind::D2 },
             format,
-            width: (t.width >> drop).max(1),
-            height: (t.height >> drop).max(1),
+            width: (wide >> drop).max(1),
+            height: (high >> drop).max(1),
             depth: if t.three_d() { t.depth.max(1) } else { 1 },
             layers,
             mips: levels - drop,
@@ -1149,7 +1163,7 @@ impl Images {
         })?;
         own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, packed, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, packed, real, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements

@@ -831,6 +831,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 }
                 Ok(())
             }
+            // `slices`: which slices of the large arrays hold anything (`render::present::slices`).
+            "slices" => {
+                let _ = std::thread::Builder::new().name("slices".into()).spawn(|| render::present::slices().inspect_err(|e| crate::warn!("render: slices: {e}")));
+                Ok(())
+            }
             // `shows <0|1>`: frames go to the window by the card's first queue (1), or by the window's own (0, as usual), to compare within one run.
             "shows" => {
                 gpulayer::SHOWN_BY_FIRST.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);

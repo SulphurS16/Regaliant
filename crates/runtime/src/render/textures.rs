@@ -67,7 +67,7 @@ pub fn number_at(at: u64, what: &str, make: bool) {
     }
     let n = match im.number_for(&w) {
         Some(Ok(n)) => n,
-        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None, by_slices: false }, 0) {
+        None if make => match im.make(&w, How { kind: Kind::Sampled, written: true, stencil: None, by_slices: false, real: None }, 0) {
             Ok(x) => {
                 FORMED[2].fetch_add(1, Relaxed);
                 x.first
@@ -110,6 +110,7 @@ pub fn gone(t: u64) {
     if memory != 0 {
         im.gone(&w);
     }
+    OUTPUT.lock().retain(|x| x.0 != t);
 }
 
 /// Makes the image of the T# at game address `at` (an object of the engine's, made as `how` says), without
@@ -160,7 +161,53 @@ pub fn created(t: u64, usage: u32, name: &str) {
     let by_slices = name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
     // (Where the card has little memory the effects' largest pictures do without their largest level: room for 256 of 1024x1024 takes 342 MiB, 86 without it.)
     let missing = u32::from(by_slices && kind == Kind::Sampled && super::small_card() && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| TDesc::decode(&w).width >= 1024));
-    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices }, missing, if name.is_empty() { "a texture" } else { name });
+    // (What is as large as the game's output and isn't one of the scene's, which are kRTT_ too: the frames for the display and the interface's own, `shown`.)
+    let mut real = None;
+    if kind == Kind::Color && (!name.starts_with("kRTT") || name.starts_with(INTERFACE)) && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| is_output(&TDesc::decode(&w))) {
+        real = size_shown(name);
+        let mut g = OUTPUT.lock();
+        g.retain(|x| x.0 != t);
+        g.push((t, name.into(), real));
+        crate::info!("render: textures: '{name}', as large as the game's output, is {:?} here", real.unwrap_or(crate::dispmode::output_size()));
+    }
+    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices, real }, missing, if name.is_empty() { "a texture" } else { name });
+}
+
+/// The interface's own layer, by its name.
+const INTERFACE: &str = "kRTT_UI";
+
+/// The textures that are as large as the game's output (`created`): the engine's objects, their names, how large their images are where that isn't what the engine knows.
+static OUTPUT: parking_lot::Mutex<Vec<(u64, String, Option<(u32, u32)>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// How large the image of the one named so is to be (`super::shown_at`). An interface that is drawn smaller is made so from its whole size, in one step (`resolve::Resolve::output`).
+fn size_shown(name: &str) -> Option<(u32, u32)> {
+    if name.starts_with(INTERFACE) && crate::pcsettings::ui_size() < 1.0 { None } else { super::shown_at() }
+}
+
+fn is_output(d: &TDesc) -> bool {
+    (d.width, d.height) == crate::dispmode::output_size() && d.levels() == 1 && d.layers() == 1
+}
+
+/// Whether the finished frame and the interface are as large as they are to be (`size_shown`), asked once a frame by the game's own thread: made anew where they aren't. Each is drawn whole in every frame, so
+/// that nothing is lost, and work under way keeps the old ones.
+pub fn shown() {
+    let mut g = OUTPUT.lock();
+    for (t, name, real) in g.iter_mut() {
+        let now = size_shown(name);
+        if *real == now {
+            continue;
+        }
+        *real = now;
+        let at = *t + DESCRIPTOR;
+        let (Some(im), Some(w)) = (images(), rd::<[u32; 8]>(at).filter(|w| is_output(&TDesc::decode(w)))) else { continue };
+        crate::hle::libs::fiber::with_room(|| {
+            im.forget(TDesc::decode(&w).base, 1);
+            // SAFETY: the engine's object, readable (above): its number's place, empty for the new one's.
+            unsafe { put_number(at, &agc::images::renumbered(&w, 0)) };
+            make_at(at, How { kind: Kind::Color, written: true, stencil: None, by_slices: false, real: now }, 0, name);
+        });
+        crate::info!("render: textures: '{name}' is {:?} from here on", now.unwrap_or(crate::dispmode::output_size()));
+    }
 }
 
 /// The descriptor of a texture object `tex` the engine changed (a streamed part raised or lowered):
@@ -186,7 +233,7 @@ fn renumber(tex: u64) {
 pub fn filed(tex: u64) {
     let resident = rd::<u32>(tex + 0x27c).unwrap_or(0) as u64;
     let missing = rd::<[u32; 8]>(tex + DESCRIPTOR).map_or(0, |w| first_loaded(&TDesc::decode(&w), resident));
-    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None, by_slices: false }, missing, "a texture file") else { return };
+    let Some(x) = make_at(tex + DESCRIPTOR, How { kind: Kind::Sampled, written: false, stencil: None, by_slices: false, real: None }, missing, "a texture file") else { return };
     if x.bytes() >= 48 << 20 {
         let t = &x.t;
         crate::info!("render: textures: a large one from a file: {} MiB, {}x{}, {} slices, {} levels ({} not there), format {}, {resident} bytes resident in {} parts", x.bytes() >> 20, t.width, t.height, x.layers, x.levels, x.drop, t.format, rd::<[u64; 2]>(tex + 0x70).map_or(0, |p| p[1].saturating_sub(p[0]) / 0x48));

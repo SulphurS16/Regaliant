@@ -288,12 +288,12 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         COUNTS[k].fetch_add(1, Relaxed);
         Ok(Vec::new())
     };
-    let (from, size) = ((f.tex.t.width, f.tex.t.height), f.size);
+    let (from, size) = (f.tex.size(0), f.size);
     super::upscale::for_generated(|with| {
         let frame = scene.is_none_or(|s| s.part == 0.0);
         // (A frame whose last pass wasn't seen has the last one's picture there.)
         let whole = !frame || with.bare_drawn();
-        let (Some(scene), true, Some((depth, motion, render)), Some(bare)) = (scene, whole, with.moved(), with.bare().filter(|b| (b.t.width, b.t.height) == from)) else {
+        let (Some(scene), true, Some((depth, motion, render)), Some(bare)) = (scene, whole, with.moved(), with.bare().filter(|b| b.size(0) == from)) else {
             s.last = None;
             *LAST.lock() = None;
             return none(1);

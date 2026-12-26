@@ -277,15 +277,23 @@ fn parse_uuid(buf: &[u8]) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The game's working set and the PC's memory in use and total, bytes.
+/// What of the PC's memory the game has in use, and the PC's in use and total, bytes. (What the game shares with the card has two views in this process, and Windows' working set
+/// counts each of its pages in both: 7.6 GB for 4.9 in 1-1. Counted once here, where Windows tells what is the process's alone: 11, and 10 since 22H2.)
 fn memory() -> (Option<u64>, Option<(u64, u64)>) {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     unsafe {
         let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        let ours = (GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0).then_some(c.WorkingSetSize as u64);
+        let mut e: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        e.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        let ours = if GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut e).cast(), e.cb) != 0 && e.PrivateWorkingSetSize != 0 {
+            let own = e.PrivateWorkingSetSize as u64;
+            Some(own + (e.WorkingSetSize as u64).saturating_sub(own) / 2)
+        } else {
+            (GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0).then_some(c.WorkingSetSize as u64)
+        };
         let mut m: MEMORYSTATUSEX = std::mem::zeroed();
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         let all = (GlobalMemoryStatusEx(&mut m) != 0).then_some((m.ullTotalPhys.saturating_sub(m.ullAvailPhys), m.ullTotalPhys));

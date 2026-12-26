@@ -21,6 +21,8 @@
   gives back what it no longer needs. Cards with 4 and 6 GB hold only what is in use.
 - At the same frame rate it takes about 40 percent less of the processor, so more is left for other
   programs.
+- The picture is sharper on screens below 4K, and so are menus and text.
+- The performance overlay no longer counts some of the game's memory twice.
 - The first start picks the settings that suit your graphics card and screen.
 - Field of View, Camera Distance and Depth of Field are new settings, in the game and in the launcher.
 - The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.

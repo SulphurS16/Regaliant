@@ -19,7 +19,7 @@
 
 use gpulayer::{Access, Refusal, Region, Showing};
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -54,6 +54,15 @@ fn sharpen() -> f32 {
 }
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+
+/// How large the window's pictures are, across in the upper half. 0: none yet.
+static INTO: AtomicU64 = AtomicU64::new(0);
+
+/// How large the window's pictures are.
+pub fn window() -> Option<(u32, u32)> {
+    let v = INTO.load(Relaxed);
+    (v != 0).then_some(((v >> 32) as u32, v as u32))
+}
 /// The window can't be drawn to: said once, the game goes on without.
 static NONE: AtomicBool = AtomicBool::new(false);
 /// Its surface takes HDR10 pictures.
@@ -263,7 +272,7 @@ impl Window {
         if self.seen.len() >= 4 {
             self.seen.remove(0);
         }
-        crate::info!("render: the window: a display buffer at {:#x}, {}x{} in format {}", tex.t.base, tex.t.width, tex.t.height, format.0);
+        crate::info!("render: the window: a display buffer at {:#x}, {}x{} in format {}", tex.t.base, tex.size(0).0, tex.size(0).1, format.0);
         self.seen.push((tex.clone(), view, slots));
         Ok(self.seen.len() - 1)
     }
@@ -274,11 +283,12 @@ impl Window {
         let gpu = super::gpu().ok_or("no device")?;
         let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the display buffer")?;
         let seen = self.place(&tex)?;
-        let (size, window) = ((tex.t.width, tex.t.height), (self.swap.width, self.swap.height));
+        let (size, window) = (tex.size(0), (self.swap.width, self.swap.height));
         let at = screen::place(size, window);
         let hdr = self.swap.hdr.map(|linear| if linear { screen::Hdr::Linear } else { screen::Hdr::Curve });
         if self.said != (size.0, size.1, window.0, window.1) {
             self.said = (size.0, size.1, window.0, window.1);
+            INTO.store((window.0 as u64) << 32 | window.1 as u64, Relaxed);
             crate::info!("render: the window: a picture of {}x{} into {}x{} at {}x{}+{}+{}", size.0, size.1, window.0, window.1, at.width, at.height, at.x, at.y);
         }
         let mut c = gpu.commands()?;
@@ -948,6 +958,51 @@ fn one(addr: u64, path: PathBuf, crop: Option<(u32, u32, u32, u32)>, half: bool,
     }
 }
 
+/// `slices` (control.rs), for the log: of every array of 64 slices and more that is in memory whole, how many of them hold anything, the last that does, how many of the 256 squares of each do in all, and how
+/// many slices changed since it was asked last.
+pub fn slices() -> Result<(), String> {
+    static BEFORE: Mutex<BTreeMap<u32, Vec<u64>>> = Mutex::new(BTreeMap::new());
+    const AT_ONCE: u32 = 16;
+    let (gpu, im) = super::gpu().zip(super::images()).ok_or("no device")?;
+    for tex in im.all() {
+        let (w, h) = tex.size(0);
+        let bpp = crate::render::pixelform::texel_bytes(tex.image.raw().1) as u64;
+        if tex.layers < 64 || tex.slices_there().is_some() || tex.kind == agc::images::Kind::Depth || bpp == 0 || w % 16 != 0 || h % 16 != 0 || w != h {
+            continue;
+        }
+        let (row, one) = (w as usize * bpp as usize, w as u64 * h as u64 * bpp);
+        let back = gpu.readback_buffer(one * AT_ONCE as u64)?;
+        let (mut sums, mut used, mut last, mut squares) = (Vec::new(), 0, None, 0);
+        for from in (0..tex.layers).step_by(AT_ONCE as usize) {
+            let n = AT_ONCE.min(tex.layers - from);
+            let mut c = gpu.commands()?;
+            c.image(&tex.image, Access::Work, Access::CopyFrom);
+            c.barriers();
+            c.copy_from_image(&tex.image, &Region { mip: 0, layer: from, layers: n, offset: [0, 0, 0], size: [w, h, 1] }, &back, 0, false);
+            c.image(&tex.image, Access::CopyFrom, Access::Work);
+            let done = gpu.submit(vec![c.finish()], &[], None)?;
+            if !gpu.wait(done) {
+                return Err("the card stopped answering".into());
+            }
+            for s in 0..n {
+                // SAFETY: the readback buffer, mapped, the card done with it.
+                let b = unsafe { std::slice::from_raw_parts(back.ptr().add((s as u64 * one) as usize), one as usize) };
+                let sum = b.chunks_exact(8).fold(0u64, |a, x| (a ^ u64::from_le_bytes(x.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23));
+                let (side, wide) = (h as usize / 16, row / 16);
+                let full = (0..256).filter(|q| (0..side).any(|y| b[(q / 16 * side + y) * row + q % 16 * wide..][..wide].iter().any(|&v| v != 0))).count();
+                if full != 0 {
+                    (used, last, squares) = (used + 1, Some(from + s), squares + full);
+                }
+                sums.push(sum);
+            }
+        }
+        let before = BEFORE.lock().insert(tex.first, sums.clone());
+        let changed = before.map(|b| b.iter().zip(&sums).filter(|(a, b)| a != b).count());
+        crate::info!("render: slices: the {w}x{h} of {} in format {} at {:#x}: {used} hold something, the last {last:?}, {squares} of their squares; changed since: {changed:?}", tex.layers, tex.t.format, tex.t.base);
+    }
+    Ok(())
+}
+
 /// Level 0, slice 0 of the image at `addr`, read back: its bytes, format, size.
 fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
     let gpu = super::gpu().ok_or("no device")?;
@@ -960,7 +1015,7 @@ fn read(addr: u64) -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
         }
     });
     let tex = super::images().and_then(|im| im.at(addr)).ok_or("the engine made no texture at the buffer")?;
-    let (w, h) = (tex.t.width, tex.t.height);
+    let (w, h) = tex.size(0);
     let format = tex.image.raw().1;
     let bpp = crate::render::pixelform::texel_bytes(format).max(1) as u64;
     let bytes = w as u64 * h as u64 * bpp;

@@ -350,7 +350,7 @@ impl Resolve {
         }
         self.let_go(images);
         let base = self.tables(space)?.guest + IMAGES;
-        let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None, by_slices: false }, 0);
+        let own = |k: u64, kind: Kind| images.make(&turned(&n.words, base + k * 0x1000, output, 0), How { kind, written: true, stencil: None, by_slices: false, real: None }, 0);
         let (up, composite) = (own(0, Kind::Color)?, own(1, Kind::Color)?);
         let words = turned(&n.words, up.t.base, output, up.first);
         self.larger = Some(Larger { render: n.size, output, up, composite, tiles: None, words, result: 0, into: 0 });
@@ -583,7 +583,7 @@ impl Resolve {
         let (tw, th) = tile(l.output);
         if l.tiles.is_none() {
             let base = tables.guest + IMAGES + 2 * 0x1000;
-            let x = images.make(&turned(&small, base, (tw, th), 0), How { kind: Kind::Color, written: true, stencil: None, by_slices: false }, 0).ok()?;
+            let x = images.make(&turned(&small, base, (tw, th), 0), How { kind: Kind::Color, written: true, stencil: None, by_slices: false, real: None }, 0).ok()?;
             let w = turned(&small, base, (tw, th), x.first);
             l.tiles = Some((x, w));
         }
@@ -634,22 +634,24 @@ impl Resolve {
         Some(Around { first: Some(Behind { work: c.finish(), held: vec![from, tiles, l.up.clone(), l.composite.clone()], comes: Comes::Again }), before: None, after: Some(Snapshot::own(&list)) })
     }
 
-    /// The interface's layer `w` drawn at `interface` of its size: the work, and the descriptor of what it goes into.
-    fn smaller(&mut self, images: &Images, w: &[u32; 8], interface: f32) -> Option<(Behind, [u32; 8])> {
+    /// The interface's layer `w` drawn at `interface` of its size, as large as the frame it goes over (`into`): the work, and the descriptor of what it goes into.
+    fn smaller(&mut self, images: &Images, w: &[u32; 8], interface: f32, into: (u32, u32)) -> Option<(Behind, [u32; 8])> {
         let from = found(images, w)?;
-        let size = (from.t.width, from.t.height);
-        if self.layer.as_ref().is_none_or(|l| (l.0.t.width, l.0.t.height) != size) {
+        // (Its own, where it is smaller than the engine knows: the program goes by points.)
+        let (size, told) = (from.size(0), (from.t.width, from.t.height));
+        if self.layer.as_ref().is_none_or(|l| (l.0.size(0), l.0.t.width, l.0.t.height) != (into, told.0, told.1)) {
             let base = self.tables.as_ref()?.guest + IMAGES + 3 * 0x1000;
             images.forget(base, 0x1000);
-            let x = images.make(&turned(w, base, size, 0), How { kind: Kind::Color, written: true, stencil: None, by_slices: false }, 0).ok()?;
-            let words = turned(w, base, size, x.first);
+            let how = How { kind: Kind::Color, written: true, stencil: None, by_slices: false, real: (into != told).then_some(into) };
+            let x = images.make(&turned(w, base, told, 0), how, 0).ok()?;
+            let words = turned(w, base, told, x.first);
             self.layer = Some((x, words));
         }
         let (to, words) = self.layer.clone()?;
         let n = number(w);
         let mut c = self.gpu.commands().ok()?;
         c.label("the interface, smaller");
-        c.compute(&self.small, &[size.0, size.1, (1.0 / interface.max(0.1)).to_bits(), if n != 0 { n } else { from.first }, to.first], size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        c.compute(&self.small, &[size.0, size.1, into.0, into.1, (1.0 / interface.max(0.1)).to_bits(), if n != 0 { n } else { from.first }, to.first], into.0.div_ceil(8), into.1.div_ceil(8), 1);
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
@@ -667,13 +669,14 @@ impl Resolve {
         let layer = found(images, w)?;
         let n = number(w);
         let layer = (layer.clone(), if n != 0 { n } else { layer.first });
-        if self.generated.bare.as_ref().is_none_or(|b| (b.size, b.format) != (size, format)) {
+        if self.generated.bare.as_ref().is_none_or(|b| (b.size, b.format, b.picture.real) != (size, format, shown.real)) {
             self.generated.bare = None;
             images.forget(base, 2 * 0x1000);
-            let how = || How { kind: Kind::Color, written: true, stencil: None, by_slices: false };
+            let how = || How { kind: Kind::Color, written: true, stencil: None, by_slices: false, real: None };
             let mut t = turned(template, base, size, 0);
             t[1] = t[1] & !(0x1FF << 20) | (format as u32 & 0x1FF) << 20;
-            let picture = images.make(&t, how(), 0).ok()?;
+            // (As large as the frame's own image.)
+            let picture = images.make(&t, How { real: shown.real, ..how() }, 0).ok()?;
             let small = turned(w, base + 0x1000, (8, 8), 0);
             let empty = images.make(&small, how(), 0).ok()?;
             let words = turned(w, base + 0x1000, (8, 8), empty.first);
@@ -728,7 +731,8 @@ impl Resolve {
         let mut first = None;
         if interface < 1.0 {
             let w: [u32; 8] = p[0x20 / 4..0x40 / 4].try_into().unwrap();
-            if let Some((b, w)) = self.smaller(images, &w, interface) {
+            let frame = Gfx::of(r).ok().and_then(|g| g.colors[0]).and_then(|c| images.target_at(c.base, c.width, c.height, Kind::Color));
+            if let Some((b, w)) = frame.and_then(|x| self.smaller(images, &w, interface, x.size(0))) {
                 p[0x20 / 4..0x40 / 4].copy_from_slice(&w);
                 (first, any) = (Some(b), true);
             }

@@ -306,6 +306,9 @@ pub struct Spec {
     /// Wave64 (else wave32): lane numbering for cross-lane operations.
     pub wave64: bool,
     pub ps_input_addr: u32,
+    /// How much larger the target is for the program than it is here, across and down, as floats' bits: its place in it is
+    /// multiplied by that. 0: as it is.
+    pub place: [u32; 2],
     pub ps_inputs: Vec<PsInput>,
     /// Fragment barycentrics and per-vertex inputs are available
     /// (VK_KHR_fragment_shader_barycentric): the barycentric VGPRs hold the
@@ -4843,6 +4846,7 @@ mod tests {
             code_base: 0x1000,
             wave64: true,
             ps_input_addr: 0,
+            place: [0; 2],
             ps_inputs: Vec::new(),
             barycentric: false,
             bary_gs: false,

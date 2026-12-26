@@ -27,6 +27,7 @@ pub fn frame() {
     if base() == 0 {
         return;
     }
+    crate::render::textures::shown();
     // SAFETY: the game's own places, read as it reads them itself.
     let busy = unsafe {
         let l: u64 = rd(base() + LEVELS);

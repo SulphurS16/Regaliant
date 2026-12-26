@@ -91,7 +91,11 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             tr.to_u(c)?
                         }
                         8..=10 => {
-                            let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
+                            let mut c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
+                            if let Some(&larger) = tr.spec.place.get(bit - 8).filter(|&&k| k != 0) {
+                                let k = tr.f(f32::from_bits(larger));
+                                c = e(tr.b.f_mul(tr.t.f32, None, c, k))?;
+                            }
                             tr.to_u(c)?
                         }
                         // POS_W_FLOAT holds the clip-space W (the view depth
