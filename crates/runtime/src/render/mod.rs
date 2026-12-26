@@ -570,10 +570,10 @@ pub fn init() {
             if c.name.is_empty() || p.gpu.table_size() < rdna::translate::native::NUMBERS_IMAGE_ENTRIES || p.gpu.samplers_size() < rdna::translate::native::NUMBERS_SAMPLER_ENTRIES {
                 crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
             }
-            // (Where the card has little memory for us its large arrays have memory for the slices that hold something, whatever small pages cost there: 450 MiB of the lamps' shadows and the effects' pictures
-            // are never filled. A card with more has them whole: read in small pages 8-1's scenery took longer, AGC.md 34.)
+            // (Where the card has little memory for us its large arrays have memory for the slices that hold something, whatever small pages cost there: most of the lamps' shadows, the effects' pictures and
+            // the light probes, 1.2 GiB in all, are never filled. A card with more has them whole: read in small pages 8-1's scenery took longer, AGC.md 34.)
             if std::env::var_os("GPU_PAGES_MOST").is_none() && p.gpu.memory_share().is_some_and(|m| m.1 < buffers::LITTLE) {
-                gpulayer::PAGES_MOST.store(1 << 30, std::sync::atomic::Ordering::Relaxed);
+                gpulayer::PAGES_MOST.store(2 << 30, std::sync::atomic::Ordering::Relaxed);
             }
             p.space.watch(Box::new(crate::sections::written));
             p.space.in_use(Box::new(memory::in_use));
@@ -751,6 +751,7 @@ pub fn status() -> String {
     s += &gpu().map(|g| format!("    render: the memory: {}\n", g.memory_told())).unwrap_or_default();
     s += &textures::shared();
     s += &images().map(|i| format!("    render: the memory: files' textures by their longer side now: {}\n", i.files())).unwrap_or_default();
+    s += &images().map(|i| i.kinds(12).iter().map(|l| format!("    render: the memory: files' textures {l}\n")).collect::<String>()).unwrap_or_default();
     s += &images().map(|i| i.largest(24).iter().map(|l| format!("    render: the memory: images {l}\n")).collect::<String>()).unwrap_or_default();
     s += &makers::status();
     s += &contexts::status();

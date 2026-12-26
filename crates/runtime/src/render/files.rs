@@ -6,6 +6,7 @@
 //!   pixels in from the loaded file; lowering it decommits the parts above.
 //! - eboot+0x8fedc0 puts a texture file into a slice of a texture array the engine made before (the particle and light-gobo arrays): read
 //!   straight into the slice when the formats match, else into a buffer and converted into it by the library's tiler.
+//! - eboot+0x901110 gives back the memory of a slice whose slot is free again (`TextureArrayManager`, 0xac4e00: once the card is done with it; 0x901030 takes it when a slot is used).
 //!
 //! Each calls the game's own, then tells `textures` what came or went.
 //!
@@ -15,8 +16,8 @@
 use crate::hle::libs::fiber::with_room;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Textures made from files; parts raised, bytes; parts lowered; files put into a slice of an array.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Textures made from files; parts raised, bytes; parts lowered; files put into a slice of an array; such slices given up.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn rd<T: Copy>(a: u64) -> Option<T> {
     // SAFETY: readable memory of the game's.
@@ -56,6 +57,18 @@ extern "sysv64" fn into_pool(pool: u64, stream: u64, slice: i32, desc: u64) {
     }
 }
 
+/// The engine gives slot `slice` of the texture array `pool` its memory back: what was in it is gone, and the card is done with it.
+extern "sysv64" fn slot_gone(pool: u64, slice: i32) {
+    let Some(game) = own::slot_gone() else { return };
+    game(pool, slice);
+    let Some(kind) = rd::<u8>(pool + 0x61) else { return };
+    let faces = if kind & 3 == 1 { 6 } else { 1 };
+    if slice >= 0 {
+        with_room(|| super::textures::out_of_pool(pool, slice as u32 * faces, faces));
+        COUNTS[5].fetch_add(1, Relaxed);
+    }
+}
+
 extern "sysv64" fn set_chunk(tex: u64, k: i32) {
     let Some(game) = own::set_chunk() else { return };
     let before = rd::<i32>(tex + 0xb8);
@@ -76,11 +89,12 @@ extern "sysv64" fn set_chunk(tex: u64, k: i32) {
 
 pub fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Relaxed);
-    format!("    render: textures from files: {} made, {} put into a slice of an array; parts raised {} ({} MiB), lowered {}\n", c(0), c(4), c(1), c(2) >> 20, c(3))
+    format!("    render: textures from files: {} made, {} put into a slice of an array, {} slices given up; parts raised {} ({} MiB), lowered {}\n", c(0), c(4), c(5), c(1), c(2) >> 20, c(3))
 }
 
 crate::own::own! {
     from_file (also): 0x8fe750, fn(u64, u64, u64, u64) -> u64, from_file;
     set_chunk (also): 0x901330, fn(u64, i32), set_chunk;
     into_pool (also): 0x8fedc0, fn(u64, u64, i32, u64), into_pool;
+    slot_gone (also): 0x901110, fn(u64, i32), slot_gone;
 }

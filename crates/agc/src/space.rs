@@ -897,12 +897,16 @@ impl Space {
         self.find(guest)?.import.grown.lock().as_ref().map(|g| g.has)
     }
 
-    /// The first `upto` bytes of it have, from now on; how many it is then.
-    pub fn grow(&self, guest: u64, upto: u64) -> Result<u64, Said> {
+    /// The first `upto` bytes of it have, from now on; how many it is then. `clean`: what comes is zeros before the next submission, for memory nothing under way uses yet.
+    pub fn grow(&self, guest: u64, upto: u64, clean: bool) -> Result<u64, Said> {
         let p = self.find(guest).ok_or("nothing is there")?;
         let mut g = p.import.grown.lock();
         let g = g.as_mut().ok_or("it has all of its memory")?;
+        let had = g.has;
         self.gpu.more(&p.import.buffer, g, upto)?;
+        if clean && g.has > had {
+            self.pending.lock().zeros.push((p.import.clone(), had, g.has - had));
+        }
         Ok(g.has)
     }
 

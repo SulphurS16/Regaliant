@@ -96,6 +96,7 @@ pub fn tick() {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     if let Some(im) = super::images() {
+                        im.settle(std::time::Duration::from_secs(1));
                         im.tidy();
                     }
                 }

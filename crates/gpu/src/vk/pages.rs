@@ -252,6 +252,34 @@ impl Gpu {
         Ok(i)
     }
 
+    /// Nothing is behind these slices of an image in pages from now on, before their `Pages` are dropped: whatever still comes there reads zeros and writes nowhere, never what the pages hold by then.
+    /// Err: they keep them (an image whose slices have their smallest levels in one place all together can't give a slice's back).
+    pub fn empty_image(&'static self, i: &Image, slices: Range<u32>) -> Result<(), String> {
+        let p = i.paged.as_ref().ok_or("an image whose memory doesn't come in pages")?;
+        let (mips, slices) = (i.desc.mips.max(1), slices.start..slices.end.min(i.desc.layers.max(1)));
+        let ends = mips > p.tail && p.tail_bytes > 0;
+        if ends && p.tail_once {
+            return Err("one tail for all slices".into());
+        }
+        let mut tails = p.tails.lock();
+        let binds: Vec<vk::SparseImageMemoryBind> = slices
+            .clone()
+            .flat_map(|s| (0..mips.min(p.tail)).map(move |m| (m, s)))
+            .map(|(m, s)| {
+                vk::SparseImageMemoryBind::default()
+                    .subresource(vk::ImageSubresource { aspect_mask: p.aspect, mip_level: m, array_layer: s })
+                    .extent(vk::Extent3D { width: (i.desc.width >> m).max(1), height: (i.desc.height >> m).max(1), depth: 1 })
+            })
+            .collect();
+        let opaque: Vec<vk::SparseMemoryBind> =
+            slices.clone().filter(|_| ends).map(|s| vk::SparseMemoryBind::default().resource_offset(p.tail_at + s as u64 * p.tail_stride).size(p.tail_bytes)).collect();
+        self.lay_image(i, &binds, &opaque)?;
+        if ends {
+            slices.for_each(|s| tails[s as usize] = false);
+        }
+        Ok(())
+    }
+
     /// `n` pages of kind `ty`.
     fn pages(&'static self, ty: u32, n: u32) -> Result<Pages, String> {
         let mut p = Pages { gpu: self, runs: Vec::new() };
@@ -411,8 +439,19 @@ impl Gpu {
                 done += count;
             }
         }
-        let images = [vk::SparseImageMemoryBindInfo::default().image(i.raw).binds(&binds)];
-        let ends_of = [vk::SparseImageOpaqueMemoryBindInfo::default().image(i.raw).binds(&opaque)];
+        let t = Instant::now();
+        self.lay_image(i, &binds, &opaque)?;
+        if t.elapsed() > Duration::from_millis(8) {
+            gpu_log!(0, "{} pages put behind an image took {:.1} ms", n, t.elapsed().as_secs_f64() * 1e3);
+        }
+        ends.iter().for_each(|&s| tails[s as usize] = true);
+        Ok(pages)
+    }
+
+    /// Tells the driver what lies behind an image in pages, and waits until that is so.
+    fn lay_image(&'static self, i: &Image, binds: &[vk::SparseImageMemoryBind], opaque: &[vk::SparseMemoryBind]) -> Result<(), String> {
+        let images = [vk::SparseImageMemoryBindInfo::default().image(i.raw).binds(binds)];
+        let ends_of = [vk::SparseImageOpaqueMemoryBindInfo::default().image(i.raw).binds(opaque)];
         let mut info = vk::BindSparseInfo::default();
         if !binds.is_empty() {
             info = info.image_binds(&images);
@@ -420,8 +459,7 @@ impl Gpu {
         if !opaque.is_empty() {
             info = info.image_opaque_binds(&ends_of);
         }
-        let t = Instant::now();
-        // SAFETY: an image made for it, whole pages inside it, memory of ours that nothing uses; the call waited for.
+        // SAFETY: an image made for it, whole pages inside it, memory of ours that nothing uses, or none; the call waited for.
         unsafe {
             let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
             let r = self.binding(|q| self.dev.queue_bind_sparse(q, &[info], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
@@ -429,13 +467,8 @@ impl Gpu {
             if r == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.lost();
             }
-            err("pages put behind an image", r)?;
+            err("pages put behind an image", r)
         }
-        if t.elapsed() > Duration::from_millis(8) {
-            gpu_log!(0, "{} pages put behind an image took {:.1} ms", n, t.elapsed().as_secs_f64() * 1e3);
-        }
-        ends.iter().for_each(|&s| tails[s as usize] = true);
-        Ok(pages)
     }
 }
 

@@ -234,8 +234,8 @@ pub(super) struct All {
     stuck: bool,
     /// How often one waited because something wrote to it.
     busy: u64,
-    /// Those with a part of their memory (`PARTLY`): address and size; what of them is being looked at, and since when.
-    partly: Vec<(u64, u64)>,
+    /// Those with a part of their memory: address and size, and whether they are looked at (`PARTLY`; the light probes' table isn't, `probes` knows what it needs); what of them is being looked at, and since when.
+    partly: Vec<(u64, u64, bool)>,
     look: Option<(gpulayer::Buffer, u64, Vec<u64>)>,
     /// No more of them, why, and since when: asked again after `LATER`, an area later there may be room.
     full: Option<(String, Instant)>,
@@ -532,17 +532,17 @@ impl All {
         }
     }
 
-    /// A list with an eighth of its memory. None: not on this card.
-    fn part(&mut self, space: &agc::space::Space, size: u64) -> Option<u64> {
+    /// A list with an eighth of its memory (`looked`: `watch` gives it more; else with its first MiB). None: not on this card.
+    fn part(&mut self, space: &agc::space::Space, size: u64, looked: bool) -> Option<u64> {
         let at = crate::mem::MEM.lock().alloc_addresses(FROM, UPTO, size, false, "the card's own buffers").ok()?;
-        if let Err(e) = space.own_part(at, size, (size / 8).max(4 << 20)) {
+        if let Err(e) = space.own_part(at, size, if looked { (size / 8).max(4 << 20) } else { 1 << 20 }) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| crate::info!("render: buffers: the longest lists have all of their memory: {e}"));
             crate::mem::MEM.lock().free_addresses(at, size);
             return None;
         }
         END.fetch_max(at + size, Relaxed);
-        self.partly.push((at, size));
+        self.partly.push((at, size, looked));
         Some(at)
     }
 
@@ -561,14 +561,14 @@ impl All {
             for (k, &at) in of.iter().enumerate() {
                 let used = words.chunks(AT.len() * WORDS as usize / 4).nth(k).is_some_and(|w| w.iter().any(|&w| w != 0));
                 let Some(has) = space.has(at).filter(|_| used) else { continue };
-                match space.grow(at, has * 2) {
+                match space.grow(at, has * 2, false) {
                     Ok(now) => crate::info!("render: buffers: the list at {at:#x} has {} MiB from now on, half of {} were in use", now >> 20, has >> 20),
                     Err(e) => crate::warn!("render: buffers: the list at {at:#x} can't grow: {e}"),
                 }
             }
             return;
         }
-        let of: Vec<(u64, u64)> = self.partly.iter().filter_map(|&(at, size)| Some((at, space.has(at).filter(|&h| h < size)?))).collect();
+        let of: Vec<(u64, u64)> = self.partly.iter().filter(|x| x.2).filter_map(|&(at, size, _)| Some((at, space.has(at).filter(|&h| h < size)?))).collect();
         if of.is_empty() {
             return;
         }
@@ -592,7 +592,7 @@ impl All {
             Ok((back, n)) => self.look = Some((back, n, of.iter().map(|x| x.0).collect())),
             Err(e) => {
                 crate::warn!("render: buffers: the longest lists can't be looked at any more: {e}");
-                self.partly.clear();
+                self.partly.iter_mut().for_each(|x| x.2 = false);
             }
         }
     }
@@ -602,6 +602,7 @@ impl All {
         let Some(space) = super::space() else { return };
         if let Some(k) = self.partly.iter().position(|x| x.0 == at) {
             self.partly.swap_remove(k);
+            super::probes::table_gone(at);
             space.unmap(at, size);
             crate::mem::MEM.lock().free_addresses(at, size);
             return;
@@ -921,7 +922,12 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     g.wake();
     let kind = if fixed { STAYS } else { WRITTEN };
     let part = PARTLY.contains(&maker) && size >= 12 << 20 && part_on();
-    let at = match part.then(|| g.part(space, size)).flatten().map_or_else(|| g.place(space, maker, size, small, kind), Ok) {
+    let probes = super::probes::is_table(maker, size);
+    let own = (part || probes).then(|| g.part(space, size, part)).flatten();
+    if let Some(at) = own.filter(|_| probes) {
+        super::probes::table_made(at);
+    }
+    let at = match own.map_or_else(|| g.place(space, maker, size, small, kind), Ok) {
         Ok(at) => at,
         Err(e) => {
             crate::warn!("render: buffers: no more of the card's own memory for the game's buffers, the next ones are made in shared memory: {e}");

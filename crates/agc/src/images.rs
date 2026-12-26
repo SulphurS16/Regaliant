@@ -291,6 +291,15 @@ pub struct How {
     pub real: Option<(u32, u32)>,
 }
 
+/// The books of an array whose slices get their memory one by one.
+struct Slices {
+    /// Whether each has memory, and whether it is in use (`Tex::bring`, `Tex::leave`).
+    there: Vec<bool>,
+    wanted: Vec<bool>,
+    /// The memory, a step of slices each.
+    pages: Vec<(std::ops::Range<u32>, Pages)>,
+}
+
 /// Slices get their memory so many at a time: the driver takes milliseconds each time it is told. Large ones (the lamps' shadows, 4 MiB each) fewer.
 const SLICES: u32 = 8;
 const LARGE: (u64, u32) = (4 << 20, 2);
@@ -376,7 +385,7 @@ pub struct Tex {
     /// The smaller image this one grew from: the entries of the levels it holds are still its own.
     under: Option<Arc<Tex>>,
     /// Which slices have memory, and that memory, where it comes slice by slice.
-    slices: Option<Mutex<(Vec<bool>, Vec<Pages>)>>,
+    slices: Option<Mutex<Slices>>,
     /// Its first pixels came.
     filled: AtomicBool,
     /// Its maker's descriptor (its number's place empty).
@@ -423,13 +432,13 @@ impl Tex {
 
     /// The card's memory it takes, with the smaller images it grew from.
     pub fn bytes(&self) -> u64 {
-        let slices = self.slices.as_ref().map_or(0, |s| s.lock().1.iter().map(|p| p.bytes()).sum());
+        let slices = self.slices.as_ref().map_or(0, |s| s.lock().pages.iter().map(|p| p.1.bytes()).sum());
         self.image.bytes() + slices + self.under.as_ref().map_or(0, |u| u.bytes())
     }
 
     /// How many of its slices have memory, where that comes slice by slice.
     pub fn slices_there(&self) -> Option<usize> {
-        self.slices.as_ref().map(|s| s.lock().0.iter().filter(|x| **x).count())
+        self.slices.as_ref().map(|s| s.lock().there.iter().filter(|x| **x).count())
     }
 
     /// Memory for slices [first, first + n), where it comes slice by slice. Those of a depth target, and of what programs fill bit by bit, are cleared, ahead of what is submitted from now on: what was
@@ -440,13 +449,18 @@ impl Tex {
         let each = self.image.desc.width as u64 * self.image.desc.height as u64 * self.image.desc.format.bytes() as u64;
         let step = if self.kind == Kind::Depth && each >= LARGE.0 { LARGE.1 } else { SLICES };
         let (from, to) = (first / step * step, (first + n).next_multiple_of(step).min(self.layers));
+        g.wanted[first as usize..(first + n).min(self.layers) as usize].fill(true);
         let mut k = from;
         while k < to {
-            let end = (k..to).find(|&j| g.0[j as usize]).unwrap_or(to);
+            let end = (k..to).find(|&j| g.there[j as usize]).unwrap_or(to);
             if end > k {
-                let p = self.image.gpu().fill_image(&self.image, 0..self.levels, k..end)?;
-                g.1.push(p);
-                (k..end).for_each(|j| g.0[j as usize] = true);
+                // (Step by step, as they go again: `leave`.)
+                for a in (k..end).step_by(step as usize) {
+                    let b = (a + step).min(end);
+                    let p = self.image.gpu().fill_image(&self.image, 0..self.levels, a..b)?;
+                    g.pages.push((a..b, p));
+                    g.there[a as usize..b as usize].fill(true);
+                }
                 if self.kind == Kind::Depth || self.storage && !self.image.desc.format.is_block() {
                     self.image.gpu().soon(|c| {
                         c.image(&self.image, Access::Work, Access::CopyTo);
@@ -463,6 +477,21 @@ impl Tex {
         Ok(())
     }
 
+    /// `Images::settle`: the steps slices [first, first + n) lie in, where nothing of them is in use, have no memory any more.
+    fn empty(&self, first: u32, n: u32) {
+        let Some(s) = &self.slices else { return };
+        let g = &mut *s.lock();
+        let (there, wanted) = (&mut g.there, &g.wanted);
+        g.pages.retain(|(r, _)| {
+            let of = r.start as usize..r.end as usize;
+            let stays = r.start >= first + n || r.end <= first || wanted[of.clone()].iter().any(|w| *w) || self.image.gpu().empty_image(&self.image, r.clone()).is_err();
+            if !stays {
+                there[of].fill(false);
+            }
+            stays
+        });
+    }
+
     /// Which of slices [first, first + n) a clear has to clear: where they get their memory one by one, those without read as zeros already (`zero`: so are they to be); else they get it now.
     pub fn to_clear(&self, first: u32, n: u32, zero: bool) -> Vec<(u32, u32)> {
         let Some(s) = &self.slices else { return vec![(first, n)] };
@@ -470,7 +499,7 @@ impl Tex {
             return vec![(first, n)];
         }
         let g = s.lock();
-        (first..(first + n).min(self.layers)).filter(|&k| g.0[k as usize]).map(|k| (k, 1)).collect()
+        (first..(first + n).min(self.layers)).filter(|&k| g.there[k as usize]).map(|k| (k, 1)).collect()
     }
 
     /// The size of level `mip`.
@@ -655,6 +684,8 @@ pub struct Images {
     _none: Option<Slots>,
     /// Images made, failed; levels uploaded, bytes; descriptors found no image for; images let go; grown, shrunk; targets found that had been given up, targets not found of their size; moved.
     pub counts: [AtomicU64; 11],
+    /// Slices given up, since when (`leave`).
+    leaving: Mutex<Vec<(std::time::Instant, Arc<Tex>, u32, u32)>>,
     /// How often what can be drawn into was made, replaced or let go (`version`).
     version: AtomicU64,
     /// How many of their largest levels textures from files are made without (test runs beside other
@@ -667,9 +698,11 @@ pub struct Images {
 }
 
 /// How many of its largest levels texture `t` is made without where `drop` are to go: none of what the card
-/// writes, of volumes, of small ones. And as many as it takes for no more than `most` bytes (0: whatever it is).
+/// writes, of volumes, of small ones. And as many as it takes for no more than `most` bytes (0: whatever it is), where that is little one of a cube of 512 texels too: what shines reflects some seventy
+/// of them in a place, 2 MiB each.
 fn left_out(t: &TDesc, written: bool, drop: u32, most: u64) -> u32 {
     let stays = |drop: u32| written || t.three_d() || t.levels() <= drop + 2 || (t.width >> drop).min(t.height >> drop) < 64;
+    let drop = if most > 0 && t.cube() && t.width >= 512 { drop.max(1) } else { drop };
     let mut drop = if stays(drop) { 0 } else { drop };
     if let (Some(f), true) = (format_of(t.format), most > 0) {
         // (Four thirds of the largest level it has, for each slice. A block of a compressed one is 4x4 texels.)
@@ -688,13 +721,29 @@ impl Images {
         if none.is_none() {
             gpu::say(1, "images: the table's first entries were taken before: a descriptor without a number may name an image");
         }
-        Images { gpu, by_base: Mutex::new(BTreeMap::new()), past: Default::default(), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), version: Default::default(), without: Default::default(), most: Default::default(), packs: Default::default() }
+        Images { gpu, by_base: Mutex::new(BTreeMap::new()), past: Default::default(), by_stencil: Mutex::new(BTreeMap::new()), _none: none, counts: Default::default(), leaving: Default::default(), version: Default::default(), without: Default::default(), most: Default::default(), packs: Default::default() }
     }
 
     /// Changes whenever a target is made, replaced or let go: what `target_at` said before is right as long as this, read
     /// before it, stays.
     pub fn version(&self) -> u64 {
         self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Nothing is in slices [first, first + n) of `x` any more, and the card is done with what was (the engine gives their memory back): so does the image, a little later (`settle`), step by step, where
+    /// nothing else of a step is in use. Whoever keeps a view into it asks anew (`version`): what is drawn there next wants memory again. (Without that a state the recorder had kept drew a lamp's shadow
+    /// into pages that were the driver's by then, and the card was lost: run 20261226-170717.)
+    pub fn leave(&self, x: &Arc<Tex>, first: u32, n: u32) {
+        let Some(s) = &x.slices else { return };
+        s.lock().wanted[first.min(x.layers) as usize..(first + n).min(x.layers) as usize].fill(false);
+        self.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.leaving.lock().push((std::time::Instant::now(), x.clone(), first, n));
+    }
+
+    /// What was left at least `after` ago and hasn't been wanted since has no memory from now on. (The driver may take milliseconds to be told: on a thread nobody waits for.)
+    pub fn settle(&self, after: std::time::Duration) {
+        let l: Vec<_> = self.leaving.lock().extract_if(.., |l| l.0.elapsed() >= after).collect();
+        l.iter().for_each(|(_, x, first, n)| x.empty(*first, *n));
     }
 
     /// (With the images held.)
@@ -1132,13 +1181,20 @@ impl Images {
             recast,
         };
         // (Not of small ones: each slice's smallest levels take pages of their own.)
-        let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && drop == 0 && t.width.min(t.height) >= if levels == 1 { 256 } else { 512 };
+        let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && t.width.min(t.height) >> drop >= if levels == 1 { 256 } else { 512 };
         let less = |e| if depth { Err(e) } else { self.gpu.image_in_pages(&ImageDesc { usage: usage::SAMPLED, recast: false, ..d }) };
         let in_pages = by_slices.then(|| self.gpu.image_in_pages(&d).or_else(less)).and_then(|r| {
             // (Not on this device: all slices at once.)
             r.inspect_err(|e| gpu::say(0, &format!("images: an array of {layers} slices whole: {e}"))).ok()
         });
-        let slices = in_pages.as_ref().map(|_| Mutex::new((vec![false; layers as usize], Vec::new())));
+        if by_slices && in_pages.is_none() && !depth {
+            // (And where the card has little memory without the largest levels of so many pictures.)
+            let less = left_out(t, false, drop, self.most.load(Relaxed));
+            if less > drop {
+                return self.make_tex(w, t, How { by_slices: false, ..how }, at, less);
+            }
+        }
+        let slices = in_pages.as_ref().map(|_| Mutex::new(Slices { there: vec![false; layers as usize], wanted: vec![false; layers as usize], pages: Vec::new() }));
         let image = match in_pages.map_or_else(|| self.gpu.image(&d), Ok) {
             Ok(i) => i,
             // (A device that can't write a compressed image's blocks: read only.)
@@ -1244,6 +1300,19 @@ impl Images {
         l.iter().rev().map(|(w, (n, b))| format!("{w}: {n} with {} MiB", b >> 20)).collect::<Vec<_>>().join(", ")
     }
 
+    /// The files' textures that hold the most, `n` kinds of them: as large as they are now, of how large, format, levels, slices, how many and their bytes, and where one lies.
+    pub fn kinds(&self, n: usize) -> Vec<String> {
+        let mut l = std::collections::BTreeMap::<(u32, u32, u32, u32, u16, u32, u32), (u32, u64, u64)>::new();
+        for x in self.all().iter().filter(|x| !x.written && !x.target) {
+            let (d, t) = (&x.image.desc, &x.t);
+            let e = l.entry((d.width, d.height, t.width, t.height, t.format, x.levels, x.layers)).or_default();
+            *e = (e.0 + 1, e.1 + x.bytes(), t.base);
+        }
+        let mut l: Vec<_> = l.into_iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+        l.iter().take(n).map(|((w, h, ow, oh, f, m, s), (k, b, at))| format!("{w}x{h} of {ow}x{oh}, format {f}, {m} levels, {s} slices: {k} with {} MiB, one at {at:#x}", b >> 20)).collect()
+    }
+
     pub fn line(&self) -> String {
         let c = |i: usize| self.counts[i].load(Relaxed);
         let (mut live, mut looks, mut bytes) = (0, 0, [0u64; 2]);
@@ -1301,6 +1370,9 @@ mod tests {
         assert!(format_of(large.format).is_some_and(|f| f.is_block() && f.bytes() == 16));
         assert_eq!([0, 400 << 20, 96 << 20, 48 << 20].map(|most| left_out(&large, false, 0, most)), [0, 0, 1, 2]);
         assert_eq!((left_out(&t(2048, 2048, 1, 12), false, 0, 96 << 20), left_out(&t(2048, 2048, 1, 12), false, 1, 96 << 20)), (0, 1));
+        // (A reflection's cube loses one where the card has little memory, a small one doesn't.)
+        let cube = |side: u32, levels: u32| TDesc { ty: 11, ..t(side, side, 6, levels) };
+        assert_eq!([(512, 7, 96), (512, 7, 0), (256, 6, 96)].map(|(side, levels, most)| left_out(&cube(side, levels), false, 0, most << 20)), [1, 0, 0]);
         // What the card writes and what has one level stay whole.
         assert_eq!((left_out(&large, true, 0, 96 << 20), left_out(&t(4096, 4096, 15, 1), false, 0, 96 << 20)), (0, 0));
     }
