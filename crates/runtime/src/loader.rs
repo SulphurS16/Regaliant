@@ -430,6 +430,9 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     let mut stats = PatchStats::default();
     let image = unsafe { std::slice::from_raw_parts_mut(m.base as *mut u8, m.size as usize) };
     let (img, tramp) = image.split_at_mut(m.image_size as usize);
+    // (The room's last page holds numbers that change while the game runs, `rates`.)
+    let room = tramp.len() - if m.is_main { PAGE as usize } else { 0 };
+    let tramp = &mut tramp[..room];
     let ranges = match m.eh_frame_hdr {
         Some((hdr, _)) => {
             let view = crate::ehframe::Image { base: m.base, bytes: unsafe { std::slice::from_raw_parts(m.base as *const u8, m.image_size as usize) } };
@@ -465,6 +468,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         // Our functions in place of the game's (`own`: the tables, after the fixes).
         crate::own::install(&mut p, &crate::own::all());
         crate::own::calls(&mut p, &crate::own::all_calls());
+        crate::rates::install(&mut p, m.base + m.size - PAGE);
     }
     let tramp_used = p.tramp_used;
     // Protections. Segments can share a page (PS5: the end of .bss and the
@@ -519,6 +523,9 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     if tramp_used > 0 {
         st.protect(m.base + m.image_size, m.base + m.size, mem::PROT_CPU_READ | mem::PROT_CPU_EXEC)
             .map_err(|e| format!("{}: protect trampolines: {e:?}", m.name))?;
+        if m.is_main {
+            st.protect(m.base + m.size - PAGE, m.base + m.size, mem::PROT_CPU_READ | mem::PROT_CPU_WRITE).map_err(|e| format!("{}: protect the numbers: {e:?}", m.name))?;
+        }
     }
     drop(st);
     unsafe {

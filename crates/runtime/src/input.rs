@@ -384,6 +384,7 @@ fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
             }
         }
     }
+    crate::scene::pad(st);
     static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     for (i, step) in script().iter().enumerate() {
         if flip >= step.flip && flip < step.flip + step.hold {

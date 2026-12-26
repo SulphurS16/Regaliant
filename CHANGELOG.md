@@ -36,6 +36,21 @@
   dark.
 - Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
 - Enemies hear just as far at every frame rate. Before, they heard less far above 60 frames a second.
+- Films play at their own speed at every frame rate (issue #76). Before, the opening, the films on loading
+  screens and the credits ran too fast above 60 frames a second and too slow below.
+- Your blows and those of enemies reach as far and hit as hard as on the PS5 at every frame rate, and
+  push as far. Before, they reached and pushed a little less far at high frame rates.
+- Going up stairs is smooth at high frame rates. Before, everybody was drawn jumping from step to step.
+- Letting go of the stick just before the button still gives a roll at high frame rates. Before, it
+  often became a step back.
+- Knights and soldiers heal as slowly as on the PS5, and Ed's Grindstone repairs as much. Before, both
+  changed with the frame rate.
+- Sliding down steep ground, the ballista, clouds of poison and acid, grass under your feet, water around
+  you and tracks in soft ground behave as on the PS5 at every frame rate.
+- The camera turns after you as fast as on the PS5 when you run sideways, and no longer comes too close
+  in narrow places when the frame rate jumps.
+- Every region's release of the game works, with its newest update, whether the update is in the
+  game's folder or in a folder of its own. Releases from Japan and Asia are not yet tested.
 - At high frame rates the game no longer gives memory back too early while an area loads. That could
   crash it.
 - Settings, controls and saves are safe when Windows can't open their file for a moment.

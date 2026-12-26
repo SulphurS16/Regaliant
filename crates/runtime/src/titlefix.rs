@@ -46,6 +46,106 @@ static APPLIED: [std::sync::atomic::AtomicBool; FIXES.len()] = [const { std::syn
 /// nothing here: the title's batch culling stores compare ballots, which the
 /// shader translation now builds completely (STATUS: architecture).
 const FIXES: &[Fix] = &[
+    // What the game takes for a frame of the console's where a number of its own doesn't stand alone (`bodies`, `rates`).
+    Fix {
+        name: "steps down at any frame rate",
+        offset: 0x386b22,
+        from: (9, 0x0e61_f2ec_daee_2502),
+        change: Change::Insert { at: 0, code: crate::bodies::step_down_code },
+        kind: "frame rate",
+        why: "how fast a body may go down before it isn't eased over a step any more was told by the way of one frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the spring on steps at any frame rate",
+        offset: 0x386e23,
+        from: (5, 0xd79c_831c_333a_a555),
+        change: Change::Hook { at: 0, handler: crate::bodies::spring_hook },
+        kind: "frame rate",
+        why: "the easing of a body's height over steps grew stiffer by a share a frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the last rises at any frame rate",
+        offset: 0x386fe4,
+        from: (6, 0x91bd_b98f_b31e_02a9),
+        change: Change::Hook { at: 0, handler: crate::bodies::rises_hook },
+        kind: "frame rate",
+        why: "the easing of a body's height over steps looks at the last eight frames",
+        only_with: None,
+    },
+    Fix {
+        name: "slides at any frame rate",
+        offset: 0xe6700,
+        from: (16, 0x457a_67e1_ca90_a434),
+        change: Change::Insert { at: 8, code: crate::bodies::slide_code },
+        kind: "frame rate",
+        why: "a body on steep ground got the same speed more in every frame, however short",
+        only_with: None,
+    },
+    Fix {
+        name: "feet at any frame rate",
+        offset: 0x1a48670,
+        from: (6, 0x82d7_5a35_aabe_38aa),
+        change: Change::Hook { at: 0, handler: crate::bodies::foot_hook },
+        kind: "frame rate",
+        why: "a foot went a fifth of the way to the ground, and to its slope, in every frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the ballista turns at any frame rate",
+        offset: 0x2868ca,
+        from: (7, 0xc4b8_fbc5_84fc_b0ef),
+        change: Change::Insert { at: 0, code: crate::bodies::ballista_code },
+        kind: "frame rate",
+        why: "the ballista turned by so much in every frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the ballista turns at any frame rate (up and down)",
+        offset: 0x2868ef,
+        from: (7, 0xc4b8_ebc5_84fc_95bf),
+        change: Change::Insert { at: 0, code: crate::bodies::ballista_code },
+        kind: "frame rate",
+        why: "the ballista turned by so much in every frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the ballista zooms at any frame rate",
+        offset: 0x18286c,
+        from: (8, 0x52c9_4e3c_e178_8ec2),
+        change: Change::Insert { at: 0, code: crate::bodies::ballista_zoom_code },
+        kind: "frame rate",
+        why: "the ballista zoomed by so much in every frame",
+        only_with: None,
+    },
+    Fix {
+        name: "the camera after a talk at any frame rate",
+        offset: 0x181326,
+        from: (6, 0xcef8_2e29_4fa1_db35),
+        change: Change::Hook { at: 0, handler: crate::camhook::talk_hook },
+        kind: "frame rate",
+        why: "the close camera of a talk looks back on the last eight frames",
+        only_with: None,
+    },
+    Fix {
+        name: "sharp turns at any frame rate",
+        offset: 0x3b7da0,
+        from: (9, 0x63af_4761_4846_7595),
+        change: Change::Hook { at: 0, handler: crate::bodies::turn_hook },
+        kind: "frame rate",
+        why: "a sharp turn is told by how far the stick went round between two frames",
+        only_with: None,
+    },
+    Fix {
+        name: "the glide to a ladder at any frame rate",
+        offset: 0x32742d,
+        from: (8, 0x57f2_ff98_025f_5fee),
+        change: Change::Hook { at: 0, handler: crate::bodies::glide_hook },
+        kind: "frame rate",
+        why: "a glide to a ladder took a share a frame of what was left",
+        only_with: None,
+    },
     Fix {
         name: "collision mesh unload keeps a slot index",
         // BPCollisionMeshManager's unload (eboot+0xd51f0) moves components whose
@@ -632,5 +732,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::jobidle::status() + &crate::gamestep::status() + &crate::loading::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::jobidle::status() + &crate::fence::status() + &crate::attacks::status() + &crate::rates::status() + &crate::films::status() + &crate::gamestep::status() + &crate::loading::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
 }

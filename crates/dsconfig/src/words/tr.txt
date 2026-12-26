@@ -252,8 +252,8 @@ The game's files are fine.	Oyun dosyaları sorunsuz.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	Oyun bu klasörde değil. eboot.bin ve sce_sys içeren klasörü seç.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	Oyun bu arşivde değil. İçinde eboot.bin ve sce_sys olmalı.
 The archive can't be read. It may be damaged.	Arşiv okunamıyor. Hasarlı olabilir.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	Bu başka bir oyun, {}. Port için Demon's Souls gerekir, PPSA01341 veya PPSA01342.
-This is version {}. The port needs {}.	Bu, {} sürümü. Port için {} gerekir.
+This is another game, {}. The port needs Demon's Souls for PS5.	Bu başka bir oyun, {}. Port için PS5'teki Demon's Souls gerekir.
+This is version {}. Put the update {} into this folder or into one beside it.	Bu, {} sürümü. {} güncellemesini bu klasöre veya yanındaki bir klasöre koyun.
 {} is missing.	{} eksik.
 {} is still encrypted. The port needs decrypted files.	{} hâlâ şifreli. Port, şifresi çözülmüş dosyalar ister.
 {} can't be read. Copy it again.	{} okunamıyor. Yeniden kopyala.

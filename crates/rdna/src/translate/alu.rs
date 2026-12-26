@@ -1897,7 +1897,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_madmk_f32" | "v_madak_f32" | "v_fmamk_f32" | "v_fmaak_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let b = fsrc(tr, ins, &v, 1)?;
-            let k = tr.f(f32::from_bits(v.lit.unwrap_or(0)));
+            let k = if tr.spec.mends.is_empty() {
+                tr.f(f32::from_bits(v.lit.unwrap_or(0)))
+            } else {
+                let k = tr.operand(ins, crate::OP_LITERAL)?;
+                tr.to_f(k)?
+            };
             let (x, y, z) = if name.ends_with("mk_f32") { (a, k, b) } else { (a, b, k) };
             let r = if name.starts_with("v_fma") {
                 tr.glsl3(f, GLOp::Fma, x, y, z)?

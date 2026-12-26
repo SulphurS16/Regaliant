@@ -252,8 +252,8 @@ The game's files are fine.	Файлы игры в порядке.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	В этой папке нет игры. Выберите ту, где лежат eboot.bin и sce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	В этом архиве нет игры. В нем должны быть eboot.bin и sce_sys.
 The archive can't be read. It may be damaged.	Архив не читается. Возможно, он поврежден.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	Это другая игра, {}. Порту нужна Demon's Souls, PPSA01341 или PPSA01342.
-This is version {}. The port needs {}.	Это версия {}. Порту нужна {}.
+This is another game, {}. The port needs Demon's Souls for PS5.	Это другая игра, {}. Порту нужна Demon's Souls для PS5.
+This is version {}. Put the update {} into this folder or into one beside it.	Это версия {}. Поместите обновление {} в эту папку или в папку рядом.
 {} is missing.	Нет файла {}.
 {} is still encrypted. The port needs decrypted files.	{} все еще зашифрован. Порту нужны расшифрованные файлы.
 {} can't be read. Copy it again.	Файл {} не читается. Скопируйте его еще раз.

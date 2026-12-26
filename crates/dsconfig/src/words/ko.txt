@@ -252,8 +252,8 @@ The game's files are fine.	게임 파일에 문제가 없습니다.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	이 폴더에 게임이 없습니다. eboot.bin과 sce_sys가 있는 폴더를 고르십시오.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	이 압축 파일에 게임이 없습니다. eboot.bin과 sce_sys가 있어야 합니다.
 The archive can't be read. It may be damaged.	압축 파일을 읽을 수 없습니다. 손상되었을 수 있습니다.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	다른 게임입니다, {}. 이식판에는 Demon's Souls PPSA01341 또는 PPSA01342가 필요합니다.
-This is version {}. The port needs {}.	이 게임은 버전 {}입니다. 이식판에는 {} 버전이 필요합니다.
+This is another game, {}. The port needs Demon's Souls for PS5.	다른 게임입니다, {}. 이식판에는 PS5용 Demon's Souls가 필요합니다.
+This is version {}. Put the update {} into this folder or into one beside it.	이 게임은 버전 {}입니다. {} 업데이트를 이 폴더나 옆 폴더에 넣으세요.
 {} is missing.	{} 파일이 없습니다.
 {} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 파일이 필요합니다.
 {} can't be read. Copy it again.	{} 파일을 읽을 수 없습니다. 다시 복사하십시오.

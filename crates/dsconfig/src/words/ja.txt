@@ -252,8 +252,8 @@ The game's files are fine.	ゲームのファイルは正常です。
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	このフォルダにゲームがありません。eboot.binとsce_sysのあるフォルダを選んでください。
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	このアーカイブにゲームがありません。eboot.binとsce_sysが必要です。
 The archive can't be read. It may be damaged.	アーカイブを読み込めません。壊れている可能性があります。
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	これは別のゲームです、{}。移植版にはDemon's SoulsのPPSA01341かPPSA01342が必要です。
-This is version {}. The port needs {}.	これはバージョン{}です。移植版には{}が必要です。
+This is another game, {}. The port needs Demon's Souls for PS5.	これは別のゲームです、{}。移植版にはPS5のDemon's Soulsが必要です。
+This is version {}. Put the update {} into this folder or into one beside it.	これはバージョン{}です。アップデート{}をこのフォルダーか隣のフォルダーに入れてください。
 {} is missing.	{}がありません。
 {} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。移植版には復号済みファイルが必要です。
 {} can't be read. Copy it again.	{}を読み込めません。もう一度コピーしてください。

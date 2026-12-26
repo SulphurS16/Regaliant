@@ -11,13 +11,72 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 static PRETEND: AtomicU32 = AtomicU32::new(0);
 
+/// How long the frames are that the game is told of, one after another.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lengths {
+    /// All 1/n s.
+    Even(u32),
+    /// 1/n s each, in turns.
+    Turns(Vec<u32>),
+    /// From 1/450 to 1/25 s without any order, as on a PC that other programs hold up, the same ones each time.
+    Rough,
+}
+impl Lengths {
+    /// `165`, `90/300`, `rough`.
+    pub fn parse(s: &str) -> Option<Lengths> {
+        if s == "rough" {
+            return Some(Lengths::Rough);
+        }
+        let l: Vec<u32> = s.split('/').map(|v| v.parse().ok().filter(|n| (5..=2000).contains(n))).collect::<Option<_>>()?;
+        Some(if l.len() == 1 { Lengths::Even(l[0]) } else { Lengths::Turns(l) })
+    }
+    /// The `k`th frame's, in seconds.
+    pub fn at(&self, k: u64) -> f64 {
+        match self {
+            Lengths::Even(n) => 1.0 / *n as f64,
+            Lengths::Turns(l) => 1.0 / l[k as usize % l.len()] as f64,
+            Lengths::Rough => {
+                // (Numbers mixed from the frame's own; their logarithms lie evenly.)
+                let mut z = k.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let u = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+                (1.0 / 450.0) * 18f64.powf(u)
+            }
+        }
+    }
+    /// For a file's name.
+    pub fn name(&self) -> String {
+        self.to_string().replace('/', "_")
+    }
+}
+impl std::fmt::Display for Lengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Lengths::Even(n) => write!(f, "{n}"),
+            Lengths::Turns(l) => f.write_str(&l.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("/")),
+            Lengths::Rough => f.write_str("rough"),
+        }
+    }
+}
+
+/// The lengths under way and how many frames of them there were (a scene's, or `pretend 90/300`).
+static LENGTHS: Mutex<Option<(Lengths, u64)>> = Mutex::new(None);
+pub fn lengths(l: Option<Lengths>) {
+    *LENGTHS.lock() = l.map(|l| (l, 0));
+}
+
 pub fn pretend(n: u32) {
     PRETEND.store(n, Relaxed);
     crate::info!("speeds: {}", if n == 0 { "the frames last as long as they take".into() } else { format!("the game is told its frames last 1/{n} s") });
 }
 
-/// What the game is told of a frame's length, in seconds.
+/// What the game is told of the length of the frame that begins, in seconds. (Asked once a frame.)
 pub fn told() -> Option<f64> {
+    if let Some((l, k)) = LENGTHS.lock().as_mut() {
+        *k += 1;
+        return Some(l.at(*k - 1));
+    }
     match PRETEND.load(Relaxed) {
         0 => None,
         n => Some(1.0 / n as f64),

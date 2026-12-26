@@ -8,8 +8,10 @@
 #[macro_use]
 mod log;
 mod achievements;
+mod attacks;
 mod audio;
 mod background;
+mod bodies;
 mod camhook;
 mod cloth;
 mod control;
@@ -20,6 +22,8 @@ mod dispmode;
 mod ehframe;
 mod exception;
 mod game;
+mod fence;
+mod films;
 mod gamestep;
 mod guestprof;
 mod heap;
@@ -42,12 +46,14 @@ mod pcsettings;
 mod perfhud;
 mod pspad;
 mod quit;
+mod rates;
 mod redzone;
 mod rest;
 mod render;
 mod sample;
 mod sections;
 mod spatial;
+mod scene;
 mod speeds;
 mod textbox;
 mod thread;
@@ -72,12 +78,12 @@ pub struct Config {
     pub game_unset: bool,
     /// Application root (`PPSA01341-app0`): read-only assets mounted at /app0.
     pub app: PathBuf,
-    /// Directory holding the decrypted executable and `sce_module/`.
-    pub code: PathBuf,
-    /// The game's files: the application folder, or its `.zar` archive (`game`).
+    /// The game's files: the application folder, with its update's where that has one of its own, or its `.zar` archive (`game`).
     pub source: dsconfig::zar::Source,
     /// The decrypted executable's folder in `source` ("" or "decrypted").
     pub code_dir: String,
+    /// Where the title's own libraries lie in `source`.
+    pub modules: Vec<String>,
     pub run_dir: PathBuf,
     pub seconds: Option<u64>,
     /// Development control channel (`control`).
@@ -385,22 +391,22 @@ fn parse_args() -> Config {
     // checked as the launcher checks it (`dsconfig::game`).
     // (`DS_GAME=<folder or .zar>`: another copy for a development run.)
     let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
-    let (app, code, source, code_dir, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
-        Some(Ok(g)) => (g.app, g.code, g.source, g.code_dir, None),
+    let (app, source, code_dir, modules, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
+        Some(Ok(g)) => (g.app, g.source, g.code_dir, g.modules, None),
         Some(Err(e)) => {
             let dir = chosen.clone().unwrap_or_default();
-            (dir.clone(), dir.join("decrypted"), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Some(format!("{e}\n\n{}", dir.display())))
+            (dir.clone(), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Vec::new(), Some(format!("{e}\n\n{}", dir.display())))
         }
-        None => (PathBuf::new(), PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Some("Choose the game in the launcher first.".to_string())),
+        None => (PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Vec::new(), Some("Choose the game in the launcher first.".to_string())),
     };
     let game_unset = chosen.is_none();
     // (The launcher's quick checks log apart from the game's sessions: `Paths::check_logs`.)
     let run_dir = if check { paths.check_logs() } else { paths.logs() }.join(utc_stamp());
     Config {
-        code,
         app,
         source,
         code_dir,
+        modules,
         run_dir,
         paths,
         game_problem,
@@ -1266,7 +1272,7 @@ fn main() {
     }
     match game::source() {
         dsconfig::zar::Source::Zar { .. } => info!("application root: the archive {} (read-only, read in place), code in its folder '{}'", game::source().display(), cfg.code_dir),
-        _ => info!("application root {} (read-only), code {}", cfg.app.display(), cfg.code.display()),
+        s => info!("application root {} (read-only), its program in '{}'", s.display(), cfg.code_dir),
     }
     hle::kernel::fs::mount_game("/app0", game::source());
     hle::kernel::fs::mount_game("/hostapp", game::source());
@@ -1312,27 +1318,26 @@ fn main() {
     // Modules: the decrypted executable and the title's own libraries.
     let t0 = Instant::now();
     // (From the folder as before, or read out of the game's archive.)
-    let load_module = |rel: &str, is_main: bool| -> Result<Arc<loader::LoadedModule>, String> {
+    let load_module = |full: &str, is_main: bool| -> Result<Arc<loader::LoadedModule>, String> {
         match game::source() {
-            dsconfig::zar::Source::Dir(_) => loader::load(&rel.split('/').fold(cfg.code.clone(), |p, c| p.join(c)), is_main),
+            src if !src.is_archive() => loader::load(&src.host(full), is_main),
             src => {
-                let full = game::join(&cfg.code_dir, rel);
-                let bytes = src.read(&full).map_err(|e| format!("{full} in {}: {e}", src.display()))?;
+                let bytes = src.read(full).map_err(|e| format!("{full} in {}: {e}", src.display()))?;
                 loader::load_bytes(bytes, &src.path().join(full.replace('/', "\\")), is_main)
             }
         }
     };
-    let eboot = load_module("eboot.bin", true).unwrap_or_else(|e| {
+    let eboot = load_module(&game::join(&cfg.code_dir, "eboot.bin"), true).unwrap_or_else(|e| {
         error!("loading eboot failed: {e}");
         fatal_exit(EXIT_START, "load failure");
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
-    for name in ["libc.prx", "libSceNpCppWebApi.prx"] {
-        if !game::source().is_file(&game::join(&cfg.code_dir, &format!("sce_module/{name}"))) {
-            error!("{name} not found in {}", game::source().display());
-            fatal_exit(EXIT_START, "missing title module");
-        }
-        match load_module(&format!("sce_module/{name}"), false) {
+    if cfg.modules.len() != dsconfig::game::MODULES.len() {
+        error!("the title's libraries weren't found in {}", game::source().display());
+        fatal_exit(EXIT_START, "missing title module");
+    }
+    for name in &cfg.modules {
+        match load_module(name, false) {
             Ok(m) => libs.push(m),
             Err(e) => {
                 error!("loading {name} failed: {e}");

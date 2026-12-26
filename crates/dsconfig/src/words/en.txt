@@ -253,8 +253,8 @@ The game's files are fine.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.
 The archive can't be read. It may be damaged.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.
-This is version {}. The port needs {}.
+This is another game, {}. The port needs Demon's Souls for PS5.
+This is version {}. Put the update {} into this folder or into one beside it.
 {} is missing.
 {} is still encrypted. The port needs decrypted files.
 {} can't be read. Copy it again.

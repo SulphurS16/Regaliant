@@ -252,8 +252,8 @@ The game's files are fine.	Spillets filer er i orden.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	Spillet er ikke i denne mappen. Velg den som inneholder eboot.bin og sce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	Spillet er ikke i dette arkivet. Det må inneholde eboot.bin og sce_sys.
 The archive can't be read. It may be damaged.	Arkivet kan ikke leses. Det kan være skadet.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	Dette er et annet spill, {}. Porten trenger Demon's Souls, PPSA01341 eller PPSA01342.
-This is version {}. The port needs {}.	Dette er versjon {}. Porten trenger {}.
+This is another game, {}. The port needs Demon's Souls for PS5.	Dette er et annet spill, {}. Porten trenger Demon's Souls til PS5.
+This is version {}. Put the update {} into this folder or into one beside it.	Dette er versjon {}. Legg oppdateringen {} i denne mappen eller i en ved siden av.
 {} is missing.	{} mangler.
 {} is still encrypted. The port needs decrypted files.	{} er fortsatt kryptert. Porten trenger dekrypterte filer.
 {} can't be read. Copy it again.	{} kan ikke leses. Kopier filen på nytt.

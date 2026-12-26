@@ -735,6 +735,53 @@ fn readable_cached(a: u64, n: u64) -> bool {
     ok
 }
 
+/// The game's memory about a fault, for reading it afterwards: 4 KiB pages about everything the registers point to, and about everything the first KiB of each of those points to. A file in the run's
+/// folder: for each page its address (8 bytes) and what it holds. (The game's data: it stays on the PC, no report of a player's names it.)
+fn keep_memory(name: &str, regs: &[u64]) {
+    if std::env::var_os("DS_CRASH_MEMORY").is_none() {
+        return;
+    }
+    let guest = |a: u64| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a);
+    // (Asked of the system page by page: what `VirtualQuery` says of an address takes it milliseconds in a large region.)
+    let page = |a: u64| -> Option<Vec<u8>> {
+        let (mut b, mut n) = (vec![0u8; 0x1000], 0usize);
+        // SAFETY: a read of our own memory that fails where there is none.
+        let ok = unsafe { windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), a as *const _, b.as_mut_ptr() as *mut _, b.len(), &mut n) };
+        (ok != 0 && n == b.len()).then_some(b)
+    };
+    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    let near = |a: u64, pages: &mut std::collections::BTreeMap<u64, Vec<u8>>| {
+        for p in [a.wrapping_sub(0x1000), a, a + 0x1000].map(|p| p & !0xFFF) {
+            if guest(p) && pages.len() < 6000 && !pages.contains_key(&p) {
+                if let Some(b) = page(p) {
+                    pages.insert(p, b);
+                }
+            }
+        }
+    };
+    let mut first: Vec<u64> = regs.iter().copied().filter(|a| guest(*a)).collect();
+    first.sort();
+    first.dedup();
+    for a in first {
+        near(a, &mut pages);
+        for k in 0..128 {
+            let at = (a & !7) + 8 * k;
+            let x = pages.get(&(at & !0xFFF)).map(|b| u64::from_le_bytes(b[(at & 0xFFF) as usize..][..8].try_into().unwrap()));
+            if let Some(x) = x.filter(|x| guest(*x)) {
+                near(x, &mut pages);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pages.len() * 0x1008);
+    for (p, b) in pages {
+        out.extend_from_slice(&p.to_le_bytes());
+        out.extend_from_slice(&b);
+    }
+    if let Some(d) = crate::run_dir() {
+        let _ = std::fs::write(d.join(name), out);
+    }
+}
+
 fn eval_expr(e: &Expr, regs: &[u64]) -> Option<u64> {
     let mut v = match e.base {
         Ok(i) => regs[i],
@@ -1301,6 +1348,12 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::loose_touch(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
+        if code == 0xC0000005 && rec.NumberParameters >= 2 {
+            let (host, rip) = (host_image(), (*(*info).ContextRecord).Rip);
+            if crate::fence::pass(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] != 0, rip >= host.0 && rip < host.1) {
+                return -1; // EXCEPTION_CONTINUE_EXECUTION
+            }
+        }
         // A change of the mapping that was over by the time its fault is looked at (`wait_split` finds nothing to wait for then).
         if code == 0xC0000005 && rec.NumberParameters >= 2 && over_already(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, (*(*info).ContextRecord).Rip) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
@@ -1401,8 +1454,13 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             // and park until that report terminates the process.
             crate::log::write(
                 crate::log::Level::Error,
-                format_args!("concurrent fatal fault {:#010x} at {} [{}]; {}", code, describe(rip), crate::log::thread_name(), frames_line(ctx)),
+                format_args!(
+                    "concurrent fatal fault {:#010x} at {} [{}]; {}; rax {:x} rbx {:x} rcx {:x} rdx {:x} rsi {:x} rdi {:x} rbp {:x} rsp {:x} r8 {:x} r9 {:x} r12 {:x} r13 {:x} r14 {:x} r15 {:x}",
+                    code, describe(rip), crate::log::thread_name(), frames_line(ctx), ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.Rsp, ctx.R8, ctx.R9, ctx.R12, ctx.R13, ctx.R14, ctx.R15
+                ),
             );
+            let l = [ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9, ctx.R12, ctx.R13, ctx.R14, ctx.R15, ctx.Rsp];
+            keep_memory(&format!("crash-memory-{me}.bin"), &l);
             crate::log::try_flush();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1415,6 +1473,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         let mut r = String::new();
         use std::fmt::Write;
         let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, describe(rip), crate::log::thread_name());
+        let touched = rec.ExceptionInformation[1] as u64;
+        if code == 0xC000_0005 && crate::fence::shut(touched) {
+            let _ = writeln!(r, "  {touched:#x} is a frame's memory that the engine has given back (`DS_FRAME_FENCE`)");
+        }
         // The first line goes out at once: if composing the rest faults, it survives.
         crate::log::write(crate::log::Level::Error, format_args!("fatal fault (report follows): {}", r.trim_end()));
         crate::log::try_flush();
@@ -1504,9 +1566,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
                 }
             }
-            // The objects the base registers point to, further (0x200 bytes), and what their pointers point to (64 bytes each, at most 40).
+            // The objects the base registers point to, further (0x200 bytes), and what their pointers point to (64 bytes each, at most 16 of each).
             {
                 let guest = |a: u64| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a);
+                keep_memory("crash-memory.bin", &regs.map(|r| r.1));
                 let mut seen: Vec<u64> = Vec::new();
                 let mut next: Vec<(String, u64)> = Vec::new();
                 for (name, v) in [("rbx", ctx.Rbx), ("rsi", ctx.Rsi), ("rdi", ctx.Rdi), ("r12", ctx.R12), ("r13", ctx.R13), ("r14", ctx.R14), ("r15", ctx.R15)] {
@@ -1515,6 +1578,8 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         continue;
                     }
                     seen.push(a);
+                    // (So many of each object's, or the first one with many takes them all.)
+                    let most = next.len() + 16;
                     let _ = writeln!(r, "  [{name}] {a:#x}");
                     for row in 0..8u64 {
                         let ra = a + row * 64;
@@ -1525,7 +1590,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         let t: Vec<String> = q.iter().map(|x| format!("{x:016x}")).collect();
                         let _ = writeln!(r, "    +{:#05x}: {}", row * 64, t.join(" "));
                         for (i, &x) in q.iter().enumerate() {
-                            if x & 7 == 0 && guest(x) && next.len() < 40 && !next.iter().any(|n| n.1 == x) {
+                            if x & 7 == 0 && guest(x) && next.len() < most && !next.iter().any(|n| n.1 == x) {
                                 next.push((format!("[{name}+{:#x}]", row * 64 + i as u64 * 8), x));
                             }
                         }

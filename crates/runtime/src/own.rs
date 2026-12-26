@@ -39,12 +39,21 @@ pub fn all() -> Vec<Replace> {
     let mut t = crate::render::tables();
     t.extend(crate::cloth::table());
     t.extend(crate::rest::table());
+    t.extend(crate::attacks::table());
+    t.extend(crate::rates::table());
+    t.extend(crate::films::table());
+    // (Tests only.)
+    if crate::fence::wanted() != 0 || crate::fence::held() != 0 {
+        t.extend(crate::fence::table());
+    }
     t
 }
 
 /// Every table of calls, likewise.
 pub fn all_calls() -> Vec<Call> {
-    crate::render::calls()
+    let mut t = crate::render::calls();
+    t.extend(crate::rates::calls());
+    t
 }
 
 /// Puts the table's functions in; how many it were.

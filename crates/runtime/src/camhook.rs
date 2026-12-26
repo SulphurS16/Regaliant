@@ -34,7 +34,7 @@
 //! its stores, adds the mouse counts there: 2,000 counts as far as a second of full stick at
 //! the aim's yaw speed and zoom, the same angle per count on both axes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The hooks are in place (`titlefix::apply`).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -87,6 +87,14 @@ pub fn enable() {
     READY.store(true, Ordering::Release);
 }
 
+/// Which way a test has the camera look at its next update (radians, as bits; no number: as it is).
+static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7FC0_0000);
+/// Tests: the camera looks this way in the frame under way (needs `capture on`).
+pub fn turn_to(yaw: f32) {
+    TURN.store(yaw.to_bits(), Ordering::Relaxed);
+    crate::input::inject_motion(1, 0, 0);
+}
+
 fn now_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
@@ -130,6 +138,37 @@ fn rdf(a: u64) -> f32 {
     unsafe { (a as *const f32).read_volatile() }
 }
 
+/// The camera's context: the frame's seconds (0.05 at most). Its controller: how far to the picture's side somebody comes in a frame before the camera hangs from the nearest point it may (0.3 m,
+/// one of the console's frames), and how much of what is wrong about its distance it makes up in a frame (0.4). By themselves the first had it turn after a runner more slowly in short frames, a circle a
+/// sixth wider, and the second had it look ahead wrongly where the frames' lengths jump about, 5 to 30 cm too near in narrow places.
+/// (Found 2026-12-26 by running the camera's own code by itself at several rates: docs/native/ENGINE.md, "What goes by the frame".)
+const CTX_SECONDS: u64 = 0x44;
+const SIDEWAYS: u64 = 0x160;
+const CHASE: u64 = 0x1AC;
+/// For how long no mouse count came, in the game's seconds (f32 bits).
+static QUIET: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+/// How long ago the eight frames a talk's close camera looks back on went on by one (f32 bits, the game's seconds).
+static TALK: AtomicU32 = AtomicU32::new(0);
+
+/// Before eboot+0x181326, `shl eax,4; or eax,r13d`: the last eight frames' hints of a talk (four bits each, eax), this frame's (r13d) going in at the end. One place stands for a frame of the
+/// console's here: until that has gone by this frame's hint joins the newest.
+pub extern "sysv64" fn talk_hook(regs: *const u64, _arg: u32) {
+    let t = f32::from_bits(TALK.load(Ordering::Relaxed)) + crate::rates::step();
+    if !crate::rates::on() || t + crate::rates::step() * 0.5 >= crate::rates::CONSOLE {
+        TALK.store(0, Ordering::Relaxed);
+        return;
+    }
+    TALK.store(t.to_bits(), Ordering::Relaxed);
+    // SAFETY: the registers the hook puts back.
+    unsafe {
+        let regs = regs as *mut u64;
+        let old = *regs as u32;
+        *regs = (old >> 4) as u64;
+        *regs.add(13) |= (old & 15) as u64;
+    }
+}
+
 /// In the stick reader (eboot+0x18bd99, after it loaded the stick: rdx its
 /// two axes as f32 bits, rbx the context).
 pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
@@ -140,6 +179,16 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
     let free = ctl != 0 && unsafe { ((ctl + DEVICE) as *const u8).read_volatile() } == 1 && rd32(ctx + CTX_FLAGS) & 0x200 != 0;
     FREE.store(free, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
+    let dt = rdf(ctx + CTX_SECONDS);
+    if ctl != 0 && dt > 0.0 {
+        // Two of its numbers stand for a frame of the console's, and are read later in this frame (`rates`).
+        let k = if crate::rates::on() { dt / crate::rates::CONSOLE } else { 1.0 };
+        // SAFETY: fields of the game's camera controller, set once when it is made.
+        unsafe {
+            ((ctl + SIDEWAYS) as *mut f32).write_volatile(crate::rates::added(k, 0.3));
+            ((ctl + CHASE) as *mut f32).write_volatile(crate::rates::share(k, 0.4));
+        }
+    }
     if !free {
         return;
     }
@@ -162,7 +211,12 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
         }
     }
     let stick = unsafe { *regs.add(2) };
-    if stick & 0x7FFF_FFFF_7FFF_FFFF == 0 && crate::input::camera_motion_pending() {
+    // (A slow mouse has no counts in many of the short frames. The game would take the camera for let go in those and stop its own turning after a runner: the mouse counts as moving for as long as
+    // a frame of the console's after its last count.)
+    let waits = crate::input::camera_motion_pending();
+    let quiet = if waits { 0.0 } else { f32::from_bits(QUIET.load(Ordering::Relaxed)) + dt.max(0.0) };
+    QUIET.store(quiet.min(1.0).to_bits(), Ordering::Relaxed);
+    if stick & 0x7FFF_FFFF_7FFF_FFFF == 0 && (waits || quiet < crate::rates::CONSOLE * 0.995) {
         // x (the pitch's axis) tiny, y unchanged.
         unsafe { *regs.add(2) = (stick & 0xFFFF_FFFF_0000_0000) | TINY_TILT as u64 };
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -229,6 +283,10 @@ pub extern "sysv64" fn apply_hook(regs: *const u64, _arg: u32) {
     let pi = std::f32::consts::PI;
     let mut yaw = rdf(ctl + YAW) + dx as f32 * yaw_per;
     yaw -= (yaw / (2.0 * pi)).round() * 2.0 * pi;
+    let told = f32::from_bits(TURN.swap(0x7FC0_0000, Ordering::Relaxed));
+    if told.is_finite() {
+        yaw = told - (told / (2.0 * pi)).round() * 2.0 * pi;
+    }
     let mut pitch = rdf(ctl + PITCH) + dy as f32 * pitch_per;
     let (lo, hi) = (rdf(ctl + PITCH_MIN), rdf(ctl + PITCH_MAX));
     if lo.is_finite() && hi.is_finite() && lo <= hi {

@@ -43,7 +43,7 @@ pub fn mount(prefix: &str, layers: Vec<PathBuf>, writable: bool) {
 /// Mounts the game's files read-only: its folder, or its archive.
 pub fn mount_game(prefix: &str, src: &Source) {
     match src {
-        Source::Dir(p) => mount(prefix, vec![p.clone()], false),
+        Source::Dir(_) | Source::Updated { .. } => mount(prefix, src.folders(), false),
         Source::Zar { archive, base } => {
             crate::info!("mount {prefix} -> the archive {} (its folder '{base}') writable=false", archive.path().display());
             add_mount(Mount { prefix: prefix.to_string(), layers: Vec::new(), zar: Some((archive.clone(), base.clone())), writable: false });

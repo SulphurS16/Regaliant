@@ -12,25 +12,25 @@ pub fn outside(from: &Path, to: &Path) -> bool {
     let game = game.trim_end_matches(['\\', '/']);
     into != game && !into.strip_prefix(game).is_some_and(|r| r.starts_with(['\\', '/']))
 }
-/// The bytes a folder holds, and about how many its archive will. (The tested copy's is 66.0% of it, 2026-11-23: a little more is counted with.)
-pub fn sizes(from: &Path) -> Option<(u64, u64)> {
-    dsconfig::zar::folder_size(from).ok().map(|(_, bytes)| (bytes, bytes / 100 * 68))
+/// The bytes the game's folder holds, with its update's where that has one of its own, and about how many its archive will. (The tested copy's is 66.0% of it, 2026-11-23: a little more is counted with.)
+pub fn sizes(from: &[PathBuf]) -> Option<(u64, u64)> {
+    dsconfig::zar::folders_size(from).ok().map(|(_, bytes)| (bytes, bytes / 100 * 68))
 }
 /// The name an archive of it gets at first, beside it.
 pub fn archive_of(from: &Path) -> PathBuf {
     from.with_file_name(format!("{}.zar", from.file_name().map_or_else(|| "Demon's Souls".into(), |n| n.to_string_lossy().into_owned())))
 }
 
-/// Makes an archive of the game's folder, which stays as it is. `far`: how much is done, 0 to 1. Its size, and the folder's. (What is there of it when it is stopped or fails is removed.)
-pub fn compress(from: &Path, to: &Path, far: &(dyn Fn(f32) + Sync), stop: &AtomicBool) -> Result<(u64, u64), Failed> {
-    if sizes(from).is_some_and(|s| sys::free_space(to.parent().unwrap_or(to)).is_some_and(|f| f < s.1)) {
+/// Makes an archive of the game's folder, its update put in, which stay as they are. `far`: how much is done, 0 to 1. Its size, and the folder's. (What is there of it when it is stopped or fails is removed.)
+pub fn compress(from: &dsconfig::game::Game, to: &Path, far: &(dyn Fn(f32) + Sync), stop: &AtomicBool) -> Result<(u64, u64), Failed> {
+    if sizes(&from.source.folders()).is_some_and(|s| sys::free_space(to.parent().unwrap_or(to)).is_some_and(|f| f < s.1)) {
         return Err(Failed("There isn't enough room there.", format!("{} has too little room", to.display())));
     }
     // (Every logical processor but one: the launcher and the PC go on answering.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     sys::keep_awake(true);
     let shown = std::sync::atomic::AtomicU32::new(0);
-    let r = dsconfig::zar::write_folder(from, to, dsconfig::zar::LEVEL, threads, &|d, t| {
+    let r = dsconfig::zar::write_folders(&from.source.folders(), from.outdated(), to, dsconfig::zar::LEVEL, threads, &|d, t| {
         let k = (d as f32 / t.max(1) as f32 * 1000.0) as u32;
         if shown.swap(k, Relaxed) != k {
             far(k as f32 / 1000.0);

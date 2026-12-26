@@ -547,6 +547,8 @@ impl SeekReadExact for File {
 #[derive(Clone)]
 pub enum Source {
     Dir(PathBuf),
+    /// The game's folder with its update in a folder of its own: what the update has stands in the place of the game's.
+    Updated { update: PathBuf, game: PathBuf },
     Zar { archive: Arc<Archive>, base: String },
 }
 
@@ -606,6 +608,7 @@ impl Source {
     pub fn display(&self) -> String {
         match self {
             Source::Dir(p) => p.display().to_string(),
+            Source::Updated { update, game } => format!("{} with the update {}", game.display(), update.display()),
             Source::Zar { archive, base } if base.is_empty() => archive.path().display().to_string(),
             Source::Zar { archive, base } => format!("{} ({base})", archive.path().display()),
         }
@@ -618,8 +621,17 @@ impl Source {
     /// The folder or archive file it reads.
     pub fn path(&self) -> &Path {
         match self {
-            Source::Dir(p) => p,
+            Source::Dir(p) | Source::Updated { game: p, .. } => p,
             Source::Zar { archive, .. } => archive.path(),
+        }
+    }
+
+    /// Its folders on the disk, the one that counts first in front; none for an archive.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        match self {
+            Source::Dir(p) => vec![p.clone()],
+            Source::Updated { update, game } => vec![update.clone(), game.clone()],
+            Source::Zar { .. } => Vec::new(),
         }
     }
 
@@ -629,43 +641,47 @@ impl Source {
                 let p = if base.is_empty() { rel.to_string() } else { format!("{base}/{rel}") };
                 archive.lookup(&p).map(|n| (archive, n))
             }
-            Source::Dir(_) => None,
+            _ => None,
         }
     }
 
-    fn host(&self, rel: &str) -> PathBuf {
-        match self {
-            Source::Dir(d) => parts(rel).fold(d.clone(), |p, c| p.join(c)),
-            Source::Zar { .. } => PathBuf::new(),
+    /// Where `rel` lies on the disk (nowhere in an archive): in the first of its folders that has it, else where the game's own would be.
+    pub fn host(&self, rel: &str) -> PathBuf {
+        let l = self.folders();
+        let at = |d: &PathBuf| parts(rel).fold(d.clone(), |p, c| p.join(c));
+        match l.as_slice() {
+            [] => PathBuf::new(),
+            [d] => at(d),
+            [first @ .., last] => first.iter().map(at).find(|p| p.exists()).unwrap_or_else(|| at(last)),
         }
     }
 
     pub fn is_file(&self, rel: &str) -> bool {
         match self {
-            Source::Dir(_) => self.host(rel).is_file(),
             Source::Zar { .. } => self.node(rel).is_some_and(|(a, n)| a.is_file(n)),
+            _ => self.host(rel).is_file(),
         }
     }
 
     pub fn is_dir(&self, rel: &str) -> bool {
         match self {
-            Source::Dir(_) => self.host(rel).is_dir(),
             Source::Zar { .. } => self.node(rel).is_some_and(|(a, n)| a.is_dir(n)),
+            _ => self.host(rel).is_dir(),
         }
     }
 
     /// A file's write time (in an archive, the archive's own).
     pub fn modified(&self, rel: &str) -> Option<std::time::SystemTime> {
         match self {
-            Source::Dir(_) => std::fs::metadata(self.host(rel)).ok()?.modified().ok(),
             Source::Zar { archive, .. } => self.node(rel).and(archive.modified()),
+            _ => std::fs::metadata(self.host(rel)).ok()?.modified().ok(),
         }
     }
 
     /// A file's size.
     pub fn len(&self, rel: &str) -> io::Result<u64> {
         match self {
-            Source::Dir(_) => Ok(std::fs::metadata(self.host(rel))?.len()),
+            Source::Dir(_) | Source::Updated { .. } => Ok(std::fs::metadata(self.host(rel))?.len()),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => Ok(a.file_size(n)),
                 _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
@@ -676,7 +692,7 @@ impl Source {
     /// A file whole.
     pub fn read(&self, rel: &str) -> io::Result<Vec<u8>> {
         match self {
-            Source::Dir(_) => std::fs::read(self.host(rel)),
+            Source::Dir(_) | Source::Updated { .. } => std::fs::read(self.host(rel)),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => a.read_all(n),
                 _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
@@ -687,7 +703,7 @@ impl Source {
     /// A file open for reads at any offset.
     pub fn open_file(&self, rel: &str) -> io::Result<SourceFile> {
         match self {
-            Source::Dir(_) => Ok(SourceFile::Host(File::open(self.host(rel))?)),
+            Source::Dir(_) | Source::Updated { .. } => Ok(SourceFile::Host(File::open(self.host(rel))?)),
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_file(n) => Ok(SourceFile::Zar { archive: a.clone(), node: n }),
                 _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the archive"))),
@@ -698,13 +714,26 @@ impl Source {
     /// A directory's entries.
     pub fn list(&self, rel: &str) -> io::Result<Vec<DirEntry>> {
         match self {
-            Source::Dir(_) => {
-                let mut out = Vec::new();
-                for e in std::fs::read_dir(self.host(rel))?.flatten() {
-                    let md = e.metadata()?;
-                    out.push(DirEntry { name: e.file_name().to_string_lossy().into_owned(), dir: md.is_dir(), size: if md.is_dir() { 0 } else { md.len() }, modified: md.modified().ok() });
+            Source::Dir(_) | Source::Updated { .. } => {
+                let mut out: Vec<DirEntry> = Vec::new();
+                let mut found = Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is not in the game's folder")));
+                for d in self.folders() {
+                    let l = match std::fs::read_dir(parts(rel).fold(d, |p, c| p.join(c))) {
+                        Ok(l) => l,
+                        Err(e) if found.is_ok() || e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    found = Ok(());
+                    let first = out.is_empty();
+                    for e in l.flatten() {
+                        let (md, name) = (e.metadata()?, e.file_name().to_string_lossy().into_owned());
+                        // (What a folder before this one has too is the one that counts.)
+                        if first || !out.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                            out.push(DirEntry { name, dir: md.is_dir(), size: if md.is_dir() { 0 } else { md.len() }, modified: md.modified().ok() });
+                        }
+                    }
                 }
-                Ok(out)
+                found.map(|_| out)
             }
             Source::Zar { .. } => match self.node(rel) {
                 Some((a, n)) if a.is_dir(n) => {
@@ -722,10 +751,9 @@ impl Source {
     /// Every file under a directory, by its path from it (`/` between names), sorted.
     pub fn files_under(&self, rel: &str) -> Vec<String> {
         match self {
-            Source::Dir(_) => {
-                let root = self.host(rel);
+            Source::Dir(_) | Source::Updated { .. } => {
                 let mut out = Vec::new();
-                let mut stack = vec![(root, String::new())];
+                let mut stack: Vec<_> = self.folders().into_iter().map(|d| (parts(rel).fold(d, |p, c| p.join(c)), String::new())).collect();
                 while let Some((d, p)) = stack.pop() {
                     let Ok(rd) = std::fs::read_dir(&d) else { continue };
                     for e in rd.flatten() {
@@ -739,6 +767,7 @@ impl Source {
                     }
                 }
                 out.sort();
+                out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                 out
             }
             Source::Zar { .. } => match self.node(rel) {
@@ -754,6 +783,45 @@ impl Source {
 
 /// The zstd level `write_folder` is given by the launcher.
 pub const LEVEL: i32 = 6;
+
+/// The entries of the same folder in several trees: of a name in more than one of them the first tree's.
+type Shown = (String, PathBuf, bool, u64);
+fn together(dirs: &[PathBuf]) -> io::Result<Vec<(Shown, Vec<PathBuf>)>> {
+    let mut out: Vec<(Shown, Vec<PathBuf>)> = Vec::new();
+    for (k, d) in dirs.iter().enumerate() {
+        let before = out.len();
+        for e in std::fs::read_dir(d)? {
+            let e = e?;
+            let md = e.metadata()?;
+            let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{} has a name that is not Unicode", e.path().display())))?;
+            if k > 0 && let Some(x) = out[..before].iter_mut().find(|x| x.0.0.eq_ignore_ascii_case(&name)) {
+                // (Folders of a name are one folder; of files the first counts.)
+                if x.0.2 && md.is_dir() {
+                    x.1.push(e.path());
+                }
+                continue;
+            }
+            out.push(((name, e.path(), md.is_dir(), md.len()), if md.is_dir() { vec![e.path()] } else { Vec::new() }));
+        }
+    }
+    Ok(out)
+}
+
+/// The files of several trees put together (`together`) and their bytes.
+pub fn folders_size(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut stack = vec![dirs.to_vec()];
+    while let Some(d) = stack.pop() {
+        for ((_, _, dir, len), under) in together(&d)? {
+            if dir {
+                stack.push(under);
+            } else {
+                (files, bytes) = (files + 1, bytes + len);
+            }
+        }
+    }
+    Ok((files, bytes))
+}
 
 /// A folder's files and their bytes (all of it, its folders' too).
 pub fn folder_size(dir: &Path) -> io::Result<(u64, u64)> {
@@ -800,30 +868,33 @@ struct Node {
 /// and an `Interrupted` error returned). The archive is written beside `out` and renamed to it
 /// once complete.
 pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    write_folders(&[src.to_path_buf()], &[], out, level, threads, progress)
+}
+
+/// `write_folder` for the game with its update in a folder of its own: one archive of both, what the first folder has in front, `without` some files (`/` between names).
+pub fn write_folders(src: &[PathBuf], without: &[&str], out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
     // The tree, in a stable order: names sorted (the format's order) within each folder.
     let mut nodes = vec![Node { name: String::new(), file: None, children: Vec::new() }];
     let mut files: Vec<(usize, PathBuf, u64)> = Vec::new();
-    let mut stack = vec![(0usize, src.to_path_buf())];
-    while let Some((at, dir)) = stack.pop() {
-        let mut ents: Vec<(String, PathBuf, bool, u64)> = Vec::new();
-        for e in std::fs::read_dir(&dir)? {
-            let e = e?;
-            let md = e.metadata()?;
-            let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{} has a name that is not Unicode", e.path().display())))?;
-            ents.push((name, e.path(), md.is_dir(), md.len()));
-        }
-        ents.sort_by(|a, b| name_order(&a.0, &b.0));
+    let mut stack = vec![(0usize, src.to_vec())];
+    while let Some((at, dirs)) = stack.pop() {
+        let mut ents = together(&dirs)?;
+        ents.sort_by(|a, b| name_order(&a.0.0, &b.0.0));
         for w in ents.windows(2) {
-            if w[0].0.eq_ignore_ascii_case(&w[1].0) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} holds two names that differ only in case", w[1].1.display())));
+            if w[0].0.0.eq_ignore_ascii_case(&w[1].0.0) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} holds two names that differ only in case", w[1].0.1.display())));
             }
         }
-        for (name, path, is_dir, len) in ents {
+        for ((name, path, is_dir, len), under) in ents {
+            // (Compared by the end of where it lies: the folders themselves can be anywhere.)
+            if !is_dir && src.iter().filter_map(|s| path.strip_prefix(s).ok()).any(|p| without.iter().any(|w| p.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(w))) {
+                continue;
+            }
             let i = nodes.len();
             nodes.push(Node { name, file: if is_dir { None } else { Some((0, len)) }, children: Vec::new() });
             nodes[at].children.push(i);
             if is_dir {
-                stack.push((i, path));
+                stack.push((i, under));
             } else {
                 files.push((i, path, len));
             }

@@ -245,10 +245,64 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
     nothing_found();
 }
 
+/// `DS_JOB_STALL=<of a thousand>:<ms>` (tests; live: the control command `stall`): so many of the jobs begin up to that much later than they would, as on a PC other programs keep busy, where a worker
+/// can lose its core at any moment. What rests on a job being quick shows itself.
+pub static STALL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `DS_JOB_FIRST=<n>:<ms>` (tests): the first `n` jobs of every kind (told by the function they call) begin up to that much later, half of that at least: what runs once while a game is loaded is
+/// delayed for sure then, which the dice of `STALL` hardly ever do.
+fn stall_first(job: u64) {
+    static FIRST: std::sync::OnceLock<Option<(u32, u64)>> = std::sync::OnceLock::new();
+    static KINDS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u32>>> = parking_lot::Mutex::new(None);
+    let Some((n, ms)) = *FIRST.get_or_init(|| std::env::var("DS_JOB_FIRST").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))))) else { return };
+    let kind = crate::jobtrace::called(job);
+    let so_far = {
+        let mut g = KINDS.lock();
+        let c = g.get_or_insert_default().entry(kind).or_default();
+        *c += 1;
+        *c
+    };
+    if so_far <= n {
+        if so_far == 1 {
+            crate::info!("jobs: a kind not seen before: eboot+{kind:#x}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(ms / 2 + (kind >> 4).wrapping_add(so_far as u64 * 7) % (ms / 2).max(1)));
+    }
+}
+
+fn stall() {
+    let v = match STALL.load(Ordering::Relaxed) {
+        u64::MAX => {
+            let v = std::env::var("DS_JOB_STALL").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some(a.trim().parse::<u64>().ok()? << 32 | b.trim().parse::<u64>().ok()?))).unwrap_or(0);
+            STALL.store(v, Ordering::Relaxed);
+            v
+        }
+        v => v,
+    };
+    if v == 0 {
+        return;
+    }
+    thread_local!(static DICE: Cell<u64> = const { Cell::new(0) });
+    let x = DICE.with(|c| {
+        // (xorshift; each thread its own beginning.)
+        let mut x = if c.get() == 0 { c as *const _ as u64 | 1 } else { c.get() };
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c.set(x);
+        x
+    });
+    if (x >> 20) % 1000 < v >> 32 {
+        std::thread::sleep(std::time::Duration::from_micros((x >> 40) % ((v & 0xffff_ffff) * 1000).max(1)));
+    }
+}
+
 /// The worker runs a job (r15): its streak ends (a watcher stops watching).
 pub extern "sysv64" fn run_hook(regs: *const u64, _: u32) {
     // SAFETY: the registers the hook hands over.
     crate::jobtrace::run(unsafe { *regs.add(15) });
+    stall_first(unsafe { *regs.add(15) });
+    stall();
     if crate::host::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {

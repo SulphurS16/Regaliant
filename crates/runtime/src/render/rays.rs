@@ -51,7 +51,89 @@ fn game(at: u32, a: u64, job: u64) {
     f(a, job)
 }
 
+/// `DS_LATE_CARD=<of a hundred>:<milliseconds>` (tests): so many of the narrow steps go on that much later, as if the card had taken so long with what they waited for.
+fn late() {
+    static V: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let v = *V.get_or_init(|| std::env::var("DS_LATE_CARD").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))).unwrap_or((0, 0)));
+    if v.0 != 0 && N.fetch_add(1, Relaxed).wrapping_mul(61) % 100 < v.0 {
+        std::thread::sleep(Duration::from_millis(v.1));
+    }
+}
+
+crate::own::own! {
+    broad(also): 0xa2e160, fn(u64, u64), broad;
+}
+/// `DS_PAIRS_CHECK=1` (tests): whether the card's answer of the first half of this work ("Collision Broadphase": which of the scenes' boxes each ray meets, how many at +0x8000 of what the step has at
+/// +0x28, the pairs behind it) is there when the second half is told so (the scene block's label at +0x180 is 1). In place of the number stands `NONE` from the moment the first half is recorded.
+fn checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAIRS_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+const NONE: u32 = 0xFFFF_FF77;
+/// First halves; those whose label was 1 before the card was asked; second halves that found the answer; those that didn't, though the label said so.
+static PAIRS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Where the number of pairs lies, and the label.
+///
+/// # Safety
+/// As the engine calls the two steps.
+unsafe fn pairs(step: u64, job: u64) -> Option<(*mut u32, *const u64)> {
+    // SAFETY: the engine's own way to both (0xa2e6f0, 0xa2e610).
+    unsafe {
+        let at = ((step + 0x28) as *const u64).read() & 0xFFFF_FFFF_FFFF;
+        let block = ((job + 0x118) as *const u64).read();
+        (at != 0 && block != 0 && crate::mem::readable(at + 0x8000, 4)).then_some(((at + 0x8000) as *mut u32, (block + 0x180) as *const u64))
+    }
+}
+
+extern "sysv64" fn broad(step: u64, job: u64) {
+    if agc::build::NULL.load(Relaxed) {
+        // (`rendernull`: the card answers nothing, and what stands there is of another frame. Its pairs name places in lists that may have changed: a run crashed on it, 2026-12-26.)
+        // SAFETY: as the engine calls it.
+        if let Some((n, _)) = unsafe { pairs(step, job) } {
+            unsafe { n.write_volatile(0) };
+        }
+    }
+    if checked() {
+        // SAFETY: as the engine calls it; the last frame's second half is through with the number.
+        if let Some((n, label)) = unsafe { pairs(step, job) } {
+            unsafe {
+                PAIRS[0].fetch_add(1, Relaxed);
+                let was = label.read_volatile();
+                if was != 0 && PAIRS[1].fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("render: rays: the label at {label:?} of the card's first half is {was:#x} before it is asked");
+                }
+                n.write_volatile(NONE);
+            }
+        }
+    }
+    if let Some(f) = own::broad() {
+        f(step, job);
+    }
+}
+
 extern "sysv64" fn narrow(a: u64, job: u64) {
+    if checked() {
+        // SAFETY: as the engine calls it.
+        if let Some((n, label)) = unsafe { pairs(a, job) } {
+            let (found, said) = unsafe { (n.read_volatile(), label.read_volatile()) };
+            if found == NONE {
+                let k = PAIRS[3].fetch_add(1, Relaxed);
+                let t = Instant::now();
+                // SAFETY: as above.
+                while unsafe { n.read_volatile() } == NONE && t.elapsed() < PATIENCE {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                if k < 20 || k.is_power_of_two() {
+                    crate::warn!("render: rays: the label at {label:?} says {said:#x}, and the card's answer isn't there: it came {} us later ({:#x})", t.elapsed().as_micros(), unsafe { n.read_volatile() });
+                }
+            } else {
+                PAIRS[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    late();
     // SAFETY: as the engine calls it.
     if let Some((k, ..)) = unsafe { slot(job, true) } {
         // SAFETY: the job's pointer to its frame's scene block.
@@ -116,7 +198,12 @@ pub fn status() -> String {
     if n(0) == 0 {
         return String::new();
     }
-    format!("    render: rays: read {} times, waited for {} times ({:.0} us each, {} at most), {} times without the card's answer\n", n(0), n(1), n(2) as f64 / n(1).max(1) as f64, n(3), n(4))
+    let mut s = format!("    render: rays: read {} times, waited for {} times ({:.0} us each, {} at most), {} times without the card's answer\n", n(0), n(1), n(2) as f64 / n(1).max(1) as f64, n(3), n(4));
+    if checked() {
+        let p = |k: usize| PAIRS[k].load(Relaxed);
+        s += &format!("    render: rays: {} first halves, {} with their label set before; {} second halves with the card's answer, {} told of it too early\n", p(0), p(1), p(2), p(3));
+    }
+    s
 }
 
 #[cfg(test)]

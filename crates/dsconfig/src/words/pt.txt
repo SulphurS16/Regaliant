@@ -252,8 +252,8 @@ The game's files are fine.	Os ficheiros do jogo estão bem.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	O jogo não está nesta pasta. Escolher a que contém eboot.bin e sce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	O jogo não está neste arquivo. Tem de conter eboot.bin e sce_sys.
 The archive can't be read. It may be damaged.	Não é possível ler o arquivo. Pode estar danificado.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	Este é outro jogo, {}. O port precisa de Demon's Souls, PPSA01341 ou PPSA01342.
-This is version {}. The port needs {}.	Esta é a versão {}. O port precisa da {}.
+This is another game, {}. The port needs Demon's Souls for PS5.	Este é outro jogo, {}. O port precisa de Demon's Souls para PS5.
+This is version {}. Put the update {} into this folder or into one beside it.	Esta é a versão {}. Coloca a atualização {} nesta pasta ou numa ao lado.
 {} is missing.	Falta {}.
 {} is still encrypted. The port needs decrypted files.	{} ainda está cifrado. O port precisa de ficheiros decifrados.
 {} can't be read. Copy it again.	Não é possível ler {}. Copiar de novo.

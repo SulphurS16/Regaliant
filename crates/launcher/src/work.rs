@@ -134,8 +134,8 @@ impl Work {
         let p = p.clone();
         self.on(move |t| t.tell(Told::Made(crate::shaders::make(&p, &|k, m| t.tell(Told::Far(k, m)), &stop))));
     }
-    pub fn compress(&self, from: &Path, to: &Path, stop: Arc<AtomicBool>) {
-        let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    pub fn compress(&self, from: &dsconfig::game::Game, to: &Path, stop: Arc<AtomicBool>) {
+        let (from, to) = (from.clone(), to.to_path_buf());
         self.on(move |t| {
             // (Many threads count at once: each tells by itself.)
             let tell = std::sync::Mutex::new(t.clone());

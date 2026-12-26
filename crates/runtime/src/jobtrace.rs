@@ -44,7 +44,7 @@ fn note(kind: u8, a: u64, b: u64, callers: [u64; DEEP]) {
 }
 
 /// What the job at `job` calls, from the program's beginning; `u64::MAX`: it gave way before, and goes on.
-fn called(job: u64) -> u64 {
+pub fn called(job: u64) -> u64 {
     // SAFETY: the engine's own record of a job it is about to run.
     let r = |a: u64| unsafe { std::ptr::read_volatile(a as *const u64) };
     if r(job + 0x158) != 0 {
@@ -126,7 +126,7 @@ pub fn step(which: u64, frame: u64) {
 }
 
 /// The game's return addresses on the stack this call of ours came from, the newest first.
-fn callers() -> [u64; DEEP] {
+pub fn callers() -> [u64; DEEP] {
     let mut out = [0; DEEP];
     let base = crate::own::base();
     let words = crate::hle::libs::fiber::own_stack_words(1024);

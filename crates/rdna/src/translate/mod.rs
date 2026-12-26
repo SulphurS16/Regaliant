@@ -478,6 +478,40 @@ pub struct Spec {
     /// Pixel stage: the program can ask the other three pixels of its block of 2x2 (Vulkan's quad operations). Those that failed a test stay with the others then, as long as
     /// something behind needs them (`together`).
     pub quads: bool,
+    /// Operands that stand for a frame of the console's: the command's data ends with [`MEND_WORDS`] more dwords then (`Output::mended`).
+    pub mends: Vec<Mend>,
+}
+
+/// One operand of one instruction whose value stands for a frame of the console's (`Spec::mends`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Mend {
+    /// The instruction (`Inst::pc`).
+    pub pc: u32,
+    /// The operand, by the number it has in the code ([`crate::OP_LITERAL`], [`crate::OP_VGPR0`] and on, an inline constant).
+    pub operand: u16,
+    pub how: How,
+}
+
+/// How many dwords a command's data ends with for a program with such operands: k, how many of the console's frames this one lasts, and the frame's number.
+pub const MEND_WORDS: u32 = 2;
+
+/// What an operand x becomes in a frame of k of the console's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum How {
+    /// A share of the way: 1 - (1 - x)^k.
+    Share,
+    /// What is left: x^k.
+    Kept,
+    /// What is added: x k.
+    Added,
+    /// x / k.
+    Over,
+    /// Where a number is cut off to a whole one, so that something is lost each time however short the frame is: x and a random part of one, another for every texel and frame, less so many tenths
+    /// of k (what the console loses in a frame on the average). The texel is in the two registers.
+    Random { less: u8, texel: [u8; 2] },
+    /// The same where the console's own losses are to stay: a random part of one, or half of one, by how much shorter the frame is.
+    RandomShort { texel: [u8; 2] },
+    HalfShort,
 }
 
 /// `Spec::fixed`: the order of the components and the format, of a V#'s fourth word; and the bit that says it is known.
@@ -668,6 +702,8 @@ pub struct Output {
     pub in_mask: u32,
     /// It notes how far its particles go (`notes`): the dword of its data where `notes::WORDS` more begin.
     pub notes_at: Option<u32>,
+    /// `Spec::mends`: its data ends with [`MEND_WORDS`] more dwords.
+    pub mended: bool,
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
@@ -795,6 +831,10 @@ pub(crate) struct T<'a> {
     /// `Spec::numbers`: the device address of the command's SGPR data (u64, from the push
     /// constants at [`sgpr_ptr_offset`]), loaded in the entry block; no binding holds it.
     pub sgpr_ptr: Option<Word>,
+    /// `Spec::mends`: how many of the console's frames this one lasts, and how many operands took it.
+    pub mend_k: Option<Word>,
+    pub mend_frame: Option<Word>,
+    pub mends_done: Vec<u32>,
     pub load_offsets: Vec<u32>,
     pub res_info: u32,
     /// Offset of the program's address in the SGPR data.
@@ -1469,6 +1509,83 @@ impl<'a> T<'a> {
 
     /// 32-bit value of an operand (SGPR, VGPR, inline constant, literal, special).
     pub fn operand(&mut self, ins: &Inst, op: u16) -> R<Word> {
+        let x = self.operand_as_it_is(ins, op)?;
+        match self.spec.mends.iter().find(|m| m.pc == ins.pc && m.operand == op) {
+            Some(m) => self.mended(m.pc, m.how, x),
+            None => Ok(x),
+        }
+    }
+
+    /// `Spec::mends`.
+    fn mended(&mut self, pc: u32, how: How, x: Word) -> R<Word> {
+        let f = self.t.f32;
+        let (x, k) = (self.to_f(x)?, self.mend_k.ok_or("no length of the frame")?);
+        if !self.mends_done.contains(&pc) {
+            self.mends_done.push(pc);
+        }
+        // How much shorter the frame is than the console's: max(0, 1 - k).
+        let short = |tr: &mut Self| -> R<Word> {
+            let (z, one) = (tr.f(0.0), tr.f(1.0));
+            let d = e(tr.b.f_sub(f, None, one, k))?;
+            tr.glsl2(f, spirv::GlslStd450Op::FMax, d, z)
+        };
+        let r = match how {
+            How::Over => e(self.b.f_div(f, None, x, k))?,
+            How::Random { less, texel } => {
+                let r = self.texel_random(pc, texel)?;
+                let less = self.f(less as f32 / 10.0);
+                let l = e(self.b.f_mul(f, None, less, k))?;
+                let r = e(self.b.f_sub(f, None, r, l))?;
+                e(self.b.f_add(f, None, x, r))?
+            }
+            How::RandomShort { texel } => {
+                let r = self.texel_random(pc, texel)?;
+                let s = short(self)?;
+                let r = e(self.b.f_mul(f, None, r, s))?;
+                e(self.b.f_add(f, None, x, r))?
+            }
+            How::HalfShort => {
+                let (h, s) = (self.f(0.5), short(self)?);
+                let r = e(self.b.f_mul(f, None, h, s))?;
+                e(self.b.f_add(f, None, x, r))?
+            }
+            How::Share => {
+                let one = self.f(1.0);
+                let rest = e(self.b.f_sub(f, None, one, x))?;
+                let p = self.glsl2(f, spirv::GlslStd450Op::Pow, rest, k)?;
+                e(self.b.f_sub(f, None, one, p))?
+            }
+            How::Kept => self.glsl2(f, spirv::GlslStd450Op::Pow, x, k)?,
+            How::Added => e(self.b.f_mul(f, None, x, k))?,
+        };
+        self.to_u(r)
+    }
+
+    /// A number from 0 up to 1, another one for every texel (its place in two registers, whole numbers), frame and instruction.
+    fn texel_random(&mut self, pc: u32, texel: [u8; 2]) -> R<Word> {
+        let u = self.t.u32;
+        let (x, y, n) = (self.vreg(texel[0] as u32)?, self.vreg(texel[1] as u32)?, self.mend_frame.ok_or("no number of the frame")?);
+        let mut h = self.u(pc.wrapping_mul(0x27D4_EB2F) | 1);
+        for (v, m) in [(x, 0x9E37_79B1u32), (y, 0x85EB_CA77), (n, 0xC2B2_AE3D)] {
+            let m = self.u(m);
+            let p = e(self.b.i_mul(u, None, v, m))?;
+            h = e(self.b.bitwise_xor(u, None, h, p))?;
+            // (Mixed after each, so that neighbours and frames in a row have nothing in common.)
+            for (shift, by) in [(15u32, 0x2C1B_3C6Du32), (12, 0x297A_2D39)] {
+                let s = self.u(shift);
+                let t = e(self.b.shift_right_logical(u, None, h, s))?;
+                h = e(self.b.bitwise_xor(u, None, h, t))?;
+                let by = self.u(by);
+                h = e(self.b.i_mul(u, None, h, by))?;
+            }
+        }
+        let (s, scale) = (self.u(8), self.f(1.0 / 16_777_216.0));
+        let top = e(self.b.shift_right_logical(u, None, h, s))?;
+        let r = e(self.b.convert_u_to_f(self.t.f32, None, top))?;
+        e(self.b.f_mul(self.t.f32, None, r, scale))
+    }
+
+    fn operand_as_it_is(&mut self, ins: &Inst, op: u16) -> R<Word> {
         Ok(match op {
             0..=127 => self.sreg(op as u32)?,
             128..=192 => self.u((op - 128) as u32),
@@ -2871,6 +2988,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         interface: Vec::new(),
         sgpr_data: 0,
         sgpr_ptr: None,
+        mend_k: None,
+        mend_frame: None,
+        mends_done: Vec::new(),
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
         code_base_at: code_base_offset(plan),
@@ -3314,6 +3434,13 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
     }
+    if !spec.mends.is_empty() {
+        // (The last ones, behind what `notes` has there.)
+        let at = sgpr_data_dwords(plan) + if tr.notes.is_some() { notes::WORDS } else { 0 };
+        let v = tr.sgpr_data(at)?;
+        tr.mend_k = Some(tr.to_f(v)?);
+        tr.mend_frame = Some(tr.sgpr_data(at + 1)?);
+    }
     mem::stage_inputs(&mut tr)?;
     if tr.lod_stats_native && spec.numbers {
         mem::lod_turn(&mut tr)?;
@@ -3414,7 +3541,11 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), bary_gs: tr.bary_io })
+    if let Some(m) = spec.mends.iter().find(|m| !tr.mends_done.contains(&m.pc)) {
+        // (Its data ends with the frame's length all the same: the program is as the game made it there.)
+        tr.warnings.push(format!("{:#x}: an operand that stands for a frame isn't there", m.pc));
+    }
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), mended: tr.mend_k.is_some(), bary_gs: tr.bary_io })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -4700,6 +4831,7 @@ mod tests {
             lean_loads: false,
             smem_groups: false,
             fixed: Vec::new(),
+            mends: Vec::new(),
             numbers: false,
             quads: false,
         }

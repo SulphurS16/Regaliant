@@ -1,7 +1,9 @@
-//! The game folder's checks: Demon's Souls (PS5, PPSA01341 or PPSA01342) at version 01.007.000, with its
+//! The game folder's checks: Demon's Souls (PS5, any region's release) at version 01.007.000, with its
 //! executable and its two libraries decrypted, and its data folders. The runtime checks the
 //! same at start and the launcher when a folder is chosen; both show `Problem`'s text. The game
-//! can also be a `.zar` archive of that folder (`zar`, since 2026-11-23), read in place.
+//! can also be a `.zar` archive of that folder (`zar`, since 2026-11-23), read in place, and its
+//! update can lie in a folder of its own beside it (`Source::Updated`, since 2026-12-26): what
+//! the update has stands in the place of the game's.
 
 use crate::zar::Source;
 use std::path::{Path, PathBuf};
@@ -9,29 +11,34 @@ use std::path::{Path, PathBuf};
 /// The release the port was made with (Europe).
 pub const TITLE_ID: &str = "PPSA01341";
 
-/// The releases the port supports, with their regions: Europe's and the Americas'. Their 1.07
+/// The releases the port ran with: Europe's and the Americas'. Their 1.07
 /// update is the same game: Sony's two update packages are byte for byte the same in 51.6 of
 /// their 53.8 GB and differ only in a 28 MB metadata area of the last 110 MB, smaller than the
 /// executable (FINDINGS.md 2026-12-01 "The US release"); the US copy was run as Europe's.
+/// Japan's (PPSA01339) and Asia's (PPSA01340) are taken too, and nobody here has seen one: 13 of
+/// the 14 parts of Europe's update come from Japan's package by Sony's own lists (the owner's
+/// Port Advisor, 2026-12-25), so very likely their program is the same one.
 pub const RELEASES: [(&str, &str); 2] = [("PPSA01341", "Europe"), ("PPSA01342", "the Americas")];
+/// Every release the game's own program names, with its region (the last one was never found for sale).
+const IDS: [(&str, &str); 5] = [("PPSA01339", "Japan"), ("PPSA01340", "Asia"), RELEASES[0], RELEASES[1], ("PPSA01888", "Asia")];
 
-/// The region of a supported release (None: another id).
+/// The region a release was made for (None: another id).
 pub fn release_region(id: &str) -> Option<&'static str> {
-    RELEASES.iter().find(|(r, _)| *r == id).map(|(_, region)| *region)
+    IDS.iter().find(|(r, _)| *r == id).map(|(_, region)| *region)
+}
+/// Whether the port ran with this release.
+pub fn release_tested(id: &str) -> bool {
+    RELEASES.iter().any(|(r, _)| *r == id)
 }
 
-/// Demon's Souls' PS5 title ids (PPSA0134x: the regions' releases). PPSA01341 and PPSA01342 are
-/// supported (`RELEASES`); another is taken when its version matches (the executable's
-/// fingerprint says whether its code is the tested one).
-pub fn is_demons_souls(id: &str) -> bool {
-    id.len() == 9 && id.starts_with("PPSA0134") && id.as_bytes()[8].is_ascii_digit()
+/// Whether a version card is Demon's Souls', by its title id or by the name it gives the game. (Its version counts then, and the executable's fingerprint says whether its code is the tested one.)
+fn is_demons_souls(card: &Card) -> bool {
+    release_region(&card.id).is_some() || card.name.replace('\u{2019}', "'").eq_ignore_ascii_case("Demon's Souls")
 }
 /// The one version the port supports.
 pub const VERSION: &str = "01.007.000";
-/// The application folder's usual name (Europe's release; `APP_DIRS` has both).
+/// The application folder's usual name (Europe's release).
 pub const APP_DIR: &str = "PPSA01341-app0";
-/// The supported releases' usual application folder names.
-pub const APP_DIRS: [&str; 2] = ["PPSA01341-app0", "PPSA01342-app0"];
 /// The decrypted executable this port was made and tested with (SHA-256).
 pub const TESTED_EBOOT: &str = "4a6ca8a2904d02a9ff11aebcb10379c89974cd9bff1a37e09c21a7e782447674";
 /// The title's own libraries the port loads (decrypted, in `sce_module`).
@@ -45,12 +52,12 @@ pub struct Game {
     pub id: String,
     /// The application folder (data and `sce_sys`), mounted read-only; an archive's own file.
     pub app: PathBuf,
-    /// The folder holding the decrypted `eboot.bin` and `sce_module`; an archive's own file.
-    pub code: PathBuf,
     /// The game's files: the application folder, or the archive.
     pub source: Source,
     /// The decrypted executable's folder in `source` ("" or "decrypted").
     pub code_dir: String,
+    /// Where the title's own libraries (`MODULES`) lie in `source`.
+    pub modules: Vec<String>,
     pub version: String,
 }
 
@@ -87,8 +94,8 @@ impl std::fmt::Display for Problem {
             Problem::NotFound => write!(f, "The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys."),
             Problem::NotFoundInArchive => write!(f, "The game isn't in this archive. It must hold eboot.bin and sce_sys."),
             Problem::Archive(_) => write!(f, "The archive can't be read. It may be damaged."),
-            Problem::OtherGame(id) => write!(f, "This is another game, {id}. The port needs Demon's Souls, PPSA01341 or PPSA01342."),
-            Problem::Version(v) => write!(f, "This is version {v}. The port needs {VERSION}."),
+            Problem::OtherGame(id) => write!(f, "This is another game, {id}. The port needs Demon's Souls for PS5."),
+            Problem::Version(v) => write!(f, "This is version {v}. Put the update {VERSION} into this folder or into one beside it."),
             Problem::Param(_) => write!(f, "{} can't be read. Copy it again.", "sce_sys\\param.json"),
             Problem::NoExecutable => write!(f, "{} is missing.", "eboot.bin"),
             Problem::Encrypted => write!(f, "{} is still encrypted. The port needs decrypted files.", "eboot.bin"),
@@ -114,18 +121,65 @@ fn has_param(d: &Path) -> bool {
     d.join("sce_sys").join("param.json").is_file()
 }
 
-/// The application folder at or under `dir`: `dir` itself, its `PPSA01341-app0` or
-/// `PPSA01342-app0`, or one folder further down (a dump's folder holding the application folder).
+/// A folder's folders, by name. (So many at most: somebody may choose a whole disk.)
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    let mut l: Vec<PathBuf> = std::fs::read_dir(dir).map(|l| l.flatten().take(4000).map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+    l.sort();
+    l.truncate(300);
+    l
+}
+/// The folders with a version card in `dir` and in its folders.
+fn with_cards(dir: &Path) -> Vec<PathBuf> {
+    folders(dir).into_iter().flat_map(|d| if has_param(&d) { vec![d] } else { folders(&d).into_iter().filter(|d| has_param(d)).collect() }).collect()
+}
+/// All of the game's data is there.
+fn whole(d: &Path) -> bool {
+    whole_with(d, d)
+}
+/// All of the game's data is in one of the two folders or the other.
+fn whole_with(a: &Path, b: &Path) -> bool {
+    DATA_DIRS.iter().all(|x| a.join(x).is_dir() || b.join(x).is_dir())
+}
+
+/// The application folder at or under `dir`: `dir` itself, one of its folders, or one further down (a dump's folder holding the application folder). Of several games' the one that is Demon's Souls,
+/// of its folders the one with all of its data.
 pub fn locate(dir: &Path) -> Option<PathBuf> {
     if has_param(dir) {
         return Some(dir.to_path_buf());
     }
-    if let Some(d) = APP_DIRS.iter().map(|a| dir.join(a)).find(|d| has_param(d)) {
-        return Some(d);
+    let mut l = with_cards(dir);
+    l.sort_by_key(|d| (!card(&Source::Dir(d.clone())).is_ok_and(|c| is_demons_souls(&c)), !whole(d)));
+    l.into_iter().next()
+}
+
+/// The game of the application folder `app`, put together with its update where that lies in a folder of its own: beside it, in it, or one folder further. Which of the two folders was chosen is all
+/// the same.
+fn put_together(app: PathBuf) -> Result<Source, Problem> {
+    let here = card(&Source::Dir(app.clone()))?;
+    if !is_demons_souls(&here) {
+        return Err(Problem::OtherGame(here.id));
     }
-    let mut subs: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    subs.sort();
-    subs.into_iter().find_map(|s| std::iter::once(s.clone()).chain(APP_DIRS.iter().map(|a| s.join(a))).find(|d| has_param(d)))
+    let done = here.version == VERSION;
+    if done && whole(&app) {
+        return Ok(Source::Dir(app));
+    }
+    // The same release's other folders. (The nearest first.)
+    let mut near = with_cards(&app);
+    near.extend(app.parent().map(with_cards).unwrap_or_default());
+    near.extend(app.parent().and_then(|p| p.parent()).map(with_cards).unwrap_or_default());
+    let mut near = near.into_iter().filter(|d| *d != app).filter_map(|d| card(&Source::Dir(d.clone())).ok().filter(|c| c.id == here.id).map(|c| (d, c)));
+    if done {
+        // (An update by itself. Without the game its missing data is told.)
+        return Ok(match near.find(|(d, _)| whole_with(d, &app)) {
+            Some((game, _)) => Source::Updated { update: app, game },
+            None => Source::Dir(app),
+        });
+    }
+    match near.find(|(_, c)| c.version == VERSION) {
+        Some((update, _)) if whole(&update) => Ok(Source::Dir(update)),
+        Some((update, _)) => Ok(Source::Updated { update, game: app }),
+        None => Err(Problem::Version(here.version)),
+    }
 }
 
 /// What one of the game's executables is (`exe_state`).
@@ -173,20 +227,19 @@ pub fn executable_bytes(src: &Source, rel: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The title's id and content version from `sce_sys/param.json`.
-pub fn param(app: &Path) -> Result<(String, String), Problem> {
-    param_from(&Source::Dir(app.to_path_buf()))
+/// What a copy's version card (`sce_sys/param.json`) says: the title id, the version, the game's name in its first language.
+struct Card {
+    id: String,
+    version: String,
+    name: String,
 }
-
-/// `param` from the game's files.
-pub fn param_from(src: &Source) -> Result<(String, String), Problem> {
+fn card(src: &Source) -> Result<Card, Problem> {
     let t = src.read("sce_sys/param.json").map_err(|e| Problem::Param(e.to_string()))?;
-    let t = String::from_utf8(t).map_err(|e| Problem::Param(e.to_string()))?;
-    let v: serde_json::Value = serde_json::from_str(&t).map_err(|e| Problem::Param(e.to_string()))?;
+    let v: serde_json::Value = serde_json::from_slice(&t).map_err(|e| Problem::Param(e.to_string()))?;
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.trim().to_string());
-    let id = get("titleId").ok_or_else(|| Problem::Param("no titleId".into()))?;
-    let ver = get("contentVersion").ok_or_else(|| Problem::Param("no contentVersion".into()))?;
-    Ok((id, ver))
+    let words = v.get("localizedParameters");
+    let name = words.and_then(|w| w.get(w.get("defaultLanguage")?.as_str()?)?.get("titleName")?.as_str()).unwrap_or_default().to_string();
+    Ok(Card { id: get("titleId").ok_or_else(|| Problem::Param("no titleId".into()))?, version: get("contentVersion").ok_or_else(|| Problem::Param("no contentVersion".into()))?, name })
 }
 
 /// The game's own number for the list of languages it offers (`userDefinedParam1`; `words::offered`). 0: none said.
@@ -204,22 +257,31 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
         }
         s
     } else {
-        Source::Dir(locate(dir).ok_or(Problem::NotFound)?)
+        put_together(locate(dir).ok_or(Problem::NotFound)?)?
     };
-    let (id, version) = param_from(&source)?;
-    if !is_demons_souls(&id) {
-        return Err(Problem::OtherGame(id));
+    let its = card(&source)?;
+    if !is_demons_souls(&its) {
+        return Err(Problem::OtherGame(its.id));
     }
-    if version != VERSION {
-        return Err(Problem::Version(version));
+    if its.version != VERSION {
+        return Err(Problem::Version(its.version));
+    }
+    let (id, version) = (its.id, its.version);
+    // (Before the program: an update by itself lacks both, and this says it best.)
+    if let Some(d) = DATA_DIRS.iter().find(|d| !source.is_dir(d)) {
+        return Err(Problem::MissingData(d.to_string()));
     }
     // The decrypted executable: in `decrypted\` (as dumps keep it beside the encrypted one) or
-    // the application folder's own.
-    let decrypted = exe_state(&source, "decrypted/eboot.bin");
+    // the application folder's own. (The update's, where that has a folder of its own: the game's is an older one.)
+    let newest = match &source {
+        Source::Updated { update, .. } => Source::Dir(update.clone()),
+        s => s.clone(),
+    };
+    let decrypted = exe_state(&newest, "decrypted/eboot.bin");
     let code_dir = if decrypted == Exe::Usable {
         "decrypted"
     } else {
-        match (decrypted, exe_state(&source, "eboot.bin")) {
+        match (decrypted, exe_state(&newest, "eboot.bin")) {
             (_, Exe::Usable) => "",
             // (Neither usable: the decrypted copy's reason first, as the one the player meant.)
             (Exe::Unusable(why), _) => return Err(Problem::Unusable("decrypted\\eboot.bin".into(), why)),
@@ -228,24 +290,38 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
             _ => return Err(Problem::NoExecutable),
         }
     };
-    let under = |rel: &str| if code_dir.is_empty() { rel.to_string() } else { format!("{code_dir}/{rel}") };
+    // The libraries: beside the executable, or where the game keeps its decrypted ones, or its own.
+    let mut modules = Vec::new();
     for m in MODULES {
-        let rel = under(&format!("sce_module/{m}"));
-        match exe_state(&source, &rel) {
-            Exe::Usable => {}
-            Exe::Encrypted => return Err(Problem::EncryptedModule(m.into())),
-            Exe::Unusable(why) => return Err(Problem::Unusable(rel.replace('/', "\\"), why)),
-            Exe::Missing => return Err(Problem::NoModule(m.into())),
+        let own = format!("sce_module/{m}");
+        let first = if code_dir.is_empty() { own.clone() } else { format!("{code_dir}/{own}") };
+        let l = [first, format!("decrypted/{own}"), own];
+        match l.iter().find(|rel| exe_state(&source, rel) == Exe::Usable) {
+            Some(rel) => modules.push(rel.clone()),
+            // (None: what is wrong with the first of them that is there.)
+            None => {
+                return Err(match l.iter().map(|rel| (rel, exe_state(&source, rel))).find(|x| x.1 != Exe::Missing) {
+                    Some((_, Exe::Encrypted)) => Problem::EncryptedModule(m.into()),
+                    Some((rel, Exe::Unusable(why))) => Problem::Unusable(rel.replace('/', "\\"), why),
+                    _ => Problem::NoModule(m.into()),
+                });
+            }
         }
     }
-    if let Some(d) = DATA_DIRS.iter().find(|d| !source.is_dir(d)) {
-        return Err(Problem::MissingData(d.to_string()));
+    Ok(Game { id, app: source.path().to_path_buf(), source, code_dir: code_dir.to_string(), modules, version })
+}
+
+impl PartialEq for Game {
+    fn eq(&self, o: &Game) -> bool {
+        (&self.app, &self.id, &self.version, &self.code_dir, &self.modules) == (&o.app, &o.id, &o.version, &o.code_dir, &o.modules)
     }
-    let (app, code) = match &source {
-        Source::Dir(a) => (a.clone(), if code_dir.is_empty() { a.clone() } else { a.join(code_dir) }),
-        Source::Zar { archive, .. } => (archive.path().to_path_buf(), archive.path().to_path_buf()),
-    };
-    Ok(Game { id, app, code, source, code_dir: code_dir.to_string(), version })
+}
+
+impl Game {
+    /// What an archive of it leaves out (`zar::write_folders`): the older version's decrypted program, which would be taken for the game's there.
+    pub fn outdated(&self) -> &'static [&'static str] {
+        if matches!(self.source, Source::Updated { .. }) && self.code_dir.is_empty() { &["decrypted/eboot.bin"] } else { &[] }
+    }
 }
 
 /// Whether the executable is the one the port was tested with (its SHA-256).
@@ -260,8 +336,8 @@ pub fn tested_executable(g: &Game) -> std::io::Result<bool> {
         sha.update(&elf)?;
         return Ok(crate::sha::hex(&sha.finish()?) == TESTED_EBOOT);
     }
-    if let Source::Dir(_) = &g.source {
-        return Ok(crate::sha::file_sha256(&g.code.join("eboot.bin"))? == TESTED_EBOOT);
+    if !g.source.is_archive() {
+        return Ok(crate::sha::file_sha256(&g.source.host(&rel))? == TESTED_EBOOT);
     }
     let mut sha = crate::sha::Sha256::new()?;
     let mut buf = vec![0u8; 8 << 20];
@@ -301,28 +377,115 @@ mod tests {
         app
     }
 
+    fn say(app: &Path, id: &str, version: &str, name: &str) {
+        std::fs::create_dir_all(app.join("sce_sys")).unwrap();
+        let t = format!("{{\"titleId\": \"{id}\", \"contentVersion\": \"{version}\", \"localizedParameters\": {{\"defaultLanguage\": \"en-GB\", \"en-GB\": {{\"titleName\": \"{name}\"}}}}}}");
+        std::fs::write(app.join("sce_sys").join("param.json"), t).unwrap();
+    }
+    fn folder(name: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!("dsconfig-game-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        tmp
+    }
+
     #[test]
-    fn us_release() {
+    fn every_regions_release() {
         assert_eq!(release_region("PPSA01341"), Some("Europe"));
         assert_eq!(release_region("PPSA01342"), Some("the Americas"));
-        assert_eq!(release_region("PPSA01343"), None);
-        assert!(is_demons_souls("PPSA01342"));
-        // (A US dump: its PPSA01342-app0 folder under the dump's folder, found by its name and by
-        // the folder search one level down; its title id taken as it is.)
-        let tmp = std::env::temp_dir().join(format!("dsconfig-game-us-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!((release_region("PPSA01339"), release_tested("PPSA01339"), release_tested("PPSA01342")), (Some("Japan"), false, true));
+        // (A dump: its folder named by its id under the dump's folder, found by the folder search one level down, beside other games; its title id taken as it is.)
+        let tmp = folder("regions");
         let eu = fake(&tmp.join("staging"), VERSION, true);
-        let dump = tmp.join("Demon-Souls-US");
-        std::fs::create_dir_all(&dump).unwrap();
-        let app = dump.join("PPSA01342-app0");
-        std::fs::rename(&eu, &app).unwrap();
-        std::fs::write(app.join("sce_sys").join("param.json"), format!("{{\"titleId\": \"PPSA01342\", \"contentVersion\": \"{VERSION}\"}}")).unwrap();
-        assert_eq!(locate(&dump).as_deref(), Some(app.as_path()));
-        for d in [&dump, &app, &tmp] {
-            let g = check(d).unwrap();
-            assert_eq!(g.id, "PPSA01342");
-            assert_eq!(g.app, app);
+        let mut at = eu;
+        for id in ["PPSA01342", "PPSA01339", "PPSA01340", "PPSA01888"] {
+            let dump = tmp.join(format!("Demon-Souls-{id}"));
+            std::fs::create_dir_all(&dump).unwrap();
+            let app = dump.join(format!("{id}-app0"));
+            std::fs::rename(&at, &app).unwrap();
+            say(&app, id, VERSION, "Demon's Souls");
+            say(&dump.join("PPSA00000-app0"), "PPSA00000", "01.000.000", "Another Game");
+            assert_eq!(locate(&dump).as_deref(), Some(app.as_path()));
+            for d in [&dump, &app] {
+                let g = check(d).unwrap();
+                assert_eq!((g.id.as_str(), g.app.clone()), (id, app.clone()));
+            }
+            at = app;
         }
+        // An id nobody knows with the game's name on its card; another game.
+        say(&at, "PPSA09999", VERSION, "Demon\u{2019}s Souls");
+        assert_eq!(check(&at).unwrap().id, "PPSA09999");
+        say(&at, "PPSA09999", VERSION, "Demon's Crest");
+        assert_eq!(check(&at).unwrap_err(), Problem::OtherGame("PPSA09999".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_update_in_a_folder_of_its_own() {
+        let tmp = folder("update");
+        // The game as it was on the disc, its program encrypted beside a decrypted one of that version, and its libraries.
+        let app = fake(&tmp, "01.000.000", true);
+        std::fs::write(app.join("ui").join("a.txt"), b"old").unwrap();
+        std::fs::write(app.join("ui").join("b.txt"), b"b").unwrap();
+        assert_eq!(check(&app).unwrap_err(), Problem::Version("01.000.000".into()));
+        // The update beside it: its program, one library, one changed file, one new.
+        let update = tmp.join("PPSA01341-patch0");
+        say(&update, "PPSA01341", VERSION, "Demon's Souls");
+        for (f, t) in [("eboot.bin", "\x7fELFnew"), ("sce_module/libc.prx", "\x7fELFnew"), ("ui/A.TXT", "new"), ("text/c.txt", "c")] {
+            let p = f.split('/').fold(update.clone(), |p, c| p.join(c));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        }
+        // Whichever of them is chosen, or the folder they lie in.
+        let same = |g: &Game| {
+            assert_eq!((g.app.clone(), g.code_dir.as_str(), g.version.as_str()), (app.clone(), "", VERSION));
+            assert_eq!(g.modules, ["sce_module/libc.prx", "decrypted/sce_module/libSceNpCppWebApi.prx"]);
+            let read = |f: &str| String::from_utf8(g.source.read(f).unwrap()).unwrap();
+            assert_eq!((read("eboot.bin").as_str(), read("ui/a.txt").as_str(), read("ui/b.txt").as_str(), read("text/c.txt").as_str()), ("\x7fELFnew", "new", "b", "c"));
+        };
+        for d in [&app, &update, &tmp] {
+            same(&check(d).unwrap());
+        }
+        let g = check(&app).unwrap();
+        let mut l: Vec<String> = g.source.list("ui").unwrap().into_iter().map(|e| e.name.to_lowercase()).collect();
+        l.sort();
+        assert_eq!(l, ["a.txt", "b.txt"]);
+        assert_eq!(g.source.files_under("ui").len(), 2);
+        assert!(g.source.is_dir("levels") && g.source.is_file("text/c.txt") && !g.source.is_file("text/d.txt") && g.source.list("nothing").is_err());
+        // An archive of both is the updated game.
+        let zar = tmp.join("both.zar");
+        crate::zar::write_folders(&g.source.folders(), g.outdated(), &zar, 3, 2, &|_, _| true).unwrap();
+        let z = check(&zar).unwrap();
+        assert_eq!((z.version.as_str(), z.code_dir.as_str(), z.modules[1].as_str()), (VERSION, "", "decrypted/sce_module/libSceNpCppWebApi.prx"));
+        assert_eq!(z.source.read("eboot.bin").unwrap(), b"\x7fELFnew");
+        assert_eq!(z.source.read("ui/a.txt").unwrap(), b"new");
+        // The update in the game's own folder, or one folder further down; another region's doesn't count.
+        let (inside, further) = (app.join("update"), tmp.join("Updates").join("1.07"));
+        std::fs::rename(&update, &inside).unwrap();
+        same(&check(&app).unwrap());
+        std::fs::create_dir_all(further.parent().unwrap()).unwrap();
+        std::fs::rename(&inside, &further).unwrap();
+        same(&check(&app).unwrap());
+        say(&further, "PPSA01342", VERSION, "Demon's Souls");
+        assert_eq!(check(&app).unwrap_err(), Problem::Version("01.000.000".into()));
+        // A game without what its update brings whole (a disc's without the films).
+        say(&further, "PPSA01341", VERSION, "Demon's Souls");
+        std::fs::remove_dir_all(app.join("text")).unwrap();
+        same(&check(&app).unwrap());
+        same(&check(&tmp).unwrap());
+        let beside = tmp.join("PPSA01341-patch0");
+        std::fs::rename(&further, &beside).unwrap();
+        same(&check(&beside).unwrap());
+        std::fs::rename(&beside, &further).unwrap();
+        std::fs::create_dir_all(app.join("text")).unwrap();
+        say(&further, "PPSA01342", VERSION, "Demon's Souls");
+        // An update without its game says what is missing; one that brings everything needs no other folder.
+        assert_eq!(check(&further).unwrap_err(), Problem::MissingData("cp11demonssouls".into()));
+        say(&app, "PPSA01342", "01.000.000", "Demon's Souls");
+        for d in DATA_DIRS {
+            std::fs::create_dir_all(further.join(d)).unwrap();
+        }
+        std::fs::write(further.join("sce_module").join(MODULES[1]), b"\x7fELF").unwrap();
+        assert_eq!(check(&app).unwrap().app, further);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -336,7 +499,8 @@ mod tests {
         for d in [&dump, &app, &tmp] {
             let g = check(d).unwrap();
             assert_eq!(g.app, app);
-            assert_eq!(g.code, app.join("decrypted"));
+            assert_eq!(g.source.host("decrypted/eboot.bin"), app.join("decrypted").join("eboot.bin"));
+            assert_eq!(g.code_dir, "decrypted");
         }
         // (A library in the decrypted folder cut short: named with that folder.)
         let s = crate::self_file::tests::sample().1;
@@ -363,7 +527,7 @@ mod tests {
         for m in MODULES {
             std::fs::write(app.join("sce_module").join(m), &s).unwrap();
         }
-        assert_eq!(check(&dump).unwrap().code, app);
+        assert_eq!((check(&dump).unwrap().app, check(&dump).unwrap().code_dir.as_str()), (app.clone(), ""));
         assert!(!Problem::Unusable("eboot.bin".into(), "x".into()).to_string().contains(';'));
         std::fs::remove_dir_all(&tmp).unwrap();
 
@@ -372,7 +536,7 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
         let app2 = fake(&tmp, VERSION, false);
         assert_eq!(app, app2);
-        assert_eq!(check(&tmp).unwrap().code, app2);
+        assert_eq!(check(&tmp).unwrap().code_dir, "");
         std::fs::remove_dir_all(app2.join("ui")).unwrap();
         assert_eq!(check(&tmp).unwrap_err(), Problem::MissingData("ui".into()));
         std::fs::remove_dir_all(&tmp).unwrap();
@@ -394,7 +558,7 @@ mod tests {
         assert!(!tested_executable(&g).unwrap());
         // The folder's own check: as before, the source its folder.
         let f = check(&dump).unwrap();
-        assert_eq!((f.app.clone(), f.code.clone(), f.code_dir.as_str()), (app.clone(), app.join("decrypted"), "decrypted"));
+        assert_eq!((f.app.clone(), f.code_dir.as_str()), (app.clone(), "decrypted"));
         // Without the game: not found in it; not an archive: refused.
         std::fs::remove_dir_all(app.join("sce_sys")).unwrap();
         let other = tmp.join("other.zar");

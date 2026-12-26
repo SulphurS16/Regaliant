@@ -7,7 +7,8 @@
 //! renderer: per lane the lighting takes half the registers and a fifth less time. These forms rely on what the driver does with lanes
 //! that are off (reads of them, votes), so they are taken only where that was seen right (`gpu::Caps::lanes_seen`).
 
-use rdna::translate::Spec;
+use rdna::translate::{How, Mend, Spec};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A form a compute program can be translated in instead of the one its code asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,56 @@ pub const COPY: u128 = 0x5d522caa68d3a65a84693680d2bfe6f9;
 pub fn id(code: &[u32]) -> u64 {
     let n = code.iter().position(|&w| w == 0xBF81_0000).map_or(code.len(), |i| i + 1);
     code[..n].iter().flat_map(|w| w.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Programs that take a number for each frame however long that is, by [`id`], and which of their numbers. The console plays at 60 frames a second, and what they move goes as far in a second as there
+/// at any rate now. (Found by reading them and by stepping them at several rates, 2026-12-26: docs/native/ENGINE.md, "What goes by the frame".)
+///
+/// - **Grass and plants pressed down** (`vgdisplacement_update`): how far a plant leans goes a tenth of the way a frame, its weight keeps four fifths, what it swings back by is made up by a tenth. At
+///   240 frames a second they snapped flat, and swung back wider.
+/// - **Water** (`water-simulation/cs_update_*`, six of them): the wet line above it, its height, its speed and what pushes it are kept in few bits and cut off, so something is lost in every step. At
+///   240 the line went down twice as fast, and the water rose around whatever stood still in it. The last program is the tracks in soft ground, which filled up more than twice as fast.
+const MENDS: &[(u64, &[Mend])] = &[
+    (0xa495_6e38_2357_40fa, &[m(0x1a8, LIT, How::Share), m(0x458, LIT, How::Kept), m(0x464, LIT, How::Share), m(0x4a0, LIT, How::Share), m(0x4a8, LIT, How::Share)]),
+    (0x7ba5_7fa2_370e_2615, &[m(0x5ec, VCC_HI, How::Over), m(0x6f0, V + 12, WET3), m(0x704, V + 10, How::HalfShort), m(0x6cc, V + 13, ROUGH), m(0x6b0, V + 14, ROUGH)]),
+    (0x95ae_6a24_51fb_3bdd, &[m(0x5ec, VCC_HI, How::Over), m(0x6f4, V + 12, WET5), m(0x708, V + 10, How::HalfShort), m(0x6d0, V + 13, ROUGH), m(0x6b4, V + 14, ROUGH)]),
+    (0xa7dd_5191_6563_0c54, &[m(0xe68, VCC_HI, How::Over), m(0xf64, V + 6, WET5), m(0xfb0, V + 13, How::HalfShort), m(0xf38, V + 11, ROUGH), m(0xf3c, V + 12, ROUGH)]),
+    (0x7976_2f2f_32d0_e44d, &[m(0xe68, VCC_HI, How::Over), m(0xf60, V + 6, WET3), m(0xfa8, V + 13, How::HalfShort), m(0xf34, V + 11, ROUGH), m(0xf38, V + 12, ROUGH)]),
+    (0x2809_d5a1_d313_47d9, &[m(0x410, V + 15, How::HalfShort), m(0x4d8, V + 10, ROUGH), m(0x4a8, V + 10, ROUGH)]),
+    (0x5d99_544f_321d_de5e, &[m(0x4c8, V + 13, WET5)]),
+];
+const LIT: u16 = rdna::OP_LITERAL;
+const VCC_HI: u16 = rdna::OP_VCC_HI;
+const V: u16 = rdna::OP_VGPR0;
+/// (The texel's place is in v4 and v5 at every one of the water's instructions.)
+const TEXEL: [u8; 2] = [4, 5];
+const WET3: How = How::Random { less: 3, texel: TEXEL };
+const WET5: How = How::Random { less: 5, texel: TEXEL };
+const ROUGH: How = How::RandomShort { texel: TEXEL };
+const fn m(pc: u32, operand: u16, how: How) -> Mend {
+    Mend { pc, operand, how }
+}
+
+/// How many of the console's frames the one under way lasts (f32 bits), told by the game's side.
+static FRAME: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// Its number.
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+pub fn frame(k: f32) {
+    FRAME.store(if k.is_finite() { k.clamp(0.01, 8.0) } else { 1.0 }.to_bits(), Relaxed);
+    FRAMES.fetch_add(1, Relaxed);
+}
+/// What the data of a program with such numbers ends with.
+pub(crate) fn frame_words() -> [u32; rdna::translate::MEND_WORDS as usize] {
+    [FRAME.load(Relaxed), FRAMES.load(Relaxed)]
+}
+
+/// Whether a program has such numbers.
+pub fn is_mended(code: &[u32]) -> bool {
+    !mends(code).is_empty()
+}
+pub(crate) fn mends(code: &[u32]) -> Vec<Mend> {
+    let n = id(code);
+    MENDS.iter().find(|x| x.0 == n).map_or(Vec::new(), |x| x.1.to_vec())
 }
 
 /// The form of the compute program `code` into `spec`, where it has one here.

@@ -252,8 +252,8 @@ The game's files are fine.	De gamebestanden zijn in orde.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	De game staat niet in deze map. Kies de map met eboot.bin en sce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	De game staat niet in dit archief. Er moeten eboot.bin en sce_sys in zitten.
 The archive can't be read. It may be damaged.	Het archief kan niet worden gelezen. Het is misschien beschadigd.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	Dit is een andere game, {}. De port heeft Demon's Souls nodig, PPSA01341 of PPSA01342.
-This is version {}. The port needs {}.	Dit is versie {}. De port heeft {} nodig.
+This is another game, {}. The port needs Demon's Souls for PS5.	Dit is een andere game, {}. De port heeft Demon's Souls voor PS5 nodig.
+This is version {}. Put the update {} into this folder or into one beside it.	Dit is versie {}. Zet update {} in deze map of in een map ernaast.
 {} is missing.	{} ontbreekt.
 {} is still encrypted. The port needs decrypted files.	{} is nog versleuteld. De port heeft ontsleutelde bestanden nodig.
 {} can't be read. Copy it again.	{} kan niet worden gelezen. Kopieer het bestand opnieuw.

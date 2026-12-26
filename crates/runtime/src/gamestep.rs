@@ -451,6 +451,9 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     }
     drop(g);
     crate::speeds::frame();
+    crate::rates::frame(step);
+    crate::attacks::frame();
+    crate::scene::frame(step as f64);
 }
 
 /// Where the game's program lies.

@@ -252,8 +252,8 @@ The game's files are fine.	ملفات اللعبة سليمة.
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	اللعبة ليست في هذا المجلد. اختر المجلد الذي يضم eboot.bin وsce_sys.
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	اللعبة ليست في هذا الأرشيف. يجب أن يضم eboot.bin وsce_sys.
 The archive can't be read. It may be damaged.	تتعذر قراءة الأرشيف. ربما يكون تالفا.
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	هذه لعبة أخرى، {}. تحتاج نسخة الكمبيوتر إلى Demon's Souls، PPSA01341 أو PPSA01342.
-This is version {}. The port needs {}.	هذا هو الإصدار {}. تحتاج نسخة الكمبيوتر إلى الإصدار {}.
+This is another game, {}. The port needs Demon's Souls for PS5.	هذه لعبة أخرى، {}. تحتاج نسخة الكمبيوتر إلى Demon's Souls لجهاز PS5.
+This is version {}. Put the update {} into this folder or into one beside it.	هذا هو الإصدار {}. ضع التحديث {} في هذا المجلد أو في مجلد بجانبه.
 {} is missing.	الملف {} مفقود.
 {} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
 {} can't be read. Copy it again.	تتعذر قراءة {}. انسخه مرة أخرى.

@@ -252,8 +252,8 @@ The game's files are fine.	遊戲檔案完好。
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	此資料夾中沒有遊戲。請選取含有 eboot.bin 和 sce_sys 的資料夾。
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	此封存檔中沒有遊戲。其中必須有 eboot.bin 和 sce_sys。
 The archive can't be read. It may be damaged.	無法讀取封存檔，可能已損壞。
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	這是另一款遊戲，{}。移植版需要 Demon's Souls，PPSA01341 或 PPSA01342。
-This is version {}. The port needs {}.	這是 {} 版。移植版需要 {} 版。
+This is another game, {}. The port needs Demon's Souls for PS5.	這是另一款遊戲，{}。移植版需要 PS5 版 Demon's Souls。
+This is version {}. Put the update {} into this folder or into one beside it.	這是 {} 版。請把更新 {} 放進此資料夾或旁邊的資料夾。
 {} is missing.	缺少 {}。
 {} is still encrypted. The port needs decrypted files.	{} 仍處於加密狀態。移植版需要解密後的檔案。
 {} can't be read. Copy it again.	無法讀取 {}。請重新複製。

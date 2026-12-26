@@ -252,8 +252,8 @@ The game's files are fine.	ไฟล์เกมปกติดี
 The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	ไม่มีเกมในโฟลเดอร์นี้ เลือกโฟลเดอร์ที่มี eboot.bin และ sce_sys
 The game isn't in this archive. It must hold eboot.bin and sce_sys.	ไม่มีเกมในไฟล์บีบอัดนี้ ต้องมี eboot.bin และ sce_sys
 The archive can't be read. It may be damaged.	อ่านไฟล์บีบอัดไม่ได้ ไฟล์อาจเสียหาย
-This is another game, {}. The port needs Demon's Souls, PPSA01341 or PPSA01342.	นี่เป็นเกมอื่น {} เวอร์ชัน PC ต้องใช้ Demon's Souls รหัส PPSA01341 หรือ PPSA01342
-This is version {}. The port needs {}.	นี่คือเกมเวอร์ชัน {} แต่เวอร์ชัน PC ต้องใช้ {}
+This is another game, {}. The port needs Demon's Souls for PS5.	นี่เป็นเกมอื่น {} เวอร์ชัน PC ต้องใช้ Demon's Souls ของ PS5
+This is version {}. Put the update {} into this folder or into one beside it.	นี่คือเกมเวอร์ชัน {} ใส่อัปเดต {} ลงในโฟลเดอร์นี้หรือโฟลเดอร์ข้าง ๆ
 {} is missing.	ไม่พบไฟล์ {}
 {} is still encrypted. The port needs decrypted files.	ไฟล์ {} ยังเข้ารหัสอยู่ เวอร์ชัน PC ต้องใช้ไฟล์ที่ถอดรหัสแล้ว
 {} can't be read. Copy it again.	อ่าน {} ไม่ได้ โปรดคัดลอกใหม่

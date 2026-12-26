@@ -82,10 +82,31 @@ pub fn poll(path: &Path, offset: &mut u64) {
                         let (low, high) = (n(30), n(240));
                         speeds::search(low, high);
                     }
-                    v => speeds::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
+                    // `pretend 90/300`, `pretend rough`: frames of several lengths.
+                    Some(v) if v == "rough" || v.contains('/') => {
+                        speeds::lengths(speeds::Lengths::parse(v));
+                        info!("speeds: the game is told of frames as long as {v}");
+                    }
+                    v => {
+                        speeds::lengths(None);
+                        speeds::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0));
+                    }
                 }
                 Ok(())
             }
+            // `rates on|off`: what the game means for a frame of the console's goes by the frame's length, or stays as it is (`rates`).
+            "rates" => crate::rates::command(&parts.collect::<Vec<_>>()),
+            // `attacks console|plain`: blows check what they touch at the console's moments, or once a frame (`attacks`).
+            "attacks" => crate::attacks::command(&parts.collect::<Vec<_>>()),
+            // `stall <of a thousand> <ms>`: so many of the engine's jobs begin up to so much later (`jobidle::STALL`; 0: none).
+            "stall" => {
+                let mut n = || parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let v = n() << 32 | n();
+                crate::jobidle::STALL.store(v, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            // `scene <file> [quit]`, `scene who`: scenes of a few seconds staged and played by the game's own clock (`scene`).
+            "scene" => crate::scene::command(&parts.collect::<Vec<_>>()),
             "gamestep" => {
                 // `gamestep`: the title's frame steps since the last report (game time against
                 // real time); `gamestep log <n>`: the last n, one a line.
@@ -850,6 +871,10 @@ pub fn poll(path: &Path, offset: &mut u64) {
 /// control file's next lines (tools/devscript.sh scripts pressing buttons at
 /// their own points, e.g. at a boss's fog door).
 pub static INJECTED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// Such a line from elsewhere in the port.
+pub fn later(line: String) {
+    INJECTED.lock().push(line);
+}
 
 /// `fscan` state: page hashes, candidate pages, their copies, candidate
 /// float addresses.

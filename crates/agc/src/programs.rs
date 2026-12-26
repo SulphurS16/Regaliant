@@ -53,6 +53,8 @@ pub struct Program {
     pub copies: bool,
     /// It notes how far its particles go (`rdna::translate::notes`): the last `WORDS` dwords of its data say where.
     pub notes: bool,
+    /// Some of its numbers stand for a frame of the console's (`known::MENDS`): its data ends with how many of them the frame lasts.
+    pub mended: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -719,6 +721,7 @@ pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool
     if forms {
         crate::known::apply(code, &insts, &mut spec);
     }
+    spec.mends = crate::known::mends(code);
     // (Experiments, `rdna::translate::X`.)
     use rdna::translate::x;
     if x(16) {
@@ -1174,7 +1177,7 @@ impl Programs {
     /// words always, the rest only to make it.
     pub fn compute(&self, address: u64, threads: [u32; 3], rsrc2: u32, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Arc<Program> {
         let Some(lies) = Lies::now(address, readable, read) else {
-            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false });
+            return Arc::new(Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(format!("its words at {address:#x} could not be read")), times: (0, 0), res: Vec::new(), copies: false, notes: false, mended: false });
         };
         let key = Key { address, rsrc2, threads };
         let before = self.compute.lock().get(&key).cloned();
@@ -1259,7 +1262,7 @@ impl Programs {
         let t0 = std::time::Instant::now();
         // (One of an experiment is neither looked for nor kept.)
         let of = of.filter(|_| experiments(code) == 0);
-        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false };
+        let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false, mended: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
         }
@@ -1270,7 +1273,7 @@ impl Programs {
         if let Some(e) = self.made_before(of) {
             if let Some((f, p)) = e.facts.as_ref().and_then(|f| self.gpu.compute_known(&e.name, at_once).map(|p| (f, p))) {
                 self.counts[5].fetch_add(1, Relaxed);
-                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies, notes: f.notes };
+                return Program { pipeline: Some(p), sgpr_dwords: f.sgpr_dwords, code_at: f.code_at, header_at: f.header_at, error: None, times: (0, t0.elapsed().as_micros() as u64), res: f.res.clone(), copies: f.copies, notes: f.notes, mended: f.mended };
             }
         }
         let (out, insts, plan) = match self.translated(address, code, || compute_module(code, threads, rsrc2, self.windows, wave, self.gpu.caps.lanes_seen, probe)) {
@@ -1283,17 +1286,18 @@ impl Programs {
         let t1 = std::time::Instant::now();
         let made = self.gpu.module(&self.declared(out.spirv)).and_then(|m| self.gpu.compute(&m, at_once));
         let times = ((t1 - t0).as_micros() as u64, t1.elapsed().as_micros() as u64);
-        let more = if notes { rdna::translate::notes::WORDS } else { 0 };
+        let more = if notes { rdna::translate::notes::WORDS } else { 0 } + if out.mended { rdna::translate::MEND_WORDS } else { 0 };
+        let mended = out.mended;
         let (sgpr_dwords, code_at, header_at) = (rdna::translate::sgpr_data_dwords(&plan) + more, rdna::translate::code_base_offset(&plan), rdna::translate::addr_info_offset(&plan));
         let res = plan.resources.clone();
         let copies = digest_words(code) == crate::known::COPY;
         if let (Some(d), Some(name)) = (of, made.as_ref().ok().and_then(|p| p.name())) {
-            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, notes, res: res.clone(), ..Default::default() };
+            let facts = crate::made::Facts { sgpr_dwords, code_at, header_at, copies, notes, mended, res: res.clone(), ..Default::default() };
             self.made.put(d, crate::made::Entry { name: name.to_vec(), facts: Some(facts) });
         }
         match made {
-            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies, notes },
-            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false, notes: false },
+            Ok(p) => Program { pipeline: Some(p), sgpr_dwords, code_at, header_at, error: None, times, res, copies, notes, mended },
+            Err(e) => Program { pipeline: None, sgpr_dwords, code_at, header_at, error: Some(format!("making its pipeline: {e}")), times, res, copies: false, notes: false, mended: false },
         }
     }
 
@@ -1455,6 +1459,7 @@ impl Programs {
             writes: plan.resources.iter().any(|r| r.written),
             copies: false,
             notes: false,
+            mended: false,
             corners: out.bary_gs.clone(),
             res: plan.resources.clone(),
         };
@@ -1709,6 +1714,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         addresses: true,
         pt_linear: false,
         fixed: Vec::new(),
+        mends: Vec::new(),
         numbers: true,
     }
 }

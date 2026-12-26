@@ -30,6 +30,7 @@ pub struct Facts {
     pub writes: bool,
     pub copies: bool,
     pub notes: bool,
+    pub mended: bool,
     /// Where a geometry stage has to put the corners' values for a pixel program that reads them (`programs::Corners::Stage`).
     pub corners: Option<BaryIo>,
     pub res: Vec<Resource>,
@@ -121,7 +122,7 @@ fn write(digest: u128, e: &Entry) -> Vec<u8> {
     o.bytes(&e.name);
     o.u32(e.facts.is_some() as u32);
     if let Some(f) = &e.facts {
-        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1 | (f.notes as u32) << 2, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
+        [f.sgpr_dwords, f.code_at, f.header_at, f.param_mask, f.mrt_mask, f.in_mask, f.writes as u32 | (f.copies as u32) << 1 | (f.notes as u32) << 2 | (f.mended as u32) << 3, f.res.len() as u32].iter().for_each(|&v| o.u32(v));
         o.u32(f.corners.as_ref().map_or(0, |c| 1 + c.per_vertex.len() as u32));
         if let Some(c) = &f.corners {
             c.bary.iter().for_each(|&x| o.u32(x));
@@ -149,7 +150,7 @@ fn read(i: &mut In) -> Option<(u128, Entry)> {
         return Some((digest, Entry { name, facts: None }));
     }
     let [sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, bits, n] = [i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?, i.u32()?];
-    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, notes: bits & 4 != 0, corners: None, res: Vec::new() };
+    let mut f = Facts { sgpr_dwords, code_at, header_at, param_mask, mrt_mask, in_mask, writes: bits & 1 != 0, copies: bits & 2 != 0, notes: bits & 4 != 0, mended: bits & 8 != 0, corners: None, res: Vec::new() };
     if let Some(k) = i.u32()?.checked_sub(1) {
         let bary = [i.u32()?, i.u32()?];
         let per_vertex = (0..k).map(|_| Some((i.u32()?, [i.u32()?, i.u32()?]))).collect::<Option<Vec<_>>>()?;

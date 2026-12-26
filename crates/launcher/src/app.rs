@@ -73,7 +73,7 @@ enum Then {
     /// The game ended by a fault.
     Fault,
     /// Make this archive of the game's folder; play from it.
-    Compress(PathBuf, PathBuf),
+    Compress(dsconfig::game::Game, PathBuf),
     PlayFrom(PathBuf),
     Restore(Backup),
     /// Stop what is being done and close.
@@ -620,12 +620,12 @@ impl App {
         self.status = Default::default();
     }
     fn compress(&mut self, to: PathBuf) {
-        let Some(from) = self.game.as_ref().filter(|g| !g.source.is_archive()).map(|g| g.app.clone()) else { return };
+        let Some(from) = self.game.clone().filter(|g| !g.source.is_archive()) else { return };
         let to = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar")) { to } else { PathBuf::from(format!("{}.zar", to.display())) };
-        if !game::outside(&from, &to) {
+        if !from.source.folders().iter().all(|f| game::outside(f, &to)) {
             return self.fail("Choose a place outside the game's folder.");
         }
-        let need = game::sizes(&from).map_or(0, |s| s.1);
+        let need = game::sizes(&from.source.folders()).map_or(0, |s| s.1);
         self.ask = Some(Ask { text: put("Make an archive of the game? It needs about {}, and the folder stays as it is.", &[&sys::gb(need)]), buttons: vec!["Start", "Cancel"], tick: None, then: Then::Compress(from, to) });
     }
     /// The saves in a folder. What they replace is backed up.
@@ -1236,7 +1236,7 @@ impl App {
             y = ui.paragraph(LEFT, y, WIDE, &put("Choose the folder or .zar file with your own copy of the game, version {}, decrypted.", &[dsconfig::game::VERSION]), TEXT);
         } else {
             let id = self.title();
-            let text = if dsconfig::game::release_region(&id).is_none() {
+            let text = if !dsconfig::game::release_tested(&id) {
                 put("The port wasn't tested with this release, {}.", &[&id])
             } else if self.other {
                 t("The game's program isn't the tested one. It may not work.")
