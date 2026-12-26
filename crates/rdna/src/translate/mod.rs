@@ -684,6 +684,8 @@ pub struct Output {
     /// Bit mask of parameter locations exported (vertex).
     pub param_mask: u32,
     pub writes_depth: bool,
+    /// A pixel program that is there for nothing (`does_nothing`).
+    pub nothing: bool,
     pub warnings: Vec<String>,
     /// Lane-dependent branches lockstep mode decided without a vote
     /// (`masked_skip`).
@@ -3564,7 +3566,16 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         // (Its data ends with the frame's length all the same: the program is as the game made it there.)
         tr.warnings.push(format!("{:#x}: an operand that stands for a frame isn't there", m.pc));
     }
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), mended: tr.mend_k.is_some(), bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), nothing: spec.stage == Stage::Fragment && does_nothing(code), warnings: tr.warnings, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, in_mask: tr.in_locs, notes_at: tr.notes.as_ref().map(|n| n.at), mended: tr.mend_k.is_some(), bary_gs: tr.bary_io })
+}
+
+/// Whether a pixel program is there for nothing: it shows no target, depth or coverage, writes no memory and drops no pixel. (Nothing
+/// in it but the export that says it is through and what a processor needs beside that.)
+fn does_nothing(code: &[Inst]) -> bool {
+    code.iter().all(|i| match i.enc {
+        Enc::Exp => i.exp_en() == 0,
+        _ => i.name().is_some_and(|n| ["s_endpgm", "s_code_end", "s_nop", "s_inst_prefetch", "s_version", "s_clause"].contains(&n) || n.starts_with("s_waitcnt")),
+    })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`

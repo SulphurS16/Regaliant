@@ -87,6 +87,57 @@ pub fn enable() {
     READY.store(true, Ordering::Release);
 }
 
+/// Tests: until when the play camera says where the player and it are (ms as `now_ms`), and what it said last.
+static SAYS: AtomicU64 = AtomicU64::new(0);
+static SAID: parking_lot::Mutex<([f32; 3], u64)> = parking_lot::Mutex::new(([0.0; 3], 0));
+/// Tests: for so many seconds the play camera says where the player is, ten times a second and whenever he is moved by more than a step takes him.
+pub fn say(seconds: f32) {
+    SAYS.store(now_ms() + (seconds * 1000.0) as u64, Ordering::Relaxed);
+}
+
+pub fn saying() -> bool {
+    now_ms() <= SAYS.load(Ordering::Relaxed)
+}
+
+/// Whether something is where the camera last said the player is (half a metre around, and as he falls).
+pub fn near_player(at: [f32; 3]) -> bool {
+    let p = SAID.lock().0;
+    // (The physics' x goes the other way.)
+    (at[0].abs() - p[0].abs()).abs() < 0.6 && (at[2].abs() - p[2].abs()).abs() < 0.6 && (at[1] - p[1]).abs() < 3.0
+}
+
+fn says(ctx: u64, ctl: u64) {
+    let now = now_ms();
+    if now > SAYS.load(Ordering::Relaxed) {
+        return;
+    }
+    let p = [rdf(ctl + 0x90), rdf(ctl + 0x94), rdf(ctl + 0x98)];
+    let mut last = SAID.lock();
+    let way = (0..3).map(|k| (p[k] - last.0[k]).powi(2)).sum::<f32>().sqrt();
+    if way > 0.25 || now - last.1 >= 100 {
+        // SAFETY: bytes of the game's camera controller.
+        let b = |o: u64| unsafe { ((ctl + o) as *const u8).read_volatile() };
+        crate::info!(
+            "where: player {:.2} {:.2} {:.2}{}, facing {:.0}, camera {:.2} {:.2} {:.2}, yaw {:.1} pitch {:.1}, flags {:#x}, begun {} {}, step {:.1} ms",
+            p[0],
+            p[1],
+            p[2],
+            if way > 0.25 { format!(" (moved {way:.2} m)") } else { String::new() },
+            rdf(ctl + 0x80).atan2(rdf(ctl + 0x88)).to_degrees(),
+            rdf(ctl + 0xE0),
+            rdf(ctl + 0xE4),
+            rdf(ctl + 0xE8),
+            rdf(ctl + YAW).to_degrees(),
+            rdf(ctl + PITCH).to_degrees(),
+            rd32(ctx + CTX_FLAGS),
+            b(0x12C),
+            b(0x12D),
+            rdf(ctx + CTX_SECONDS) * 1000.0
+        );
+        *last = (p, now);
+    }
+}
+
 /// Which way a test has the camera look at its next update (radians, as bits; no number: as it is).
 static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7FC0_0000);
 /// Tests: the camera looks this way in the frame under way (needs `capture on`).
@@ -225,6 +276,9 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
     FREE.store(free, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
     let dt = rdf(ctx + CTX_SECONDS);
+    if ctl != 0 {
+        says(ctx, ctl);
+    }
     if ctl != 0 && dt > 0.0 {
         // Two of its numbers stand for a frame of the console's, and are read later in this frame (`rates`).
         let k = if crate::rates::on() { dt / crate::rates::CONSOLE } else { 1.0 };

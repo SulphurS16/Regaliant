@@ -83,6 +83,8 @@ pub struct Shader {
     pub in_mask: u32,
     /// It writes memory (buffers or storage images).
     pub writes: bool,
+    /// A pixel program that never does anything.
+    pub nothing: bool,
     /// Where its pipelines' geometry stage puts the corners' values it reads (`Corners::Stage`).
     pub corners: Option<rdna::translate::gs::BaryIo>,
     /// A number of its own for pipeline keys.
@@ -1428,6 +1430,7 @@ impl Programs {
             mrt_mask: f.mrt_mask,
             in_mask: f.in_mask,
             writes: f.writes,
+            nothing: f.nothing,
             corners: f.corners,
             typed: if pixel.is_none() && !p.formats.any() { Typed::of(&f.res) } else { Typed::default() },
             res: f.res,
@@ -1460,6 +1463,7 @@ impl Programs {
             copies: false,
             notes: false,
             mended: false,
+            nothing: out.nothing,
             corners: out.bary_gs.clone(),
             res: plan.resources.clone(),
         };

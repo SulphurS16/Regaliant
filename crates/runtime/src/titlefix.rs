@@ -84,6 +84,15 @@ const FIXES: &[Fix] = &[
         only_with: None,
     },
     Fix {
+        name: "a body stuck in a wall at any frame rate",
+        offset: 0xe76bc,
+        from: (8, 0x8b1cbc2130cf455d),
+        change: Change::Hook { at: 0, handler: crate::bodies::lift_hook },
+        kind: "frame rate",
+        why: "a body that sticks in a wall rose by a step's height in every frame, however short, up to a roof",
+        only_with: None,
+    },
+    Fix {
         name: "feet at any frame rate",
         offset: 0x1a48670,
         from: (6, 0x82d7_5a35_aabe_38aa),
@@ -265,6 +274,16 @@ const FIXES: &[Fix] = &[
     // Diagnosis (`DS_CAMDEBUG=1`): the camera rig update's entry
     // (eboot+0x181b00: `push rbp; mov rbp,rsp; push r15`), rdi the rig: the
     // rigs seen, for the `cam` control command.
+    // The speed a body is given for the frame (`HavokChara::_UpdateMoveVelocity`, `vmovups [rbx+0AD0h],xmm1`; rbx the body, r14 the step).
+    Fix {
+        name: "a body's speeds (diagnosis)",
+        offset: 0xe6ade,
+        from: (8, 0xe36afbc63f64c62e),
+        change: Change::Hook { at: 0, handler: crate::bodies::speed_hook },
+        kind: "diagnosis",
+        why: "the `where` command says what moves the player, frame by frame",
+        only_with: Some("DS_BODYTRACE"),
+    },
     Fix {
         name: "camera rigs (diagnosis)",
         offset: 0x181b00,

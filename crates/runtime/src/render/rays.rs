@@ -131,6 +131,13 @@ extern "sysv64" fn broad(step: u64, job: u64) {
 }
 
 extern "sysv64" fn narrow(a: u64, job: u64) {
+    if agc::build::NULL.load(Relaxed) {
+        // (Switched on since the first half: its work was never sent.)
+        // SAFETY: as the engine calls it.
+        if let Some((n, _)) = unsafe { pairs(a, job) } {
+            unsafe { n.write_volatile(0) };
+        }
+    }
     if checked() {
         // SAFETY: as the engine calls it.
         if let Some((n, label)) = unsafe { pairs(a, job) } {

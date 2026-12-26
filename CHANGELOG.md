@@ -43,6 +43,7 @@
 - Your blows and those of enemies reach as far and hit as hard as on the PS5 at every frame rate, and
   push as far. Before, they reached and pushed a little less far at high frame rates.
 - Going up stairs is smooth at high frame rates. Before, everybody was drawn jumping from step to step.
+- Whoever gets stuck in a wall no longer shoots up along it at high frame rates.
 - Letting go of the stick just before the button still gives a roll at high frame rates. Before, it
   often became a step back.
 - Knights and soldiers heal as slowly as on the PS5, and Ed's Grindstone repairs as much. Before, both

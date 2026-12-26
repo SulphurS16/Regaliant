@@ -29,6 +29,8 @@ pub(crate) struct Recorder {
 /// out of one heap each came to hold as much as the largest it ever had, and the hundreds a loading screen asks for at once stayed (2026-12-25: 1.2 to 1.9 GiB after a few places; what a recorder
 /// that goes held is used again for others, `examples/lists.rs`).
 pub static IDLE_MS: AtomicU64 = AtomicU64::new(3000);
+/// Frames are handed to the window through the first queue, as where the card has no other (to compare: whether the card has to change to the window's queue and back for each, SPEED.md).
+pub static SHOWN_BY_FIRST: AtomicBool = AtomicBool::new(false);
 /// Tests: they go as they went until 2026-12-26, begun already, and the device is lost with them (`examples/stress.rs`).
 pub static KEEP_BEGUN: AtomicBool = AtomicBool::new(false);
 
@@ -541,7 +543,7 @@ impl Gpu {
 
     /// The queue that hands frames to the window, and whether it does nothing else.
     pub(crate) fn showing<T>(&self, f: impl FnOnce(vk::Queue, bool) -> T) -> T {
-        match &self.shows {
+        match self.shows.as_ref().filter(|_| !SHOWN_BY_FIRST.load(Relaxed)) {
             Some(q) => f(*q.lock(), true),
             None => f(self.queue.lock()[0], false),
         }

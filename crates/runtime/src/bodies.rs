@@ -5,6 +5,9 @@
 //!   the way made in one frame over what the frame lasts, 12 m/s up and 6 to 8 down: above 70 frames a second every step of a stair counted as a leap, and whoever went up was drawn jumping.
 //!   The easing itself looks at the last eight frames, and its spring grows by a share a frame.
 //! - **Slides** (0xe6260): on ground steeper than 35 degrees a body got half a metre a second downwards more in every frame, eight times as fast after a quarter of a second at 450.
+//! - **Stuck in a wall** (0xe6fc0): for its way in a frame a body is lifted by a step's height, 0.3 m, and then let down onto the ground below. A search for the ground that begins inside
+//!   something says that it is right there, so the body kept the whole lift, in every frame, until it was pushed out sideways (which goes by the time): 18 metres a second on the console,
+//!   72 at 240. (Found at the start of 4-2, in a save that came there while the door behind it was still shut: above 80 frames a second he stood on the roof.)
 //! - **Feet** (0x1a48670): how firmly a foot is put on the ground, and how it is tilted with it, take a fifth of the way a frame.
 //! - **Ladders** (0x3273c0): the glide to one takes the frame's share of the time that is left.
 //! - **The ballista** (0x286300, 0x172760): it turned by so much, and zoomed by so much, in every frame.
@@ -103,6 +106,67 @@ pub extern "sysv64" fn wet_step_hook(regs: *const u64, _arg: u32) {
                 *x = x.read().max(crate::rates::CONSOLE);
             }
         }
+    }
+}
+
+/// Before eboot+0xe76bc, `vmovss [rbp-270h],xmm2`: how far a body comes down onto the ground (xmm2) that was lifted by a step's height ([rbp-244h]) for its way in this frame. Nothing: it
+/// sticks in something, and keeps as much of the lift as the frame lasts of the console's.
+/// # Safety
+/// `regs` as a hook gets them.
+pub extern "sysv64" fn lift_hook(regs: *const u64, _arg: u32) {
+    let k = k();
+    if k < 1.0 {
+        // SAFETY: as `xmm` says; rbp is this function's frame.
+        unsafe {
+            let down = xmm(regs, 2);
+            if *down < 0.001 {
+                *down = ((*regs.add(5) - 0x244) as *const f32).read_unaligned() * (1.0 - k);
+            }
+        }
+    }
+}
+
+/// Tests (`DS_BODYTRACE=1`, control command `where`): at eboot+0xe6ade, what the player's body is given for this frame. rbx the body, r14 the step (its seconds at +8), xmm1 the speed.
+/// # Safety
+/// `regs` as a hook gets them.
+pub extern "sysv64" fn speed_hook(regs: *const u64, _arg: u32) {
+    if !crate::camhook::saying() {
+        return;
+    }
+    // SAFETY: as `xmm` says; the game's body, its proxy and the step, which this function reads itself around here.
+    unsafe {
+        let (hk, step) = (*regs.add(3), *regs.add(14));
+        let f = |a: u64| (a as *const f32).read_unaligned();
+        let three = |a: u64| format!("{:.3} {:.3} {:.3}", f(a), f(a + 4), f(a + 8));
+        let proxy = ((hk + 0x78) as *const u64).read_unaligned();
+        let at = [f(proxy + 0x80), f(proxy + 0x84), f(proxy + 0x88)];
+        if !crate::camhook::near_player(at) {
+            return;
+        }
+        let v = xmm(regs, 1);
+        let b = |o: u64| ((hk + o) as *const u8).read_volatile();
+        crate::info!(
+            "body: at {:.3} {:.3} {:.3}, step {:.2} ms, had {}, gets {:.3} {:.3} {:.3}; extra {}, push {}, way {}, slide {}, own way {}; air {} slope {} free {} {} {}{}",
+            at[0],
+            at[1],
+            at[2],
+            f(step + 8) * 1000.0,
+            three(proxy + 0xB0),
+            v.read(),
+            v.add(1).read(),
+            v.add(2).read(),
+            three(hk + 0xB30),
+            three(hk + 0xB40),
+            three(hk + 0xB50),
+            three(hk + 0xB20),
+            three(hk + 0xA70),
+            b(0xBF0),
+            b(0x53),
+            b(0x52),
+            b(0xA6D),
+            b(0xBF2),
+            b(0xBF3)
+        );
     }
 }
 

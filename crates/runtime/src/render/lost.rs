@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::path::Path;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualQuery};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The launches the card refused in the last half minute, by Windows' log, each once.
@@ -42,8 +42,9 @@ fn read(at: usize, into: &mut [u8]) -> bool {
 const LAUNCH: u32 = 0xA044_2EE4;
 const STEP: usize = 1 << 20;
 
-/// Goes through this process's memory but the game's, a region after the other: its place, its size, how it may be used, of which kind; how many launches stand in it, and where one of `l` does.
-fn regions(l: &[u32], mut each: impl FnMut(&MEMORY_BASIC_INFORMATION, u32, &[(usize, u32)])) -> u64 {
+/// Goes through this process's memory but the game's, a region after the other: its place, its size, how it may be used, of which kind; how many launches stand in it, and where one of `l` does. `quick`:
+/// only plain memory, and 64 KiB of every MiB of it (all of it takes half a minute where much is paged out).
+fn regions(l: &[u32], quick: bool, mut each: impl FnMut(&MEMORY_BASIC_INFORMATION, u32, &[(usize, u32)])) -> u64 {
     let mut b = vec![0u8; STEP];
     let (from, mut at, mut seen) = (std::time::Instant::now(), 0x1_0000usize, 0u64);
     // SAFETY: plain numbers.
@@ -54,12 +55,12 @@ fn regions(l: &[u32], mut each: impl FnMut(&MEMORY_BASIC_INFORMATION, u32, &[(us
         at = base + size;
         // (The game's own memory holds none of it.)
         let game = (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&(base as u64));
-        if m.State != MEM_COMMIT || m.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || game {
+        if m.State != MEM_COMMIT || m.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || game || quick && (m.Protect != PAGE_READWRITE || size < 1 << 20 || size > 1 << 29) {
             continue;
         }
         let (mut launches, mut hits) = (0, Vec::new());
         for o in (0..size).step_by(STEP) {
-            let n = STEP.min(size - o);
+            let n = if quick { 1 << 16 } else { STEP }.min(size - o);
             if !read(base + o, &mut b[..n]) {
                 continue;
             }
@@ -93,7 +94,7 @@ pub fn look(dir: &Path) {
     let mut w = std::io::BufWriter::new(f);
     let from = std::time::Instant::now();
     let (mut hits, mut kept, mut n) = (0, 0u64, 0);
-    let seen = regions(&l, |m, launches, found| {
+    let seen = regions(&l, false, |m, launches, found| {
         let (base, size) = (m.BaseAddress as usize, m.RegionSize);
         for (at, v) in found.iter().take(400) {
             hits += 1;
@@ -113,8 +114,9 @@ pub fn look(dir: &Path) {
 /// the pieces can be found in them: `pushof.py`. They are looked for first, which takes a second or two, and then copied within some hundredths of one: what is recorded meanwhile is torn.)
 pub fn pushes(dir: &Path, name: &str) {
     let mut l = Vec::new();
-    let seen = regions(&[], |m, launches, _| {
-        if launches >= 4 && m.RegionSize < 1 << 29 {
+    let first = std::time::Instant::now();
+    let seen = regions(&[], true, |m, launches, _| {
+        if launches > 0 {
             l.push((m.BaseAddress as usize, m.RegionSize));
         }
     });
@@ -124,5 +126,5 @@ pub fn pushes(dir: &Path, name: &str) {
     for (b, v) in &copies {
         let _ = std::fs::write(dir.join(format!("pushes-{name}-{b:x}.bin")), v);
     }
-    crate::info!("pushes {name}: {} regions, {} MiB, copied in {took:.0} ms; {} MiB looked through", copies.len(), copies.iter().map(|c| c.1.len()).sum::<usize>() >> 20, seen >> 20);
+    crate::info!("pushes {name}: {} regions, {} MiB, copied in {took:.0} ms; {} MiB looked through in {:.1} s", copies.len(), copies.iter().map(|c| c.1.len()).sum::<usize>() >> 20, seen >> 20, first.elapsed().as_secs_f32());
 }

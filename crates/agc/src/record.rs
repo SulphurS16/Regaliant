@@ -3054,7 +3054,9 @@ impl Recorder {
             return self.leave("indexed draw whose indices no imported mapping shows");
         }
         let vs_at = self.sgpr_block(r.vs.0.sgpr_dwords, &vs.user[..vs.user_sgprs() as usize], r.vs.0.code_at, r.vs.0.header_at, r.vs.1, &[]);
+        // (None for a program that does nothing, as many a depth pass's draws have it.)
         let ps_at = match &r.ps {
+            Some((p, _)) if p.nothing => 0,
             Some((p, told)) => self.sgpr_block(p.sgpr_dwords, &ps.user[..ps.user_sgprs() as usize], p.code_at, p.header_at, *told, &[]),
             None => 0,
         };

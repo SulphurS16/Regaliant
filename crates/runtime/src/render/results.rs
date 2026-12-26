@@ -97,7 +97,7 @@ fn take(n: u64) -> Option<u64> {
 
 fn first(n: u64, size: u64, tag: u64, align: u32, flags: u32) -> u64 {
     let each = size.max(1).next_multiple_of(16);
-    let took = if each * n < agc::build::LEAVES_MOST { take(each * n) } else { None };
+    let took = if each * n < agc::build::LEAVES_MOST { crate::hle::libs::fiber::with_room(|| take(each * n)) } else { None };
     COUNTS[took.is_none() as usize].fetch_add(n, Relaxed);
     match took {
         Some(at) => {

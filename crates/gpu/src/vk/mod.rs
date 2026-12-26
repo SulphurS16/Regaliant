@@ -18,7 +18,7 @@ mod swapchain;
 pub use anti_lag::Step as LagStep;
 pub use binary::Unkept;
 pub use commands::{Commands, Pass, Submission};
-pub use commands::{IDLE_MS, KEEP_BEGUN};
+pub use commands::{IDLE_MS, KEEP_BEGUN, SHOWN_BY_FIRST};
 pub use diary::LOST_FILE;
 pub use fault::MARKS;
 pub use latency::{Latency, Mark, Sleep, Timing};

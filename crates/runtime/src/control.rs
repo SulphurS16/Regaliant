@@ -295,6 +295,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     None => Err("no camera yet".into()),
                 }
             }
+            // `where <seconds>`: where the player and the play camera are meanwhile, a line whenever he is moved (`camhook::say`).
+            "where" => {
+                crate::camhook::say(parts.next().and_then(|v| v.parse().ok()).unwrap_or(5.0));
+                Ok(())
+            }
             // `buffers held|mark|marked [<MiB>]`: how much of the engine's largest buffers is ever used (`render::buffers::held`).
             "buffers" => {
                 let what = parts.next().unwrap_or("held").to_string();
@@ -817,6 +822,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     *agc::build::TRACE.lock() = Some((n, d.join(format!("spans-{name}.txt")), String::new()));
                     agc::build::STEPS.store(parts.next() == Some("steps"), std::sync::atomic::Ordering::Relaxed);
                 }
+                Ok(())
+            }
+            // `shows <0|1>`: frames go to the window by the card's first queue (1), or by the window's own (0, as usual), to compare within one run.
+            "shows" => {
+                gpulayer::SHOWN_BY_FIRST.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             // `pushes [<name>]`: what the graphics driver wrote for the card, as it stands now (`render::lost::pushes`).
