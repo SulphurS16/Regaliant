@@ -1268,6 +1268,14 @@ pub fn table_view_held(g0: u64) -> bool {
     MAP_GEN.load(std::sync::atomic::Ordering::SeqCst) == g0
 }
 
+/// The bytes at `a`, copied by the system: false where they can't be read. For a few of them the quickest answer there is (some microseconds, none of our locks): asked what a page is (`os_readable`),
+/// Windows looks through all of the area around it first, 5 to 14 ms in the engine's large ones.
+pub fn copied(a: u64, to: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    // SAFETY: this program's own memory, copied by the system, which stops where nothing is mapped; `to` is ours.
+    a >= 0x1000 && unsafe { ReadProcessMemory(GetCurrentProcess(), a as *const _, to.as_mut_ptr() as *mut _, to.len(), std::ptr::null_mut()) } != 0
+}
+
 /// Whether every page of [a, a+len) is committed and readable now (operating
 /// system query; takes none of our locks).
 pub fn os_readable(a: u64, len: u64) -> bool {

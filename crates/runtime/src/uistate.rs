@@ -181,8 +181,11 @@ pub fn tree() -> Option<Arc<Tree>> {
     }
 }
 
+/// For comparisons (`uiscan 0`): no scan of the menus any more.
+pub static SCANS: AtomicBool = AtomicBool::new(true);
+
 fn start_scan() -> bool {
-    if checked().is_some() && manager().is_some() && !SCANNING.swap(true, Ordering::SeqCst) {
+    if SCANS.load(Ordering::Relaxed) && checked().is_some() && manager().is_some() && !SCANNING.swap(true, Ordering::SeqCst) {
         *LAST_SCAN.lock() = Some(std::time::Instant::now());
         std::thread::Builder::new()
             .name("ui-tree".into())
@@ -312,8 +315,8 @@ fn scan() -> Tree {
     let children = guarded(&t, || {
         let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
         // Ancestors outside the pools (another class's containers, scene roots): readable ones
-        // get spans of their own, each checked once with the operating system (the table's lock
-        // is not taken under the guest-reader lock).
+        // get spans of their own, each copied once by the operating system to see that it is there
+        // (the table's lock is not taken under the guest-reader lock).
         let mut extra: Vec<(u64, u64)> = Vec::new();
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for &n in &t.nodes {
@@ -327,7 +330,7 @@ fn scan() -> Tree {
                     break;
                 }
                 if !t.holds(a) {
-                    if a & 7 != 0 || !crate::mem::os_readable(a, NODE_BYTES) {
+                    if a & 7 != 0 || !crate::mem::copied(a, &mut [0; NODE_BYTES as usize]) {
                         break;
                     }
                     extra.push((a, a + NODE_BYTES));
@@ -414,13 +417,11 @@ pub const FOCUS_PATH: u32 = 0x40;
 pub const NOT_SHOWN: u32 = 0x6;
 
 /// A node's definition (its UIElement) and the definition's design width and height. Under
-/// `guarded` (its page asked of the operating system: the table's lock is not taken there).
+/// `guarded` (copied by the operating system: the table's lock is not taken there).
 pub fn definition_size(n: u64) -> Option<(f32, f32)> {
     let d = unsafe { std::ptr::read_volatile((n + 0x110) as *const u64) };
-    if d < 0x1000 || !crate::mem::os_readable(d + 0xB0, 8) {
-        return None;
-    }
-    Some((rdf(d + 0xB0), rdf(d + 0xB4)))
+    let mut b = [0u8; 8];
+    crate::mem::copied(d.checked_add(0xB0)?, &mut b).then(|| (f32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])))
 }
 
 /// A node's rectangle relative to its parent (x, y, w, h).

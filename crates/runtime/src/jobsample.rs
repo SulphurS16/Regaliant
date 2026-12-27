@@ -1,6 +1,7 @@
 //! Where the engine's jobs spend their time (diagnosis): `jobsample <seconds> <name>` in the control file looks about a thousand times a second at what each of the game's job workers does, and
 //! writes jobsample-<name>.txt to the run's folder: how often, whose work it was (the job's function, main, render, idle), where it stood, and the game's return addresses on its stack.
 //! local-data/scripts/newr/jobwhere.py reads it. (`sample` is the same for our own threads.)
+//! `jobsample <seconds> <name> times`: all of the game's threads and ours, each line with when it was: what each was at while a picture stood still (a line whenever that changed; stalls.py reads it).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -52,30 +53,46 @@ fn run(seconds: u64, name: &str, of: &str) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     crate::jobtrace::WHOSE.store(of.is_empty(), std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(300));
-    let ids: Vec<u32> = if of.is_empty() {
+    let times = of == "times";
+    let mut names: Vec<(u32, String)> = crate::thread::THREADS.lock().iter().map(|t| (t.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, t.name.lock().clone())).collect();
+    if times {
+        names.extend(crate::thread::own_threads().into_iter().filter(|t| t.1 != "job-sampler"));
+    }
+    let ids: Vec<u32> = if times {
+        names.iter().map(|x| x.0).collect()
+    } else if of.is_empty() {
         crate::thread::THREADS.lock().iter().filter(|t| t.name.lock().starts_with("BPE JobWorker")).map(|t| t.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32).collect()
     } else {
         crate::thread::own_threads().into_iter().filter(|t| t.1.starts_with(of)).map(|t| t.0).collect()
     };
+    let mut whom = Vec::new();
     let threads: Vec<_> = ids
         .into_iter()
         .filter(|&t| t != 0)
         // SAFETY: threads of this program.
-        .map(|t| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, t) })
-        .filter(|h| !h.is_null())
-        .map(|h| (h, block(h)))
+        .map(|t| (t, unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, t) }))
+        .filter(|x| !x.1.is_null())
+        .map(|(t, h)| {
+            whom.push(names.iter().find(|x| x.0 == t).map_or(String::new(), |x| x.1.clone()));
+            (h, block(h))
+        })
         .collect();
+    // (What changed, and when: when the round began, whose, where it stood, who had called it.)
+    let mut steps: Vec<(u32, u16, u64, [u64; DEEP])> = Vec::with_capacity(if times { 400_000 } else { 0 });
+    let mut last = vec![(0u64, [0u64; DEEP]); threads.len()];
+    let began = crate::log::elapsed_ms();
     // (Whose return addresses are kept: the game's, or for our threads this program's.)
     // SAFETY: this program's own module.
     let own = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as u64;
-    let (base, code) = if of.is_empty() { (crate::own::base(), 0x1e8_0000) } else { (own, 0x90_0000) };
+    let (base, code) = if of.is_empty() || times { (crate::own::base(), 0x1e8_0000) } else { (own, 0x90_0000) };
     let (mut seen, mut whose): (HashMap<(u64, u64, [u64; DEEP]), u32>, HashMap<u64, Option<u64>>) = Default::default();
     let mut stack = vec![0u64; 3072];
     let (from, mut rounds) = (Instant::now(), 0u32);
     while from.elapsed() < Duration::from_secs(seconds) {
         crate::thread::short_sleep(Duration::from_micros(700));
         rounds += 1;
-        for &(h, teb) in &threads {
+        let at = from.elapsed().as_micros() as u32;
+        for (k, &(h, teb)) in threads.iter().enumerate() {
             // SAFETY: one of this program's threads, stopped for as long as its registers and the newest part of its stack are read (nothing is allocated meanwhile: it may hold the heap's lock).
             let (rip, top, held) = unsafe {
                 let mut c: CONTEXT = std::mem::zeroed();
@@ -122,6 +139,13 @@ fn run(seconds: u64, name: &str, of: &str) {
                     }
                 }
             }
+            if times {
+                if last[k] != (rip, l) && steps.len() < steps.capacity() {
+                    last[k] = (rip, l);
+                    steps.push((at, k as u16, rip, l));
+                }
+                continue;
+            }
             *seen.entry((job, rip, l)).or_default() += 1;
         }
     }
@@ -131,9 +155,21 @@ fn run(seconds: u64, name: &str, of: &str) {
     l.sort_by_key(|x| std::cmp::Reverse(x.1));
     let mut s = format!("# {rounds} rounds in {took:.2} s of {} threads, at frame {}\n", threads.len(), crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     let game = crate::own::base();
+    let stands = |rip: u64| if rip >= game && rip < game + 0x1e8_0000 { format!("g{:x}", rip - game) } else if rip >= own && rip < own + 0x400_0000 { format!("p{:x}", rip - own) } else { format!("s{}", place(rip)) };
+    if times {
+        use std::fmt::Write;
+        let _ = writeln!(s, "# began {began:.3}");
+        whom.iter().enumerate().for_each(|(k, n)| drop(writeln!(s, "# {k} {n}")));
+        let mut known: HashMap<u64, String> = HashMap::new();
+        for (t, k, rip, c) in &steps {
+            let _ = write!(s, "{t} {k} {}", known.entry(*rip).or_insert_with(|| stands(*rip)));
+            c.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " {x:x}")));
+            s.push('\n');
+        }
+    }
     for ((job, rip, c), n) in l {
         use std::fmt::Write;
-        let at = if rip >= game && rip < game + 0x1e8_0000 { format!("g{:x}", rip - game) } else if rip >= own && rip < own + 0x400_0000 { format!("p{:x}", rip - own) } else { format!("s{}", place(rip)) };
+        let at = stands(rip);
         let _ = write!(s, "{n} {job:x} {at}");
         c.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " {x:x}")));
         s.push('\n');

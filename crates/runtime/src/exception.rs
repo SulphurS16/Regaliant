@@ -879,22 +879,20 @@ pub fn install_breakpoint(addr: u64) -> Result<(), String> {
 /// Up to 120 characters of the NUL-terminated string at `a` (UTF-16 or
 /// bytes), stopping at unreadable memory.
 unsafe fn peek_string(a: u64, wide: bool) -> String {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if a < 0x1000 || unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-        return String::new();
+    // (Until 2026-12-28 Windows was asked how far the memory there reaches, on the thread that was about to write the text. A test run's menus stood still for that, 224 ms at the list of languages.)
+    let mut b = [0u8; 240];
+    let mut n = if wide { 240 } else { 120 };
+    if !crate::mem::copied(a, &mut b[..n]) {
+        n = n.min((4096 - (a & 4095)) as usize);
+        if !crate::mem::copied(a, &mut b[..n]) {
+            return String::new();
+        }
     }
-    if mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || mbi.Protect == 0 {
-        return String::new();
-    }
-    let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
-    let unit = if wide { 2 } else { 1 };
-    let n = (((end - a) / unit) as usize).min(120);
     if wide {
-        let v: Vec<u16> = (0..n).map(|i| unsafe { *((a + 2 * i as u64) as *const u16) }).take_while(|&c| c != 0).collect();
+        let v: Vec<u16> = b[..n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
         String::from_utf16_lossy(&v)
     } else {
-        let v: Vec<u8> = (0..n).map(|i| unsafe { *((a + i as u64) as *const u8) }).take_while(|&c| c != 0).collect();
+        let v: Vec<u8> = b[..n].iter().copied().take_while(|&c| c != 0).collect();
         String::from_utf8_lossy(&v).into_owned()
     }
 }

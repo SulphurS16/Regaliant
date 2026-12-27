@@ -826,6 +826,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 crate::jobsample::begin(s, &name, parts.next().unwrap_or(""));
                 Ok(())
             }
+            // `uiscan <0|1>`: the menus' nodes are looked for in the game's memory or not (`uistate`), to compare.
+            "uiscan" => {
+                crate::uistate::SCANS.store(parts.next() != Some("0"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // `windowtry <n>`: the window's images made anew in another way (`gpu::WINDOW_TRY`), to compare.
             "windowtry" => {
                 gpulayer::WINDOW_TRY.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
