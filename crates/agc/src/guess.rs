@@ -28,9 +28,11 @@ pub struct Pass {
     pub writes: bool,
 }
 
-/// What less than so many of a hundred bundles are drawn in is left to chance: with a tenth 98 of a hundred pipelines the test runs met come out of the rules, with a hundredth all, but twice as many
-/// more are made for nothing.
-pub const LEAST: u8 = 10;
+/// What less than so many of a hundred bundles are drawn in is left to chance. It was a tenth: 98 of a hundred pipelines the test runs met came out of the rules, and a tour of the whole game on that
+/// (2026-12-27) still stood still for eight that didn't, 50 to 200 ms each: how materials are drawn while they fade, which few of them had been seen to do. With all passes seven of those are there.
+pub const LEAST: u8 = 1;
+/// A pass is taken for a bundle that looks otherwise too, if so many of a hundred bundles of as many programs are drawn in it: the eighth. (With every such pass there are half as many more for nothing.)
+pub const OTHERS: u8 = 10;
 
 /// Registers of a pixel program's object.
 const INPUT_ADDR: u32 = 0x1B4;
@@ -98,6 +100,11 @@ fn facts(vs: &Object, ps: &Object, p: &Pass) -> crate::draws::PixelFacts {
 /// Everything a bundle's programs may be used as, as a store's records (`programs::Programs::warm`): its compute programs, the drawing programs of the passes bundles like it are drawn in, and their
 /// pipelines.
 pub fn records(programs: &[Program], passes: &[Pass]) -> Vec<Vec<u8>> {
+    records_from(programs, passes, OTHERS)
+}
+
+/// The same with another share than `OTHERS` (for tools; above 100: none).
+pub fn records_from(programs: &[Program], passes: &[Pass], others: u8) -> Vec<Vec<u8>> {
     let l: Vec<_> = programs.iter().map(program).collect();
     let mut o: Vec<Vec<u8>> = Vec::new();
     let mut seen = HashSet::new();
@@ -106,11 +113,15 @@ pub fn records(programs: &[Program], passes: &[Pass]) -> Vec<Vec<u8>> {
         put(compute_record(w, c.threads(), c.rsrc2().unwrap_or(0)));
     }
     let mut pipes = Vec::new();
-    let mut look = look(programs);
-    if !passes.iter().any(|p| p.of == look) {
-        look = programs.len() as u32;
+    let look = look(programs);
+    let mut l2: Vec<&Pass> = passes.iter().filter(|p| p.of == look).collect();
+    if l2.is_empty() {
+        l2 = passes.iter().filter(|p| p.of == programs.len() as u32).collect();
+    } else {
+        let known: HashSet<(u8, u8, GfxKey, u16)> = l2.iter().map(|p| (p.vs, p.ps, p.key, p.classes)).collect();
+        l2.extend(passes.iter().filter(|p| p.of == programs.len() as u32 && p.share >= others && !known.contains(&(p.vs, p.ps, p.key, p.classes))));
     }
-    for p in passes.iter().filter(|p| p.of == look) {
+    for p in l2 {
         let (Some(Some((v, vw))), Some(Some((q, qw)))) = (l.get(p.vs as usize), l.get(p.ps as usize)) else { continue };
         if v.kind() != Kind::Ngg || q.kind() != Kind::Pixel {
             continue;
@@ -147,6 +158,11 @@ pub fn parts(programs: &[Program]) -> (Vec<Vec<u8>>, Vec<u128>) {
 
 /// The passes out of what test runs drew (`stored_drawing`) and the game's bundles.
 pub fn learn(bundles: &[&[Program]], drawing: &HashMap<u64, Drawing>, pipes: &[GfxKey]) -> Vec<Pass> {
+    learn_from(bundles, drawing, pipes, LEAST)
+}
+
+/// The same with another share than `LEAST` (for tools).
+pub fn learn_from(bundles: &[&[Program]], drawing: &HashMap<u64, Drawing>, pipes: &[GfxKey], least: u8) -> Vec<Pass> {
     let mut at: HashMap<u128, Vec<(usize, usize)>> = HashMap::new();
     for (i, b) in bundles.iter().enumerate() {
         for (k, p) in b.iter().enumerate() {
@@ -188,7 +204,7 @@ pub fn learn(bundles: &[&[Program]], drawing: &HashMap<u64, Drawing>, pipes: &[G
         for ((key, classes), (b, early)) in states {
             let share = (b.len() * 100).div_ceil(drawn[&n].len()).min(100) as u8;
             // (What is hardly ever drawn isn't worth its place in the table.)
-            if share < LEAST {
+            if share < least {
                 continue;
             }
             l.push(Pass { of: n, vs: vs as u8, ps: ps as u8, share, key, classes, writes: early[0] >= early[1] });

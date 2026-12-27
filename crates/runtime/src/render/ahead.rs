@@ -375,6 +375,10 @@ pub fn before_the_game() {
 }
 /// Once nothing is left to be made it is noted, on a thread of its own.
 fn noted(b: &agc::build::Builder) {
+    // (With everything prepared nothing is to be compiled in play: the log says what is.)
+    if have().2 {
+        gpulayer::SAID_IN_PLAY.store(200, std::sync::atomic::Ordering::Relaxed);
+    }
     // (The launcher's answer: noted once nothing is left to be made. What little is left now is made beside the game.)
     let (programs, whom) = (b.programs.clone(), super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default());
     let _ = std::thread::Builder::new().name("render-noted".into()).spawn(move || {

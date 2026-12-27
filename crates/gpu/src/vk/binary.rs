@@ -208,6 +208,9 @@ pub(crate) struct Binaries {
 unsafe impl Send for Binaries {}
 unsafe impl Sync for Binaries {}
 
+/// So many pipelines that are compiled from now on are still to be said in the log, one by one (`Binaries::made`).
+pub static SAID_IN_PLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl Binaries {
     /// `identity`: which driver and card made what the file holds.
     ///
@@ -267,7 +270,13 @@ impl Binaries {
         if let Ok((p, held)) = unsafe { self.known(key.bytes(), next, make, true) } {
             return Ok((p, Some(key.bytes().to_vec()), held));
         }
+        let t = std::time::Instant::now();
         let p = make(CAPTURE)?;
+        // (With everything prepared there is to be none while somebody plays: said the first times.)
+        if SAID_IN_PLAY.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+            let name: String = key.bytes().iter().take(8).map(|b| format!("{b:02x}")).collect();
+            crate::gpu_log!(0, "pipeline {name} was compiled in {:.0} ms, nothing had prepared it", t.elapsed().as_secs_f64() * 1e3);
+        }
         // SAFETY: a pipeline made with its data captured.
         let kept = unsafe { self.capture(p) }.is_some_and(|l| self.write(key.bytes(), &l));
         self.counts[if kept { 1 } else { 2 }].fetch_add(1, Relaxed);

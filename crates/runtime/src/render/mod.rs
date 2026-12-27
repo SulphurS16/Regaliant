@@ -811,6 +811,9 @@ pub fn status() -> String {
     s += &statics::status();
     s += &present::status();
     s += &between::status();
+    if let Some([kept, new, other]) = gpu().and_then(|g| g.binaries()) {
+        s += &format!("    render: pipelines: {kept} taken from what is kept, {} compiled by the driver in this session\n", new + other);
+    }
     s += &upscale::status();
     s += &watching::status();
     s

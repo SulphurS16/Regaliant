@@ -44,6 +44,16 @@ pub fn programs(file: &[u8]) -> Vec<u64> {
     l
 }
 
+/// What a store's record is known by (for tools).
+pub fn known_by(record: &[u8]) -> u128 {
+    crate::programs::digest(record)
+}
+
+/// A pipeline's record (for tools).
+pub fn pipeline(k: &crate::programs::GfxKey) -> Vec<u8> {
+    crate::programs::pipeline_record(k)
+}
+
 /// A store's records (for tools).
 pub fn records(file: &[u8]) -> Vec<Vec<u8>> {
     let mut i = In(file.strip_prefix(&STORE[..]).unwrap_or(&[]));
