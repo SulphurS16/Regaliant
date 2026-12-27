@@ -7,7 +7,7 @@
 - Windows 10 or 11, 64-bit.
 - A graphics card with Vulkan 1.3 and a current driver. See [System requirements](requirements.md).
 - Your own copy of Demon's Souls for PS5 with update 1.007, with its files decrypted. That means `eboot.bin` and the two libraries `libc.prx` and `libSceNpCppWebApi.prx` in `sce_module`.
-- About 5 GB of free disk space for prepared shaders, saves and backups.
+- About 3 GB of free disk space for prepared shaders, saves and backups.
 
 Every release of the game works in the same way.
 

@@ -39,9 +39,9 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 
 ## Performance
 
-On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game makes about 110 frames a second on average and 90 to 130 from place to place. Frames in between come on top of that.
+On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game runs at about 125 frames a second on average over 20 places from the whole game. That is with Frames In Between set to 1.
 
-The first start prepares the game's shaders on your PC, once. This takes about eight minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
+The first start prepares the game's shaders on your PC, once. This takes about nine minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
 
 ## Known issues
 

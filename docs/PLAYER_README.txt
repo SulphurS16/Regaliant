@@ -17,7 +17,7 @@ To check your download, compare its SHA-256 with the one on the release page.
     certutil -hashfile Regaliant-{VERSION}.zip SHA256
 
 The launcher first prepares the game for your graphics card, once, and again
-after a new graphics driver. That takes about eight minutes on a fast PC and
+after a new graphics driver. That takes about nine minutes on a fast PC and
 longer on others. You can play before it is done, but the game may stutter then.
 
 

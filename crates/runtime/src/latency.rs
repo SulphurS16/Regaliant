@@ -277,7 +277,10 @@ fn due(l: &[Past], n: u64, s: Stand) -> Option<f64> {
             .map(|w| {
                 let (b, f) = (w[0], w[1]);
                 let (late, card) = ((f.shown - b.shown - s.pace * 1.02 - s.uneven).max(0.0), (b.done - f.first).max(0.0));
-                (card < s.pace * 0.15, f.begun + (f.handed - f.through) + card / 2.0 + (f.shown - f.done) - late + (n - f.n) as f64 * s.pace)
+                // (Nor do those say much that were just being moved to a later moment, the most one is moved by at once below: part of what they waited for was the display's line, which nothing here
+                // counts. One of them kept every frame's way 13 ms too long for as long as it was among the last hundred.)
+                let steady = f.begun - b.begun < 1.55 * apart.max(s.pace);
+                (steady && card < s.pace * 0.15, f.begun + (f.handed - f.through) + card / 2.0 + (f.shown - f.done) - late + (n - f.n) as f64 * s.pace)
             })
             .collect();
         // (Frames that wait for one another say too little: while they still do, the newest are enough to go by, and a few steps later it is known how long one takes that waits for nothing.)
