@@ -542,11 +542,11 @@ impl Gpu {
         r
     }
 
-    /// The queue that hands frames to the window, and whether it does nothing else.
-    pub(crate) fn showing<T>(&self, f: impl FnOnce(vk::Queue, bool) -> T) -> T {
+    /// The queue that hands frames to the window now.
+    pub(crate) fn showing<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         match self.shows.as_ref().filter(|_| !SHOWN_BY_FIRST.load(Relaxed)) {
-            Some(q) => f(*q.lock(), true),
-            None => f(self.queue.lock()[0], false),
+            Some(q) => f(*q.lock()),
+            None => f(self.queue.lock()[0]),
         }
     }
 }

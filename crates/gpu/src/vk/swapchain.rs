@@ -172,12 +172,15 @@ impl Swapchain {
             }
         }
         g.wait(g.next_submission() - 1);
-        // (Without a queue of their own the presents are over once an empty submission behind them is: waited for with the queue let go.)
-        // SAFETY: the queue is held where it is used, the fence is this function's own.
+        // (Whichever queue frames went by: which one that is changes with how busy the card is (`SHOWN_BY_FIRST`), and the last ones may be on their way in the other. In the first one the presents are over once an
+        // empty submission behind them is: waited for with the queue let go.)
+        // SAFETY: the queues are held where they are used, the fence is this function's own.
         unsafe {
+            if let Some(q) = &g.shows {
+                let _ = g.dev.queue_wait_idle(*q.lock());
+            }
             let Ok(f) = g.dev.create_fence(&Default::default(), None) else { return };
-            let behind = g.showing(|q, own| if own { g.dev.queue_wait_idle(q).is_err() } else { g.dev.queue_submit(q, &[], f).is_ok() });
-            if behind {
+            if g.with_queue(|q| g.dev.queue_submit(q, &[], f).is_ok()) {
                 let _ = g.dev.wait_for_fences(&[f], true, 5_000_000_000);
             }
             g.dev.destroy_fence(f, None);
@@ -389,7 +392,7 @@ impl Swapchain {
         let r = {
             let _l = self.gpu.swap_calls.lock();
             // SAFETY: the queue is held, and the swapchain by the lock; the image was taken and drawn.
-            self.gpu.showing(|q, _| unsafe { self.gpu.swap.queue_present(q, &info) })
+            self.gpu.showing(|q| unsafe { self.gpu.swap.queue_present(q, &info) })
         };
         self.out = self.out.saturating_sub(1);
         // (The next one as soon as the window has it: asked for now, it is there when a frame wants it.)
