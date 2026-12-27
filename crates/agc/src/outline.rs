@@ -193,7 +193,7 @@ mod tests {
         let long: Vec<u32> = (0..40).map(|i| i * 77).collect();
         let facts = crate::draws::PixelFacts {
             input_addr: 2,
-            place: [0; 2],
+            placed: true,
             inputs: [rdna::translate::PsInput { param: 3, flat: true, default: None }].into_iter().collect(),
             mrt: Default::default(),
             wave64: false,

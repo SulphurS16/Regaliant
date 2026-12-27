@@ -178,6 +178,8 @@ struct Ready {
     /// The images' version its targets are right for.
     images: u64,
     g: Gfx,
+    /// How much larger its target is for a program that goes by its place there (`PixelFacts::placed`), as floats' bits.
+    larger: Option<[u32; 2]>,
     start: Option<u32>,
     colors: [Option<Into_>; 8],
     depth: Option<Into_>,
@@ -3020,9 +3022,8 @@ impl Recorder {
         }
         // (Into a target that is smaller here than the engine knows, `images::How::real`: what the draw asks for, as much smaller, and a program that goes by its place there is told the engine's.)
         let by = colors.iter().flatten().next().and_then(|(t, ..)| t.scale());
-        if let Some(k) = by.filter(|_| g.pixel.input_addr & 0x300 != 0) {
-            g.pixel.place = [1.0 / k.0, 1.0 / k.1].map(f32::to_bits);
-        }
+        let larger = by.filter(|_| g.pixel.input_addr & 0x300 != 0).map(|k| [1.0 / k.0, 1.0 / k.1].map(f32::to_bits));
+        g.pixel.placed = larger.is_some();
         // The programs and the pipeline.
         // (The start instance reaches a vertex program in one of its user SGPRs; its translation takes it from Vulkan's
         // base instance, `Spec::base_instance_sgpr`: the arguments' own, or what the register holds for a direct draw.)
@@ -3143,7 +3144,7 @@ impl Recorder {
             }
         }
         let state = DrawState { viewport, scissor, raster, clamp: g.clamp, formats, depth_size: depth.as_ref().map_or((0, 0), |(t, _, m, _)| t.size(*m)) };
-        Some(Ready { asked, images, g, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, made, pass, pass_no: 0, state, state_at: None })
+        Some(Ready { asked, images, g, larger, start, colors, depth, vs: (vs, vs_told), ps, pipe, key, formats: read_as, made, pass, pass_no: 0, state, state_at: None })
     }
 
     /// Begins `r`'s pass, unless it is the one under way. `indirect`: the draw reads its arguments from memory.
@@ -3287,6 +3288,9 @@ impl Recorder {
         }
         c.mark(false, mark(self.recording, self.did.len()));
         c.words(0, &[vs_at as u32, (vs_at >> 32) as u32, ps_at as u32, (ps_at >> 32) as u32]);
+        if let Some(k) = &r.larger {
+            c.words(rdna::translate::LARGER_OFFSET / 4, k);
+        }
         // (A direct draw's first vertex, GE_INDX_OFFSET, and its start instance.)
         let base_vertex = self.q.regs.uconfig[crate::draws::uc::GE_INDX_OFFSET as usize];
         let first_instance = r.start.map_or(0, |s| vs.user[s as usize]);

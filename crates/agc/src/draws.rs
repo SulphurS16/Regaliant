@@ -163,8 +163,8 @@ impl std::hash::Hash for Inputs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PixelFacts {
     pub input_addr: u32,
-    /// How much larger its target is for a program that goes by its place there than the image it draws into (`images::How::real`), as floats' bits. 0: as large.
-    pub place: [u32; 2],
+    /// It goes by its place in a target that is larger for it than the image it draws into (`images::How::real`): how much larger comes with each draw.
+    pub placed: bool,
     pub inputs: Inputs,
     pub mrt: [MrtSpec; 8],
     pub wave64: bool,
@@ -341,7 +341,7 @@ impl Gfx {
             let may_kill = shader & (1 << 6) != 0 || c(cx::DB_ALPHA_TO_MASK) & 1 != 0;
             !exports && (!may_kill || !(z_write || s_write))
         };
-        let pixel = PixelFacts { input_addr: c(cx::SPI_PS_INPUT_ADDR), place: [0; 2], inputs, mrt, wave64: (in_control >> 15) & 1 == 0, early_tests: c(cx::DB_SHADER_CONTROL) & (1 << 12) != 0, early_ok };
+        let pixel = PixelFacts { input_addr: c(cx::SPI_PS_INPUT_ADDR), placed: false, inputs, mrt, wave64: (in_control >> 15) & 1 == 0, early_tests: c(cx::DB_SHADER_CONTROL) & (1 << 12) != 0, early_ok };
         let pixel_runs = ps.address != 0 && (col != 0 || c(cx::SPI_SHADER_Z_FORMAT) & 0xF != 0 || c(cx::DB_SHADER_CONTROL) & (1 << 10) != 0);
         // Colour targets and their blending.
         let cb_mode = (c(cx::CB_COLOR_CONTROL) >> 4) & 7;

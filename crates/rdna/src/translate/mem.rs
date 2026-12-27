@@ -92,8 +92,8 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         8..=10 => {
                             let mut c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
-                            if let Some(&larger) = tr.spec.place.get(bit - 8).filter(|&&k| k != 0) {
-                                let k = tr.f(f32::from_bits(larger));
+                            if tr.spec.placed && bit < 10 {
+                                let k = tr.larger.ok_or("a program that goes by its place, without how much larger that is")?[bit - 8];
                                 c = e(tr.b.f_mul(tr.t.f32, None, c, k))?;
                             }
                             tr.to_u(c)?

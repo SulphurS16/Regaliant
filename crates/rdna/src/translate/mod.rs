@@ -306,9 +306,9 @@ pub struct Spec {
     /// Wave64 (else wave32): lane numbering for cross-lane operations.
     pub wave64: bool,
     pub ps_input_addr: u32,
-    /// How much larger the target is for the program than it is here, across and down, as floats' bits: its place in it is
-    /// multiplied by that. 0: as it is.
-    pub place: [u32; 2],
+    /// The target is larger for the program than it is here: its place in it is multiplied by how much, which comes with each draw
+    /// ([`LARGER_OFFSET`]). (Until 2026-12-27 it was in the program: another one for every size of the picture, that nothing could prepare.)
+    pub placed: bool,
     pub ps_inputs: Vec<PsInput>,
     /// Fragment barycentrics and per-vertex inputs are available
     /// (VK_KHR_fragment_shader_barycentric): the barycentric VGPRs hold the
@@ -555,6 +555,9 @@ pub fn sgpr_ptr_offset(stage: Stage) -> u32 {
         Stage::Vertex | Stage::Compute => 0,
     }
 }
+
+/// `Spec::placed`: the byte offset of how much larger the target is, across and down (two floats), in the push constants, behind both stages' addresses.
+pub const LARGER_OFFSET: u32 = 16;
 
 /// `Spec::numbers`: the descriptor set of everything a program binds (the table of the `gpu`
 /// layer: images at [`native::HEAP_SAMPLED`], [`native::HEAP_STORAGE`], samplers at
@@ -847,6 +850,8 @@ pub(crate) struct T<'a> {
     /// `Spec::numbers`: the device address of the command's SGPR data (u64, from the push
     /// constants at [`sgpr_ptr_offset`]), loaded in the entry block; no binding holds it.
     pub sgpr_ptr: Option<Word>,
+    /// `Spec::placed`: how much larger the target is for the program, across and down.
+    pub larger: Option<[Word; 2]>,
     /// `Spec::mends`: how many of the console's frames this one lasts, and how many operands took it.
     pub mend_k: Option<Word>,
     pub mend_frame: Option<Word>,
@@ -3025,6 +3030,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         interface: Vec::new(),
         sgpr_data: 0,
         sgpr_ptr: None,
+        larger: None,
         mend_k: None,
         mend_frame: None,
         mends_done: Vec::new(),
@@ -3430,16 +3436,32 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if spec.numbers {
         // Its device address (`sgpr_ptr_offset`): a struct type of its own, whose member's offset
         // is the stage's.
+        let placed = spec.placed && spec.stage == Stage::Fragment;
         let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u64]);
+        tr.b.type_struct_id(Some(st), if placed { vec![tr.t.u64, tr.t.f32, tr.t.f32] } else { vec![tr.t.u64] });
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(sgpr_ptr_offset(spec.stage))]);
+        if placed {
+            for k in 0..2 {
+                tr.b.member_decorate(st, 1 + k, Decoration::Offset, [Operand::LiteralBit32(LARGER_OFFSET + 4 * k)]);
+            }
+        }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
         let z = tr.u(0);
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_ptr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if placed {
+            let pf = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.f32);
+            let mut larger = [z; 2];
+            for (k, to) in (1..).zip(&mut larger) {
+                let at = tr.u(k);
+                let p = e(tr.b.access_chain(pf, None, var, [at]))?;
+                *to = e(tr.b.load(tr.t.f32, None, p, None, []))?;
+            }
+            tr.larger = Some(larger);
+        }
         if spec.many && spec.stage == Stage::Compute {
             mem::many(&mut tr)?;
         }
@@ -4852,7 +4874,7 @@ mod tests {
             code_base: 0x1000,
             wave64: true,
             ps_input_addr: 0,
-            place: [0; 2],
+            placed: false,
             ps_inputs: Vec::new(),
             barycentric: false,
             bary_gs: false,

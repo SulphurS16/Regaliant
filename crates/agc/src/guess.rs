@@ -88,7 +88,7 @@ fn facts(vs: &Object, ps: &Object, p: &Pass) -> crate::draws::PixelFacts {
     let (col, control) = (ps.cx(COL_FORMAT).unwrap_or(0), ps.cx(IN_CONTROL).unwrap_or(0));
     crate::draws::PixelFacts {
         input_addr: ps.cx(INPUT_ADDR).unwrap_or(0),
-        place: [0; 2],
+        placed: false,
         inputs: inputs(vs, ps),
         mrt: std::array::from_fn(|m| rdna::translate::MrtSpec { export_format: (col >> (4 * m) & 15) as u8, class: (p.classes >> (2 * m) & 3) as u8 }),
         wave64: control >> 15 & 1 == 0,
@@ -179,7 +179,7 @@ pub fn learn_from(bundles: &[&[Program]], drawing: &HashMap<u64, Drawing>, pipes
         let (Some(v), Some(q)) = (drawing.get(&k.vs), drawing.get(&k.ps)) else { continue };
         // (One made for a draw's formats stands for the general one, `Programs::fixed`.)
         let (Some(a), Some(b), Some(f)) = (at.get(&digest_of(&v.code)), at.get(&digest_of(&q.code)), q.pixel.as_ref()) else { continue };
-        if k.rect.is_some() || f.place != [0; 2] {
+        if k.rect.is_some() || f.placed {
             continue;
         }
         let classes = f.mrt.iter().enumerate().fold(0u16, |c, (m, x)| c | (x.class as u16 & 3) << (2 * m));

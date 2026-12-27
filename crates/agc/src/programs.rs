@@ -508,13 +508,10 @@ pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draw
     }
     if let Some(f) = pixel {
         o.u32(f.input_addr);
-        o.u32(f.wave64 as u32 | (f.early_tests as u32) << 1 | (f.early_ok as u32) << 2 | ((f.place != [0; 2]) as u32) << 3);
+        o.u32(f.wave64 as u32 | (f.early_tests as u32) << 1 | (f.early_ok as u32) << 2 | (f.placed as u32) << 3);
         f.mrt.iter().for_each(|m| o.u32(m.export_format as u32 | (m.class as u32) << 8));
         o.u32(f.inputs.len() as u32);
         f.inputs.iter().for_each(|i| o.u32(i.param as u32 | (i.flat as u32) << 8 | i.default.map_or(0, |d| d as u32 + 1) << 16));
-        if f.place != [0; 2] {
-            f.place.iter().for_each(|&w| o.u32(w));
-        }
     }
     o.words(code);
     o.0
@@ -542,8 +539,7 @@ fn read_shader(i: &mut In) -> Option<Drawing> {
         }
         let n = i.u32()?.min(64);
         let inputs: Option<crate::draws::Inputs> = (0..n).map(|_| i.u32().map(|v| rdna::translate::PsInput { param: v as u8, flat: v >> 8 & 1 != 0, default: (v >> 16).checked_sub(1).map(|d| d as u8) })).collect();
-        let place = if bits & 8 != 0 { [i.u32()?, i.u32()?] } else { [0; 2] };
-        Some(crate::draws::PixelFacts { input_addr, place, inputs: inputs?, mrt, wave64: bits & 1 != 0, early_tests: bits & 2 != 0, early_ok: bits & 4 != 0 })
+        Some(crate::draws::PixelFacts { input_addr, placed: bits & 8 != 0, inputs: inputs?, mrt, wave64: bits & 1 != 0, early_tests: bits & 2 != 0, early_ok: bits & 4 != 0 })
     } else {
         None
     };
@@ -729,7 +725,7 @@ pub fn drawing_module(p: &Drawing, windows: bool, corners: Corners, quads: bool)
     if let Some(f) = pixel {
         spec.wave64 = f.wave64;
         spec.ps_input_addr = f.input_addr;
-        spec.place = f.place;
+        spec.placed = f.placed;
         spec.ps_inputs = f.inputs.to_vec();
         spec.mrt = f.mrt;
         spec.early_tests = f.early_tests;
@@ -2072,7 +2068,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         code_base: 0,
         wave64: true,
         ps_input_addr: 0,
-        place: [0; 2],
+        placed: false,
         ps_inputs: Vec::new(),
         barycentric: true,
         bary_gs: false,
@@ -2158,7 +2154,7 @@ mod tests {
     fn the_stores_records_come_back() {
         let facts = crate::draws::PixelFacts {
             input_addr: 0x702,
-            place: [1.5f32.to_bits(), 1.5f32.to_bits()],
+            placed: true,
             inputs: [rdna::translate::PsInput { param: 3, flat: true, default: Some(2) }, rdna::translate::PsInput { param: 1, flat: false, default: None }].into_iter().collect(),
             mrt: std::array::from_fn(|m| MrtSpec { export_format: m as u8, class: (m % 3) as u8 }),
             wave64: true,
