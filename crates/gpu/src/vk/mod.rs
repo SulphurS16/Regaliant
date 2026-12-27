@@ -1102,7 +1102,7 @@ impl Gpu {
     /// The cleaner, a thread of its own: both freeing things and making a recording ready to be used again can take longer than
     /// the threads that draw have.
     fn cleaner(&'static self) {
-        let (mut asked, mut tight, mut refused) = (std::time::Instant::now(), false, None::<std::time::Instant>);
+        let (mut asked, mut tight, mut refused, mut short) = (std::time::Instant::now(), false, None::<std::time::Instant>, None::<std::time::Instant>);
         loop {
             {
                 let mut g = self.clean.0.lock();
@@ -1127,6 +1127,10 @@ impl Gpu {
                 tight = (self.memory.rests() || self.pool.rests()) && self.tight();
             }
             timed(16, &mut || self.memory.tidy(&self.dev, tight));
+            // (Where the driver has none, asked again a second later.)
+            if !tight && short.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+                short = (!self.memory.ahead(&self.dev)).then(std::time::Instant::now);
+            }
             if let Some(m) = self.pool.rested(tight) {
                 // SAFETY: no page of it is in use, and nobody finds it any more.
                 unsafe { self.dev.free_memory(m, None) };

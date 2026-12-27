@@ -275,12 +275,21 @@ impl Allocator {
         // (From here on without the others waiting: the driver takes its time.)
         drop(blocks);
         let t = self.props.memory_types[ty as usize];
-        let mappable = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-        let direct = mappable && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let heap = self.props.memory_heaps[t.heap_index as usize].size;
         let bytes = if big { size } else { block.min(heap / 16).max(size) };
+        let Some((raw, ptr)) = self.block(dev, ty, linear, class, bytes)? else { return Ok(None) };
+        let holes = if bytes > size { vec![(size, bytes - size)] } else { vec![] };
+        let i = self.put(Block { raw, size: bytes, ptr, ty, linear, holes, whole: big, class, left: bytes - size, closing: false, empty: None });
+        Ok(Some(Memory { raw, offset: 0, size, ptr, block: i }))
+    }
+
+    /// Memory of the driver's, mapped for its whole life where it can be. None: refused.
+    fn block(&self, dev: &ash::Device, ty: u32, linear: bool, class: u8, bytes: u64) -> Result<Option<(vk::DeviceMemory, *mut u8)>, String> {
+        let t = self.props.memory_types[ty as usize];
+        let mappable = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let direct = mappable && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let t0 = std::time::Instant::now();
-        // SAFETY: a plain allocation, mapped for its whole life where it can be.
+        // SAFETY: a plain allocation.
         unsafe {
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
@@ -311,21 +320,38 @@ impl Allocator {
             if direct {
                 self.direct_used.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            let holes = if bytes > size { vec![(size, bytes - size)] } else { vec![] };
-            let block = Block { raw, size: bytes, ptr, ty, linear, holes, whole: big, class, left: bytes - size, closing: false, empty: None };
-            let mut blocks = self.blocks.lock();
-            let i = match blocks.iter().position(|b| b.is_none()) {
-                Some(i) => {
-                    blocks[i] = Some(block);
-                    i
-                }
-                None => {
-                    blocks.push(Some(block));
-                    blocks.len() - 1
-                }
-            };
-            Ok(Some(Memory { raw, offset: 0, size, ptr, block: i as u32 }))
+            Ok(Some((raw, ptr)))
         }
+    }
+
+    /// Its place among the blocks.
+    fn put(&self, b: Block) -> u32 {
+        let mut blocks = self.blocks.lock();
+        let i = blocks.iter().position(|b| b.is_none()).unwrap_or_else(|| {
+            blocks.push(None);
+            blocks.len() - 1
+        });
+        blocks[i] = Some(b);
+        i as u32
+    }
+
+    /// An empty block in advance of what the processor writes, for the card to read (where its memory can be written directly and is large) and to copy from: whoever needs more memory of the kind finds
+    /// it there. A call into the driver for one takes 2 ms as a rule and 10 to 50 now and then, and at a change of the picture's size the frame waited for that. (After another port of the owner's,
+    /// 2026-12-27. Called again and again by the cleaner's thread, which nobody waits for.) False: the driver has none.
+    pub fn ahead(&self, dev: &ash::Device) -> bool {
+        const DIRECT: u64 = 4 << 30;
+        let on_card = |ty: u32| self.props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let kinds = [(Kind::Staging, false), (Kind::Upload, true)].map(|(k, card)| self.types(k, u32::MAX).first().copied().filter(|t| on_card(*t) == card && (!card || self.direct >= DIRECT)));
+        for ty in kinds.into_iter().flatten() {
+            let there = |b: &Block| b.ty == ty && b.linear && !b.whole && b.empty.is_some();
+            if self.blocks.lock().iter().flatten().any(there) {
+                continue;
+            }
+            let bytes = shares(true, on_card(ty), false).0;
+            let Ok(Some((raw, ptr))) = self.block(dev, ty, true, 0, bytes) else { return false };
+            self.put(Block { raw, size: bytes, ptr, ty, linear: true, holes: vec![(0, bytes)], whole: false, class: 0, left: bytes, closing: false, empty: Some(Instant::now()) });
+        }
+        true
     }
 
     pub fn free(&self, dev: &ash::Device, m: Memory) {

@@ -398,6 +398,8 @@ pub struct Tex {
     targets: Mutex<HashMap<(u32, u32, Format), Arc<View>>>,
     /// What goes along with it as long as anybody has it (`with`).
     beside: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// The memory of each of the engine's textures this is the image of: one as a rule, more where the engine made the same one again before it gave the last one up (`Images::same`, `Images::also`).
+    owners: Mutex<Vec<u64>>,
 }
 
 impl Tex {
@@ -676,7 +678,7 @@ pub struct Images {
     /// several over the same memory and uses one at a time).
     by_base: Mutex<BTreeMap<u64, Vec<Arc<Tex>>>>,
     /// Targets the engine gave up lately, and when: work that came before and is recorded only now finds them here (`target_at`).
-    past: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<Tex>)>>,
+    past: Mutex<std::collections::VecDeque<(std::time::Instant, u64, Arc<Tex>)>>,
     /// Depth textures by the memory of their stencil planes, the newest first.
     by_stencil: Mutex<BTreeMap<u64, Vec<Weak<Tex>>>>,
     /// The first entries of the table, kept empty: number 0 (a descriptor nobody numbered) and the
@@ -787,7 +789,7 @@ impl Images {
         if let Some(x) = v.iter().find(|x| own(x)) {
             return Some(x.clone());
         }
-        let past = self.past.lock().iter().rev().find(|(_, x)| x.t.base == base && own(x)).map(|(t, x)| (t.elapsed(), x.clone()));
+        let past = self.past.lock().iter().rev().find(|(_, b, x)| *b == base && own(x)).map(|(t, _, x)| (t.elapsed(), x.clone()));
         if let Some((since, x)) = past {
             if self.counts[8].fetch_add(1, Relaxed) < 6 {
                 gpu::say(0, &format!("images: a target at {base:#x} ({width}x{height}) is drawn into {:.1} ms after the engine gave it up", since.as_secs_f64() * 1e3));
@@ -804,11 +806,11 @@ impl Images {
         x
     }
 
-    /// What of these can be drawn into stays findable for work that came before.
-    fn passed(&self, l: impl Iterator<Item = Arc<Tex>>) {
+    /// What of these at `base` can be drawn into stays findable for work that came before.
+    fn passed(&self, base: u64, l: impl Iterator<Item = Arc<Tex>>) {
         let now = std::time::Instant::now();
         let mut g = self.past.lock();
-        g.extend(l.filter(|x| x.target).map(|x| (now, x)));
+        g.extend(l.filter(|x| x.target).map(|x| (now, base, x)));
         while g.front().is_some_and(|p| now - p.0 > std::time::Duration::from_secs(2)) || g.len() > 256 {
             g.pop_front();
         }
@@ -847,7 +849,8 @@ impl Images {
             if let Some(v) = g.remove(&k) {
                 self.changed(&v);
                 self.counts[5].fetch_add(v.len() as u64, Relaxed);
-                self.passed(v.into_iter());
+                v.iter().for_each(|x| x.owners.lock().retain(|b| *b != k));
+                self.passed(k, v.into_iter());
             }
         }
         drop(g);
@@ -866,14 +869,69 @@ impl Images {
         }
         let mut g = self.by_base.lock();
         let Some(v) = g.get_mut(&t.base) else { return };
-        let before = v.len();
+        let Some(i) = v.iter().position(|x| x.first == n) else { return };
+        {
+            // (Another of the engine's textures over the same memory has it too: it stays.)
+            let mut o = v[i].owners.lock();
+            if let Some(k) = o.iter().position(|b| *b == t.base) {
+                o.swap_remove(k);
+            }
+            if o.contains(&t.base) {
+                return;
+            }
+        }
         self.changed(v);
-        self.passed(v.iter().filter(|x| x.first == n).cloned());
-        v.retain(|x| x.first != n);
-        self.counts[5].fetch_add((before - v.len()) as u64, Relaxed);
+        let x = v.remove(i);
+        self.passed(t.base, std::iter::once(x));
+        self.counts[5].fetch_add(1, Relaxed);
         if v.is_empty() {
             g.remove(&t.base);
         }
+    }
+
+    /// The image of this very texture, where one was made at this memory before and is there still, or was given up a moment ago. On the console both are the same memory laid out the same way: work
+    /// that goes by the one finds what was put into the other. (Until 2026-12-27 the new one had an image of its own at once. The engine makes all its targets anew for another size of the picture, twice,
+    /// and its depths come to lie where they lay before: what was still to be recorded of the frame before was drawn into the new depths, was read from the old ones, and hardly anything of the
+    /// scene passed its test of depth. A few pictures of fog without a world, once in some eighty changes.)
+    fn same(&self, w: &[u32; 8], t: &TDesc, how: &How) -> Option<Arc<Tex>> {
+        if !how.written || how.by_slices {
+            return None;
+        }
+        let words = renumbered(w, 0);
+        let real = how.real.filter(|_| how.kind == Kind::Color && t.levels() == 1 && t.layers() == 1 && !t.three_d());
+        let stencil = how.stencil.filter(|_| how.kind == Kind::Depth);
+        let is = |x: &Arc<Tex>| x.words == words && x.kind == how.kind && x.written && x.slices.is_none() && x.real == real && x.stencil == stencil;
+        let mut g = self.by_base.lock();
+        let there = g.get(&t.base).and_then(|v| v.iter().position(is));
+        let x = match there {
+            Some(i) => g.get_mut(&t.base).unwrap().remove(i),
+            None => {
+                let mut past = self.past.lock();
+                let i = past.iter().rposition(|p| p.1 == t.base && is(&p.2))?;
+                past.remove(i)?.2
+            }
+        };
+        x.owners.lock().push(t.base);
+        let v = g.entry(t.base).or_default();
+        v.insert(0, x.clone());
+        self.changed(v);
+        Some(x)
+    }
+
+    /// `x` is the image of the texture the engine made now with descriptor `w` as well, which has the same size and format at other memory: whoever still goes by the last one's descriptor sees what is
+    /// put into this one. False: they aren't alike.
+    pub fn also(&self, w: &[u32; 8], x: &Arc<Tex>) -> bool {
+        let t = TDesc::decode(w);
+        if !x.written || x.slices.is_some() || (TDesc { base: 0, ..t }) != (TDesc { base: 0, ..x.t }) {
+            return false;
+        }
+        x.owners.lock().push(t.base);
+        let mut g = self.by_base.lock();
+        let v = g.entry(t.base).or_default();
+        v.retain(|o| !Arc::ptr_eq(o, x));
+        v.insert(0, x.clone());
+        self.changed(v);
+        true
     }
 
     /// The image for T# `w` (a texture the engine made, `how`), made now and cleared, beside any
@@ -881,6 +939,9 @@ impl Images {
     /// (a file's texture): the image is made without them, and `grow` brings them.
     pub fn make(&self, w: &[u32; 8], how: How, missing: u32) -> Result<Arc<Tex>, String> {
         let t = TDesc::decode(w);
+        if let Some(x) = self.same(w, &t, &how) {
+            return Ok(x);
+        }
         let drop = left_out(&t, how.written, self.without.load(Relaxed), self.most.load(Relaxed)).max(missing).min(t.levels().saturating_sub(1));
         self.make_at(w, how, None, drop)
     }
@@ -939,7 +1000,7 @@ impl Images {
         self.counts[2].fetch_add(new.len() as u64, Relaxed);
         self.counts[3].fetch_add(at, Relaxed);
         self.counts[6].fetch_add(1, Relaxed);
-        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, packed: old.packed, real: old.real, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default() });
+        let tex = Arc::new(Tex { image, t: old.t, first: old.first, levels: old.levels, layers: old.layers, kind: old.kind, storage: old.storage, target: old.target, stencil: old.stencil, written: old.written, packed: old.packed, real: old.real, drop, under: Some(old.clone()), slices: None, filled: AtomicBool::new(true), words: old.words, look: old.look, own, looks: Mutex::new(Looks { all: looks, moved: None }), targets: Mutex::new(HashMap::new()), beside: Mutex::default(), owners: Mutex::new(old.owners.lock().clone()) });
         self.replace(old, &tex);
         Ok(tex)
     }
@@ -1005,6 +1066,7 @@ impl Images {
             looks: Mutex::new(Looks { all: looks, moved: None }),
             targets: Mutex::new(HashMap::new()),
             beside: Mutex::default(),
+            owners: Mutex::new(old.owners.lock().clone()),
         });
         // (After the copies in the queue: work that finds the new entries comes later still.)
         {
@@ -1222,7 +1284,7 @@ impl Images {
         })?;
         own.stand(self.gpu, u32::MAX);
         let target = use_ & (usage::COLOR | usage::DEPTH) != 0;
-        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, packed, real, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default() })
+        Ok(Tex { image, t: *t, first: own.first, levels, layers, kind: how.kind, storage: use_ & usage::STORAGE != 0, target, stencil: stencil.filter(|_| depth), written: how.written, packed, real, drop, under: None, slices, filled: AtomicBool::new(false), words: renumbered(w, 0), look, own, looks: Mutex::default(), targets: Mutex::new(HashMap::new()), beside: Mutex::default(), owners: Mutex::new(vec![t.base]) })
     }
 
     /// Level `mip` of slices [layer, layer + layers) of `tex`, as tightly packed rows of elements

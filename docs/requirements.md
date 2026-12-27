@@ -16,5 +16,6 @@ One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11.
 - The game takes about 5 GB of memory and 7 to 9 GB of graphics memory at 2560x1440.
 - With less graphics memory it keeps only what it needs. A card with 6 GB held the tested places at 1920x1080, and one with 4 GB with smaller textures.
 - With 16 GB of memory, leave Windows' page file on automatic and about 30 GB free on the system drive.
-- AMD and Intel graphics cards have not been tested with this version. The port uses only standard Vulkan features on them.
+- AMD and Intel graphics cards and Intel processors have not been tested with this version. The port uses only standard Vulkan features on these cards.
+- Intel's built-in graphics from before Arc, such as UHD and Iris Xe, can't run the port yet, with any driver.
 - DLSS needs an NVIDIA RTX card. DLSS Frame Generation needs an RTX 40 or 50, and 3x and 4x need an RTX 50. Other cards have FSR and XeSS, which need Microsoft's Visual C++ Runtime. Most PCs have it.

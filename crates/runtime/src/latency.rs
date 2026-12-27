@@ -87,6 +87,8 @@ struct Frame {
     ahead: Option<[f32; 3]>,
     /// The nanoseconds the card had worked by its beginning.
     card: u64,
+    /// The limit's step then (ms; 0: none).
+    pace: f64,
 }
 
 /// The last frames, one after the other by number.
@@ -124,7 +126,7 @@ fn begun(came: Instant) {
         let mut at = [None; STEPS];
         at[Step::Begun as usize] = Some(begun);
         let mut g = FRAMES.lock();
-        g.push_back(Frame { n, came, at, ticket: 0, ahead: None, card });
+        g.push_back(Frame { n, came, at, ticket: 0, ahead: None, card, pace: pace() });
         while g.len() > 4096 {
             g.pop_front();
         }
@@ -176,6 +178,11 @@ fn begun(came: Instant) {
     mark(way, n, gpulayer::Mark::Input);
 }
 
+/// The time from flip to flip the limit asks for now (ms; 0: none).
+fn pace() -> f64 {
+    crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 / 1e6
+}
+
 // --- The port's own way -------------------------------------------------------------------------------------------------------
 
 /// A frame's steps for `due`, in ms from any moment; what isn't known yet is no number.
@@ -191,6 +198,8 @@ struct Past {
     flip: f64,
     done: f64,
     shown: f64,
+    /// The limit's step when it began.
+    pace: f64,
 }
 
 /// How things stand, for `due`.
@@ -258,9 +267,12 @@ fn due(l: &[Past], n: u64, s: Stand) -> Option<f64> {
 
     // The limit: each of the last frames could have begun later by what it waited in vain, and this one as many of the limit's steps after that. A picture that comes late is seen, so the one that had
     // least to spare counts, but for those no waiting picture would have covered. (What waits for the card isn't all in vain: the render thread works on meanwhile.)
+    // (Only frames that went by this very step say so. Until 2026-12-27 all did: another limit, or a picture in between more, was counted back over the last hundred, and frame after frame waited for 150 ms.)
+    let held: Vec<&Past> = done.iter().copied().filter(|p| (p.pace - s.pace).abs() < 0.03 * s.pace).collect();
+    let gaps: Vec<f64> = held[held.len().saturating_sub(16)..].windows(2).map(|w| w[1].shown - w[0].shown).collect();
     let steps = gaps.iter().filter(|g| **g < s.pace * 1.02 + s.uneven).count();
-    let moment = (s.pace > 0.0 && steps * 4 >= gaps.len() * 3).then(|| {
-        let spare: Vec<(bool, f64)> = done
+    let moment = (s.pace > 0.0 && held.len() >= 9 && steps * 4 >= gaps.len() * 3).then(|| {
+        let spare: Vec<(bool, f64)> = held
             .windows(2)
             .map(|w| {
                 let (b, f) = (w[0], w[1]);
@@ -287,7 +299,8 @@ fn due(l: &[Past], n: u64, s: Stand) -> Option<f64> {
         }
         None => later,
     };
-    Some(engine.max(later))
+    // (And never much later than a frame's time after the last one began, whatever the rest says.)
+    Some(engine.max(later).min(last.begun + 1.6 * apart.max(s.pace)))
 }
 
 /// When frame `n` is to begin, in ms from `now`; None: at once.
@@ -311,6 +324,7 @@ fn own(n: u64, now: Instant) -> Option<f64> {
                 flip: t(Step::Flip),
                 done: t(Step::Done),
                 shown: t(Step::Shown),
+                pace: f.pace,
             };
             if l.last().is_some_and(|x: &Past| x.begun - p.begun > 400.0) || p.begun < -4000.0 {
                 break;
@@ -322,9 +336,9 @@ fn own(n: u64, now: Instant) -> Option<f64> {
         let (newest, oldest) = (g.back()?, oldest?);
         (l, newest.card.saturating_sub(oldest.card) as f64 / 1e6 / (newest.n - oldest.n).max(1) as f64)
     };
-    use crate::hle::libs::videoout::{PACE_NS, UNEVEN_NS};
+    use crate::hle::libs::videoout::UNEVEN_NS;
     let stand = Stand {
-        pace: PACE_NS.load(Relaxed) as f64 / 1e6,
+        pace: pace(),
         uneven: UNEVEN_NS.load(Relaxed) as f64 / 1e6,
         card,
         soon: crate::render::between::soon().map(|s| s.as_secs_f64() * 1e3),
@@ -537,6 +551,27 @@ pub fn report() -> String {
     format!("{n} frames{work}, ms: {}; {}", names.iter().zip(parts).map(|(n, p)| format!("{n} {}", figures(p))).collect::<Vec<_>>().join("; "), crate::render::present::shown())
 }
 
+/// What the engine takes for a frame by itself, by the longer of its two threads' parts, less what the render thread waits for the card (ms, the middle of the last frames). `between`: what the card works on
+/// pictures between two frames; None: not known yet.
+pub fn engines(between: f64) -> Option<f64> {
+    let g = FRAMES.lock();
+    let mut l: Vec<f64> = Vec::with_capacity(24);
+    for (f, before) in g.iter().rev().zip(g.iter().rev().skip(1)).take(48) {
+        let t = |s: Step| f.at[s as usize];
+        let (Some(begun), Some(through), Some(handed), Some(over), Some(first), Some(done)) = (t(Step::Begun), t(Step::Through), t(Step::Handed), t(Step::Over), t(Step::First), before.at[Step::Done as usize]) else { continue };
+        let ms = |a: Instant, b: Instant| if b >= a { (b - a).as_secs_f64() * 1e3 } else { -(a - b).as_secs_f64() * 1e3 };
+        l.push(own_part(ms(begun, through), ms(handed, over), ms(first, done) + between));
+        if l.len() == 24 {
+            break;
+        }
+    }
+    (l.len() >= 8).then(|| at(l, 0.5))
+}
+/// Of one frame: the main thread's part, or the render thread's less what it waited for the card, which was busy for so long after the first of its work came (less than 0: it was free by then).
+fn own_part(main: f64, render: f64, busy: f64) -> f64 {
+    main.max(render - busy.max(0.0))
+}
+
 /// From a frame's beginning to its going to the display, over the last second (ms).
 pub fn recent() -> Option<f64> {
     let now = Instant::now();
@@ -620,6 +655,22 @@ mod tests {
     /// A pipeline of the engine's main thread, its render thread, the card and the display's line, each with one frame at a time, 1,600 of them, those from the 200th to the 300th three times as slow.
     /// `ms`: how long each works on one, give or take the share `uneven`. `between`: pictures between them need the next frame's camera so long after a frame is shown.
     fn play(ms: [f64; 3], limit: f64, low: bool, between: Option<f64>, uneven: f64) -> Found {
+        let l = frames(ms, &|_| limit, low, between, uneven);
+        let last = &l[600..];
+        let each = (last[last.len() - 1].shown - last[0].shown) / (last.len() - 1) as f64;
+        let share = |f: &dyn Fn(&[Past]) -> bool| last.windows(2).filter(|w| f(w)).count() as f64 / (last.len() - 1) as f64;
+        let way = last.iter().map(|p| p.shown - p.begun).sum::<f64>() / last.len() as f64;
+        Found {
+            way,
+            until: l.windows(8).skip(8).position(|w| w.iter().map(|p| p.shown - p.begun).sum::<f64>() / 8.0 < way * 1.25).unwrap_or(9999),
+            each,
+            late: share(&|w| w[1].shown - w[0].shown > each * 1.5),
+            in_time: share(&|w| w[1].viewed <= w[0].shown + between.unwrap_or(0.0)),
+        }
+    }
+
+    /// The frames themselves; `limit`: the limit's step for each.
+    fn frames(ms: [f64; 3], limit: &dyn Fn(u64) -> f64, low: bool, between: Option<f64>, uneven: f64) -> Vec<Past> {
         let mut l: Vec<Past> = Vec::new();
         let (mut main, mut render, mut card, mut line) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut seed = 0x2545_F491u32;
@@ -633,6 +684,7 @@ mod tests {
         };
         for n in 1..=1600u64 {
             let slow = if (200..300).contains(&n) { 3.0 } else { 1.0 };
+            let limit = limit(n);
             let mean = ms[2] * slow;
             let ms = [ms[0] * slow * some(), ms[1] * slow * some(), ms[2] * slow * some()];
             let mut begun = main;
@@ -657,19 +709,30 @@ mod tests {
             let shown = done.max(line);
             line = shown + limit;
             main = handed + 0.1;
-            l.push(Past { n, begun, through, handed, over: render, viewed: handed, first, flip: done - ms[2] / 2.0, done, shown });
+            l.push(Past { n, begun, through, handed, over: render, viewed: handed, first, flip: done - ms[2] / 2.0, done, shown, pace: limit });
         }
-        let last = &l[600..];
-        let each = (last[last.len() - 1].shown - last[0].shown) / (last.len() - 1) as f64;
-        let share = |f: &dyn Fn(&[Past]) -> bool| last.windows(2).filter(|w| f(w)).count() as f64 / (last.len() - 1) as f64;
-        let way = last.iter().map(|p| p.shown - p.begun).sum::<f64>() / last.len() as f64;
-        Found {
-            way,
-            until: l.windows(8).skip(8).position(|w| w.iter().map(|p| p.shown - p.begun).sum::<f64>() / 8.0 < way * 1.25).unwrap_or(9999),
-            each,
-            late: share(&|w| w[1].shown - w[0].shown > each * 1.5),
-            in_time: share(&|w| w[1].viewed <= w[0].shown + between.unwrap_or(0.0)),
+        l
+    }
+
+    #[test]
+    fn another_limit_holds_nothing_up() {
+        // The display's rate to 60, back, one picture in between more and none again; a card that needs longer than the display's step too.
+        for ms in [[2.0, 3.0, 4.0], [4.0, 5.0, 9.0]] {
+            for steps in [[6.06, 18.18], [18.18, 6.06], [6.06, 12.12], [12.12, 6.06]] {
+                let l = frames(ms, &|n| steps[(n / 400 % 2) as usize], true, None, 0.3);
+                for w in l.windows(2).filter(|w| w[1].n > 390 && w[1].n % 400 < 200) {
+                    let most = 2.2 * steps[0].max(steps[1]).max(ms[2]) + 10.0;
+                    assert!(w[1].shown - w[0].shown < most, "{ms:?} {steps:?}: frame {} came {:.1} ms after the one before", w[1].n, w[1].shown - w[0].shown);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn an_engine_that_waits_for_the_card_isnt_slow() {
+        // The main thread 5.8 ms, the render thread 18.6 of which the card kept it 5.5 for the frame before and 8.3 for the picture behind that; the same with the card free.
+        assert_eq!(own_part(5.8, 18.6, 5.5 + 8.3), 5.8);
+        assert_eq!(own_part(5.8, 7.0, -3.0), 7.0);
     }
 
     #[test]

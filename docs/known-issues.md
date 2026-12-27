@@ -4,6 +4,7 @@
 
 - Nobody has played the port from start to finish. Every area was reached by shortcuts and looked at for some minutes, and so were the bosses.
 - AMD and Intel graphics cards have not been tested with this version. On some AMD cards earlier versions drew a black sky or black shadows (issue #68).
+- Intel's built-in graphics from before Arc, such as UHD and Iris Xe, can't run the port yet. A newer driver doesn't help.
 - GTX 10 series cards have not been tested. Earlier versions could stop there at the start (issue #66).
 - HDR screens, G-SYNC, FreeSync and exclusive fullscreen have not been tested on a real screen with this version.
 - The American, Japanese and Asian releases of the game have not been tested.

@@ -41,6 +41,12 @@ fn images() -> Option<&'static Images> {
     super::images()
 }
 
+/// `DS_RENDER_MADE=1`, a test's: the log says each texture the engine makes for the card to write, and gives up.
+fn told() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RENDER_MADE").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn rd<T: Copy>(a: u64) -> Option<T> {
     crate::mem::readable(a, std::mem::size_of::<T>() as u64).then(|| unsafe { std::ptr::read_unaligned(a as *const T) })
 }
@@ -108,6 +114,10 @@ pub fn filled(t: u64) {
 pub fn gone(t: u64) {
     let (Some(im), Some(w), Some(memory)) = (images(), rd::<[u32; 8]>(t + DESCRIPTOR), rd::<u64>(t + MEMORY)) else { return };
     if memory != 0 {
+        if told() && im.at(TDesc::decode(&w).base).is_some_and(|x| x.written) {
+            let t = TDesc::decode(&w);
+            crate::info!("render: textures: given up {}x{} at {:#x} format {} number {}", t.width, t.height, t.base, t.format, agc::images::number(&w));
+        }
         im.gone(&w);
     }
     OUTPUT.lock().retain(|x| x.0 != t);
@@ -122,8 +132,13 @@ fn make_at(at: u64, how: How, missing: u32, what: &str) -> Option<Arc<Tex>> {
     if TDesc::decode(&w).base == 0 {
         return None;
     }
+    let (written, kind) = (how.written, how.kind);
     match im.make(&w, how, missing) {
         Ok(tex) => {
+            if told() && written {
+                let t = &tex.t;
+                crate::info!("render: textures: made '{what}' {kind:?} at {:#x} {}x{}x{} format {} number {}; there: {}", t.base, t.width, t.height, t.layers(), t.format, tex.first, im.all_at(t.base).iter().skip(1).map(|x| format!("{} ({}x{}, format {})", x.first, x.t.width, x.t.height, x.t.format)).collect::<Vec<_>>().join(", "));
+            }
             match agc::images::numbered(&w, tex.first) {
                 Some(v) => {
                     // SAFETY: the engine's object, readable (above), its maker's to change.
@@ -172,7 +187,16 @@ pub fn created(t: u64, usage: u32, name: &str) {
         g.push((t, name.into(), real));
         crate::info!("render: textures: '{name}', as large as the game's output, is {:?} here", real.unwrap_or(crate::dispmode::output_size()));
     }
-    make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices, real }, missing, if name.is_empty() { "a texture" } else { name });
+    let offscreen = name.starts_with(OFFSCREEN);
+    if offscreen && goes_on(t + DESCRIPTOR, name) {
+        return;
+    }
+    let made = make_at(t + DESCRIPTOR, How { kind, written: true, stencil, by_slices, real }, missing, if name.is_empty() { "a texture" } else { name });
+    if let Some(x) = made.filter(|_| offscreen) {
+        let mut g = GO_ON.lock();
+        g.retain(|(n, x)| **n != *name && x.strong_count() > 0);
+        g.push((name.into(), Arc::downgrade(&x)));
+    }
     if probes {
         super::probes::made(t);
     }
@@ -185,6 +209,21 @@ pub fn of(t: u64) -> Option<Arc<Tex>> {
 
 /// The interface's own layer, by its name.
 const INTERFACE: &str = "kRTT_UI";
+/// Its images to put things together in, a line of writing at a time.
+const OFFSCREEN: &str = "kRTT_UI_Offscreen";
+static GO_ON: parking_lot::Mutex<Vec<(Box<str>, std::sync::Weak<Tex>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Such an image is made anew with all the others for another size of the picture, always as large as before, and the interface goes by the last one's descriptor for two frames more: every text on the screen
+/// read as the one that was written last (2026-12-27). The new one is the same image here. False: there was none, or another kind.
+fn goes_on(at: u64, name: &str) -> bool {
+    let last = GO_ON.lock().iter().find(|x| *x.0 == *name).and_then(|x| x.1.upgrade());
+    let (Some(im), Some(w), Some(x)) = (images(), rd::<[u32; 8]>(at), last) else { return false };
+    let Some(v) = agc::images::numbered(&w, x.first).filter(|_| TDesc::decode(&w).base != 0 && im.also(&w, &x)) else { return false };
+    // SAFETY: the engine's object, readable (above), its maker's to change.
+    unsafe { put_number(at, &v) };
+    COUNTS[2].fetch_add(1, Relaxed);
+    true
+}
 
 /// The textures that are as large as the game's output (`created`): the engine's objects, their names, how large their images are where that isn't what the engine knows.
 static OUTPUT: parking_lot::Mutex<Vec<(u64, String, Option<(u32, u32)>)>> = parking_lot::Mutex::new(Vec::new());

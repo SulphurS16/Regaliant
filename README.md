@@ -41,12 +41,13 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 
 On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game makes about 110 frames a second on average and 90 to 130 from place to place. Frames in between come on top of that.
 
-The first start prepares the game's shaders on your PC, once. This takes a few minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
+The first start prepares the game's shaders on your PC, once. This takes about eight minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
 
 ## Known issues
 
 - Nobody has played the port from start to finish yet. It was tested by scripts on one PC.
-- AMD and Intel graphics cards, HDR screens and real controllers have not been tested with this version.
+- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested with this version.
+- Intel's built-in graphics from before Arc can't run the port yet.
 - Only the European release of the game was tested. The American, Japanese and Asian ones should work.
 - Online features are not available. The game plays offline.
 

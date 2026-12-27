@@ -725,8 +725,13 @@ fn hand_over(number: u64) {
             }
             let id = crate::latency::number(d.frame);
             crate::latency::presenting(id, true);
-            let r = w.swap.present(d.image, id);
+            // (A test that looks when each is on the screen numbers them all.)
+            let seen = super::seen::on();
+            let r = w.swap.present(d.image, if seen { d.number } else { id });
             crate::latency::presenting(id, false);
+            if seen && r.is_ok() {
+                super::seen::presented(w.swap.latency(), d.number, d.frame != 0);
+            }
             match r {
                 Ok(()) => {
                     w.well();

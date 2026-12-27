@@ -47,6 +47,7 @@ pub mod probes;
 pub mod rays;
 pub mod registers;
 pub mod results;
+pub mod seen;
 pub mod statics;
 pub mod swizzle_tables;
 pub mod textures;
@@ -202,7 +203,7 @@ impl agc::build::Host for GameHost {
         crate::latency::flipped(frame, ticket);
     }
     fn between(&self) -> bool {
-        between::on()
+        between::next()
     }
     fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> agc::build::Again {
         between::repeats(queue, regs, op, words, next)

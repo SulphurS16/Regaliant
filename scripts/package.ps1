@@ -6,21 +6,19 @@
 # README.txt is the player README (with the port's copyright and license notice), then the
 # third-party notices of the two programs (THIRD_PARTY_NOTICES.txt, made by scripts\notices.py
 # from what was just built), then the text of the port's license, the GNU GPL version 3.
-# The programs are built with the dist profile (LTO, line tables in a PDB), a static C runtime,
+# The programs are built with the dist profile (line tables in a PDB), a static C runtime,
 # and the paths of the machine that builds them remapped; the package is refused if one of those
 # paths, the user profile or the user name is still found in them. The PDBs stay here with the
 # programs as built (dist\symbols\<package>-<build id>, the id the game's log names): never in
 # the package.
 # Only the files listed here go in (an allowlist): nothing of the game, no keys, saves, caches
 # or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
-#   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
-# -Pgo: dsport.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
-# the launcher without it).
+#   .\scripts\package.ps1 [-NoBuild] [-NoUpscalers] [-Upscalers <dir>]
 # The "upscalers" folder: XeSS and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
 # signature. -NoUpscalers leaves it out.
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
-param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY)
+param([switch]$NoBuild, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY)
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 # (A launcher that takes a test's updates, or says another version, is for no player: crates\launcher\build.rs.)
@@ -35,35 +33,9 @@ if (-not $NoBuild) {
   # (Encoded flags: the paths may hold spaces.)
   $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$root=ds", "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$($env:USERPROFILE)=home")
   Push-Location $root
-  if ($Pgo) {
-    if (-not (Test-Path $Pgo)) { Pop-Location; Write-Host "no profile at $Pgo"; exit 1 }
-    $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @("-Cprofile-use=$((Resolve-Path $Pgo).Path)")) -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p dsport 2>&1 | ForEach-Object { "$_" }
-    $code = $LASTEXITCODE
-    if ($code -eq 0) {
-      # The profile must name this build's functions (scripts\pgo.ps1: their symbols' hashes come
-      # from the version), else dsport's own code goes without PGO.
-      $want = Get-Content "$((Resolve-Path $Pgo).Path).unit" -ErrorAction SilentlyContinue | Select-Object -First 1
-      $got = Get-ChildItem (Join-Path $root "target\$target\dist\.fingerprint") -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName 'bin-dsport') } |
-        Sort-Object { (Get-Item (Join-Path $_.FullName 'bin-dsport')).LastWriteTime } -Descending |
-        Select-Object -First 1 | ForEach-Object { $_.Name }
-      if (-not $want -or $want -ne $got) {
-        Pop-Location
-        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
-        Write-Host "the profile names the functions of $(if ($want) { $want } else { 'an unknown build (no .unit file beside it)' }), this build is ${got}: it would go without PGO for dsport's own code (train again after the version change: scripts\pgo.ps1)"
-        exit 1
-      }
-      Write-Host "PGO: the profile names this build's functions ($got)"
-      $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-      & $cargo build --profile dist --locked --target $target -p launcher 2>&1 | ForEach-Object { "$_" }
-      $code = $LASTEXITCODE
-    }
-  } else {
-    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p dsport -p launcher 2>&1 | ForEach-Object { "$_" }
-    $code = $LASTEXITCODE
-  }
+  $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+  & $cargo build --profile dist --locked --target $target -p dsport -p launcher 2>&1 | ForEach-Object { "$_" }
+  $code = $LASTEXITCODE
   Pop-Location
   Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
   if ($code -ne 0) { Write-Host "build failed"; exit 1 }

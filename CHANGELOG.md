@@ -5,8 +5,8 @@
 - The port is native now. A renderer of its own draws the whole game, made for PC graphics cards,
   and takes over from everything that still followed the PS5's.
 - The launcher prepares the whole game for your graphics card by itself, every effect in it, and
-  asks when you press Play before that is done. It takes a few minutes on a fast PC, where it took
-  about 20, and longer on others.
+  asks when you press Play before that is done. It takes about eight minutes on a fast PC, where it
+  took about 20, and longer on others.
 - A first play no longer stutters while shaders are made, on the first visit to a place either.
 - Frames In Between draws real pictures between the game's own for smoother motion, and starts on
   Automatic. DLSS and FSR Frame Generation work beside it.

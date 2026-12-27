@@ -65,8 +65,9 @@ fn patient(each: Duration, n: usize, card: f64) -> Duration {
 /// (From 10 on: flips asked about while they are on; skinning steps whose tables weren't understood; things and skinned corners moved on; meshes that stay where they are; tables with a camera of their own that wasn't the frame's; pictures the window had no image to spare for.)
 /// (18, 19: made between two known poses; the microseconds they waited for what they were made from.)
 /// (27, 28: pieces of the interface put where they belong in a picture; those whose corners lie where they can't be.)
-/// (29: pictures whose fog was taken over from the frame's.)
-static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+/// (29: pictures whose fog was taken over from the frame's; 30: how often Automatic chose another number; 31: how often none was wanted for so long that the frames went without what they need;
+/// 32: those left out because the next camera wasn't known and the view turned fast.)
+static COUNTS: [AtomicU64; 33] = [const { AtomicU64::new(0) }; 33];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -75,6 +76,7 @@ pub fn set(n: u32) {
         SOON.store(0, Relaxed);
     }
     if MODE.swap(n, Relaxed) != n {
+        RESTS.store(false, Relaxed);
         crate::info!("render: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
         crate::host::window::RESIZED.store(true, SeqCst);
@@ -108,7 +110,44 @@ pub fn images() -> u32 {
 
 /// Whether the next frame's work is to be recorded for it.
 pub fn on() -> bool {
-    MODE.load(Relaxed) > 0 && programs().is_some()
+    MODE.load(Relaxed) > 0 && !RESTS.load(Relaxed) && programs().is_some()
+}
+
+/// None has been right for a while: the engine's frames are recorded as if they were off. (What they are noted down for costs the card a tenth of its time and the builder two milliseconds a frame:
+/// until 2026-12-27 Automatic took that all the same where no picture came, 97 frames a second instead of 110 in 4-1.)
+static RESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// So many frames without one until then, and so many recorded for them again before the first comes: the engine makes the next frame's lists already, and a picture needs what the frame before had.
+const REST_AFTER: u32 = 60;
+const WARM: u32 = 4;
+
+/// `agc::build::Host::between`, asked at every flip.
+pub fn next() -> bool {
+    if MODE.load(Relaxed) == 0 || programs().is_none() {
+        return false;
+    }
+    if RESTS.load(Relaxed) {
+        let mut g = STATE.lock();
+        let s = g.get_or_insert_default();
+        let room = s.room.frame();
+        if how_many(room) == 0 {
+            return false;
+        }
+        s.begin_anew();
+        RESTS.store(false, Relaxed);
+    }
+    true
+}
+
+/// How many pictures the frame just flipped is to have behind it, where there is `room` for so many.
+/// (None while a film plays. The engine draws an empty world behind it, so pictures between can come, but they only show the film's last picture again, and the film itself went by the engine's frames, 41 to 55 a
+/// second at 165 Hz: its thirty pictures stood for one of those or two by turns. The logos, the opening and the title's menu looked choppy, 2026-12-27. In a menu it is the interface that moves, which is the
+/// engine's own in every picture: it gets all the frames there are.)
+fn how_many(room: usize) -> usize {
+    match MODE.load(Relaxed) {
+        _ if crate::films::playing() || crate::pcsettings::pointer::menu_open() => 0,
+        AUTO => room,
+        n => fixed(n as usize, limit()),
+    }
 }
 
 // --- How many ----------------------------------------------------------------------------------------------------------------
@@ -122,10 +161,13 @@ struct Room {
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
-    /// Milliseconds the engine takes for a frame where the card doesn't hold it up.
+    more: More,
+    /// Milliseconds the engine takes for a frame where the card doesn't hold it up; how much longer that is than the longest of its steps (`latency::engines`), once known.
     own: f64,
-    /// What the card takes for a frame, and for a picture between.
+    longer: f64,
+    /// What the card takes for a frame, and for a picture between; how those two go together, once known.
     work: (f64, f64),
+    part: f64,
     /// Milliseconds of each frame the card stands still although it is what holds the engine up: until the next frame's work comes.
     lost: f64,
 }
@@ -151,25 +193,75 @@ impl Room {
         let ms = |n: u64| n as f64 / 1e6;
         let each = (now.0 - old.0).as_secs_f64() * 1e3 / PAST as f64;
         let card = ms(now.1 - old.1) / PAST as f64;
-        // (Where none was made lately: two thirds of what the frame takes.)
+        // (Where none was made lately: the part of a frame's time it took last, two thirds where that isn't known.)
         let made = now.3 - old.3;
-        let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * 0.66 };
-        let busy = card + ms(now.2 - old.2) / PAST as f64;
+        let between = ms(now.2 - old.2) / PAST as f64;
+        if made > 4 && card > 0.0 {
+            self.part = (ms(now.2 - old.2) / made as f64 / card).clamp(0.2, 1.5);
+        }
+        let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * if self.part > 0.0 { self.part } else { 0.66 } };
+        let busy = card + between;
         self.work = (card, more);
-        self.own = own_time(self.own, busy, each);
+        let pace = crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 / 1e6;
+        match crate::latency::engines(between) {
+            Some(steps) => {
+                let free = made == 0 && busy < 0.7 * each && each > 1.05 * pace;
+                self.longer = longer(self.longer, steps, each, free);
+                self.own = steps * self.longer;
+            }
+            None => self.own = own_time(self.own, busy, each),
+        }
         self.lost = lost_time(self.lost, busy, each);
         let right = room(self.number, self.own, (card, more), self.lost, limit());
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
+        self.more.holds(now.0);
         if right == self.number {
             self.other = None;
-        } else if self.other.get_or_insert(now.0).elapsed().as_millis() >= if right > self.number { 500 } else { 150 } {
+        } else if self.other.get_or_insert(now.0).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
+            self.more.changes(right > self.number, now.0);
+            COUNTS[30].fetch_add(1, Relaxed);
             (self.number, self.other) = (right, None);
         }
         self.number
     }
 }
 
-/// What the engine takes for a frame by itself, from what was held for it so far: a frame came every `each` milliseconds with the card at work for
+/// How long more pictures have to be right before there are more. Where that doesn't hold (a card that is busy, or other programs beside the game: what it takes for the same work goes up and down, and
+/// there would be one between two frames for a third of a second, then none for half a second, over and over, every change a jolt) it is twice as long each time, up to eight seconds, until a number has
+/// held for ten. (From another port of the owner's, 2026-12-27.)
+#[derive(Default)]
+struct More {
+    waits: Duration,
+    since: Option<Instant>,
+}
+impl More {
+    fn after(&self) -> Duration {
+        self.waits.max(Duration::from_millis(500))
+    }
+    fn changes(&mut self, up: bool, now: Instant) {
+        if up {
+            self.since = Some(now);
+        } else if self.since.take().is_some_and(|t| now - t < Duration::from_secs(10)) {
+            self.waits = (self.after() * 2).min(Duration::from_secs(8));
+        }
+    }
+    fn holds(&mut self, now: Instant) {
+        if self.since.is_some_and(|t| now - t >= Duration::from_secs(10)) {
+            *self = More::default();
+        }
+    }
+}
+
+/// How much longer than the longest of its steps the engine takes for a frame by itself. That is seen where nothing holds it up (`free`): neither the card nor a limit nor pictures between.
+/// (By the time from frame to frame alone it isn't known while something does. Until 2026-12-27 it was taken from there: what it was in a loading screen stayed for as long as the card was busy with
+/// pictures between, and 1-1 went at 45 frames a second with as many between where it makes 85 or 109 without. And an engine that is held for the display's steps looked as slow as those.
+/// Another port of the owner's had the second.)
+fn longer(was: f64, steps: f64, each: f64, free: bool) -> f64 {
+    let was = if was == 0.0 { 1.2 } else { was };
+    if free { was + ((each / steps.max(0.05)).clamp(1.0, 1.6) - was) * 0.1 } else { was }
+}
+
+/// What the engine takes for a frame by itself while its steps aren't known, from what was held for it so far: a frame came every `each` milliseconds with the card at work for
 /// `busy` of them. Told only while the card has room to spare: near its limit it is what holds the frames up, and the pictures between with it.
 /// (Until 2026-12-23 told up to 85 % of the card: every picture more made the engine look slower and so gave room for another, three of
 /// them halved its 29 frames a second beside other ports, run 20261223-101615.)
@@ -265,7 +357,7 @@ fn wider(far: f32, turned: f32) -> f32 {
 /// made from a wider projection.
 pub extern "sysv64" fn widen(regs: *const u64, _arg: u32) {
     let vc = VIEW.load(Relaxed);
-    if vc == 0 || MODE.load(Relaxed) == 0 {
+    if vc == 0 || MODE.load(Relaxed) == 0 || RESTS.load(Relaxed) {
         return;
     }
     // SAFETY: the engine's own objects at the entry of its function; `regs` is the trampoline's save area, which it restores rdx from.
@@ -719,8 +811,10 @@ struct State {
     seen: Seen,
     written: agc::depths::Written,
     plan: Option<Plan>,
-    /// So many frames in a row no picture could be put behind.
+    /// So many frames in a row no picture could be put behind; so many none was wanted behind (`RESTS`); so many recorded for them since it was off.
     missed: u32,
+    idle: u32,
+    warm: u32,
     index: i32,
     number: u64,
     /// The camera a frame before, by number; what moved then: where each skinned mesh's corners were put, where each thing's record said it is.
@@ -762,6 +856,17 @@ struct State {
     fog: Option<Fog>,
     fogs: Option<Pipeline>,
     room: Room,
+}
+
+impl State {
+    /// They come again after a while without: nothing is known of the frame before.
+    fn begin_anew(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        (self.seen.to, self.seen.from, self.seen.size, self.seen.said, self.seen.other) = (seen.to, seen.from, seen.size, seen.said, seen.other);
+        (self.plan, self.last, self.came, self.way) = (None, None, None, None);
+        (self.moved, self.records, self.sets, self.marks) = Default::default();
+        (self.missed, self.idle, self.warm, self.wait) = (0, 0, 0, false);
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1163,15 +1268,14 @@ pub fn pictures(tag: u64) -> usize {
     s.sets.put(&seen.skins);
     s.sets.bring(seen.brought.iter().map(|(at, n)| (*at, *n)));
     s.wait = false;
-    let room = s.room.frame();
-    // (None while a film plays. The engine draws an empty world behind it, so pictures between can come, but they only show the film's last picture again, and the film itself went by the engine's frames, 41 to 55 a
-    // second at 165 Hz: its thirty pictures stood for one of those or two by turns. The logos, the opening and the title's menu looked choppy, 2026-12-27. In a menu it is the interface that moves, which is the
-    // engine's own in every picture: it gets all the frames there are.)
-    let n = match MODE.load(Relaxed) {
-        _ if crate::films::playing() || crate::pcsettings::pointer::menu_open() => 0,
-        AUTO => room,
-        n => fixed(n as usize, limit()),
-    };
+    let n = how_many(s.room.frame());
+    s.idle = if n == 0 { s.idle + 1 } else { 0 };
+    if s.idle >= REST_AFTER {
+        RESTS.store(true, Relaxed);
+        COUNTS[31].fetch_add(1, Relaxed);
+    }
+    s.warm = (s.warm + 1).min(WARM);
+    let n = if s.warm < WARM { 0 } else { n };
     // (Where none can come, as in films and flat menus, the engine's frames have all the moments for themselves: a third of 60 frames a second would be all there is to see.)
     let missed = s.missed;
     s.missed = (missed + 1).min(MISSED);
@@ -1405,6 +1509,9 @@ impl Kept {
     }
 }
 
+/// No picture goes further than this on a guess, in degrees.
+const GUESSED: f32 = 3.0;
+
 fn ahead() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     !*OFF.get_or_init(|| std::env::var("DS_RENDER_BETWEEN_AHEAD").is_ok_and(|v| v.trim() == "0")) && !without("ahead")
@@ -1442,6 +1549,12 @@ pub fn made(waited: Duration, next_there: [bool; 2]) -> Option<Vec<Picture>> {
     let pace = pace(p.time.1, step);
     if between::cut((far, turned), s.came) && !goes_on(on, here) && !by_hand(p.view + 1, Some((far, turned))) || !(0.8..1.25).contains(&wider) {
         COUNTS[5].fetch_add(1, Relaxed);
+        return Some(Vec::new());
+    }
+    // (The next frame is late and the view turns fast: a hand that stops or turns back meanwhile leaves the picture far off, and the next frame jumps back. Until 2026-12-27 it was taken on all the same,
+    // 14 degrees too far for one picture as the size of the picture was changed: a camera that shakes.)
+    if next.is_none() && turned > GUESSED {
+        COUNTS[32].fetch_add(1, Relaxed);
         return Some(Vec::new());
     }
     COUNTS[if next.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
@@ -2686,8 +2799,8 @@ pub fn status() -> String {
     let went = if c(23) > 0 { format!("{went}; {} BLOCKS OF THE VIEW LEFT WITH THE FRAME'S OWN CAMERA", c(23)) } else { went };
     let over = if c(17) > 0 { format!(", {} of the places their steps read written over by the engine before they were made", c(17)) } else { String::new() };
     format!(
-        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number}{over}{went}\n",
-        c(10), c(0), c(1), c(2), c(18), c(19) as f64 / 1e3 / made, c(3), c(4), c(5), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1
+        "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, a fast turn nobody knew the end of {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number} (Automatic chose another number {} times, {} times none for so long that frames went without what they need){over}{went}\n",
+        c(10), c(0), c(1), c(2), c(18), c(19) as f64 / 1e3 / made, c(3), c(4), c(5), c(32), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1, c(30), c(31)
     )
 }
 
@@ -2735,6 +2848,41 @@ mod tests {
         assert_eq!(super::room(1, 5.0, (7.1, 4.3), lost, 165.0), 1);
         // An engine that holds itself up says nothing about the card.
         assert_eq!(lost_time(1.0, 4.0, 8.0), 1.0);
+    }
+
+    #[test]
+    fn what_the_engine_takes_by_itself_goes_by_its_steps() {
+        // A loading screen, 30 ms a frame with steps of 24: as long as that. Then play, steps of 5.8 ms, the card at work for 12.7 on a frame and 8 on a picture between (1-1 at 165 Hz, 2026-12-27).
+        let mut l = 0.0;
+        (0..60).for_each(|_| l = super::longer(l, 24.0, 30.0, true));
+        assert!((l - 1.25).abs() < 0.01);
+        l = super::longer(l, 5.8, 21.5, false);
+        assert_eq!([0, 1].map(|now| super::room(now, 5.8 * l, (12.7, 8.0), 0.9, 165.0)), [0, 0]);
+        // Held for two of the display's steps by the picture between: an engine that needs half of that is seen to.
+        assert_eq!(super::room(1, 4.8 * l, (3.0, 2.0), 0.0, 165.0), 0);
+        // And one that can't make more than 90 keeps it.
+        assert_eq!([0, 1].map(|now| super::room(now, 9.0 * l, (5.0, 3.5), 0.9, 165.0)), [1, 1]);
+    }
+
+    #[test]
+    fn a_number_that_does_not_hold_is_tried_less_often() {
+        let (mut m, from) = (super::More::default(), std::time::Instant::now());
+        let at = |s: f64| from + Duration::from_secs_f64(s);
+        let mut t = 0.0;
+        for wait in [0.5, 1.0, 2.0, 4.0, 8.0, 8.0] {
+            assert_eq!(m.after().as_secs_f64(), wait);
+            t += wait;
+            m.changes(true, at(t));
+            t += 0.3;
+            m.changes(false, at(t));
+        }
+        // (It holds: then as at first.)
+        m.changes(true, at(t));
+        m.holds(at(t + 9.0));
+        assert_eq!(m.after().as_secs_f64(), 8.0);
+        m.holds(at(t + 10.0));
+        m.changes(false, at(t + 20.0));
+        assert_eq!(m.after().as_secs_f64(), 0.5);
     }
 
     #[test]
