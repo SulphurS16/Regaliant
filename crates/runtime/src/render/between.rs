@@ -181,8 +181,9 @@ struct Room {
 
 /// Frames looked back over.
 const PAST: usize = 24;
-/// What a picture between is taken to cost the card in a place where none was made yet, of a frame's own work. (Two thirds on the mean over 20 places, 0.5 to 1 from one view to another, 2026-12-27.)
-const PART: f64 = 0.66;
+/// What a picture between is taken to cost the card in a place where none was made yet, of a frame's own work: as little as it ever does, so that one is tried wherever it could do. (Two thirds on the mean over
+/// 20 places, 0.5 to 0.9 from one view to another, 2026-12-27. Taken for two thirds, 4-1 stood for five seconds without one that then left the engine 59 frames.)
+const PART: f64 = 0.5;
 /// So long what a number made in this place is held to be right.
 const SEEN_FOR: Duration = Duration::from_secs(20);
 
