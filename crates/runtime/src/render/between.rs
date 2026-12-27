@@ -155,9 +155,8 @@ fn how_many(room: usize) -> usize {
 /// How long the last frames took, and how many pictures there is room for. (The rule is another port's, native/between.rs.)
 #[derive(Default)]
 struct Room {
-    /// For each of the last frames: when it was over, what the card had worked on frames and on pictures between them by then (nanoseconds), how many of
-    /// these there were.
-    past: VecDeque<(Instant, u64, u64, u64)>,
+    /// For each of the last frames: when it was over, what the card had worked on by then (nanoseconds), how many pictures between frames it had made.
+    past: VecDeque<(Instant, u64, u64)>,
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
@@ -165,64 +164,138 @@ struct Room {
     /// Milliseconds the engine takes for a frame where the card doesn't hold it up; how much longer that is than the longest of its steps (`latency::engines`), once known.
     own: f64,
     longer: f64,
-    /// What the card takes for a frame, and for a picture between; how those two go together, once known.
+    /// What the card takes for a frame with nothing between, and for a picture between on top of that; how those two go together in this place (`part`, 0: not known).
     work: (f64, f64),
     part: f64,
     /// Milliseconds of each frame the card stands still although it is what holds the engine up: until the next frame's work comes.
     lost: f64,
+    /// With the number before this one: how many there were, and what the card took for a frame and them. Until it has told `part`.
+    before: Option<(usize, f64)>,
+    /// From one of the engine's frames to the next since there is this number, in milliseconds.
+    lately: Lately,
+    /// And with each number there was in this place: what a frame of the card's took alone then, how far apart the engine's were, and when.
+    seen: [Option<(f64, f64, Instant)>; MOST as usize + 1],
+    /// The limit all that was under.
+    limit: f64,
 }
 
 /// Frames looked back over.
 const PAST: usize = 24;
+/// What a picture between is taken to cost the card in a place where none was made yet, of a frame's own work. (Two thirds on the mean over 20 places, 0.5 to 1 from one view to another, 2026-12-27.)
+const PART: f64 = 0.66;
+/// So long what a number made in this place is held to be right.
+const SEEN_FOR: Duration = Duration::from_secs(20);
 
 impl Room {
     /// A frame is over: how many pictures after it.
     fn frame(&mut self) -> usize {
         let Some(b) = super::BUILDER.get() else { return 0 };
         let c = &b.counts;
-        let now = (Instant::now(), c.card.load(Relaxed), c.between.load(Relaxed), c.pictures.load(Relaxed));
-        // (Something was loaded, or it stood still: counted anew.)
-        if self.past.back().is_some_and(|p| now.0 - p.0 > Duration::from_millis(100)) {
+        let now = (Instant::now(), c.card.load(Relaxed) + c.between.load(Relaxed), c.pictures.load(Relaxed));
+        // (While a place is on its way what frames take changes from one to the next, and what pictures cost in the last place says nothing of the new one: all is learned anew behind it. Kept, a cost once
+        // thought to be too high never let one come that could have shown otherwise.)
+        if crate::loading::busy() {
+            *self = Room { longer: self.longer, ..Room::default() };
+            return 0;
+        }
+        let gap = self.past.back().map(|p| (now.0 - p.0).as_secs_f64() * 1e3);
+        // (It stood still: counted anew.)
+        if gap.is_some_and(|g| g > 100.0) {
             self.past.clear();
+            (self.before, self.lately) = (None, Lately::default());
+        } else if let Some(g) = gap {
+            self.lately.frame(g);
         }
         self.past.push_back(now);
         if self.past.len() <= PAST {
             return self.number;
         }
         let old = self.past.pop_front().unwrap();
-        let ms = |n: u64| n as f64 / 1e6;
         let each = (now.0 - old.0).as_secs_f64() * 1e3 / PAST as f64;
-        let card = ms(now.1 - old.1) / PAST as f64;
-        // (Where none was made lately: the part of a frame's time it took last, two thirds where that isn't known.)
-        let made = now.3 - old.3;
-        let between = ms(now.2 - old.2) / PAST as f64;
-        if made > 4 && card > 0.0 {
-            self.part = (ms(now.2 - old.2) / made as f64 / card).clamp(0.2, 1.5);
+        let busy = (now.1 - old.1) as f64 / 1e6 / PAST as f64;
+        let made = (now.2 - old.2) as f64 / PAST as f64;
+        // (All of these frames had as many behind them as there are to be, or as few of them had any that it is no matter.)
+        let whole = (made - self.number as f64).abs() <= 0.1 * self.number.max(1) as f64;
+        if whole {
+            if let Some((n, was)) = self.before.take() {
+                self.part = part(self.part, (n, was), (self.number, busy));
+            }
+            let part = if self.part > 0.0 { self.part } else { PART };
+            let alone = busy / (1.0 + self.number as f64 * part);
+            self.work = (alone, alone * part);
+            if self.lately.said() > 0.0 {
+                self.seen[self.number] = Some((alone, self.lately.said(), now.0));
+            }
         }
-        let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * if self.part > 0.0 { self.part } else { 0.66 } };
-        let busy = card + between;
-        self.work = (card, more);
         let pace = crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 / 1e6;
-        match crate::latency::engines(between) {
+        match crate::latency::engines(made * self.work.1) {
             Some(steps) => {
-                let free = made == 0 && busy < 0.7 * each && each > 1.05 * pace;
+                let free = made == 0.0 && busy < 0.7 * each && each > 1.05 * pace;
                 self.longer = longer(self.longer, steps, each, free);
                 self.own = steps * self.longer;
             }
             None => self.own = own_time(self.own, busy, each),
         }
         self.lost = lost_time(self.lost, busy, each);
-        let right = room(self.number, self.own, (card, more), self.lost, limit());
+        let limit = limit();
+        if std::mem::replace(&mut self.limit, limit) != limit {
+            (self.seen, self.lately) = Default::default();
+        }
+        // (With another number they were as far apart as they were with it lately, by how much heavier the view is now: more goes into that than the card's work.)
+        let seen = std::array::from_fn(|n| self.seen[n].filter(|s| n == self.number || now.0 - s.2 < SEEN_FOR).map_or(0.0, |s| s.1 * if n == self.number { 1.0 } else { self.work.0 / s.0 }));
+        let right = if whole { room(self.number, self.own, self.work, self.lost, &seen, limit) } else { self.number };
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         self.more.holds(now.0);
         if right == self.number {
             self.other = None;
         } else if self.other.get_or_insert(now.0).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
             self.more.changes(right > self.number, now.0);
-            COUNTS[30].fetch_add(1, Relaxed);
-            (self.number, self.other) = (right, None);
+            // (What it went by, said the first times.)
+            if COUNTS[30].fetch_add(1, Relaxed) < 200 && MODE.load(Relaxed) == AUTO {
+                crate::info!("render: between: Automatic goes from {} to {right}: a frame of the engine's came every {each:.1} ms, {:.1} lately; by itself it takes {:.1}, the card {:.1} and {:.1} more for a picture between, {:.1} stood still", self.number, self.lately.said(), self.own, self.work.0, self.work.1, self.lost);
+            }
+            if whole {
+                self.before = Some((self.number, busy));
+            }
+            (self.number, self.other, self.lately) = (right, None, Lately::default());
+            self.past.clear();
         }
         self.number
+    }
+}
+
+/// How long the engine's frames were apart lately: over the last second or so, and over the last four.
+#[derive(Default)]
+struct Lately {
+    frames: u32,
+    quick: f64,
+    slow: f64,
+}
+impl Lately {
+    fn frame(&mut self, ms: f64) {
+        self.frames += 1;
+        // (The mean of all there were at first.)
+        let first = 1.0 / self.frames as f64;
+        self.quick += (ms - self.quick) * first.max(ms / 1e3).min(1.0);
+        self.slow += (ms - self.slow) * first.max(ms / 4e3).min(1.0);
+    }
+    /// What the number is judged by: a turn of the camera into a heavy view is no reason to change it, a second of slow frames is. (0: too few yet.)
+    fn said(&self) -> f64 {
+        if self.frames < PAST as u32 { 0.0 } else if self.quick > SLOW { self.quick } else { self.slow }
+    }
+}
+
+/// What a picture between costs of a frame's own work (`was` so far, 0: not known), by what the card took for a frame with `a.0` pictures behind it and, a moment later, with `b.0`. What can't be is left out:
+/// something else changed at the same time.
+fn part(was: f64, a: (usize, f64), b: (usize, f64)) -> f64 {
+    let of = b.0 as f64 * a.1 - a.0 as f64 * b.1;
+    if a.0 == b.0 || of.abs() < 0.1 {
+        return was;
+    }
+    match (b.1 - a.1) / of {
+        now if !(0.4..=1.0).contains(&now) => was,
+        now if was == 0.0 => now,
+        now => was * 0.4 + now * 0.6,
     }
 }
 
@@ -308,22 +381,28 @@ pub fn least_apart() -> Duration {
     }
 }
 
-/// How many pictures to put in between. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between and stands still for `lost` a frame, and
-/// no more than `limit` a second are shown. One more is right
-/// - where nearly a third more pictures are shown with it,
-/// - and where neither the card's work for it nor the limit's share hold the engine's own frames up much (an eighth longer at most), or they
-///   still come sixty times a second, as on the console: 66 of them with 66 between, 132 pictures, are better than 82 alone (the courtyard beside
-///   another port, 2026-12-23), and 82 with one between fill a 165 Hz display evenly, where 90 alone come after one refresh and after two by turns.
+/// The longest there may be from one of the engine's own frames to the next where pictures are put between them, in milliseconds, for one more to come and for those there are to stay: about sixty a second
+/// (the owner, 2026-12-27), nearly twice what the console has. What the player does is seen that soon. (55 a second are three of a 165 Hz display's refreshes: with two between, each picture stays for one.)
+const OWN: (f64, f64) = (18.3, 19.0);
+/// A second of frames this far apart is too slow, whatever the last four were like.
+const SLOW: f64 = 20.5;
+/// How many times as many pictures have to be shown with one more for it to come, and to stay: what is as good without holds the engine's frames up for nothing.
+const SEEN: (f64, f64) = (1.05, 1.02);
+
+/// How many pictures to put in between: as many as show the most (the owner, 2026-12-27) while the engine's own frames still come about sixty times a second (`OWN`), or hardly later than they would by
+/// themselves where that is slower. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between and stands still for `lost` a frame, and no more than `limit`
+/// a second are shown. `seen`: how far apart the engine's frames really are with so many, where that was seen (0: it wasn't).
+/// (Until then one more had to show nearly a third more: in none of 20 places it did, 104 pictures a second where one between shows 126. Another port of the owner's goes by sixty as well.)
 ///
 /// What there is `now` stays where it wouldn't come: the number is not to change all the time.
-fn room(now: usize, own: f64, work: (f64, f64), lost: f64, limit: f64) -> usize {
+fn room(now: usize, own: f64, work: (f64, f64), lost: f64, seen: &[f64; MOST as usize + 1], limit: f64) -> usize {
     let own = own.max(work.0 + lost);
     // The engine's own frame with so many between: by the card's work, and held for the limit; what is shown then.
-    let with = |n: usize| own.max(work.0 + n as f64 * work.1 + lost).max((n + 1) as f64 * 1e3 / limit);
+    let with = |n: usize| if seen[n] > 0.0 { seen[n] } else { own.max(work.0 + n as f64 * work.1 + lost) }.max((n + 1) as f64 * 1e3 / limit);
     let shown = |n: usize| (n + 1) as f64 / with(n);
     let right = |n: usize| {
-        let (more, longer, least) = if n > now { (1.3, 1.12, 16.9) } else { (1.12, 1.3, 17.6) };
-        with(n) <= (own * longer).max(least) && shown(n) >= shown(n - 1) * more
+        let (longest, longer, more) = if n > now { (OWN.0, 1.05, SEEN.0) } else { (OWN.1, 1.15, SEEN.1) };
+        with(n) <= (own * longer).max(longest) && shown(n) >= shown(n - 1) * more
     };
     (1..=super::generate::most_between()).take_while(|n| right(*n)).last().unwrap_or(0)
 }
@@ -2810,7 +2889,7 @@ mod tests {
     use std::time::Duration;
 
     fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
-        super::room(now, own, work, 0.0, limit)
+        super::room(now, own, work, 0.0, &[0.0; 4], limit)
     }
 
     #[test]
@@ -2842,10 +2921,11 @@ mod tests {
         let mut lost = 0.0;
         (0..60).for_each(|_| lost = lost_time(lost, 7.1, 8.7));
         assert!((lost - 1.5).abs() < 0.01);
-        assert_eq!([super::room(0, 5.0, (7.1, 4.3), 0.0, 165.0), super::room(0, 5.0, (7.1, 4.3), lost, 165.0)], [0, 1]);
+        // (Two between show 165, one 155: the display's every refresh, and 55 frames of the engine's own.)
+        assert_eq!(super::room(0, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0), 2);
         // It stays: with it the engine is held for the display.
         (0..60).for_each(|_| lost = lost_time(lost, 11.4, 12.4));
-        assert_eq!(super::room(1, 5.0, (7.1, 4.3), lost, 165.0), 1);
+        assert_eq!([1, 2].map(|now| super::room(now, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0)), [1, 2]);
         // An engine that holds itself up says nothing about the card.
         assert_eq!(lost_time(1.0, 4.0, 8.0), 1.0);
     }
@@ -2857,11 +2937,31 @@ mod tests {
         (0..60).for_each(|_| l = super::longer(l, 24.0, 30.0, true));
         assert!((l - 1.25).abs() < 0.01);
         l = super::longer(l, 5.8, 21.5, false);
-        assert_eq!([0, 1].map(|now| super::room(now, 5.8 * l, (12.7, 8.0), 0.9, 165.0)), [0, 0]);
+        assert_eq!([0, 1].map(|now| super::room(now, 5.8 * l, (12.7, 8.0), 0.9, &[0.0; 4], 165.0)), [0, 0]);
         // Held for two of the display's steps by the picture between: an engine that needs half of that is seen to.
-        assert_eq!(super::room(1, 4.8 * l, (3.0, 2.0), 0.0, 165.0), 0);
+        assert_eq!(super::room(1, 4.8 * l, (3.0, 2.0), 0.0, &[0.0; 4], 165.0), 0);
         // And one that can't make more than 90 keeps it.
-        assert_eq!([0, 1].map(|now| super::room(now, 9.0 * l, (5.0, 3.5), 0.9, 165.0)), [1, 1]);
+        assert_eq!([0, 1].map(|now| super::room(now, 9.0 * l, (5.0, 3.5), 0.9, &[0.0; 4], 165.0)), [1, 1]);
+    }
+
+    #[test]
+    fn what_a_picture_costs_is_learned_where_it_is_made() {
+        // 1-1 (2026-12-27): where it begins 9.5 ms alone and 17.8 with one behind it, turned away 9.6 and 14.2.
+        assert!((super::part(0.0, (0, 9.5), (1, 17.8)) - 0.87).abs() < 0.01 && (super::part(0.0, (1, 14.2), (0, 9.6)) - 0.48).abs() < 0.01);
+        assert!((super::part(0.0, (1, 17.8), (2, 25.9)) - 0.83).abs() < 0.02);
+        // (Something else changed at the same time.)
+        assert_eq!([super::part(0.0, (0, 9.5), (1, 9.0)), super::part(0.7, (0, 5.0), (1, 30.0)), super::part(0.7, (1, 9.0), (1, 9.0))], [0.0, 0.7, 0.7]);
+        // Where it begins one would leave the engine 52 frames: not to come, and gone where it was tried. Turned away it stays, in a heavy view for half a second too.
+        let with = |a: f64, b: f64, c: f64| [a, b, c, 0.0];
+        assert_eq!([super::room(0, 7.0, (9.5, 8.3), 1.4, &with(10.9, 0.0, 0.0), 165.0), super::room(1, 7.0, (9.5, 8.3), 1.4, &with(10.9, 19.3, 0.0), 165.0), super::room(1, 7.0, (9.6, 4.6), 2.0, &with(10.8, 16.4, 0.0), 165.0)], [0, 0, 1]);
+        // 4-2: the card would be through with one behind each in 12.7 ms, and the engine's frames come every 14.8. Two show the display's 165, one 135: they come, and stay.
+        assert_eq!([1, 2].map(|now| super::room(now, 9.0, (6.8, 4.4), 1.5, &with(9.0, 14.8, if now == 2 { 18.3 } else { 0.0 }), 165.0)), [2, 2]);
+        let mut l = super::Lately::default();
+        (0..300).for_each(|_| l.frame(16.4));
+        (0..25).for_each(|_| l.frame(21.0));
+        assert!((l.said() - 17.0).abs() < 0.3, "{}", l.said());
+        (0..100).for_each(|_| l.frame(21.5));
+        assert!(l.said() > super::SLOW);
     }
 
     #[test]
@@ -2900,12 +3000,16 @@ mod tests {
     #[test]
     fn only_what_there_is_room_for() {
         let none = f64::MAX;
-        // The courtyard on a 4090 (2026-12-23): 11 ms of the engine, 6.7 of the card, some 4 more for a picture.
-        assert_eq!(room(0, 11.0, (6.7, 4.0), none), 1);
+        // The courtyard on a 4090 (2026-12-23): 11 ms of the engine, 6.7 of the card, some 4 more for a picture. With two of them 68 of the engine's own and 204 shown, with three 53 of its own.
+        assert_eq!(room(0, 11.0, (6.7, 4.0), none), 2);
         // The same beside another port: 66 of the engine's and as many between for 82.
         assert_eq!(room(0, 12.2, (9.0, 6.1), none), 1);
         // The card is what holds the engine up: none.
         assert_eq!(room(1, 11.0, (13.0, 8.0), none), 0);
+        // Most places on a 4090 without a limit (2026-12-27): 63 of the engine's own and as many between for 104 alone. The Nexus: 51, too few. 3-3: as many alone as with one between.
+        assert_eq!([0, 1].map(|now| room(now, 7.0, (9.1, 6.3), none)), [1, 1]);
+        assert_eq!([0, 1].map(|now| room(now, 7.0, (10.9, 8.7), none)), [0, 0]);
+        assert_eq!([0, 1].map(|now| room(now, 7.0, (9.1, 9.1), none)), [0, 0]);
         // A quick card: never more than three.
         assert_eq!(room(0, 16.0, (1.0, 1.0), none), 3);
         // Under a limit: 60 is the engine's own; 120, 144 and 165 are two for each of its frames, which come 60 to 82 times a second; an
@@ -2913,7 +3017,9 @@ mod tests {
         assert_eq!([60.0, 120.0, 144.0, 165.0].map(|l| room(0, 11.0, (4.0, 3.0), l)), [0, 1, 1, 1]);
         assert_eq!(room(0, 8.0, (4.0, 3.0), 120.0), 0);
         assert_eq!(room(0, 16.7, (4.0, 3.0), 165.0), 2);
+        // An engine that can't make sixty gets those that don't hold it up.
+        assert_eq!([room(0, 25.0, (9.0, 7.0), none), room(0, 25.0, (20.0, 12.0), none)], [2, 0]);
         // What is there stays where it wouldn't come.
-        assert_eq!([0, 1].map(|now| room(now, 15.0, (9.0, 8.2), none)), [0, 1]);
+        assert_eq!([0, 1].map(|now| room(now, 15.0, (9.0, 9.7), none)), [0, 1]);
     }
 }

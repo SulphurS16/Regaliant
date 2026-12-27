@@ -8,8 +8,9 @@
   asks when you press Play before that is done. It takes about nine minutes on a fast PC, where it
   took about 20, and longer on others.
 - A first play no longer stutters while shaders are made, on the first visit to a place either.
-- Frames In Between draws real pictures between the game's own for smoother motion, and starts on
-  Automatic. DLSS and FSR Frame Generation work beside it.
+- Frames In Between draws real pictures between the game's own for smoother motion. It starts on
+  Automatic, which shows the most it can while the game still makes about 60 of its own. DLSS and
+  FSR Frame Generation work beside it.
 - New frame rate limits of 90, 120, 144, 165 and 240, the display's own rate and a number of your
   own.
 - V-Sync is a setting now, with On, Fast and Off.

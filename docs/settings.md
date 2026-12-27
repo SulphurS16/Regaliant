@@ -7,7 +7,7 @@
 All settings are in the game under Settings, on the page **PC**, and in the launcher. Each has a short line that says what it does. Nearly all take effect at once. The first start picks what suits your PC.
 
 - **Render Scale** sets how large the game is drawn. 100 % is your screen's own size. Below that DLSS, FSR and XeSS bring the picture up to it again. Choose them under **Anti-Aliasing**. Visual Mode leaves the size to the game's own option of that name.
-- **Frames In Between** draws more frames for smoother motion. Automatic adds as many as the card has time for. With 1, 2 or 3 the game itself makes fewer frames under the same limit.
+- **Frames In Between** draws more frames for smoother motion. Automatic shows as many as it can while the game still makes about 60 of its own, so the controls stay quick. With 1, 2 or 3 the game itself makes fewer frames under the same limit.
 - **Frame Generation** shows frames that NVIDIA's or AMD's library makes up between the others. It works best from about 60 frames a second on.
 - **V-Sync** on Fast shows the newest frame at each refresh. Off shows each frame at once, which can tear. G-SYNC and FreeSync work best with it on.
 - **Quality Preset** sets filtering, shadows and detail together. PS5 is the console's own quality.

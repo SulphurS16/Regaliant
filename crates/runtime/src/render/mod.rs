@@ -203,6 +203,7 @@ impl agc::build::Host for GameHost {
         crate::latency::flipped(frame, ticket);
     }
     fn between(&self) -> bool {
+        shown_by();
         between::next()
     }
     fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], next: &dyn Fn() -> Option<u64>) -> agc::build::Again {
@@ -773,6 +774,34 @@ pub fn formats(yes: bool) {
 }
 
 /// For the status report.
+/// `shows 0` or `1` in the control file: that queue, whatever the card has to do (2: by that).
+pub static SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Which of the card's queues hands frames to the window from here on (`gpulayer::SHOWN_BY_FIRST`), by how busy the card was over the last third of a second. Asked at every flip.
+fn shown_by() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: parking_lot::Mutex<Option<(std::time::Instant, u64)>> = parking_lot::Mutex::new(None);
+    let Some(b) = BUILDER.get() else { return };
+    let mut g = LAST.lock();
+    let now = (std::time::Instant::now(), b.counts.card.load(Relaxed) + b.counts.between.load(Relaxed));
+    let Some(old) = g.filter(|l| (now.0 - l.0).as_millis() >= 330) else {
+        g.get_or_insert(now);
+        return;
+    };
+    *g = Some(now);
+    let was = gpulayer::SHOWN_BY_FIRST.load(Relaxed);
+    let first = match SHOWN.load(Relaxed) {
+        n @ 0..=1 => n == 1,
+        _ => busy(was, now.1.saturating_sub(old.1) as f64 / (now.0 - old.0).as_nanos() as f64),
+    };
+    gpulayer::SHOWN_BY_FIRST.store(first, Relaxed);
+}
+
+/// Whether the card, at work for this `share` of the time, has none to spare: a little less will do where it had none before (`was`). (On an RTX 4090 84 to 93 of 100 are all there is, 2026-12-27.)
+fn busy(was: bool, share: f64) -> bool {
+    share > if was { 0.74 } else { 0.8 }
+}
+
 pub fn status() -> String {
     let mut s = format!("    render: {} submissions taken\n", SUBMITS.load(std::sync::atomic::Ordering::Relaxed));
     if let Some(b) = BUILDER.get() {

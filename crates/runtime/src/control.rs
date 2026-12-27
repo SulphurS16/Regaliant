@@ -858,9 +858,9 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 let _ = std::thread::Builder::new().name("slices".into()).spawn(|| render::present::slices().inspect_err(|e| crate::warn!("render: slices: {e}")));
                 Ok(())
             }
-            // `shows <0|1>`: frames go to the window by the card's first queue (1), or by the window's own (0, as usual), to compare within one run.
+            // `shows <0|1|2>`: frames go to the window by the card's first queue (1), by the window's own (0), or by how busy the card is (2, as usual), to compare within one run.
             "shows" => {
-                gpulayer::SHOWN_BY_FIRST.store(parts.next() == Some("1"), std::sync::atomic::Ordering::Relaxed);
+                render::SHOWN.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(2), std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             // `pushes [<name>]`: what the graphics driver wrote for the card, as it stands now (`render::lost::pushes`).
