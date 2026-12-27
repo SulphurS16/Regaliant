@@ -29,7 +29,8 @@ fn calm() {
     }
 }
 
-/// The engine has read this file of shader programs, whole (`hle::libs::ampr`): what of it nobody has drawn or run with yet is made now, in case it is wanted. (`DS_RENDER_GUESS=0`: not.)
+/// The engine has read this file of shader programs, whole (`hle::libs::ampr`): what of it was drawn or run with before is taken from the disk, and what nobody has made yet is made now, in case it is wanted.
+/// (`DS_RENDER_GUESS=0`: neither.)
 pub fn bundle(bytes: &[u8]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| !std::env::var("DS_RENDER_GUESS").is_ok_and(|v| v.trim() == "0")) {
@@ -41,7 +42,9 @@ pub fn bundle(bytes: &[u8]) {
         b.programs.rules(agc::outline::passes(LIST));
         std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 8))
     });
-    crate::hle::libs::fiber::with_room(|| b.programs.in_case(bytes, threads, calm, crate::loading::busy));
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| super::gpu().is_some_and(|g| have() == (name(), made_for(g, super::space().is_some_and(|s| s.windows().is_some())), true)));
+    crate::hle::libs::fiber::with_room(|| b.programs.in_case(bytes, threads, calm, crate::loading::busy, !all));
 }
 
 /// This list's name.

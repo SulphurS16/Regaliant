@@ -1320,13 +1320,14 @@ impl Programs {
     ///
     /// Made only for as long as `now` says so: while a place loads. Beside the game it does more harm than good: whoever draws with something that is just being made waits for a thread nobody hurries, and
     /// the driver has all compiling wait for each other. (In another port of the owner's 111 waits of 20 ms and more in its first session with, 6 without, 2026-12-26.)
-    pub fn in_case(self: &Arc<Self>, bundle: &[u8], threads: usize, calm: fn(), now: fn() -> bool) {
+    /// (`cases` false: everything the game holds was made before.)
+    pub fn in_case(self: &Arc<Self>, bundle: &[u8], threads: usize, calm: fn(), now: fn() -> bool, cases: bool) {
         if self.rules.get().is_none() || self.dumping() || !self.rests {
             return;
         }
         let mut g = self.cases.lock();
         let b = Arc::new(bundle.to_vec());
-        if g.seen.insert(digest(bundle)) {
+        if cases && g.seen.insert(digest(bundle)) {
             g.cases.push_back(b.clone());
         }
         g.wake.push_back(b);
