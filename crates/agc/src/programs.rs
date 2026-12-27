@@ -924,6 +924,8 @@ pub struct Programs {
     /// it has been looked at. How many things were made so, how many of them were used then, microseconds they took.
     cases: Mutex<Bundles>,
     index: Mutex<Index>,
+    /// Pipelines of a general vertex program where one made for the draws' formats is known: hardly ever drawn with (`covered`).
+    covered: Mutex<std::collections::HashSet<GfxKey>>,
     /// How many were taken from the disk before anybody asked (`wake`).
     early: AtomicU64,
     more_cases: Condvar,
@@ -983,6 +985,7 @@ impl Programs {
             took: Mutex::default(),
             cases: Mutex::default(),
             index: Mutex::default(),
+            covered: Mutex::default(),
             early: Default::default(),
             more_cases: Condvar::new(),
             rules: Default::default(),
@@ -1106,20 +1109,12 @@ impl Programs {
         let t = std::time::Instant::now();
         // (The programs first, in the order they were met; then the pipelines made of them.)
         let (programs, mut pipelines): (Vec<_>, Vec<_>) = records.into_iter().partition(|r| r.first() != Some(&(PIPELINE as u8)));
-        // (What draws were first drawn with until the program for their formats was there isn't needed again: made when it is met. Without such programs all of them are.)
-        let before = pipelines.len();
-        let covered = if self.fixes.load(Relaxed) == 0 { Default::default() } else { covered(&programs, &pipelines) };
-        pipelines.retain(|r| {
-            let there = read_pipeline(&mut In(&r[4..])).is_some_and(|k| covered.contains(&k));
-            // (Nobody need make them in case they are wanted either.)
-            there.then(|| self.guessed.lock().insert(digest(r)));
-            !there
-        });
+        // (What draws were first drawn with until the program for their formats was there: needed again only by a mesh in a form nobody has met, but at once then. Until 2026-12-27 they were left out.)
+        if self.fixes.load(Relaxed) != 0 {
+            self.covered.lock().extend(covered(&programs, &pipelines));
+        }
         // (Those that are kept first: the driver refuses them beside a compile of one of their programs, `Compiling`.)
         pipelines.sort_by_cached_key(|r| !self.made.get(digest(r)).is_some_and(|e| self.gpu.keeps(&e.name)));
-        let left_out = before - pipelines.len();
-        self.warmed[0].fetch_add(left_out, Relaxed);
-        self.weights[0].fetch_add(left_out as u64 * weight(&[PIPELINE as u8]), Relaxed);
         // (What is finished on the disk waits there: `rests`.)
         let mut programs = programs;
         let mut rest = |l: &mut Vec<Vec<u8>>| l.retain(|r| {
@@ -1391,7 +1386,10 @@ impl Programs {
             let stored = self.stored.lock();
             compute.into_iter().filter(|r| stored.contains(&digest(r))).collect()
         };
-        let drawn: Vec<Vec<u8>> = self.index.lock().of(&drawing).iter().map(pipeline_record).collect();
+        let drawn: Vec<Vec<u8>> = {
+            let (l, covered) = (self.index.lock().of(&drawing), self.covered.lock());
+            l.iter().filter(|k| !covered.contains(k)).map(pipeline_record).collect()
+        };
         for r in compute.iter().chain(&drawn).filter(|r| self.on_disk(r)) {
             let before = self.woken[0].load(Relaxed);
             self.make_record(r);

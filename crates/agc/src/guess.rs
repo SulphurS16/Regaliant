@@ -130,6 +130,11 @@ pub fn records(programs: &[Program], passes: &[Pass]) -> Vec<Vec<u8>> {
     o
 }
 
+/// What a store knows a record by.
+pub fn name(record: &[u8]) -> u128 {
+    programs::digest(record)
+}
+
 /// A bundle's compute programs alone, as `records` has them, and what its drawing programs are known by, their words' digests.
 pub fn parts(programs: &[Program]) -> (Vec<Vec<u8>>, Vec<u128>) {
     let l: Vec<_> = programs.iter().filter_map(program).collect();
