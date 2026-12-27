@@ -9,9 +9,49 @@ const HEAD: &str = "# PC settings (the game's SETTINGS screen, PC tab); written 
 /// Sharpening's amounts, its options in order.
 pub const SHARPNESS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
+/// The file's lines as this version has them: names and values. What earlier versions kept under other names or in other numbers comes over, unless the new name is there too.
+///
+/// A file without `Scale` is one of an earlier version: what the player never touched in it is what it was then, where that is something else today.
+pub fn renewed(text: &str) -> BTreeMap<String, String> {
+    let mut l: BTreeMap<String, String> = text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    let earlier = !l.is_empty() && !l.contains_key("Setting_PC_Scale");
+    let mut old = |id: &str| l.remove(&format!("Setting_PC_{id}"));
+    let number = |v: &Option<String>| v.as_deref().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    let mut new: Vec<(&str, String)> = Vec::new();
+    // (An amount until 0.1.0.)
+    if let Some(x) = number(&old("Sharpening")) {
+        let near = (0..SHARPNESS.len()).min_by(|a, b| (SHARPNESS[*a] - x).abs().total_cmp(&(SHARPNESS[*b] - x).abs()));
+        new.extend(near.map(|i| ("Sharpness", i.to_string())));
+    }
+    // (One of three until 0.2.3.)
+    let limit = number(&old("FrameRateLimit")).map(|x| crate::display::limit_of_old(x as u32));
+    let (scale, upscaling, up_down) = (number(&old("RenderScale")), number(&old("UpscaleMode")), number(&old("MouseSensitivityY")));
+    if earlier {
+        let upscaler = number(&l.get("Setting_PC_AntiAliasing").cloned()).is_some_and(|a| a >= 2.0);
+        // (A maker's upscaler had its own sizes, Quality at first; else the game's own size until another was chosen.)
+        let percent = if upscaler { [100, 67, 58, 50, 33].get(upscaling.unwrap_or(1.0) as usize).copied() } else { [table::OWN_SIZE, 50, 60, 67, 75, 85, 100, 125, 150, 200].get(scale.unwrap_or(0.0) as usize).copied() };
+        new.push(("Scale", percent.unwrap_or(table::OWN_SIZE).to_string()));
+        new.push(("FrameLimit", limit.unwrap_or(1).to_string()));
+        new.push(("WindowMode", "0".into()));
+        new.push(("AspectRatio", "1".into()));
+        // (Two shapes of stone and walls less: the nearest.)
+        if let Some(to) = l.get("Setting_PC_GeometryDetail").and_then(|v| match v.as_str() { "2" => Some("0"), "3" => Some("4"), _ => None }) {
+            l.insert("Setting_PC_GeometryDetail".into(), to.into());
+        }
+    }
+    if let Some(k) = up_down.filter(|k| (k - 1.0).abs() > 0.005) {
+        let own = number(&l.get("Setting_PC_MouseSensitivity").cloned()).unwrap_or(1.0);
+        new.push(("MouseSensitivityUpDown", ((k * own * 100.0).round() as u32).clamp(1, 900).to_string()));
+    }
+    for (id, v) in new {
+        l.entry(format!("Setting_PC_{id}")).or_insert(v);
+    }
+    l
+}
+
 /// A value as the file has it.
 fn written(kind: Kind, v: f32) -> String {
-    if matches!(kind, Kind::Slider(..)) {
+    if matches!(kind, Kind::Share(..)) {
         let t = format!("{v:.4}");
         t.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
@@ -28,22 +68,7 @@ impl Settings {
         Ok(Settings::of(&files::read_text(path)?.unwrap_or_default()))
     }
     fn of(text: &str) -> Settings {
-        let (mut l, mut old) = (BTreeMap::new(), Vec::new());
-        for (k, v) in text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
-            // (Settings of earlier versions under the names they have now, unless those are there too.)
-            match k {
-                "Setting_PC_Sharpening" => {
-                    let near = v.parse::<f32>().ok().filter(|x| x.is_finite()).and_then(|x| (0..SHARPNESS.len()).min_by(|a, b| (SHARPNESS[*a] - x).abs().total_cmp(&(SHARPNESS[*b] - x).abs())));
-                    old.extend(near.map(|i| ("Setting_PC_Sharpness", i as u32)));
-                }
-                "Setting_PC_FrameRateLimit" => old.extend(v.parse().ok().map(|x| ("Setting_PC_FrameLimit", crate::display::limit_of_old(x)))),
-                _ => drop(l.insert(k.to_string(), v.to_string())),
-            }
-        }
-        for (k, v) in old {
-            l.entry(k.to_string()).or_insert(v.to_string());
-        }
-        Settings(l)
+        Settings(renewed(text))
     }
     /// The file's text: every setting there is something set for, by name.
     pub fn text(&self) -> String {
@@ -57,7 +82,7 @@ impl Settings {
         files::replace(path, self.text().as_bytes())
     }
 
-    /// What a setting is at: of a choice its number, of a slider the value.
+    /// What a setting is at: of a choice its number, of a share the value.
     pub fn number(&self, id: &str) -> f32 {
         let Some(d) = table::def(id) else { return 0.0 };
         let kept = self.0.get(&d.key()).and_then(|v| match v.as_str() {
@@ -67,9 +92,9 @@ impl Settings {
         });
         match d.kind {
             Kind::Toggle(on) => kept.unwrap_or(on as u32 as f32),
-            Kind::Choice(l, at) => kept.map_or(at as f32, |v| v.clamp(0.0, l.len() as f32 - 1.0).trunc()),
-            Kind::Slider(from, to, at) => kept.unwrap_or(at).clamp(from, to),
-            Kind::Number(from, to, at, _) => kept.unwrap_or(at as f32).clamp(from as f32, to as f32).trunc(),
+            Kind::Choice(l, at) => kept.filter(|v| table::known(l, *v as u32)).map_or(at as f32, f32::trunc),
+            Kind::Share(_, at) => kept.filter(|v| *v > 0.0).unwrap_or(at as f32 / 100.0).clamp(0.01, 9.0),
+            Kind::Number(from, to, at) => kept.unwrap_or(at as f32).clamp(from as f32, to as f32).trunc(),
             Kind::AntiAliasing => kept.unwrap_or(0.0),
             Kind::Preset => table::preset(|id| self.get(id)) as f32,
             Kind::Monitor | Kind::Resolution | Kind::RefreshRate | Kind::AudioDevice => 0.0,
@@ -108,28 +133,42 @@ mod tests {
 
     #[test]
     fn the_file_keeps_what_it_has() {
-        let mut s = Settings::of("# head\nSetting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 1.25\n");
-        assert_eq!((s.get("Bloom"), s.number("MouseSensitivity"), s.get("Vignette"), s.get("QualityPreset")), (0, 1.25, 1, PRESET_DEFAULT));
+        let mut s = Settings::of("# head\nSetting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 1.25\nSetting_PC_Scale = 67\n");
+        assert_eq!((s.get("Bloom"), s.number("MouseSensitivity"), s.get("Vignette"), s.get("QualityPreset"), s.get("Scale")), (0, 1.25, 1, PRESET_DEFAULT, 67));
         s.set("MouseSensitivity", 0.7);
         s.set("Vignette", 0.0);
-        assert_eq!(s.text(), format!("{HEAD}Setting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 0.7\nSetting_PC_Vignette = 0\n"));
+        assert_eq!(s.text(), format!("{HEAD}Setting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 0.7\nSetting_PC_Scale = 67\nSetting_PC_Vignette = 0\n"));
         assert_eq!(Settings::of(&s.text()), s);
         assert!(s.changed() && !Settings::default().changed());
-        // A preset sets what it stands for, and is what they make.
+        // A preset sets what it stands for, and is what they make. The picture's size isn't its.
         s.set("QualityPreset", 1.0);
-        assert_eq!((s.get("RenderScale"), s.get("ShadowDistance"), s.get("QualityPreset")), (3, 3, 1));
+        assert_eq!((s.get("Scale"), s.get("ShadowDistance"), s.get("DetailDistance"), s.get("QualityPreset")), (67, 2, 75, 1));
         s.set("ShadowDistance", 0.0);
         assert_eq!(s.get("QualityPreset"), 0);
         // Out of its bounds, or nonsense.
-        let s = Settings::of("Setting_PC_WindowMode = 99\nSetting_PC_FrameLimitNumber = 5\nSetting_PC_Bloom = maybe\n");
-        assert_eq!((s.get("WindowMode"), s.get("FrameLimitNumber"), s.get("Bloom")), (2, 30, 1));
+        let s = Settings::of("Setting_PC_Scale = 100\nSetting_PC_WindowMode = 99\nSetting_PC_FrameLimitNumber = 5\nSetting_PC_Bloom = maybe\nSetting_PC_MouseSensitivity = -4\n");
+        assert_eq!((s.get("WindowMode"), s.get("FrameLimitNumber"), s.get("Bloom"), s.number("MouseSensitivity")), (1, 30, 1, 1.0));
     }
 
     #[test]
-    fn earlier_names_are_carried_over() {
-        let s = Settings::of("Setting_PC_Sharpening = 0.4\nSetting_PC_FrameRateLimit = 2\n");
-        assert_eq!((s.get("Sharpness"), s.get("FrameLimit")), (2, 7));
+    fn a_file_of_an_earlier_version_means_what_it_meant() {
+        let of = |t: &str| Settings::of(t);
+        let s = of("Setting_PC_Sharpening = 0.4\nSetting_PC_FrameRateLimit = 2\n");
+        assert_eq!((s.get("Sharpness"), s.get("FrameLimit"), s.get("WindowMode"), s.get("Scale"), s.get("AspectRatio")), (2, 7, 0, table::OWN_SIZE, 1));
         assert!(!s.text().contains("Sharpening") && !s.text().contains("FrameRateLimit"));
-        assert_eq!(Settings::of("Setting_PC_FrameLimit = 3\nSetting_PC_FrameRateLimit = 0\n").get("FrameLimit"), 3);
+        assert_eq!(of("Setting_PC_FrameLimit = 3\nSetting_PC_FrameRateLimit = 0\n").get("FrameLimit"), 3);
+        assert_eq!(of("Setting_PC_Bloom = 0\n").get("FrameLimit"), 1);
+        // The picture's size: by Render Scale, or by Upscaling where a maker's upscaler ran.
+        assert_eq!(of("Setting_PC_RenderScale = 5\nSetting_PC_UpscaleMode = 3\n").get("Scale"), 85);
+        assert_eq!(of("Setting_PC_RenderScale = 5\nSetting_PC_AntiAliasing = 2\n").get("Scale"), 67);
+        assert_eq!(of("Setting_PC_UpscaleMode = 4\nSetting_PC_AntiAliasing = 3\n").get("Scale"), 33);
+        assert_eq!(of("Setting_PC_UpscaleMode = 3\nSetting_PC_AntiAliasing = 1\n").get("Scale"), table::OWN_SIZE);
+        assert_eq!(of("Setting_PC_MouseSensitivity = 1.5\nSetting_PC_MouseSensitivityY = 0.8\n").get("MouseSensitivityUpDown"), 120);
+        assert_eq!(of("Setting_PC_MouseSensitivityY = 1\n").get("MouseSensitivityUpDown"), 0);
+        assert_eq!(of("Setting_PC_GeometryDetail = 3\n").get("GeometryDetail"), 4);
+        // Read twice it is the same, and a new player's empty file is the defaults.
+        let s = of("Setting_PC_RenderScale = 2\nSetting_PC_MouseMotionBlur = 1\n");
+        assert_eq!(of(&s.text()), s);
+        assert_eq!((of("").get("Scale"), of("").get("WindowMode"), of("").get("FrameLimit")), (100, 1, 7));
     }
 }

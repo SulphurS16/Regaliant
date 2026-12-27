@@ -3,31 +3,35 @@
 Window Mode	Режим окна
 Alt+Enter switches between a window and the whole screen.	Alt+Enter переключает окно и полный экран.
 Render Scale	Масштаб рендеринга
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Ниже быстрее, выше четче. С DLSS, FSR или XeSS это задает Масштабирование.
+Lower is faster. Higher is smoother.	Ниже значение, выше скорость. Выше значение, глаже картинка.
 Anti-Aliasing	Сглаживание
-Smooths edges. DLSS, FSR and XeSS also upscale.	Сглаживает края. DLSS, FSR и XeSS также увеличивают картинку.
-Upscaling	Масштабирование
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	В каком размере рисуют DLSS, FSR и XeSS. Производительность быстрее, Качество четче.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Сглаживает края. DLSS, FSR и XeSS еще и масштабируют при сниженном масштабе рендеринга.
 Frame Rate Limit	Предел частоты кадров
 The most frames per second.	Максимальное число кадров в секунду.
 Custom Frame Rate	Своя частота кадров
 The limit when Frame Rate Limit is set to Custom.	Предел, когда Предел частоты кадров стоит на Свое.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Убирает разрывы кадра. В положении Выкл. задержка наименьшая.
 Mouse Sensitivity	Чувствительность мыши
 How fast the mouse turns the camera.	Как быстро мышь поворачивает камеру.
 Quality Preset	Общее качество
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Задает вместе детали, тени, фильтрацию и масштаб. Высокое соответствует PS5.
+Sets filtering, shadows and detail together.	Задает сразу фильтрацию, тени и детализацию.
 Field of View	Поле зрения
-How wide the camera sees. The game's own is 70.	Как широко видит камера. В самой игре 70.
+How much you see at once.	Сколько видно за раз.
 Camera Distance	Удаление камеры
 How far the camera stays behind you.	Как далеко камера позади героя.
 Geometry Detail	Детали геометрии
 How finely stone and walls are shaped.	Насколько тонко вылеплены камни и стены.
 Shadow Distance	Дальность теней
-How far away the sun's shadows reach.	Как далеко видны тени от солнца.
+How far shadows reach.	Как далеко видны тени.
+Detail Distance	Дальность детализации
+How far away models keep their detail.	На каком расстоянии модели сохраняют детали.
 Texture Filtering	Фильтрация текстур
 Keeps textures sharp at an angle.	Четкие текстуры под углом.
-Texture Detail	Детали текстур
-How much video memory textures may use.	Сколько видеопамяти могут занимать текстуры.
+Texture Quality	Качество текстур
+Low needs less graphics memory.	Низкое требует меньше видеопамяти.
+Shadow Quality	Качество теней
+How sharp shadows are.	Насколько тени четкие.
 Sharpening	Резкость
 Makes the picture crisper.	Делает картинку четче.
 DLSS Model	Модель DLSS
@@ -38,17 +42,17 @@ Frames In Between	Промежуточные кадры
 Draws more frames for smoother motion when the card has time.	Рисует больше кадров для плавности, когда видеокарта успевает.
 Low Latency	Низкая задержка
 Starts each frame as late as possible for faster response.	Каждый кадр начинается как можно позже ради быстрого отклика.
-Motion Blur Fix	Уменьшение размытия
-No Blur keeps everything sharp while the camera moves.	Без размытия все остается четким при движении камеры.
+Motion Blur	Размытие в движении
+Blurs fast movement.	Размывает быстрое движение.
 Bloom	Свечение
 A glow around bright lights.	Свечение вокруг яркого света.
 Depth of Field	Глубина резкости
-Blurs what is out of focus in scenes.	Размывает в сценах то, что не в фокусе.
+Blurs what is out of focus.	Размывает все не в фокусе.
 Vignette	Виньетирование
 Darker corners of the picture.	Затемняет углы картинки.
 Needs HDR turned on in the system.	Нужно включить HDR в системе.
 Aspect Ratio	Соотношение сторон
-The shape of the picture, from the next start.	Форма картинки, со следующего запуска.
+The shape of the picture.	Соотношение ширины и высоты картинки.
 Monitor	Монитор
 The screen the game is on.	Экран, на котором игра.
 Resolution	Разрешение
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Показывает в углу ч
 Invert Mouse Y	Инверсия мыши по Y
 Moving the mouse forward looks down.	Движение мыши вперед опускает взгляд вниз.
 Vertical Sensitivity	Чувствительность по Y
-How fast the mouse looks up and down, compared to left and right.	Как быстро мышь смотрит вверх и вниз по сравнению со сторонами.
+How fast the mouse turns the camera up and down.	Как быстро мышь поворачивает камеру вверх и вниз.
 Invert Mouse X	Инверсия мыши по X
-Moving the mouse left looks right.	Движение мыши влево поворачивает взгляд вправо.
+Moving the mouse right looks left.	Движение мыши вправо поворачивает взгляд влево.
 Menu & HUD Size	Размер меню и HUD
 The size of the menus and the HUD.	Размер меню и интерфейса.
 HUD Edge Distance	Отступ интерфейса
 How far the HUD stays from the screen's edges.	Как далеко интерфейс отстоит от краев экрана.
 HUD Width	Ширина интерфейса
-Where the HUD sits on wide screens, from the next start.	Где интерфейс на широких экранах, со следующего запуска.
+Where the HUD sits on wide screens.	Где располагается HUD на широких экранах.
 Button Prompts	Подсказки кнопок
-The buttons the menus show. Automatic follows the last device used.	Кнопки в меню. Авто выбирает их по последнему устройству.
-Audio Output	Вывод звука
+The buttons the game shows. Automatic follows the last device used.	Кнопки, которые показывает игра. Автоматически выбирается последнее устройство.
+Speaker Setup	Настройка динамиков
 Automatic follows the audio device.	Авто следует за аудиоустройством.
 Audio Device	Аудиоустройство
 The device that plays the sound.	Устройство, которое воспроизводит звук.
-Controller Speaker	Динамик контроллера
-Plays what the controller's speaker would say with the other sound.	Проигрывает с остальным звуком то, что сказал бы динамик контроллера.
+Controller Sounds	Звуки контроллера
+Plays the sounds of the PS5 controller's speaker.	Воспроизводит звуки динамика контроллера PS5.
 Mute in Background	Без звука в фоне
 Mutes the game while another window is in front.	Без звука, пока активно другое окно.
 Pause in Background	Пауза в фоне
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Пауза, пока акти�
 Skip Intro Logos	Пропуск заставок
 Starts at the title screen.	Игра начинается с начального экрана.
 Language Region	Регион языков
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Языки, которые предлагает игра, со следующего запуска. В Азии есть тайский, корейский и китайский.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Языки, которые предлагает игра. В Азии есть тайский, корейский и китайский.
 Save Folder	Папка сохранений
-Where your saves are kept, from the next start.	Где лежат сохранения, со следующего запуска.
+Where saves are kept.	Где хранятся сохранения.
 Import PS5 Saves	Импорт с PS5
-Takes the saves in the PS5 Saves folder at the next start.	Берет сохранения из папки PS5 Saves при следующем запуске.
+Takes the saves in the PS5 Saves folder.	Берет сохранения из папки PS5 Saves.
+Needs a restart.	Нужен перезапуск.
 # What they can be set to
 Off	Откл.
 On	Вкл.
+Fast	Быстрая
+Same	Так же
 Windowed	В окне
 Borderless	Без рамки
 Fullscreen	Полный экран
 Visual Mode	Визуальный режим
-Quality	Качество
-Balanced	Баланс
-Performance	Производительность
-Ultra Performance	Макс. скорость
-Display Rate	Частота экрана
+{} % (Supersampling)	{} % (суперсэмплинг)
+{} % (Native)	{} % (родное)
+{} % (Ultra Quality)	{} % (ультракачество)
+{} % (Quality)	{} % (качество)
+{} % (Balanced)	{} % (баланс)
+{} % (Performance)	{} % (быстродействие)
+{} % (Ultra Performance)	{} % (ультрабыстрое)
+Game's Filter	Фильтр игры
+Display ({})	Экран ({})
 Unlimited	Без ограничения
 Custom	Свое
 Low	Низкое
-Medium	Среднее
-Standard	Обычное
 High	Высокое
-Very High	Очень высокое
-Ultra	Ультра
+Max	Макс.
 Full	Полный
 Automatic	Авто
-Reduced	Сниженное
+Automatic ({})	Автоматически ({})
 Default	По умолчанию
-Game's Blur	Как в игре
-Reduced Blur	Меньше размытия
-No Blur	Без размытия
 Small	Краткий
 Full Width	Во всю ширину
 Keyboard & Mouse	Клавиатура, мышь
@@ -129,19 +134,21 @@ Japan	Япония
 Asia	Азия
 Documents	Документы
 Saved Games	Сохраненные игры
-Desktop	Рабочий стол
 # The other rows of the game's pages
 Settings of the PC version.	Настройки версии для ПК.
-Graphics & Display	Графика и экран
-Quality, effects, HDR, aspect ratio and monitor.	Качество, эффекты, HDR, соотношение сторон и монитор.
-Controls, Sound & Saves	Управление, звук, файлы
-Mouse, HUD, prompts, sound and saves.	Мышь, интерфейс, подсказки, звук и сохранения.
+Frame rate, resolution, screen and window.	Частота кадров, разрешение, экран и окно.
+Quality, detail, shadows and the camera.	Качество, детализация, тени и камера.
+Anti-aliasing, upscaling, HUD and menus.	Сглаживание, масштабирование, HUD и меню.
+Blur, glow and other effects.	Размытие, свечение и эффекты.
+Mouse and button prompts.	Мышь и подсказки кнопок.
+Sound, language and more.	Звук, язык и другое.
+Save folder and PS5 saves.	Папка сохранений и сохранения PS5.
 Save and Quit to Desktop	Сохранить и выйти из игры
 Saves the game and returns to the desktop.	Сохраняет игру и возвращает на рабочий стол.
-Key Bindings	Назначение клавиш
-The keys and mouse buttons for each action.	Клавиши и кнопки мыши для каждого действия.
-Controller Bindings	Кнопки контроллера
-The controller buttons for each action.	Кнопки контроллера для каждого действия.
+Rebind Keys	Назначение клавиш
+Choose an action, then press its new key or mouse button.	Выберите действие и нажмите новую клавишу или кнопку мыши.
+Rebind Controller	Кнопки контроллера
+Choose an action, then press its new controller button.	Выберите действие и нажмите новую кнопку контроллера.
 Press Enter, then the new key or mouse button. Esc cancels.	Нажмите Enter, затем новую клавишу или кнопку мыши. Esc отменяет.
 Press A or Cross, then the new button. Esc cancels.	Нажмите A или крест, затем новую кнопку. Esc отменяет.
 Press a key...	Новая клавиша...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	Процессор этого ПК 
 The game is already running.	Игра уже запущена.
 Another program is in the way of the game. Close overlays and try again.	Игре мешает другая программа. Закройте оверлеи и повторите.
 The graphics card can't be used. Restart the PC or update its driver.	Видеокарту нельзя использовать. Перезагрузите ПК или обновите ее драйвер.
-The game couldn't start. The logs show why.	Игра не запустилась. Причина указана в логах.
+The game couldn't start. The logs show what happened.	Игра не смогла запуститься. В журналах видно, что случилось.
 The game stopped because of a fault. The logs show what happened.	Игра остановилась из-за сбоя. Что случилось, видно в логах.
 The port can't write to its folder. The disk may be full.	Порт не может записывать в свою папку. Возможно, диск заполнен.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Папки {} нет. Подключите ее диск или выберите другую в лаунчере.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Сначала выберите игру 
 {} is missing. Unzip the whole download again.	Нет файла {}. Распакуйте всю загрузку еще раз.
 The port wasn't tested with this release, {}.	Порт не проверялся с этим изданием, {}.
 The game's program isn't the tested one. It may not work.	Программа игры не та, что проверялась. Она может не работать.
-Shaders	Шейдеры
-Make Now	Создать сейчас
 Stop	Стоп
 Checking...	Проверка...
-The shaders are ready.	Шейдеры готовы.
-The game makes them at its start, or do it now.	Игра создает их при запуске, но можно и сейчас.
+Preparing for your graphics card, {} %	Подготовка для вашей видеокарты, {} %
+Play now? The game may stutter until your graphics card is prepared.	Играть сейчас? Игра может подтормаживать, пока видеокарта не подготовлена.
+Wait	Ждать
+Play Now	Играть сейчас
+The game starts when your graphics card is prepared, {} %	Игра начнётся, когда видеокарта будет подготовлена, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Версия программы игры {}, а лаунчера {}. Распакуйте новую версию еще раз.
-Making the shaders, {} %	Создание шейдеров, {} %
-Making the shaders, {} %, {} min left	Создание шейдеров, {} %, осталось {} мин
 Stopping...	Остановка...
-Stopped. The next time it goes on from there.	Остановлено. В следующий раз продолжится отсюда.
-Not all shaders could be made. The game makes the rest at its start.	Не все шейдеры удалось создать. Игра создаст остальные при запуске.
-Press Play. The first start takes a few minutes.	Нажмите Играть. Первый запуск займет несколько минут.
 Archive	Архив
 Compress...	Сжать...
 A .zar file of the game takes a third less room.	Файл .zar с игрой занимает на треть меньше места.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Остановлено. Архив не сохра
 The archive can't be made. The disk may be full.	Архив не удается создать. Возможно, диск заполнен.
 There isn't enough room there.	Там не хватает места.
 Safe Mode	Безопасный режим
-Starts once with default settings, in a window.	Один запуск с настройками по умолчанию, в окне.
+Starts once in a window with default settings.	Один запуск в окне с настройками по умолчанию.
 Check for Updates	Проверять обновления
 Looks for a new version at every start.	Ищет новую версию при каждом запуске.
 Desktop Shortcut	Ярлык на столе
@@ -375,7 +378,6 @@ Reset	Сбросить
 Press the new key for {}. Escape keeps {}.	Нажмите новую клавишу для {}. Escape оставит {}.
 Press the new button for {}. Escape keeps {}.	Нажмите новую кнопку для {}. Escape оставит {}.
 All keys and buttons are back to default.	Все клавиши и кнопки сброшены по умолчанию.
-Where your saves are kept.	Где лежат сохранения.
 Backup	Резервная копия
 Made	Создана
 Why	Причина
@@ -403,7 +405,7 @@ There is no save in that folder.	В этой папке нет сохранен�
 Not all saves could be imported.	Не все сохранения удалось импортировать.
 The saves are imported.	Сохранения импортированы.
 The saves are imported. The ones they replaced are backed up.	Сохранения импортированы. Копии замененных сделаны.
-Put all settings and keys back to default?	Сбросить все настройки и клавиши до значений по умолчанию?
+Put all settings back to default?	Вернуть все настройки по умолчанию?
 All settings are back to default.	Все настройки сброшены по умолчанию.
 The settings can't be read now.	Настройки сейчас не читаются.
 The settings can't be written. The disk may be full.	Настройки не удается записать. Возможно, диск заполнен.

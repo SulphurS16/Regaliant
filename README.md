@@ -4,65 +4,67 @@
   <a href="https://discord.gg/rSr5JhxxtZ"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="48"></a>
   &nbsp;&nbsp;
   <a href="https://github.com/SulphurS16/Regaliant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2EA043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release" height="48"></a>
+  &nbsp;&nbsp;
+  <a href="https://www.patreon.com/SulphurS16"><img src="https://img.shields.io/badge/Support-Patreon-FF424D?style=for-the-badge&logo=patreon&logoColor=white" alt="Support me on Patreon" height="48"></a>
 </p>
 
 <p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest release</a></b> to play.</p>
 
-Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and the native renderer, made for PC graphics cards, draws the game with Vulkan.
+Regaliant is an unofficial native PC port of Demon's Souls (PS5) for Windows. The game's own code runs directly on your processor, and a renderer made for PC graphics cards draws it with Vulkan. There is no emulator in it.
 
-**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
+**You need your own copy of the game.** The port contains no game files, no game code and no keys, and it decrypts nothing. It takes every release of the game with update 1.007, with its files decrypted. See the [install guide](docs/install.md).
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
-This is an early version. Since 0.2.0 the native renderer draws the game. It works from what the game already knows about each frame instead of translating the PS5's graphics commands one by one.
-
 ## Features
 
-- No CPU emulation. The game's own x86-64 code runs directly on your processor.
-- A PC tab in the game's own SETTINGS screen. Most settings take effect at once.
+- As many frames as your PC can make, or any limit you like. The game keeps its normal speed at every frame rate.
+- Extra frames in between the game's own for smoother motion, on every graphics card.
+- All PC settings in the game's own menus and in the launcher. Nearly all take effect at once.
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
-- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
-- HDR output through the game's own HDR mode.
-- NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter. They upscale to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or smooth edges at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
-- DLSS Frame Generation on RTX 40 and RTX 50 cards (3x and 4x on RTX 50), and FSR Frame Generation on other cards.
-- Every language of the game's releases, Thai, Korean and Chinese included.
-- Render scale, sharpening, quality presets, geometry detail, texture detail, shadow distance, texture filtering, bloom and vignette.
-- A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
-- A performance overlay with the frame rate, its 1% and 0.1% lows, the frames frame generation adds, and the CPU, GPU and memory use.
-- Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
-- Keyboard and mouse with raw mouse look, a mouse pointer in menus and prompts for the keys you bound. Every key can be changed in the game.
-- Xbox and PlayStation controllers with their own button prompts. A DualSense works directly over USB or Bluetooth, without Steam Input.
-- 5.1 and 7.1 sound, and headphone output of the game's 3D sound, also through Windows Sonic or Dolby Atmos for Headphones.
+- 16:9, 16:10, 21:9 and 32:9 without stretching. You choose where the HUD sits, how large it is and how far it stays from the edges.
+- NVIDIA DLSS, AMD FSR and Intel XeSS for upscaling or as anti-aliasing at full size.
+- Frame generation by NVIDIA DLSS on RTX 40 and 50 cards, and by AMD FSR on others.
+- Sharper shadows and textures, farther shadows and detail, finer stone, field of view and camera distance. Motion blur, depth of field, bloom and vignette can be turned off.
+- HDR through the game's own HDR mode.
+- Keyboard and mouse with raw mouse look and a pointer in every menu. Every key can be changed, and the game shows your own keys.
+- Xbox and PlayStation controllers by cable or Bluetooth, with vibration and their own button prompts.
+- Low latency of the port's own, NVIDIA Reflex and AMD Anti-Lag 2.
+- 5.1 and 7.1 sound, and the game's 3D sound on headphones.
 - Trophies as achievements with a pop-up and a list.
-- A launcher that checks your game files, sets the display before the game starts, makes the shaders ahead from the game's files, backs up, restores and imports saves, offers a safe mode, and updates Regaliant when you choose.
-- The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
+- Automatic backups of your saves, and import of decrypted PS5 saves.
+- Every language of your copy. The port's own menus and launcher speak 22.
+- The game can also be one .zar archive that takes a third less room. The launcher makes one from your game folder.
+- A launcher that checks your game, prepares it for your graphics card and updates the port when you choose.
 
 ## Performance
 
-On the main test PC (Ryzen 9 5900X, RTX 4090) at 1440p with the default settings, the game runs at 45 to 60 fps in most places and 35 to 45 in the busiest ones. Frame generation nearly doubles the frames shown. The processor's single-core speed matters most.
+On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game makes about 110 frames a second on average and 90 to 130 from place to place. Frames in between come on top of that.
 
-The first start makes the game's shaders from your files, which takes a few minutes. After that the game starts right away. After a graphics driver update they are made again.
+The first start prepares the game's shaders on your PC, once. This takes a few minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
 
 ## Known issues
 
-- In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
-- A level's first arrival and some first effects can still pause briefly.
-- Sometimes fog turns the distance or the whole screen black, white, green or blue. Restarting the game clears it.
-- A full playthrough has not been tested.
-- AMD and Intel graphics cards and HDR screens have not been tested with the native renderer. PCs with 16 GB of memory and 6 or 8 GB cards were simulated on the test PC.
+- Nobody has played the port from start to finish yet. It was tested by scripts on one PC.
+- AMD and Intel graphics cards, HDR screens and real controllers have not been tested with this version.
+- Only the European release of the game was tested. The American, Japanese and Asian ones should work.
 - Online features are not available. The game plays offline.
 
-See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).
+See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report it](docs/report-a-bug.md).
 
 ## Roadmap
 
 Goals, roughly in order. They are aims, not promises or dates.
 
-- A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
-- Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
-- A native Linux build, once the Windows version runs stable. Until then, Linux, Proton and the Steam Deck are not supported.
-- Mod support with a mods folder whose files the game loads in place of its own, so mods never change your game files.
-- Online play with messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
+- Fix what players find first, above all on graphics cards nobody has tested yet.
+- Higher frame rates in the busiest places, and a steady 60 on smaller PCs.
+- A shorter first start.
+- Ray-traced shadows and ambient occlusion.
+- The haptics and adaptive triggers of the DualSense.
+- A native Linux version that also runs on the Steam Deck.
+- A native macOS version for Apple silicon.
+- Mod support that never changes your game files.
+- Online play with messages, bloodstains, co-op and invasions. This is the biggest goal and the furthest off.
 
 ## More
 
@@ -70,10 +72,10 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [Controls](docs/controls.md)
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)
+- [Known issues](docs/known-issues.md)
 - [How it works](docs/how-it-works.md)
 - [Building from source](docs/building.md)
-- [License](docs/license.md)
 
-Regaliant is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).
+Regaliant is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. That covers its own code, not the game. See [License](docs/license.md).
 
 Please don't share game files, keys, decrypted files or download links in this project's issues or on the Discord.

@@ -2,30 +2,34 @@
 
 [Back to the main page](../README.md)
 
-Xbox and other XInput controllers work like the PS5 pad, with their own button prompts. PlayStation controllers (DualSense, DualSense Edge and DUALSHOCK 4) work directly over USB or Bluetooth, without Steam Input, with the game's own button prompts, vibration and light bar. Connect controllers at any time. All connected controllers play as one pad, so Steam Input can stay on with its default layout. If you remapped buttons in Steam Input or DS4Windows, turn it off for this game. The game also reads the controller itself, so the original buttons press too.
+Every key and button can be changed in the game and in the launcher.
 
-## Keyboard and mouse
+| Action | Keyboard and mouse | Xbox controller |
+| --- | --- | --- |
+| Move | W A S D | Left stick |
+| Walk | Left Alt | Left stick, a little |
+| Camera | Mouse, or I J K L | Right stick |
+| Attack | Left button | RB |
+| Strong attack | Shift and left button | RT |
+| Guard | Right button | LB |
+| Parry | Left Ctrl | LT |
+| Dash, roll | Space | B |
+| Two-handed | F | Y |
+| Use item | R | X |
+| Interact | E or Enter | A |
+| Lock on | Q or middle button | Right stick pressed |
+| Spells, items and weapons | Arrow keys or wheel | D-pad |
+| Tool belt | G | Back |
+| Menu | Esc | Start |
 
-The defaults follow Dark Souls III.
+PlayStation controllers keep the game's own layout.
 
-| Action | Keys |
-| --- | --- |
-| Move | W A S D |
-| Walk | Left Alt |
-| Camera | Mouse, or I J K L |
-| Dash (hold), roll, back in menus | Space |
-| Attack / strong attack | Left click / Shift + left click |
-| Guard / parry | Right click / Left Ctrl |
-| Two-hand | F |
-| Use item | R |
-| Interact, confirm | E or Enter |
-| Lock on | Q or middle click |
-| Tool belt | G |
-| Menu | Escape |
-| Switch spells, items and weapons | Arrow keys, mouse wheel |
-| Free the mouse | F1 |
-| Fullscreen | Alt+Enter |
+In menus the mouse is a pointer. Click to choose, right click to go back, and use the wheel to scroll. The keyboard works too.
 
-In menus the mouse pointer selects what it points at, the left button confirms and the right button goes back. Every key can be changed in the game under SETTINGS > PC > Key Bindings.
+Your character's name is typed into a box in the picture. With a controller the box shows a keyboard.
 
-Your character's name is typed into a box in the game's window. With a controller the box shows a keyboard. The d-pad moves, A types, X erases and Menu confirms.
+**PC settings.** They are in the game's Settings on the page **PC**, and in the launcher.
+
+**Window.** Alt+Enter switches between a window and the whole screen. F1 frees the mouse.
+
+**Steam Input and DS4Windows.** They can stay on. If you changed buttons there, turn it off for this game, as the port reads PlayStation controllers itself.

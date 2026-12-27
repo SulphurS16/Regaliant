@@ -553,9 +553,24 @@ pub fn cut(step: (f32, f32), before: Option<(f32, f32)>) -> bool {
     step.0 > STEP.0.max(2.5 * b.0) || step.1 > STEP.1.max(2.5 * b.1)
 }
 
+/// Whether the player's own hand turned the camera so: then it is no `cut` either. (`hand`: degrees by the mouse's counts about that time. The camera goes round the player, who stands up to eight metres
+/// away. Until 2026-12-27 a quick stroke of the mouse at 30 to 60 frames a second was one, and had no pictures between when they are wanted most.)
+pub fn swung(step: (f32, f32), hand: f32) -> bool {
+    hand > 0.0 && step.1 <= 50.0 && step.1 <= 1.3 * hand + 5.0 && step.0 <= STEP.0 + 16.0 * (step.1.to_radians() / 2.0).sin()
+}
+
 /// A camera's step: how far along each axis, how many degrees it turned.
 pub fn way(from: &Rows, to: &Rows) -> ([f32; 3], f32) {
     (std::array::from_fn(|r| to[r][3] - from[r][3]), apart(from, to).1)
+}
+
+/// Where a camera is taken to look from in the next frame, while nobody knows: as far on again as it came. Behind a cut it stays. (Until 2026-12-27 the cut itself was taken for its way: wherever a slow PC's next
+/// frame came late behind one, the pictures between showed the world from as far on again as the cut had gone, 210 metres off in 8-3 as the menu closed.)
+pub fn guessed(before: Option<&Rows>, now: &Rows, cut: bool) -> Rows {
+    match before {
+        Some(l) if !cut => std::array::from_fn(|r| std::array::from_fn(|c| 2.0 * now[r][c] - l[r][c])),
+        _ => *now,
+    }
 }
 
 /// Whether a camera's step goes on as the last one went: then it is no `cut`, however far. (A shot may begin in flight. Until 2026-12-24 each of its steps was one, behind a cut, and it had no
@@ -803,6 +818,22 @@ mod tests {
     use super::*;
 
     /// A mesh that is skinned twice in the next frame, and which of its sets this one draws.
+    #[test]
+    fn nobody_goes_on_behind_a_cut() {
+        let at = |x: f32| -> Rows { [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] };
+        assert_eq!(guessed(Some(&at(1.0)), &at(1.5), false), at(2.0));
+        assert_eq!((guessed(Some(&at(1.0)), &at(210.0), true), guessed(None, &at(3.0), true)), (at(210.0), at(3.0)));
+    }
+
+    #[test]
+    fn a_stroke_of_the_mouse_is_no_cut() {
+        // 30 degrees from one frame to the next, four metres from the player: 2 m.
+        let step = (2.1, 30.0);
+        assert!(cut(step, Some((0.1, 1.0))) && swung(step, 28.0));
+        // Somewhere else, or without the mouse, or further than it says: a cut.
+        assert!(!swung((9.0, 30.0), 28.0) && !swung(step, 0.0) && !swung(step, 10.0) && !swung((2.1, 120.0), 118.0));
+    }
+
     #[test]
     fn a_mesh_that_comes_into_sight() {
         let (a, b, n) = (0x1000u64, 0x9000u64, 100u32);

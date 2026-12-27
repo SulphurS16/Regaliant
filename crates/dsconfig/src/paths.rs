@@ -149,7 +149,8 @@ impl Paths {
         if exe_dir.join(PORTABLE_MARKER).is_file() {
             return portable(exe_dir.join("user"));
         }
-        if let Some(root) = dev_root(&exe_dir) {
+        // (A package lies as it was unpacked, its README beside the program: a player's, wherever that is. The owner starts it out of the project's folder too.)
+        if let Some(root) = dev_root(&exe_dir).filter(|_| !exe_dir.join("README.txt").is_file()) {
             let data = root.join("local-data");
             return Paths { layout: Layout::Dev, exe_dir, user: data.clone(), cache: data, root: Some(root) };
         }
@@ -396,6 +397,11 @@ mod tests {
             std::fs::create_dir_all(&pkg).unwrap();
             let p = Paths::for_exe(&pkg.join(GAME_EXE));
             assert_eq!(p.layout, Layout::Installed);
+            // (One unpacked where test runs lie, too: it has its README.)
+            let pkg = dev.join("local-data").join("tmp").join("Regaliant-0.1.0");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("README.txt"), "").unwrap();
+            assert_eq!(Paths::for_exe(&pkg.join(GAME_EXE)).layout, Layout::Installed);
 
             let rel = tmp.join("Games").join("Regaliant");
             std::fs::create_dir_all(&rel).unwrap();

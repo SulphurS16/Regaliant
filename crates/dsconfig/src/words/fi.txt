@@ -3,31 +3,35 @@
 Window Mode	Ikkunatila
 Alt+Enter switches between a window and the whole screen.	Alt+Enter vaihtaa ikkunan ja koko näytön välillä.
 Render Scale	Renderöintiskaala
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Pienempi on nopeampi, suurempi on terävämpi. DLSS, FSR ja XeSS noudattavat asetusta Skaalaus.
+Lower is faster. Higher is smoother.	Pienempi on nopeampi. Suurempi on tasaisempi.
 Anti-Aliasing	Reunanpehmennys
-Smooths edges. DLSS, FSR and XeSS also upscale.	Pehmentää reunoja. DLSS, FSR ja XeSS myös skaalaavat ylöspäin.
-Upscaling	Skaalaus
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	Kuinka suurena DLSS, FSR ja XeSS piirtävät. Suorituskyky on nopeampi, Laatu on terävämpi.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Pehmentää reunat. DLSS, FSR ja XeSS myös skaalaavat pienemmällä renderöintiskaalalla.
 Frame Rate Limit	Kuvataajuuden rajoitus
 The most frames per second.	Kuvia sekunnissa enintään.
 Custom Frame Rate	Oma kuvataajuus
 The limit when Frame Rate Limit is set to Custom.	Raja, kun Kuvataajuuden rajoitus on Mukautettu.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Estää repeilyn. Pois antaa pienimmän viiveen.
 Mouse Sensitivity	Hiiren herkkyys
 How fast the mouse turns the camera.	Kuinka nopeasti hiiri kääntää kameraa.
 Quality Preset	Laatuasetus
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Säätää yksityiskohdat, varjot, suodatuksen ja skaalan yhdessä. Korkea vastaa PS5-konsolia.
+Sets filtering, shadows and detail together.	Asettaa suodatuksen, varjot ja yksityiskohdat kerralla.
 Field of View	Näkökenttä
-How wide the camera sees. The game's own is 70.	Kuinka leveästi kamera näkee. Pelin oma on 70.
+How much you see at once.	Kuinka paljon näet kerralla.
 Camera Distance	Kameran etäisyys
 How far the camera stays behind you.	Kuinka kaukana takanasi kamera pysyy.
 Geometry Detail	Geometrian tarkkuus
 How finely stone and walls are shaped.	Kuinka hienoksi kivet ja muurit on muotoiltu.
 Shadow Distance	Varjojen etäisyys
-How far away the sun's shadows reach.	Kuinka kauas auringon varjot ulottuvat.
+How far shadows reach.	Kuinka kauas varjot ulottuvat.
+Detail Distance	Yksityiskohtien etäisyys
+How far away models keep their detail.	Kuinka kaukana mallit pysyvät tarkkoina.
 Texture Filtering	Tekstuurisuodatus
 Keeps textures sharp at an angle.	Pitää tekstuurit terävinä viistosti katsottuina.
-Texture Detail	Tekstuurien tarkkuus
-How much video memory textures may use.	Kuinka paljon näyttömuistia tekstuurit saavat käyttää.
+Texture Quality	Tekstuurien laatu
+Low needs less graphics memory.	Matala vaatii vähemmän näyttömuistia.
+Shadow Quality	Varjojen laatu
+How sharp shadows are.	Kuinka teräviä varjot ovat.
 Sharpening	Terävöinti
 Makes the picture crisper.	Terävöittää kuvaa.
 DLSS Model	DLSS-malli
@@ -38,17 +42,17 @@ Frames In Between	Välikuvat
 Draws more frames for smoother motion when the card has time.	Piirtää lisäkuvia sulavampaan liikkeeseen, kun näytönohjain ehtii.
 Low Latency	Pieni viive
 Starts each frame as late as possible for faster response.	Aloittaa kuvat mahdollisimman myöhään, jotta vaste on nopeampi.
-Motion Blur Fix	Liikesumennus
-No Blur keeps everything sharp while the camera moves.	Ilman sumennusta kaikki on terävää kameran liikkuessa.
+Motion Blur	Liike-epäterävyys
+Blurs fast movement.	Sumentaa nopean liikkeen.
 Bloom	Bloom
 A glow around bright lights.	Hehku kirkkaiden valojen ympärillä.
 Depth of Field	Syväterävyys
-Blurs what is out of focus in scenes.	Sumentaa kohtauksissa sen, mikä ei ole tarkennettuna.
+Blurs what is out of focus.	Sumentaa sen, mikä ei ole tarkennettuna.
 Vignette	Vinjetointi
 Darker corners of the picture.	Kuvan kulmat tummempina.
 Needs HDR turned on in the system.	HDR pitää olla päällä järjestelmässä.
 Aspect Ratio	Kuvasuhde
-The shape of the picture, from the next start.	Kuvan muoto seuraavasta käynnistyksestä alkaen.
+The shape of the picture.	Kuvan leveys suhteessa korkeuteen.
 Monitor	Näyttö
 The screen the game is on.	Näyttö, jolla peli on.
 Resolution	Resoluutio
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Näyttää kuvataajuuden ja muuta k
 Invert Mouse Y	Käänteinen hiiri Y
 Moving the mouse forward looks down.	Hiiri eteenpäin katsoo alas.
 Vertical Sensitivity	Pystyherkkyys
-How fast the mouse looks up and down, compared to left and right.	Kuinka nopeasti hiiri katsoo ylös ja alas verrattuna sivuille.
+How fast the mouse turns the camera up and down.	Kuinka nopeasti hiiri kääntää kameraa ylös ja alas.
 Invert Mouse X	Käänteinen hiiri X
-Moving the mouse left looks right.	Hiiri vasemmalle katsoo oikealle.
+Moving the mouse right looks left.	Hiiri oikealle katsoo vasemmalle.
 Menu & HUD Size	Valikoiden ja HUDin koko
 The size of the menus and the HUD.	Valikoiden ja HUDin koko.
 HUD Edge Distance	HUD-reunaväli
 How far the HUD stays from the screen's edges.	Kuinka kaukana HUD pysyy näytön reunoista.
 HUD Width	HUD-leveys
-Where the HUD sits on wide screens, from the next start.	Missä HUD on leveillä näytöillä seuraavasta käynnistyksestä alkaen.
+Where the HUD sits on wide screens.	Missä HUD on leveillä näytöillä.
 Button Prompts	Painikkeiden merkit
-The buttons the menus show. Automatic follows the last device used.	Valikoiden painikkeet. Automaattinen seuraa viimeksi käytettyä laitetta.
-Audio Output	Äänilähtö
+The buttons the game shows. Automatic follows the last device used.	Painikkeet, jotka peli näyttää. Automaattinen seuraa viimeksi käytettyä laitetta.
+Speaker Setup	Kaiuttimien asettelu
 Automatic follows the audio device.	Automaattinen seuraa äänilaitetta.
 Audio Device	Äänilaite
 The device that plays the sound.	Ääntä toistava laite.
-Controller Speaker	Ohjaimen kaiutin
-Plays what the controller's speaker would say with the other sound.	Toistaa muun äänen mukana sen, mitä ohjaimen kaiutin sanoisi.
+Controller Sounds	Ohjaimen äänet
+Plays the sounds of the PS5 controller's speaker.	Toistaa PS5-ohjaimen kaiuttimen äänet.
 Mute in Background	Mykistä taustalla
 Mutes the game while another window is in front.	Mykistää pelin, kun toinen ikkuna on etualalla.
 Pause in Background	Tauko taustalla
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Pysäyttää pelin, kun toinen
 Skip Intro Logos	Ohita alkulogot
 Starts at the title screen.	Aloittaa aloitusnäytöstä.
 Language Region	Kielialue
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Pelin tarjoamat kielet seuraavasta käynnistyksestä alkaen. Aasiassa on thai, korea ja kiina.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Pelin tarjoamat kielet. Aasiassa on thai, korea ja kiina.
 Save Folder	Tallennuskansio
-Where your saves are kept, from the next start.	Missä tallennukset ovat seuraavasta käynnistyksestä alkaen.
+Where saves are kept.	Missä tallennukset ovat.
 Import PS5 Saves	Tuo PS5-tallennukset
-Takes the saves in the PS5 Saves folder at the next start.	Tuo kansion PS5 Saves tallennukset seuraavassa käynnistyksessä.
+Takes the saves in the PS5 Saves folder.	Tuo kansion PS5 Saves tallennukset.
+Needs a restart.	Vaatii uudelleenkäynnistyksen.
 # What they can be set to
 Off	Poissa
 On	Päällä
+Fast	Nopea
+Same	Sama
 Windowed	Ikkunassa
 Borderless	Reunaton
 Fullscreen	Koko näyttö
 Visual Mode	Visuaalinen tila
-Quality	Laatu
-Balanced	Tasapainoinen
-Performance	Suorituskyky
-Ultra Performance	Huippunopeus
-Display Rate	Näytön taajuus
+{} % (Supersampling)	{} % (ylinäytteistys)
+{} % (Native)	{} % (natiivi)
+{} % (Ultra Quality)	{} % (huippulaatu)
+{} % (Quality)	{} % (laatu)
+{} % (Balanced)	{} % (tasapainoinen)
+{} % (Performance)	{} % (suorituskyky)
+{} % (Ultra Performance)	{} % (huippusuorituskyky)
+Game's Filter	Pelin suodatin
+Display ({})	Näytön ({})
 Unlimited	Rajoittamaton
 Custom	Mukautettu
 Low	Matala
-Medium	Keskitaso
-Standard	Tavallinen
 High	Korkea
-Very High	Erittäin korkea
-Ultra	Ultra
+Max	Suurin
 Full	Täysi
 Automatic	Automaattinen
-Reduced	Rajoitettu
+Automatic ({})	Automaattinen ({})
 Default	Oletus
-Game's Blur	Pelin sumennus
-Reduced Blur	Kevyt sumennus
-No Blur	Ei sumennusta
 Small	Pieni
 Full Width	Koko leveys
 Keyboard & Mouse	Näppäimistö ja hiiri
@@ -129,19 +134,21 @@ Japan	Japani
 Asia	Aasia
 Documents	Tiedostot
 Saved Games	Tallennetut pelit
-Desktop	Työpöytä
 # The other rows of the game's pages
 Settings of the PC version.	PC-version asetukset.
-Graphics & Display	Grafiikka ja näyttö
-Quality, effects, HDR, aspect ratio and monitor.	Laatu, tehosteet, HDR, kuvasuhde ja näyttö.
-Controls, Sound & Saves	Ohjaus, ääni, tallennukset
-Mouse, HUD, prompts, sound and saves.	Hiiri, HUD, painikkeiden merkit, ääni ja tallennukset.
+Frame rate, resolution, screen and window.	Kuvataajuus, resoluutio, näyttö ja ikkuna.
+Quality, detail, shadows and the camera.	Laatu, yksityiskohdat, varjot ja kamera.
+Anti-aliasing, upscaling, HUD and menus.	Reunanpehmennys, skaalaus, HUD ja valikot.
+Blur, glow and other effects.	Sumennus, hehku ja muut tehosteet.
+Mouse and button prompts.	Hiiri ja painikemerkit.
+Sound, language and more.	Ääni, kieli ja muuta.
+Save folder and PS5 saves.	Tallennuskansio ja PS5-tallennukset.
 Save and Quit to Desktop	Tallenna ja sulje peli
 Saves the game and returns to the desktop.	Tallentaa pelin ja palaa työpöydälle.
-Key Bindings	Näppäimet
-The keys and mouse buttons for each action.	Kunkin toiminnon näppäimet ja hiiren painikkeet.
-Controller Bindings	Ohjaimen painikkeet
-The controller buttons for each action.	Kunkin toiminnon ohjaimen painikkeet.
+Rebind Keys	Vaihda näppäimet
+Choose an action, then press its new key or mouse button.	Valitse toiminto ja paina sen uutta näppäintä tai hiiren painiketta.
+Rebind Controller	Vaihda ohjaimen painikkeet
+Choose an action, then press its new controller button.	Valitse toiminto ja paina ohjaimen uutta painiketta.
 Press Enter, then the new key or mouse button. Esc cancels.	Paina Enter ja sitten uutta näppäintä tai hiiren painiketta. Esc peruuttaa.
 Press A or Cross, then the new button. Esc cancels.	Paina A tai risti ja sitten uutta painiketta. Esc peruuttaa.
 Press a key...	Paina näppäintä...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	Tämän PC-koneen suoritin on liian
 The game is already running.	Peli on jo käynnissä.
 Another program is in the way of the game. Close overlays and try again.	Toinen ohjelma häiritsee peliä. Sulje peittokuvat ja yritä uudelleen.
 The graphics card can't be used. Restart the PC or update its driver.	Näytönohjainta ei voi käyttää. Käynnistä tietokone uudelleen tai päivitä ajuri.
-The game couldn't start. The logs show why.	Peli ei käynnistynyt. Syy näkyy lokeista.
+The game couldn't start. The logs show what happened.	Peli ei voinut käynnistyä. Lokit näyttävät, mitä tapahtui.
 The game stopped because of a fault. The logs show what happened.	Peli pysähtyi vian takia. Lokeista näkee, mitä tapahtui.
 The port can't write to its folder. The disk may be full.	Portti ei voi kirjoittaa kansioonsa. Levy voi olla täynnä.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Kansiota {} ei ole. Kytke sen asema tai valitse toinen kansio käynnistimessä.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Valitse ensin peli käynnistimessä.
 {} is missing. Unzip the whole download again.	{} puuttuu. Pura koko lataus uudelleen.
 The port wasn't tested with this release, {}.	Porttia ei ole testattu tällä julkaisulla, {}.
 The game's program isn't the tested one. It may not work.	Pelin ohjelma ei ole se, joka testattiin. Se ei ehkä toimi.
-Shaders	Varjostimet
-Make Now	Luo nyt
 Stop	Pysäytä
 Checking...	Tarkistetaan...
-The shaders are ready.	Varjostimet ovat valmiit.
-The game makes them at its start, or do it now.	Peli luo ne käynnistyessään, tai tee se nyt.
+Preparing for your graphics card, {} %	Valmistellaan näytönohjaintasi, {} %
+Play now? The game may stutter until your graphics card is prepared.	Pelataanko nyt? Peli voi nykiä, kunnes näytönohjain on valmisteltu.
+Wait	Odota
+Play Now	Pelaa nyt
+The game starts when your graphics card is prepared, {} %	Peli käynnistyy, kun näytönohjain on valmisteltu, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Pelin ohjelma on versio {}, käynnistin {}. Pura uusi versio uudelleen.
-Making the shaders, {} %	Luodaan varjostimia, {} %
-Making the shaders, {} %, {} min left	Luodaan varjostimia, {} %, {} min jäljellä
 Stopping...	Pysäytetään...
-Stopped. The next time it goes on from there.	Pysäytetty. Ensi kerralla se jatkuu siitä.
-Not all shaders could be made. The game makes the rest at its start.	Kaikkia varjostimia ei voitu luoda. Peli luo loput käynnistyessään.
-Press Play. The first start takes a few minutes.	Paina Pelaa. Ensimmäinen käynnistys kestää muutaman minuutin.
 Archive	Arkisto
 Compress...	Pakkaa...
 A .zar file of the game takes a third less room.	Pelin .zar-tiedosto vie kolmanneksen vähemmän tilaa.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Pysäytetty. Arkistoa ei säilytetty.
 The archive can't be made. The disk may be full.	Arkistoa ei voi tehdä. Levy voi olla täynnä.
 There isn't enough room there.	Siellä ei ole tarpeeksi tilaa.
 Safe Mode	Vikasietotila
-Starts once with default settings, in a window.	Käynnistyy kerran oletusasetuksilla, ikkunassa.
+Starts once in a window with default settings.	Käynnistyy kerran ikkunassa oletusasetuksilla.
 Check for Updates	Tarkista päivitykset
 Looks for a new version at every start.	Etsii uutta versiota joka käynnistyksessä.
 Desktop Shortcut	Työpöydän pikakuvake
@@ -375,7 +378,6 @@ Reset	Palauta
 Press the new key for {}. Escape keeps {}.	Paina uusi näppäin toiminnolle {}. Escape säilyttää näppäimen {}.
 Press the new button for {}. Escape keeps {}.	Paina uusi painike toiminnolle {}. Escape säilyttää painikkeen {}.
 All keys and buttons are back to default.	Kaikki näppäimet ja painikkeet on palautettu oletuksiin.
-Where your saves are kept.	Missä tallennukset ovat.
 Backup	Varmuuskopio
 Made	Tehty
 Why	Syy
@@ -403,7 +405,7 @@ There is no save in that folder.	Siinä kansiossa ei ole tallennuksia.
 Not all saves could be imported.	Kaikkia tallennuksia ei voitu tuoda.
 The saves are imported.	Tallennukset on tuotu.
 The saves are imported. The ones they replaced are backed up.	Tallennukset on tuotu. Korvatuista tehtiin varmuuskopiot.
-Put all settings and keys back to default?	Palautetaanko kaikki asetukset ja näppäimet oletuksiin?
+Put all settings back to default?	Palautetaanko kaikki asetukset oletuksiin?
 All settings are back to default.	Kaikki asetukset on palautettu oletuksiin.
 The settings can't be read now.	Asetuksia ei voi nyt lukea.
 The settings can't be written. The disk may be full.	Asetuksia ei voi kirjoittaa. Levy voi olla täynnä.

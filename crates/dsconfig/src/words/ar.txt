@@ -3,31 +3,35 @@
 Window Mode	وضع النافذة
 Alt+Enter switches between a window and the whole screen.	يبدل Alt+Enter بين النافذة وملء الشاشة.
 Render Scale	مقياس دقة العرض
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	الأقل أسرع والأعلى أوضح. مع DLSS أو FSR أو XeSS يحدده رفع الدقة.
+Lower is faster. Higher is smoother.	القيم الأقل أسرع، والأعلى أكثر نعومة.
 Anti-Aliasing	تنعيم الحواف
-Smooths edges. DLSS, FSR and XeSS also upscale.	ينعم الحواف. يرفع DLSS وFSR وXeSS الدقة أيضا.
-Upscaling	رفع الدقة
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	حجم الرسم في DLSS وFSR وXeSS. الأداء أسرع والجودة أوضح.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	يجعل الحواف أكثر نعومة. كما ترفع DLSS وFSR وXeSS الدقة عند خفض مقياس دقة العرض.
 Frame Rate Limit	حد سرعة الإطارات
 The most frames per second.	أقصى عدد للإطارات في الثانية.
 Custom Frame Rate	سرعة إطارات مخصصة
 The limit when Frame Rate Limit is set to Custom.	الحد عند ضبط حد سرعة الإطارات على مخصصة.
+V-Sync	المزامنة مع معدل التحديث
+Stops tearing. Off has the least delay.	تمنع تمزق الشاشة. إيقافها يعطي أقل تأخير.
 Mouse Sensitivity	حساسية الماوس
 How fast the mouse turns the camera.	سرعة تدوير الكاميرا بالماوس.
 Quality Preset	إعداد الجودة المسبق
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	يضبط التفاصيل والظلال والتصفية والمقياس معا. عالية كما في PS5.
+Sets filtering, shadows and detail together.	يضبط الترشيح والظلال والتفاصيل معا.
 Field of View	مجال الرؤية
-How wide the camera sees. The game's own is 70.	مدى اتساع ما تراه الكاميرا. قيمة اللعبة الأصلية 70.
+How much you see at once.	مقدار ما تراه في آن واحد.
 Camera Distance	مسافة الكاميرا
 How far the camera stays behind you.	بُعد الكاميرا خلفك.
 Geometry Detail	تفاصيل الأشكال
 How finely stone and walls are shaped.	مدى دقة أشكال الحجارة والجدران.
 Shadow Distance	مسافة الظلال
-How far away the sun's shadows reach.	إلى أي مسافة تصل ظلال الشمس.
+How far shadows reach.	المدى الذي تصل إليه الظلال.
+Detail Distance	مسافة التفاصيل
+How far away models keep their detail.	إلى أي مسافة تحتفظ المجسمات بتفاصيلها.
 Texture Filtering	تصفية الأنسجة
 Keeps textures sharp at an angle.	تحافظ على وضوح الأنسجة عند رؤيتها بزاوية مائلة.
-Texture Detail	تفاصيل الأنسجة
-How much video memory textures may use.	مقدار ذاكرة الفيديو الذي يمكن للأنسجة استخدامه.
+Texture Quality	جودة الخامات
+Low needs less graphics memory.	يحتاج منخفض إلى ذاكرة رسومات أقل.
+Shadow Quality	جودة الظلال
+How sharp shadows are.	مدى حدة الظلال.
 Sharpening	زيادة حدة الصورة
 Makes the picture crisper.	تجعل الصورة أكثر وضوحا.
 DLSS Model	نموذج DLSS
@@ -38,17 +42,17 @@ Frames In Between	إطارات بينية
 Draws more frames for smoother motion when the card has time.	رسم إطارات إضافية لحركة أكثر سلاسة حين تتفرغ بطاقة الرسومات.
 Low Latency	زمن استجابة منخفض
 Starts each frame as late as possible for faster response.	يبدأ كل إطار في آخر لحظة ممكنة لاستجابة أسرع.
-Motion Blur Fix	تصحيح الضبابية
-No Blur keeps everything sharp while the camera moves.	بلا ضبابية يبقى كل شيء واضحا أثناء حركة الكاميرا.
+Motion Blur	تشتت الحركة
+Blurs fast movement.	يضفي ضبابية على الحركة السريعة.
 Bloom	التوهج
 A glow around bright lights.	وهج حول الأضواء الساطعة.
 Depth of Field	عمق الميدان
-Blurs what is out of focus in scenes.	يشوش ما هو خارج التركيز في المشاهد.
+Blurs what is out of focus.	يضفي ضبابية على ما هو خارج التركيز.
 Vignette	التظليل
 Darker corners of the picture.	تعتيم زوايا الصورة.
 Needs HDR turned on in the system.	يتطلب تمكين HDR في النظام.
 Aspect Ratio	نسبة العرض إلى الارتفاع
-The shape of the picture, from the next start.	شكل الصورة، من التشغيل التالي.
+The shape of the picture.	شكل الصورة.
 Monitor	الشاشة
 The screen the game is on.	الشاشة التي تظهر عليها اللعبة.
 Resolution	الدقة
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	تعرض سرعة الإطارات 
 Invert Mouse Y	عكس محور Y للماوس
 Moving the mouse forward looks down.	تحريك الماوس إلى الأمام يوجه النظر إلى الأسفل.
 Vertical Sensitivity	الحساسية العمودية
-How fast the mouse looks up and down, compared to left and right.	سرعة النظر بالماوس إلى الأعلى والأسفل مقارنة بالجانبين.
+How fast the mouse turns the camera up and down.	سرعة تدوير الكاميرا بالماوس إلى الأعلى والأسفل.
 Invert Mouse X	عكس محور X للماوس
-Moving the mouse left looks right.	تحريك الماوس إلى اليسار يوجه النظر إلى اليمين.
+Moving the mouse right looks left.	تحريك الماوس إلى اليمين يوجه النظر إلى اليسار.
 Menu & HUD Size	حجم القوائم والواجهة
 The size of the menus and the HUD.	حجم القوائم وشاشة العرض الرأسية.
 HUD Edge Distance	هامش شاشة العرض الرأسية
 How far the HUD stays from the screen's edges.	مدى ابتعاد شاشة العرض الرأسية عن حواف الشاشة.
 HUD Width	اتساع شاشة العرض الرأسية
-Where the HUD sits on wide screens, from the next start.	مكان شاشة العرض الرأسية على الشاشات العريضة، من التشغيل التالي.
+Where the HUD sits on wide screens.	موضع شاشة العرض الرأسية على الشاشات العريضة.
 Button Prompts	رموز الأزرار
-The buttons the menus show. Automatic follows the last device used.	الأزرار المعروضة في القوائم. الوضع التلقائي يتبع آخر جهاز مستخدم.
-Audio Output	مخرج الصوت
+The buttons the game shows. Automatic follows the last device used.	الأزرار التي تعرضها اللعبة. تلقائي يتبع آخر جهاز مستخدم.
+Speaker Setup	إعداد مكبر الصوت
 Automatic follows the audio device.	الوضع التلقائي يتبع جهاز الصوت.
 Audio Device	جهاز الصوت
 The device that plays the sound.	الجهاز الذي يشغل الصوت.
-Controller Speaker	سماعة وحدة التحكم
-Plays what the controller's speaker would say with the other sound.	يشغل صوت سماعة وحدة التحكم مع بقية الأصوات.
+Controller Sounds	أصوات وحدة التحكم
+Plays the sounds of the PS5 controller's speaker.	يشغل أصوات مكبر وحدة تحكم PS5.
 Mute in Background	كتم الصوت في الخلفية
 Mutes the game while another window is in front.	يكتم صوت اللعبة أثناء وجود نافذة أخرى في المقدمة.
 Pause in Background	إيقاف مؤقت في الخلفية
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	يوقف اللعبة مؤقت
 Skip Intro Logos	تخطي شعارات البداية
 Starts at the title screen.	تبدأ اللعبة من شاشة العنوان.
 Language Region	منطقة اللغات
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	اللغات التي توفرها اللعبة، من التشغيل التالي. تضم آسيا التايلاندية والكورية والصينية.
+The languages the game offers. Asia has Thai, Korean and Chinese.	اللغات التي توفرها اللعبة. تضم آسيا التايلاندية والكورية والصينية.
 Save Folder	مجلد الحفظ
-Where your saves are kept, from the next start.	مكان ملفات الحفظ، من التشغيل التالي.
+Where saves are kept.	مكان الملفات المحفوظة.
 Import PS5 Saves	استيراد حفظ PS5
-Takes the saves in the PS5 Saves folder at the next start.	يأخذ ملفات الحفظ من مجلد PS5 Saves عند التشغيل التالي.
+Takes the saves in the PS5 Saves folder.	يأخذ ملفات الحفظ من مجلد PS5 Saves.
+Needs a restart.	يتطلب إعادة التشغيل.
 # What they can be set to
 Off	إيقاف تشغيل
 On	تشغيل
+Fast	سريعة
+Same	نفسها
 Windowed	نافذة
 Borderless	نافذة بلا حدود
 Fullscreen	ملء الشاشة
 Visual Mode	الوضع المرئي
-Quality	الجودة
-Balanced	متوازن
-Performance	الأداء
-Ultra Performance	أقصى أداء
-Display Rate	معدل الشاشة
+{} % (Supersampling)	{} % (أخذ عينات فائق)
+{} % (Native)	{} % (الدقة الأصلية)
+{} % (Ultra Quality)	{} % (جودة فائقة)
+{} % (Quality)	{} % (جودة)
+{} % (Balanced)	{} % (متوازن)
+{} % (Performance)	{} % (أداء)
+{} % (Ultra Performance)	{} % (أداء فائق)
+Game's Filter	تنعيم اللعبة الأصلي
+Display ({})	الشاشة ({})
 Unlimited	بلا حد
 Custom	مخصصة
 Low	منخفضة
-Medium	متوسطة
-Standard	عادية
 High	عالية
-Very High	عالية جدا
-Ultra	فائقة
+Max	الأقصى
 Full	كامل
 Automatic	تلقائي
-Reduced	مخفضة
+Automatic ({})	تلقائي ({})
 Default	الافتراضي
-Game's Blur	ضبابية اللعبة
-Reduced Blur	ضبابية أقل
-No Blur	بلا ضبابية
 Small	صغير
 Full Width	بعرض الشاشة
 Keyboard & Mouse	لوحة المفاتيح والماوس
@@ -129,19 +134,21 @@ Japan	اليابان
 Asia	آسيا
 Documents	المستندات
 Saved Games	الألعاب المحفوظة
-Desktop	سطح المكتب
 # The other rows of the game's pages
 Settings of the PC version.	إعدادات نسخة الكمبيوتر.
-Graphics & Display	الرسوم والعرض
-Quality, effects, HDR, aspect ratio and monitor.	الجودة والتأثيرات وHDR ونسبة العرض والشاشة.
-Controls, Sound & Saves	التحكم والصوت والحفظ
-Mouse, HUD, prompts, sound and saves.	الماوس والواجهة ورموز الأزرار والصوت والحفظ.
+Frame rate, resolution, screen and window.	سرعة الإطارات والدقة والشاشة والنافذة.
+Quality, detail, shadows and the camera.	الجودة والتفاصيل والظلال والكاميرا.
+Anti-aliasing, upscaling, HUD and menus.	تنعيم الحواف ورفع الدقة وواجهة اللعب والقوائم.
+Blur, glow and other effects.	التشتت والتوهج ومؤثرات أخرى.
+Mouse and button prompts.	الفأرة ورموز الأزرار.
+Sound, language and more.	الصوت واللغة والمزيد.
+Save folder and PS5 saves.	مجلد الحفظ وملفات حفظ PS5.
 Save and Quit to Desktop	الحفظ والخروج إلى سطح المكتب
 Saves the game and returns to the desktop.	يحفظ اللعبة ويعود إلى سطح المكتب.
-Key Bindings	تعيين المفاتيح
-The keys and mouse buttons for each action.	المفاتيح وأزرار الماوس لكل إجراء.
-Controller Bindings	تعيين أزرار وحدة التحكم
-The controller buttons for each action.	أزرار وحدة التحكم لكل إجراء.
+Rebind Keys	إعادة تعيين المفاتيح
+Choose an action, then press its new key or mouse button.	اختر إجراء ثم اضغط مفتاحه الجديد أو زر الفأرة.
+Rebind Controller	إعادة تعيين يد التحكم
+Choose an action, then press its new controller button.	اختر إجراء ثم اضغط زره الجديد في يد التحكم.
 Press Enter, then the new key or mouse button. Esc cancels.	اضغط Enter ثم المفتاح أو زر الماوس الجديد. Esc للإلغاء.
 Press A or Cross, then the new button. Esc cancels.	اضغط A أو زر أكس ثم الزر الجديد. Esc للإلغاء.
 Press a key...	اضغط على مفتاح...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	معالج هذا الكمبيوت�
 The game is already running.	اللعبة قيد التشغيل بالفعل.
 Another program is in the way of the game. Close overlays and try again.	برنامج آخر يعيق اللعبة. أغلق البرامج التي تظهر فوق اللعبة وحاول مرة أخرى.
 The graphics card can't be used. Restart the PC or update its driver.	يتعذر استخدام بطاقة الرسوم. أعد تشغيل الجهاز أو حدث برنامج تشغيلها.
-The game couldn't start. The logs show why.	تعذر بدء اللعبة. السجلات توضح السبب.
+The game couldn't start. The logs show what happened.	تعذر بدء اللعبة. توضح السجلات ما حدث.
 The game stopped because of a fault. The logs show what happened.	توقفت اللعبة بسبب خلل. توضح السجلات ما حدث.
 The port can't write to its folder. The disk may be full.	لا تستطيع نسخة الكمبيوتر الكتابة في مجلدها. قد يكون القرص ممتلئا.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	المجلد {} غير موجود. وصل قرصه أو اختر مجلدا آخر في مشغل اللعبة.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	اختر اللعبة أولا في مش�
 {} is missing. Unzip the whole download again.	الملف {} مفقود. فك ضغط التنزيل كله مرة أخرى.
 The port wasn't tested with this release, {}.	لم يتم اختبار نسخة الكمبيوتر مع هذا الإصدار، {}.
 The game's program isn't the tested one. It may not work.	برنامج اللعبة ليس البرنامج الذي تم اختباره. قد لا يعمل.
-Shaders	برامج التظليل
-Make Now	إنشاء الآن
 Stop	إيقاف
 Checking...	جار الفحص...
-The shaders are ready.	برامج التظليل جاهزة.
-The game makes them at its start, or do it now.	تنشئها اللعبة عند تشغيلها، أو أنشئها الآن.
+Preparing for your graphics card, {} %	التحضير لبطاقة الرسوميات، {} %
+Play now? The game may stutter until your graphics card is prepared.	اللعب الآن؟ قد تتقطع اللعبة حتى يكتمل تحضير بطاقة الرسوميات.
+Wait	انتظار
+Play Now	العب الآن
+The game starts when your graphics card is prepared, {} %	تبدأ اللعبة عند اكتمال تحضير بطاقة الرسوميات، {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	إصدار برنامج اللعبة هو {} والمشغل {}. فك ضغط الإصدار الجديد مرة أخرى.
-Making the shaders, {} %	جار إنشاء برامج التظليل، {} %
-Making the shaders, {} %, {} min left	جار إنشاء برامج التظليل، {} %، بقي {} د
 Stopping...	جار الإيقاف...
-Stopped. The next time it goes on from there.	تم الإيقاف. في المرة القادمة يستمر من هنا.
-Not all shaders could be made. The game makes the rest at its start.	تعذر إنشاء بعض برامج التظليل. تنشئ اللعبة الباقي عند تشغيلها.
-Press Play. The first start takes a few minutes.	اضغط ابدأ اللعب. يستغرق التشغيل الأول بضع دقائق.
 Archive	الأرشيف
 Compress...	ضغط...
 A .zar file of the game takes a third less room.	ملف .zar للعبة يشغل مساحة أقل بالثلث.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	تم الإيقاف. لم يتم الاحتفاظ 
 The archive can't be made. The disk may be full.	يتعذر إنشاء الأرشيف. ربما يكون القرص ممتلئا.
 There isn't enough room there.	لا توجد مساحة كافية هناك.
 Safe Mode	الوضع الآمن
-Starts once with default settings, in a window.	يبدأ مرة واحدة بالإعدادات الافتراضية داخل نافذة.
+Starts once in a window with default settings.	يبدأ مرة واحدة في نافذة بالإعدادات الافتراضية.
 Check for Updates	التحقق من وجود تحديثات
 Looks for a new version at every start.	يبحث عن إصدار جديد عند كل تشغيل.
 Desktop Shortcut	اختصار على سطح المكتب
@@ -375,7 +378,6 @@ Reset	إعادة الضبط
 Press the new key for {}. Escape keeps {}.	اضغط المفتاح الجديد لإجراء {}. يبقي Esc على {}.
 Press the new button for {}. Escape keeps {}.	اضغط الزر الجديد لإجراء {}. يبقي Esc على {}.
 All keys and buttons are back to default.	تمت إعادة كل المفاتيح والأزرار إلى الوضع الافتراضي.
-Where your saves are kept.	مكان ملفات الحفظ.
 Backup	النسخة الاحتياطية
 Made	الإنشاء
 Why	السبب
@@ -403,7 +405,7 @@ There is no save in that folder.	لا يوجد ملف حفظ في ذلك الم�
 Not all saves could be imported.	تعذر استيراد بعض ملفات الحفظ.
 The saves are imported.	تم استيراد ملفات الحفظ.
 The saves are imported. The ones they replaced are backed up.	تم استيراد ملفات الحفظ. تم نسخ ما استبدلته احتياطيا.
-Put all settings and keys back to default?	هل تريد إعادة كل الإعدادات والمفاتيح إلى الوضع الافتراضي؟
+Put all settings back to default?	إعادة كل الإعدادات إلى الافتراضي؟
 All settings are back to default.	تمت إعادة كل الإعدادات إلى الوضع الافتراضي.
 The settings can't be read now.	تتعذر قراءة الإعدادات الآن.
 The settings can't be written. The disk may be full.	تتعذر كتابة الإعدادات. ربما يكون القرص ممتلئا.

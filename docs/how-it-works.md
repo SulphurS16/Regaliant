@@ -2,12 +2,12 @@
 
 [Back to the main page](../README.md)
 
-Regaliant is not rebuilt from the game's source code. It runs the game's own PS5 program from your copy of the game's files.
+Regaliant is not rebuilt from the game's source code, and it is no emulator. A PS5 has the same kind of processor as a PC, so the game's own code runs on yours as it is.
 
-The PS5 has an x86-64 processor like a PC, so the game's program can run on a PC processor. The port loads that program (eboot.bin and the two libraries in sce_module) from your files and links it to its own implementation of the PS5's system libraries, which cover memory, threads, files, saves, audio, movies, video output and controllers. While loading, it adjusts a few kinds of instructions. Thread-local storage goes through Windows, and the AMD-only SSE4A instructions are rewritten on processors that lack them.
+- **The game's code.** The port loads the game's program from your files and runs it directly. The few instructions some PCs don't have are replaced as it loads.
+- **The console's libraries.** Memory, threads, files, saves, sound, movies, screen and controllers are the port's own versions of them, written for the PC.
+- **The renderer.** It is made for PC graphics cards and draws with Vulkan. The game says what is to be drawn, and the port keeps textures, shapes and passes in the form a PC card is fastest with. The game's shaders come from your own files and are translated on your PC, which is what the first start prepares.
+- **The frame rate.** The game was made for 60 frames a second at most. Wherever something went by the frame instead of the time, the port puts it right, so that it runs at its own speed at every rate.
+- **Frames in between.** While the game works on its next frame, the port draws the last one again for the moments in between, with the camera and everything that moves where they are by then. These are real frames, not guessed ones.
 
-The game drives the PS5's graphics chip directly, without a graphics API. Since 0.2.0 the port's native renderer reads the game's graphics commands and draws them with Vulkan. It takes what the game already knows about each frame, such as which textures and buffers each draw uses and which memory it changed, instead of working it out again. The game's shaders are translated to SPIR-V ahead of time from the game's own shader files, which is the launcher's shader preparation.
-
-A few patches to the game's code, applied as it loads and only to the exact 01.007.000 program, fix crashes and add PC features.
-
-Nothing from the game is in this repository.
+Changes to the game's code are made in memory as it loads, and only in the exact program the port knows. Your files are never changed. Nothing from the game is in this repository.

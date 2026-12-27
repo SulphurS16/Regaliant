@@ -2,11 +2,11 @@
 
 [Back to the main page](../README.md)
 
-1. Check the [known issues](known-issues.md) first.
-2. If the game hangs but keeps drawing (a loading screen that never ends, for example), press Ctrl+F10 in the game's window and wait a few seconds before you close it. The log then says what the game was waiting for.
-3. In the launcher, click **Open Logs**. It opens the folder of the last session. Zip what is in it. For a problem with the launcher or the shaders, go up one folder and zip the whole logs folder. Logs leave out your user name, your computer's name and your profile folder.
-4. Open a [bug report](https://github.com/SulphurS16/Regaliant/issues/new?template=bug_report.yml). Say what happened and where, add your PC's specs and attach the zip.
+1. Look at the [known issues](known-issues.md) first.
+2. If the game hangs but keeps drawing, press Ctrl+F10 in its window and wait a few seconds before you close it.
+3. In the launcher, click **Open Logs** and zip the newest log. Logs leave out your user name.
+4. Open a [bug report](https://github.com/SulphurS16/Regaliant/issues/new?template=bug_report.yml). Say what happened and where, name your graphics card and attach the zip.
 
-Ideas are welcome too. Open a [feature request](https://github.com/SulphurS16/Regaliant/issues/new?template=feature_request.yml). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
+Ideas are welcome too, as a [feature request](https://github.com/SulphurS16/Regaliant/issues/new?template=feature_request.yml). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
 
-Please don't share game files, keys, decrypted files or download links in issues.
+Please don't share game files, keys, decrypted files or download links.

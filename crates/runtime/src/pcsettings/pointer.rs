@@ -6,11 +6,12 @@
 //! highlight, scrolling and one navigation sound). Lists the hook does not serve (grids) step
 //! toward the item with d-pad presses as before. A left click on an item selects it (Cross,
 //! after the selection reached it), a right click goes back (Circle), the wheel moves the
-//! selection (Up/Down).
+//! selection (Up/Down). With the button held down a slider's knob follows the pointer, and an
+//! arrow beside a value goes on as a direction held down does (`Drag`).
 //!
 //! The items: the focused node and its siblings (the children of its parent: a list's rows, a
 //! grid's slots, the SETTINGS tabs), each covering its subtree's placed rectangles on the
-//! title's canvas (1080 units high; 1920 wide at 16:9, `uistate::bounds`); the pointer is mapped from the window to the
+//! title's canvas (`dispmode::canvas`, 1920x1080 units at 16:9, `uistate::bounds`); the pointer is mapped from the window to the
 //! canvas as the presenter fits the frame. Every list keeps a selected item (flag 0x1); the
 //! focused one is the selected item of the list on the input focus's path (0x40).
 
@@ -35,6 +36,8 @@ pub enum Event {
 }
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+/// The left button is down over the menus (the window's, or a test's).
+pub static HELD: AtomicBool = AtomicBool::new(false);
 
 /// A pointer event from the window (or the control channel).
 pub fn event(e: Event) {
@@ -53,7 +56,7 @@ pub fn test_move(x: f32, y: f32) {
     input::note_device(input::DEVICE_KBM);
 }
 
-/// Tests: the pointer at `(u, v)` of the picture as shown (1080 units high), placed in the
+/// Tests: the pointer at `(u, v)` of the picture as shown (`dispmode::canvas` units), placed in the
 /// window's client area as a real mouse there would be (through Menu & HUD Size's mapping).
 pub fn test_screen(u: f32, v: f32) -> Result<(), String> {
     let cw = crate::host::window::CLIENT_W.load(Relaxed);
@@ -63,9 +66,9 @@ pub fn test_screen(u: f32, v: f32) -> Result<(), String> {
     if rw == 0 || rh == 0 {
         return Err("no picture in the window".into());
     }
-    let width = 1080.0 * ow as f32 / oh as f32;
+    let (width, high) = crate::dispmode::canvas();
     let x = rx as f32 + u / width * rw as f32;
-    let y = ry as f32 + v / 1080.0 * rh as f32;
+    let y = ry as f32 + v / high * rh as f32;
     *TEST_AT.lock() = None;
     CLIENT_X.store(x.round() as i32, Relaxed);
     CLIENT_Y.store(y.round() as i32, Relaxed);
@@ -111,7 +114,28 @@ struct State {
     jump: Option<(u64, Instant, bool)>,
     /// Presses toward the target in a row that did not move the selection.
     stuck: u32,
+    /// The value the held button changes.
+    drag: Option<Drag>,
+    /// The column of categories the page in focus was entered from, and the menu that was on top then.
+    back: Option<(u64, u64)>,
 }
+
+/// A value being changed with the button held down. (The title's own steps do it, one press each: what a slider stands for, its limits and its sound stay the title's.)
+struct Drag {
+    item: u64,
+    /// The arrow held, which goes on as a direction held down does. None: a slider, whose knob goes to where the pointer is.
+    arrow: Option<&'static str>,
+    /// When the next press may come, whatever the last one did.
+    next: Instant,
+    /// A slider's knob: where it is and since when, where it was at the last press, how far one takes it (0: not known yet), and how many in a row didn't move it.
+    knob: (f32, Instant),
+    from: f32,
+    step: f32,
+    stuck: u32,
+}
+/// An arrow held goes on after this, and then so often. (As the game does with a direction held down.)
+const HOLDS: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(90));
+type Rect = (f32, f32, f32, f32);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -379,20 +403,19 @@ fn canvas_pos() -> Option<(f32, f32)> {
     }
     let cw = crate::host::window::CLIENT_W.load(Relaxed);
     let ch = crate::host::window::CLIENT_H.load(Relaxed);
-    // The frame as the presenter fits it; the canvas 1080 units high, as wide as the output's
-    // shape (wider than 1920 with another Aspect Ratio).
+    // The frame as the presenter fits it.
     let (ow, oh) = crate::dispmode::output_size();
     let (rx, ry, rw, rh) = crate::host::window::fit(ow, oh, cw, ch);
     if rw == 0 || rh == 0 {
         return None;
     }
-    let width = 1080.0 * ow as f32 / oh as f32;
+    let (width, high) = crate::dispmode::canvas();
     let u = (x as f32 - rx as f32) / rw as f32 * width;
-    let v = (y as f32 - ry as f32) / rh as f32 * 1080.0;
+    let v = (y as f32 - ry as f32) / rh as f32 * high;
     // Menu & HUD Size: the interface is drawn scaled around the screen's centre.
     let s = super::ui_size();
-    let (u, v) = if s < 1.0 { ((u - width / 2.0) / s + width / 2.0, (v - 540.0) / s + 540.0) } else { (u, v) };
-    ((0.0..width).contains(&u) && (0.0..1080.0).contains(&v)).then_some((u, v))
+    let (u, v) = if s < 1.0 { ((u - width / 2.0) / s + width / 2.0, (v - high / 2.0) / s + high / 2.0) } else { (u, v) };
+    ((0.0..width).contains(&u) && (0.0..high).contains(&v)).then_some((u, v))
 }
 
 /// The focused items: the selected item (0x1) of each list on the input focus's path (its
@@ -425,17 +448,13 @@ fn center(r: (f32, f32, f32, f32)) -> (f32, f32) {
     ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0)
 }
 
-/// A click on an item's value widget: Left or Right by the side of the widget it lands on; None
-/// for an item without one (a click there is Cross). The widgets, in the item's right part (the
-/// nodes' own rectangles, shown ones): a choice's two arrows (the only two small parts of one
-/// size, side by side at one height: an inventory row's icons are not a pair) with the value
-/// between them, the side taken from their midpoint; a slider (a thin wide bar with a small knob
-/// on it), the side taken from the knob.
-fn value_side(t: &uistate::Tree, item: u64, (x, y): (f32, f32)) -> Option<&'static str> {
-    let ib = uistate::bounds(t, item)?;
-    let split = ib.0 + (ib.2 - ib.0) * 0.55;
-    // (x0, y0, w, h) of the shown descendants whose centre lies right of the split.
-    let mut parts: Vec<(f32, f32, f32, f32)> = Vec::new();
+/// (x0, y0, w, h) of an item's shown descendants whose centre lies in its right part.
+fn value_parts(t: &uistate::Tree, item: u64) -> Vec<Rect> {
+    let Some(ib) = uistate::bounds(t, item) else { return Vec::new() };
+    // (The title's own pages have the left arrow 63 % of a row's width from its left, the PC tab's 39 %: their rows reach under the panel beside them. With more than that left out a click on a value of theirs
+    // was Cross, which does nothing.)
+    let split = ib.0 + (ib.2 - ib.0) * 0.35;
+    let mut parts: Vec<Rect> = Vec::new();
     let mut stack: Vec<(u64, u32)> = t.children.get(&item).map(|v| v.iter().map(|&k| (k, 0)).collect()).unwrap_or_default();
     while let Some((n, depth)) = stack.pop() {
         if uistate::flags(n) & uistate::NOT_SHOWN != 0 {
@@ -456,12 +475,23 @@ fn value_side(t: &uistate::Tree, item: u64, (x, y): (f32, f32)) -> Option<&'stat
     // (Nested nodes of one rectangle count once: an arrow and its glyph.)
     parts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.3.total_cmp(&b.3)));
     parts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0 && (a.2 - b.2).abs() < 1.0 && (a.3 - b.3).abs() < 1.0);
-    let small = |r: &(f32, f32, f32, f32)| r.2 > 4.0 && r.2 <= 64.0 && r.3 > 4.0 && r.3 <= 64.0;
-    let cx = |r: &(f32, f32, f32, f32)| r.0 + r.2 / 2.0;
-    let cy = |r: &(f32, f32, f32, f32)| r.1 + r.3 / 2.0;
-    // A choice's arrows.
+    parts
+}
+fn small(r: &Rect) -> bool {
+    r.2 > 4.0 && r.2 <= 64.0 && r.3 > 4.0 && r.3 <= 64.0
+}
+fn cx(r: &Rect) -> f32 {
+    r.0 + r.2 / 2.0
+}
+fn cy(r: &Rect) -> f32 {
+    r.1 + r.3 / 2.0
+}
+
+/// A choice's two arrows at `p` (the only two small parts of one size, side by side at one height: an inventory row's icons are not a pair) with the value between them: Left or Right, the side
+/// taken from their midpoint.
+fn arrow_at(parts: &[Rect], (x, y): (f32, f32)) -> Option<&'static str> {
     for a in parts.iter().filter(|r| small(r)) {
-        let same: Vec<&(f32, f32, f32, f32)> = parts.iter().filter(|b| small(b) && (b.2 - a.2).abs() < 1.0 && (b.3 - a.3).abs() < 1.0 && (cy(b) - cy(a)).abs() < 6.0).collect();
+        let same: Vec<&Rect> = parts.iter().filter(|b| small(b) && (b.2 - a.2).abs() < 1.0 && (b.3 - a.3).abs() < 1.0 && (cy(b) - cy(a)).abs() < 6.0).collect();
         if same.len() == 2 {
             let (l, r) = if cx(same[0]) < cx(same[1]) { (same[0], same[1]) } else { (same[1], same[0]) };
             // (A value between them: the choice's text or a count, as the deposit dialog's.)
@@ -471,17 +501,75 @@ fn value_side(t: &uistate::Tree, item: u64, (x, y): (f32, f32)) -> Option<&'stat
             }
         }
     }
-    // A slider.
-    for bar in parts.iter().filter(|r| r.2 >= 150.0 && r.3 >= 2.0 && r.3 <= 24.0) {
-        if x < bar.0 - 24.0 || x >= bar.0 + bar.2 + 24.0 || (y - cy(bar)).abs() > 40.0 {
-            continue;
-        }
-        let knob = parts.iter().find(|k| small(k) && k.2 <= 48.0 && cx(k) >= bar.0 - 8.0 && cx(k) <= bar.0 + bar.2 + 8.0 && (cy(k) - cy(bar)).abs() < 24.0);
-        if let Some(k) = knob {
-            return Some(if x < cx(k) { "left" } else { "right" });
-        }
-    }
     None
+}
+
+/// A slider, a thin wide bar with a small knob on it (at `at`, where that is given): its bar, and where its knob's centre is.
+fn slider(parts: &[Rect], at: Option<(f32, f32)>) -> Option<(Rect, f32)> {
+    parts.iter().filter(|r| r.2 >= 150.0 && r.3 >= 2.0 && r.3 <= 24.0).find_map(|bar| {
+        if at.is_some_and(|(x, y)| x < bar.0 - 24.0 || x >= bar.0 + bar.2 + 24.0 || (y - cy(bar)).abs() > 40.0) {
+            return None;
+        }
+        let knob = parts.iter().find(|k| small(k) && k.2 <= 48.0 && cx(k) >= bar.0 - 8.0 && cx(k) <= bar.0 + bar.2 + 8.0 && (cy(k) - cy(bar)).abs() < 24.0)?;
+        Some((*bar, cx(knob)))
+    })
+}
+
+/// A click on the value of the selected item `item` began: the press it is at once, if any, and what the button goes on with while it is down.
+fn take_hold(t: &uistate::Tree, item: u64, p: (f32, f32)) -> (Option<&'static str>, Option<Drag>) {
+    let parts = value_parts(t, item);
+    let now = Instant::now();
+    let drag = |arrow, knob: f32, next| Some(Drag { item, arrow, next, knob: (knob, now), from: knob, step: 0.0, stuck: 0 });
+    if let Some(side) = arrow_at(&parts, p) {
+        return (Some(side), drag(Some(side), 0.0, now + HOLDS.0));
+    }
+    match slider(&parts, Some(p)) {
+        // (The first press comes from `Drag::on`, if the knob isn't there already.)
+        Some((_, knob)) => (None, drag(None, knob, now)),
+        None => (Some("cross"), None),
+    }
+}
+
+impl Drag {
+    /// What the held value needs next: a press, and whether it goes on. `through`: the title has had the time to act on the last one.
+    fn on(&mut self, parts: &[Rect], pos: Option<(f32, f32)>, held: bool, through: bool, now: Instant) -> (Option<&'static str>, bool) {
+        if let Some(side) = self.arrow {
+            // (Off the arrow it waits, as a button of the system's does.)
+            if held && through && now >= self.next && pos.is_some_and(|p| arrow_at(parts, p) == Some(side)) {
+                self.next = now + HOLDS.1;
+                return (Some(side), true);
+            }
+            return (None, held);
+        }
+        let Some((bar, knob)) = slider(parts, None) else { return (None, false) };
+        if (knob - self.knob.0).abs() > 0.5 {
+            self.knob = (knob, now);
+        }
+        // (It may glide to its new place: how far a press took it is known once it stands.)
+        if now.duration_since(self.knob.1) < Duration::from_millis(25) && knob != self.from {
+            return (None, true);
+        }
+        let went = (knob - self.from).abs();
+        if went > 0.5 {
+            self.step = if self.step > 0.0 { self.step.min(went) } else { went };
+            (self.from, self.stuck, self.next) = (knob, 0, now);
+        }
+        let Some((x, _)) = pos else { return (None, held) };
+        let gap = x.clamp(bar.0, bar.0 + bar.2) - knob;
+        if gap.abs() <= (self.step / 2.0).max(2.0) {
+            return (None, held);
+        }
+        if now < self.next || !through {
+            return (None, true);
+        }
+        // (At its end, or it can't be changed now.)
+        self.stuck += 1;
+        if self.stuck > 3 {
+            return (None, false);
+        }
+        self.next = now + Duration::from_millis(120);
+        (Some(if gap > 0.0 { "right" } else { "left" }), true)
+    }
 }
 
 /// The vblank thread, each vblank.
@@ -643,6 +731,18 @@ fn other_item_at(t: &uistate::Tree, found: &[u64], (x, y): (f32, f32)) -> Option
     best.map(|(_, list, item)| (list, item, roots.contains(&root_shown(t, item).0)))
 }
 
+/// A narrow column of items at the left (the SETTINGS categories): where its right edge is.
+fn column(t: &uistate::Tree, list: u64) -> Option<f32> {
+    let xs: Vec<f32> = t.children.get(&list)?.iter().filter(|&&k| uistate::flags(k) & uistate::NOT_SHOWN == 0).filter_map(|&k| uistate::absolute(t, k).map(|p| p.0)).collect();
+    let right = uistate::bounds(t, list)?.2;
+    (xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() < 4.0) && right < 768.0).then_some(right)
+}
+/// Whether one of a list's shown items lies there.
+fn shown_item_at(t: &uistate::Tree, list: u64, (x, y): (f32, f32)) -> bool {
+    let shown = |&&k: &&u64| root_shown(t, k).1;
+    t.children.get(&list).is_some_and(|l| l.iter().filter(shown).filter_map(|&k| uistate::bounds(t, k)).any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3))
+}
+
 /// A jump to `item` of another group in the focused scene: the title's next list or grid move
 /// is asked to land there (`DIRECT`), with one press from the nearest focused item toward it.
 fn jump_to(s: &mut State, t: &uistate::Tree, found: &[u64], item: u64, click: bool) {
@@ -680,6 +780,8 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
         hold_until: Instant::now(),
         jump: None,
         stuck: 0,
+        drag: None,
+        back: None,
     });
     let found = focused(tree);
     {
@@ -697,6 +799,13 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
     // (The pointer turns on at the next vblank once the screen has items: `tick`.)
     let _ = kbm;
     if found != s.focused {
+        // (From a column of categories into the page of one: a click on another category goes back there.)
+        let left = s.focused.iter().map(|&n| uistate::parent(n)).filter(|g| !found.iter().any(|&n| uistate::parent(n) == *g)).find(|&g| column(tree, g).is_some());
+        if let Some(g) = left {
+            s.back = Some((g, uistate::menu_top().unwrap_or(0)));
+        } else if s.back.is_some_and(|b| found.iter().any(|&n| uistate::parent(n) == b.0)) {
+            s.back = None;
+        }
         for &n in found.iter().filter(|n| !s.focused.contains(n)) {
             if s.logged < 60 {
                 s.logged += 1;
@@ -722,6 +831,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
     if !want {
         s.target = None;
         s.click = false;
+        s.drag = None;
         s.queue.clear();
         s.moves_seen = MOVES.load(Relaxed);
         return false;
@@ -785,7 +895,11 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             // (Not whole panels: the storage screen's Inventory and Storage Box are the two items
             // of a list that a screen's own button switches, not a pointer's target.)
             .filter(|(_, _, r)| !(r.2 - r.0 >= PANEL_SIDE && r.3 - r.1 >= PANEL_SIDE))
-            .min_by(|a, b| dist(a.2).total_cmp(&dist(b.2)))
+            // (Of two at one place the selected one: the Exit Game page has a second button behind its own, which can't be selected, and a click there went to that one and was lost.)
+            .min_by(|a, b| {
+                let far = |i: &(u64, u64, Rect)| dist(i.2) - if found.contains(&i.1) { 16.0 } else { 0.0 };
+                far(a).total_cmp(&far(b))
+            })
             .map(|(group, n, _)| (group, n))
     });
     let focused_in = |group: u64| found.iter().copied().find(|&n| uistate::parent(n) == group);
@@ -806,7 +920,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
         if found.contains(&item) {
             s.jump = None;
             if click {
-                s.queue.push_back(pos.and_then(|p| value_side(tree, item, p)).unwrap_or("cross"));
+                clicked(s, tree, item, pos);
             }
         } else if Instant::now() > until {
             s.jump = None;
@@ -859,12 +973,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
                     }
                 }
                 Some((group, h)) if focused_in(group) == Some(h) => {
-                    let press = pos.and_then(|p| value_side(tree, h, p)).unwrap_or("cross");
-                    if s.logged < 60 {
-                        s.logged += 1;
-                        crate::info!("pointer: click on the selected item {h:#x}: {press}");
-                    }
-                    s.queue.push_back(press);
+                    clicked(s, tree, h, pos);
                 }
                 Some((group, h)) => {
                     if s.target != Some(h) {
@@ -886,21 +995,24 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
                         }
                         continue;
                     }
+                    // The column on the left this page was entered from: back into it with Circle, then the click there.
+                    let back = s.back.filter(|b| b.1 == uistate::menu_top().unwrap_or(0)).map(|b| b.0);
+                    if back.zip(pos).is_some_and(|(g, p)| shown_item_at(tree, g, p)) {
+                        s.queue.push_back("circle");
+                        s.across = Some((found.iter().map(|&f| uistate::parent(f)).collect(), Instant::now() + Duration::from_millis(900)));
+                        s.target = None;
+                        continue;
+                    }
                     match pos.and_then(|p| other_item_at(tree, &found, p).map(|o| (o, p))) {
                         // A page on the right of the lists in focus: into it with
-                        // Cross as a pad does, then the click there. (Nothing to the left: Circle
-                        // would close a top-level menu.)
+                        // Cross as a pad does, then the click there.
                         // Only from a narrow column of items at the left (the SETTINGS
                         // categories, whose Cross opens the page) into a page of another scene:
                         // from a grid Cross acts on the item (the storage screen's Deposit), and
                         // beside a wide list a passive detail panel keeps selected rows too (a
                         // shop's or the equipment's: Cross there would buy or equip; a review).
                         Some(((_, _, same_scene), (px, _))) if !same_scene => {
-                            let column = |g: u64| {
-                                let xs: Vec<f32> = tree.children.get(&g).map(|v| v.as_slice()).unwrap_or(&[]).iter().filter(|&&k| uistate::flags(k) & uistate::NOT_SHOWN == 0).filter_map(|&k| uistate::absolute(tree, k).map(|p| p.0)).collect();
-                                xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() < 4.0)
-                            };
-                            let fx = found.iter().map(|&f| uistate::parent(f)).filter(|&g| column(g)).filter_map(|g| uistate::bounds(tree, g)).filter(|r| r.2 < 768.0).map(|r| r.2).fold(f32::NAN, f32::max);
+                            let fx = found.iter().filter_map(|&f| column(tree, uistate::parent(f))).fold(f32::NAN, f32::max);
                             if !fx.is_nan() && px >= fx {
                                 s.queue.push_back("cross");
                                 s.across = Some((found.iter().map(|&f| uistate::parent(f)).collect(), Instant::now() + Duration::from_millis(900)));
@@ -925,6 +1037,19 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
         pump(s);
         return false;
     }
+    // The value the button holds, as long as its item is the selected one.
+    if let Some(mut d) = s.drag.take().filter(|d| found.contains(&d.item)) {
+        let through = input::quiet_through(if d.arrow.is_some() { 0 } else { 4 });
+        let (press, on) = d.on(&value_parts(tree, d.item), pos, HELD.load(Relaxed), through, Instant::now());
+        s.drag = on.then_some(d);
+        if let Some(name) = press {
+            // (One press a step, as short as the title sees it.)
+            let _ = input::press_quiet(name, Duration::from_millis(20));
+        }
+        if on {
+            return false;
+        }
+    }
     // Toward the target, one press at a time, from its list's selected item.
     if let Some(t) = s.target {
         let group = s.target_group;
@@ -935,7 +1060,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
                 *DIRECT.lock() = None;
                 s.next_press = s.next_press.min(Instant::now() + Duration::from_millis(40));
                 if std::mem::take(&mut s.click) {
-                    s.queue.push_back(pos.and_then(|p| value_side(tree, t, p)).unwrap_or("cross"));
+                    clicked(s, tree, t, pos);
                     pump(s);
                 }
             }
@@ -1011,9 +1136,20 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
     false
 }
 
+/// A click on the selected item: a step of its value, or Cross; the button held down goes on with the value.
+fn clicked(s: &mut State, tree: &uistate::Tree, item: u64, pos: Option<(f32, f32)>) {
+    let (press, drag) = pos.map_or((Some("cross"), None), |p| take_hold(tree, item, p));
+    if s.logged < 60 {
+        s.logged += 1;
+        crate::info!("pointer: click on the selected item {item:#x}: {}", press.unwrap_or("its slider"));
+    }
+    s.queue.extend(press);
+    s.drag = drag;
+}
+
 /// The next queued press, when its turn has come.
 fn pump(s: &mut State) {
-    if Instant::now() >= s.next_press && Instant::now() >= s.hold_until {
+    if Instant::now() >= s.next_press && Instant::now() >= s.hold_until && input::quiet_through(0) {
         if let Some(name) = s.queue.pop_front() {
             press(name);
             s.next_press = Instant::now() + Duration::from_millis(110);
@@ -1024,4 +1160,71 @@ fn pump(s: &mut State) {
 fn press(name: &str) {
     // A pad press that does not make the pad the device in use.
     let _ = input::press_quiet(name, Duration::from_millis(60));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BAR: Rect = (1000.0, 500.0, 300.0, 8.0);
+    fn with_knob(x: f32) -> Vec<Rect> {
+        vec![BAR, (x - 12.0, 492.0, 24.0, 24.0)]
+    }
+
+    /// The knob goes to the pointer by the title's own steps and stays there, one press a step; it follows on while the button is down, and arrives when it was let go before.
+    #[test]
+    fn a_held_slider_goes_to_the_pointer() {
+        let t0 = Instant::now();
+        let ms = |k: u64| t0 + Duration::from_millis(k);
+        let (mut knob, mut pressed, mut presses) = (1030.0f32, None::<(u64, f32)>, 0);
+        let mut d = Drag { item: 1, arrow: None, next: t0, knob: (knob, t0), from: knob, step: 0.0, stuck: 0 };
+        let mut at = (1212.0, 504.0);
+        let mut there = None;
+        for k in (0..3000).step_by(7) {
+            // (The title answers a press 40 ms later: ten steps of 30 units.)
+            if let Some((when, to)) = pressed.filter(|p| k >= p.0 + 40) {
+                let _ = when;
+                (knob, pressed) = (to, None);
+            }
+            let held = k < 1500;
+            let (press, on) = d.on(&with_knob(knob), Some(at), held, pressed.is_none(), ms(k));
+            if let Some(p) = press {
+                assert!(pressed.is_none(), "one at a time");
+                presses += 1;
+                pressed = Some((k, (knob + if p == "right" { 30.0 } else { -30.0 }).clamp(BAR.0, BAR.0 + BAR.2)));
+            }
+            if !on {
+                there = Some(k);
+                break;
+            }
+            if k == 994 {
+                assert_eq!((knob, presses), (1210.0, 6));
+                at = (900.0, 504.0);
+            }
+        }
+        assert_eq!((knob, there), (1000.0, Some(1505)));
+        assert_eq!(presses, 6 + 7);
+    }
+
+    /// Where the title takes no step (its end, a value that can't be changed now) it is given up.
+    #[test]
+    fn a_slider_that_stays_is_let_go() {
+        let t0 = Instant::now();
+        let mut d = Drag { item: 1, arrow: None, next: t0, knob: (1030.0, t0), from: 1030.0, step: 0.0, stuck: 0 };
+        let n = (0..2000).step_by(7).map(|k| d.on(&with_knob(1030.0), Some((1200.0, 504.0)), true, true, t0 + Duration::from_millis(k))).take_while(|r| r.1).filter(|r| r.0.is_some()).count();
+        assert_eq!(n, 3);
+    }
+
+    /// An arrow held goes on as long as the pointer is on it.
+    #[test]
+    fn a_held_arrow_goes_on() {
+        let parts = vec![(1000.0, 500.0, 20.0, 20.0), (1080.0, 500.0, 40.0, 20.0), (1200.0, 500.0, 20.0, 20.0)];
+        let t0 = Instant::now();
+        assert_eq!((arrow_at(&parts, (1005.0, 510.0)), arrow_at(&parts, (1210.0, 510.0)), arrow_at(&parts, (700.0, 510.0))), (Some("left"), Some("right"), None));
+        let mut d = Drag { item: 1, arrow: Some("right"), next: t0 + HOLDS.0, knob: (0.0, t0), from: 0.0, step: 0.0, stuck: 0 };
+        let at = |k: u64| if k < 1000 { (1210.0, 510.0) } else { (1005.0, 510.0) };
+        let n = (0..1500).step_by(5).filter(|&k| d.on(&parts, Some(at(k)), true, true, t0 + Duration::from_millis(k)).0.is_some()).count();
+        assert_eq!(n, 7);
+        assert!(!d.on(&parts, Some(at(0)), false, true, t0 + Duration::from_millis(1600)).1);
+    }
 }

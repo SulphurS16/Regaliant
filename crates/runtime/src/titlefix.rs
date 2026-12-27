@@ -46,6 +46,15 @@ static APPLIED: [std::sync::atomic::AtomicBool; FIXES.len()] = [const { std::syn
 /// nothing here: the title's batch culling stores compare ballots, which the
 /// shader translation now builds completely (STATUS: architecture).
 const FIXES: &[Fix] = &[
+    Fix {
+        name: "motion blur while the mouse turns the view",
+        offset: 0x9e7369,
+        from: (7, 0x59cc_9741_a319_5bd4),
+        change: Change::Insert { at: 0, code: crate::camhook::blur_code },
+        kind: "PC settings (Motion Blur)",
+        why: "a hand turns the view many times as fast as the stick can, and the whole picture was smeared as far as the blur goes",
+        only_with: None,
+    },
     // What the game takes for a frame of the console's where a number of its own doesn't stand alone (`bodies`, `rates`).
     Fix {
         name: "steps down at any frame rate",
@@ -478,6 +487,16 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::dispmode::hook_ui_canvas },
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the UI is laid out on a 3840x2160 canvas in modes 3-5",
+        only_with: None,
+    },
+    // ... and how many units high it is (ecx, 1080), as the title makes its interface (eboot+0xddeac0, called once): `push rbp; mov rbp,rsp; push r15`.
+    Fix {
+        name: "output size (UI units)",
+        offset: 0xddeac0,
+        from: (6, 0x82d7_5a35_aabe_38aa),
+        change: Change::Hook { at: 0, handler: crate::dispmode::hook_canvas_height },
+        kind: "PC settings (Aspect Ratio)",
+        why: "the UI's pages are 1920 units wide and lose their sides on a screen less wide than 16:9",
         only_with: None,
     },
     // The title menu's handler of a choice (eboot+0x7c9ae0): r12d the chosen item's hash, read

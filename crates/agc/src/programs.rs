@@ -22,7 +22,7 @@ use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{ImageDim, MrtSpec, NumClass, ResSpec, Spec, Stage, FORMAT_RT};
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
 
 /// So many of its first words tell of a program that the engine has it loaded (`loaded`: a guess for what is made first, no more).
@@ -521,7 +521,7 @@ pub(crate) fn shader_record(code: &[u32], rsrc2: u32, pixel: Option<&crate::draw
 }
 
 /// The number a drawing program is known by in pipelines: by its record, so the same at every start.
-fn number(record: &[u8]) -> u64 {
+pub(crate) fn number(record: &[u8]) -> u64 {
     digest(record) as u64 | 1
 }
 
@@ -550,7 +550,7 @@ fn read_shader(i: &mut In) -> Option<Drawing> {
     Some(Drawing { code: i.words()?, rsrc2, pixel, start, formats })
 }
 
-fn pipeline_record(k: &GfxKey) -> Vec<u8> {
+pub(crate) fn pipeline_record(k: &GfxKey) -> Vec<u8> {
     let mut o = Out::default();
     o.u32(PIPELINE);
     o.u64(k.vs);
@@ -580,12 +580,13 @@ fn weight(r: &[u8]) -> u64 {
 
 /// What the driver's compiler may hold at most while it makes a record's thing, in MiB; 0: too little to count. (Measured on 2026-12-23, cold, each in a
 /// process of its own: AMD's driver 26.10.2 for an RX 6800 XT needs 0.3 to 0.7 GB for compute programs up to 12,000 words, up to 1.5 GB for those up to 14,000,
-/// and 0.6 to 4.8 GB and 15 to 50 s for the eight or nine above.)
-fn need(r: &[u8]) -> u64 {
+/// and 0.6 to 4.8 GB and 15 to 50 s for the eight or nine above. NVIDIA's 621.40 less, 2026-12-26: 0.3 to 0.5 GB, 1.3 to 2.1 for the largest. With AMD's numbers these were compiled there one after
+/// another, everything else waiting for them, ten minutes of a first start's sixteen.)
+fn need(r: &[u8], nvidia: bool) -> u64 {
     match (r.first().map(|&k| k as u32), r.len() / 4) {
-        (Some(COMPUTE), 14_001..) => 5000,
-        (Some(COMPUTE), 12_001..) => 1500,
-        (Some(COMPUTE), 2_001..) => 700,
+        (Some(COMPUTE), 14_001..) => if nvidia { 2100 } else { 5000 },
+        (Some(COMPUTE), 12_001..) => if nvidia { 900 } else { 1500 },
+        (Some(COMPUTE), 2_001..) => if nvidia { 400 } else { 700 },
         _ => 0,
     }
 }
@@ -628,6 +629,14 @@ impl Room {
     }
 }
 
+/// What of a bundle is made in case somebody draws or runs with it (`Programs::cases_of`).
+pub struct Cases {
+    /// About how long it takes, as `Programs::progress` counts.
+    pub weight: u64,
+    drawing: Vec<Vec<u8>>,
+    made: Vec<Vec<u8>>,
+}
+
 /// A record nothing can be made of: a compute program in groups of no threads (what was read of one of 1,024 until 2026-12-22).
 pub(crate) fn dead(r: &[u8]) -> bool {
     let at = |i: usize| r.get(4 * i..4 * i + 4) != Some(&[0; 4]);
@@ -646,7 +655,7 @@ fn covered(programs: &[Vec<u8>], pipelines: &[Vec<u8>]) -> std::collections::Has
     pipelines.iter().filter_map(|r| read_pipeline(&mut In(r.get(4..)?))).filter_map(|k| Some(GfxKey { vs: *general.get(&k.vs)?, ..k })).collect()
 }
 
-fn read_pipeline(i: &mut In) -> Option<GfxKey> {
+pub(crate) fn read_pipeline(i: &mut In) -> Option<GfxKey> {
     let (vs, ps, bits, a, b) = (i.u64()?, i.u64()?, i.u32()?, i.u32()?, i.u32()?);
     let mut k = GfxKey { vs, ps, topology: bits as u8, colors: [0; 8], blend: Default::default(), depth: (bits >> 8) as u8, clamp: bits >> 16 & 1 != 0, rect: (bits >> 17 & 1 != 0).then_some((a, b)) };
     for m in 0..8 {
@@ -788,6 +797,53 @@ pub fn digest_of(code: &[u32]) -> u128 {
     digest_words(code)
 }
 
+/// What the records of the store and the list hold of drawing programs, by what they are made of: what a file the engine reads is drawn with (`wake`).
+#[derive(Default)]
+struct Index {
+    /// A program's words (their digest): the numbers of what was made of it, for the facts and formats it was drawn with.
+    shaders: HashMap<u128, Vec<u64>>,
+    /// By the vertex program's number.
+    pipelines: HashMap<u64, Vec<GfxKey>>,
+}
+impl Index {
+    fn add(&mut self, r: &[u8]) {
+        let mut i = In(r);
+        match i.u32() {
+            Some(SHADER) => {
+                if let Some(p) = read_shader(&mut i) {
+                    let (l, n) = (self.shaders.entry(digest_words(&p.code)).or_default(), number(r));
+                    if !l.contains(&n) {
+                        l.push(n);
+                    }
+                }
+            }
+            Some(PIPELINE) => {
+                if let Some(k) = read_pipeline(&mut i) {
+                    let l = self.pipelines.entry(k.vs).or_default();
+                    if !l.contains(&k) {
+                        l.push(k);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    /// The pipelines of two of these programs.
+    fn of(&self, programs: &[u128]) -> Vec<GfxKey> {
+        let ids: std::collections::HashSet<u64> = programs.iter().filter_map(|d| self.shaders.get(d)).flatten().copied().collect();
+        ids.iter().filter_map(|v| self.pipelines.get(v)).flatten().filter(|k| k.ps == 0 || ids.contains(&k.ps)).copied().collect()
+    }
+}
+
+/// Files of programs the engine has read, in line: to be woken (each time one is read), and to be made in case (the first time).
+#[derive(Default)]
+struct Bundles {
+    wake: std::collections::VecDeque<Arc<Vec<u8>>>,
+    cases: std::collections::VecDeque<Arc<Vec<u8>>>,
+    seen: std::collections::HashSet<u128>,
+    threads: usize,
+}
+
 /// The programs the engine has made shader objects of so far, by their first words (`loaded`): what it can draw and dispatch with.
 static LOADED: Mutex<Option<std::collections::HashSet<[u32; KEY_WORDS]>>> = Mutex::new(None);
 
@@ -864,6 +920,21 @@ pub struct Programs {
     /// What each program and pipeline took to make (for tools): its kind (compute, vertex, pixel, pipeline), its number, words, microseconds
     /// translating and in the driver.
     pub took: Mutex<Vec<(&'static str, u64, u32, u64, u64)>>,
+    /// What may be wanted soon and nobody has met yet (`in_case`): bundles in line as they lie in their files, those looked at so far, and how many threads make them; the rules (`guess`); what of
+    /// it has been looked at. How many things were made so, how many of them were used then, microseconds they took.
+    cases: Mutex<Bundles>,
+    index: Mutex<Index>,
+    /// How many were taken from the disk before anybody asked (`wake`).
+    early: AtomicU64,
+    more_cases: Condvar,
+    rules: std::sync::OnceLock<Vec<crate::guess::Pass>>,
+    /// What a thread that makes things ahead does first (`calm`).
+    calm: std::sync::OnceLock<fn()>,
+    guessed: Mutex<std::collections::HashSet<u128>>,
+    /// Those on the list, made or not (`more`).
+    listed: Mutex<std::collections::HashSet<u128>>,
+    case_room: Room,
+    pub guesses: [AtomicU64; 3],
     /// The store, open for what is met first now, and what it holds (`digest`s of its records).
     store: Mutex<Option<std::fs::File>>,
     stored: Mutex<std::collections::HashSet<u128>>,
@@ -910,6 +981,16 @@ impl Programs {
             resting: Default::default(),
             woken: Default::default(),
             took: Mutex::default(),
+            cases: Mutex::default(),
+            index: Mutex::default(),
+            early: Default::default(),
+            more_cases: Condvar::new(),
+            rules: Default::default(),
+            calm: Default::default(),
+            guessed: Mutex::default(),
+            listed: Mutex::default(),
+            case_room: Room::default(),
+            guesses: Default::default(),
             store: Mutex::new(None),
             stored: Mutex::default(),
             made: Default::default(),
@@ -993,6 +1074,7 @@ impl Programs {
         };
         new.sort_by_key(|r| std::cmp::Reverse(weight(r)));
         let n = new.len();
+        self.listed.lock().extend(new.iter().map(|r| digest(r)));
         self.ahead(new, threads, "of the list the port brings", done);
         n
     }
@@ -1009,6 +1091,10 @@ impl Programs {
 
     fn ahead(self: &Arc<Self>, records: Vec<Vec<u8>>, threads: usize, whose: &'static str, done: impl FnOnce() + Send + 'static) {
         let n = records.len();
+        {
+            let mut g = self.index.lock();
+            records.iter().for_each(|r| g.add(r));
+        }
         self.warmed[1].fetch_add(n, Relaxed);
         self.weights[1].fetch_add(records.iter().map(|r| weight(r)).sum(), Relaxed);
         if n == 0 {
@@ -1023,7 +1109,12 @@ impl Programs {
         // (What draws were first drawn with until the program for their formats was there isn't needed again: made when it is met. Without such programs all of them are.)
         let before = pipelines.len();
         let covered = if self.fixes.load(Relaxed) == 0 { Default::default() } else { covered(&programs, &pipelines) };
-        pipelines.retain(|r| !read_pipeline(&mut In(&r[4..])).is_some_and(|k| covered.contains(&k)));
+        pipelines.retain(|r| {
+            let there = read_pipeline(&mut In(&r[4..])).is_some_and(|k| covered.contains(&k));
+            // (Nobody need make them in case they are wanted either.)
+            there.then(|| self.guessed.lock().insert(digest(r)));
+            !there
+        });
         // (Those that are kept first: the driver refuses them beside a compile of one of their programs, `Compiling`.)
         pipelines.sort_by_cached_key(|r| !self.made.get(digest(r)).is_some_and(|e| self.gpu.keeps(&e.name)));
         let left_out = before - pipelines.len();
@@ -1042,14 +1133,27 @@ impl Programs {
         });
         rest(&mut programs);
         rest(&mut pipelines);
+        // (The drawing programs first: translating them is quick, and a pipeline needs its two. Then the compute programs, the longest ones first, and the pipelines, which wait for none of those.)
+        let (shaders, compute): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| r.first() == Some(&(SHADER as u8)));
         // (Those whose compiling needs much memory by themselves: each begins when there is room for it, the others go on meanwhile.)
-        let (large, programs): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| need(r) > 0 && self.made.get(digest(r)).is_none());
+        let nvidia = self.gpu.caps.vendor == 0x10DE;
+        let (large, mut compute): (Vec<_>, Vec<_>) = compute.into_iter().partition(|r| need(r, nvidia) > 0 && self.made.get(digest(r)).is_none());
+        let by_length = |l: &mut Vec<Vec<u8>>| l.sort_by_key(|r| std::cmp::Reverse(weight(r)));
+        let mut large = large;
+        by_length(&mut large);
+        by_length(&mut compute);
+        let drawing = shaders.len();
+        let rest: Vec<Vec<u8>> = shaders.into_iter().chain(compute).chain(pipelines).collect();
         let large = (Mutex::new(large.into_iter().peekable()), Room::default());
-        let work = Arc::new((programs, pipelines, AtomicUsize::new(0), AtomicUsize::new(threads), std::sync::Barrier::new(threads), large));
+        // (How many drawing programs are still to make.)
+        let work = Arc::new((rest, AtomicUsize::new(0), AtomicUsize::new(threads), AtomicUsize::new(drawing), large));
         for _ in 0..threads {
             let (me, work, done) = (self.clone(), work.clone(), done.clone());
             std::thread::Builder::new().name("render-ahead".into()).spawn(move || {
-                let (programs, pipelines, next, left, all, (large, room)) = &*work;
+                if let Some(calm) = me.calm.get() {
+                    calm();
+                }
+                let (rest, next, left, drawing, (large, room)) = &*work;
                 let make = |r: &[u8]| {
                     if !me.stopped.load(Relaxed) {
                         me.make_record(r);
@@ -1060,38 +1164,33 @@ impl Programs {
                     me.warmed[0].fetch_add(1, Relaxed);
                     me.weights[0].fetch_add(weight(r), Relaxed);
                 };
-                let each = |l: &[Vec<u8>]| {
-                    while let Some(r) = l.get(next.fetch_add(1, Relaxed)) {
-                        make(r);
-                    }
-                };
                 loop {
                     let (there, stopped) = (me.left.get().map_or(u64::MAX, |f| f()), me.stopped.load(Relaxed));
                     let (one, more) = {
                         let mut g = large.lock();
-                        let one = if stopped { g.next() } else { g.next_if(|r| room.take(need(r), there)) };
+                        let one = if stopped { g.next() } else { g.next_if(|r| room.take(need(r, nvidia), there)) };
                         (one, g.peek().is_some())
                     };
                     if let Some(r) = one {
                         make(&r);
                         if !stopped {
-                            room.give_back(need(&r));
+                            room.give_back(need(&r, nvidia));
                         }
-                    } else if let Some(r) = programs.get(next.fetch_add(1, Relaxed)) {
+                    } else if let Some(r) = rest.get(next.fetch_add(1, Relaxed)) {
+                        let kind = r.first().map_or(0, |k| *k as u32);
+                        while kind == PIPELINE && drawing.load(Acquire) > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
                         make(r);
+                        if kind == SHADER {
+                            drawing.fetch_sub(1, Release);
+                        }
                     } else if more {
                         room.wait();
                     } else {
                         break;
                     }
                 }
-                // (A pipeline needs its programs: until the last of them is made. One begun before was passed over, and
-                // put into the store again when it was met.)
-                if all.wait().is_leader() {
-                    next.store(0, Relaxed);
-                }
-                all.wait();
-                each(pipelines);
                 if left.fetch_sub(1, Relaxed) == 1 {
                     gpu::say(0, &format!("programs: those {whose} made ahead in {:.1} s: {}", t.elapsed().as_secs_f64(), me.line()));
                     if let Some(f) = done.lock().take().filter(|_| !me.stopped.load(Relaxed)) {
@@ -1113,9 +1212,19 @@ impl Programs {
         if of == 0 { 1.0 } else { done as f64 / of as f64 }
     }
 
+    /// What is made ahead from here on is made by threads that call this first: to give way to the game.
+    pub fn calm(&self, by: fn()) {
+        let _ = self.calm.set(by);
+    }
+
     /// Nothing more is made ahead: what is under way ends, the rest is left to the next start.
     pub fn stop(&self) {
         self.stopped.store(true, Relaxed);
+    }
+
+    /// Whether that was said.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Relaxed)
     }
 
     /// Whether a compute program or a pipeline is finished on the disk, and is to stay there until it is wanted. (NVIDIA's driver keeps some 350 KB of the PC's memory for each one it has: 3 GB for the
@@ -1197,18 +1306,164 @@ impl Programs {
                     (g.get(&k.vs).cloned(), g.get(&k.ps).cloned())
                 };
                 if let (Some(vs), true) = (vs, k.ps == 0 || ps.is_some()) {
-                    let _ = self.pipeline(&k, &vs, ps.as_deref());
+                    let _ = self.pipeline_made(&k, &vs, ps.as_deref());
                 }
             }
             _ => {}
         }
     }
 
-    /// A record met for the first time, into the store.
-    fn met(&self, r: &[u8]) {
-        if !self.stored.lock().insert(digest(r)) {
+    /// The rules for programs nobody has met (`outline::passes`).
+    pub fn rules(&self, passes: Vec<crate::guess::Pass>) {
+        let _ = self.rules.set(passes);
+    }
+
+    /// The engine has read a bundle (a file of its programs, whole): what they may be used as (`guess::records`) is made on `threads` threads of its own, unless it is made already, so that nothing
+    /// stands still when somebody draws with it. It lies on the disk then, and comes into the store only once it is really used (`met`).
+    ///
+    /// What of it has been drawn or run with before, here or in a test run, is taken from the disk first (`wake`).
+    ///
+    /// Made only for as long as `now` says so: while a place loads. Beside the game it does more harm than good: whoever draws with something that is just being made waits for a thread nobody hurries, and
+    /// the driver has all compiling wait for each other. (In another port of the owner's 111 waits of 20 ms and more in its first session with, 6 without, 2026-12-26.)
+    pub fn in_case(self: &Arc<Self>, bundle: &[u8], threads: usize, calm: fn(), now: fn() -> bool) {
+        if self.rules.get().is_none() || self.dumping() || !self.rests {
             return;
         }
+        let mut g = self.cases.lock();
+        let b = Arc::new(bundle.to_vec());
+        if g.seen.insert(digest(bundle)) {
+            g.cases.push_back(b.clone());
+        }
+        g.wake.push_back(b);
+        while g.threads < threads {
+            g.threads += 1;
+            let me = self.clone();
+            let run = move || {
+                calm();
+                loop {
+                    let (b, wake) = {
+                        let mut g = me.cases.lock();
+                        loop {
+                            if let Some(b) = g.wake.pop_front() {
+                                break (b, true);
+                            }
+                            // (What is left waits for the next place; the launcher makes it too.)
+                            if now() && let Some(b) = g.cases.pop_front() {
+                                break (b, false);
+                            }
+                            if g.cases.is_empty() {
+                                me.more_cases.wait(&mut g);
+                            } else {
+                                me.more_cases.wait_for(&mut g, std::time::Duration::from_millis(250));
+                            }
+                        }
+                    };
+                    let Ok(l) = crate::bundles::read_bundle(&b) else { continue };
+                    if wake {
+                        me.wake(&l);
+                    } else if let Some(c) = me.cases_of(&l) {
+                        me.make_cases(&c, false, &|| !now());
+                    }
+                }
+            };
+            if std::thread::Builder::new().name("render-guess".into()).spawn(run).is_err() {
+                break;
+            }
+        }
+        drop(g);
+        self.more_cases.notify_one();
+    }
+    /// How many bundles are in line there.
+    pub fn cases(&self) -> usize {
+        self.cases.lock().cases.len()
+    }
+
+    /// What of a bundle has been drawn or run with before is taken from the disk, 1 ms each on a quiet PC: the first picture of a place asked for 200 to 430 of them at once, and stood for a third of a second to more than one
+    /// beside other games (2026-12-27). What the place doesn't use goes again (`sweep`).
+    fn wake(&self, bundle: &[crate::bundles::Program]) {
+        /// Not where the PC has less memory than this left, in MiB: each takes a third of one.
+        const LEAST: u64 = 3072;
+        if self.left.get().is_some_and(|f| f() < LEAST) {
+            return;
+        }
+        let (compute, drawing) = crate::guess::parts(bundle);
+        let compute: Vec<Vec<u8>> = {
+            let stored = self.stored.lock();
+            compute.into_iter().filter(|r| stored.contains(&digest(r))).collect()
+        };
+        let drawn: Vec<Vec<u8>> = self.index.lock().of(&drawing).iter().map(pipeline_record).collect();
+        for r in compute.iter().chain(&drawn).filter(|r| self.on_disk(r)) {
+            let before = self.woken[0].load(Relaxed);
+            self.make_record(r);
+            // (Not one that was there already: about, others wake some meanwhile.)
+            self.early.fetch_add((self.woken[0].load(Relaxed) != before) as u64, Relaxed);
+        }
+    }
+
+    /// What is to be made of one bundle: the drawing programs its pipelines are of, and those with its compute programs. None: nothing.
+    pub fn cases_of(&self, bundle: &[crate::bundles::Program]) -> Option<Cases> {
+        let l = crate::guess::records(bundle, self.rules.get().map_or(&[], |r| &r[..]));
+        let new: Vec<bool> = {
+            let (stored, g, listed) = (self.stored.lock(), self.guessed.lock(), self.listed.lock());
+            l.iter().map(|r| { let d = digest(r); !stored.contains(&d) && !g.contains(&d) && !listed.contains(&d) }).collect()
+        };
+        // (A pipeline of a program the store has needs it by its number all the same. Pipelines and compute programs that lie finished on the disk from an earlier session need nothing.)
+        let (drawing, rest): (Vec<_>, Vec<_>) = l.into_iter().zip(new).partition(|r| r.0.first() == Some(&(SHADER as u8)));
+        let made: Vec<Vec<u8>> = rest.into_iter().filter(|r| r.1 && !self.on_disk(&r.0)).map(|r| r.0).collect();
+        (!made.is_empty()).then(|| Cases { weight: made.iter().map(|r| weight(r)).sum(), drawing: drawing.into_iter().map(|r| r.0).collect(), made })
+    }
+    /// So much more is to be made: `progress` counts it. (For who makes them all, with `make_cases` `counted`.)
+    pub fn count_cases(&self, weight: u64) {
+        self.weights[1].fetch_add(weight, Relaxed);
+    }
+
+    /// One bundle's: its programs before the pipelines made of them, which name them; no more of it once `ends` says so.
+    pub fn make_cases(&self, c: &Cases, counted: bool, ends: &dyn Fn() -> bool) {
+        for r in &c.drawing {
+            self.make_record(r);
+        }
+        let nvidia = self.gpu.caps.vendor == 0x10DE;
+        for r in &c.made {
+            // (As many large ones beside each other as there is memory for.)
+            let n = need(r, nvidia);
+            loop {
+                if self.stopped.load(Relaxed) || ends() {
+                    return;
+                }
+                if self.case_room.take(n, self.left.get().map_or(u64::MAX, |f| f())) {
+                    break;
+                }
+                self.case_room.wait();
+            }
+            // (Somebody else may have it by now.)
+            let mine = self.guessed.lock().insert(digest(r));
+            let t = std::time::Instant::now();
+            if mine {
+                self.make_record(r);
+                self.rest(r);
+            }
+            self.case_room.give_back(n);
+            if counted {
+                self.weights[0].fetch_add(weight(r), Relaxed);
+            }
+            if !mine {
+                continue;
+            }
+            self.guesses[0].fetch_add(1, Relaxed);
+            self.guesses[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+
+    /// A record met for the first time, into the store.
+    fn met(&self, r: &[u8]) {
+        let d = digest(r);
+        if !self.stored.lock().insert(d) {
+            return;
+        }
+        if r.first() != Some(&(SHADER as u8)) && self.guessed.lock().contains(&d) {
+            self.guesses[1].fetch_add(1, Relaxed);
+        }
+        self.index.lock().add(r);
         if let Some(f) = self.store.lock().as_mut() {
             let mut o = Out::default();
             o.bytes(r);
@@ -1261,17 +1516,21 @@ impl Programs {
     /// The words of the program at `address`, to its end (its last instruction; all that can be read, at
     /// most `readable`, where it can't be decoded).
     pub(crate) fn code(address: u64, readable: usize, read: &dyn Fn(u64, &mut [u32]) -> bool) -> Vec<u32> {
-        // (Read in pieces, so that a program ending before an unreadable page is read whole.)
-        let mut code = vec![0u32; readable];
-        let mut got = 0;
-        while got < readable {
-            let k = (readable - got).min(4096);
-            if !read(address + 4 * got as u64, &mut code[got..got + k]) {
+        // (Read in pieces, so that a program ending before an unreadable page is read whole, and no further than to its end. Until 2026-12-27 all that could be read was, megabytes for some hundred
+        // words: the first picture of a place stood for a second and more.)
+        let (mut code, mut end) = (Vec::new(), rdna::End::default());
+        while code.len() < readable {
+            let got = code.len();
+            code.resize(got + (readable - got).min(if got == 0 { 1024 } else { 4096 }), 0u32);
+            if !read(address + 4 * got as u64, &mut code[got..]) {
+                code.truncate(got);
                 break;
             }
-            got += k;
+            if let Some(n) = end.find(&code) {
+                code.truncate(n);
+                return code;
+            }
         }
-        code.truncate(got);
         if let Some(end) = rdna::decode_program(&code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)) {
             code.truncate(end);
         }
@@ -1306,10 +1565,9 @@ impl Programs {
         }
         let r = compute_record(&code, threads, rsrc2);
         let d = digest(&r);
-        let (p, new) = self.compute_made.get(d, || self.compute_counted(address, &code, threads, rsrc2, Some(d)));
-        if new {
-            self.met(&r);
-        }
+        // (Made before by whoever makes things in case they are wanted: met all the same.)
+        let p = self.compute_made.get(d, || self.compute_counted(address, &code, threads, rsrc2, Some(d))).0;
+        self.met(&r);
         self.alike.fetch_add(before.is_some_and(|b| b.0.first == lies.first && !Arc::ptr_eq(&b.1, &p)) as u64, Relaxed);
         self.compute.lock().insert(key, (lies, p.clone()));
         p
@@ -1428,10 +1686,8 @@ impl Programs {
         }
         let code = Self::code(st.address, readable, read);
         let r = shader_record(&code, st.rsrc2, pixel, start, &Formats::default());
-        let (sh, new) = self.shader_made(&r, st.address, &Drawing { code, rsrc2: st.rsrc2, pixel: pixel.copied(), start, formats: Formats::default() });
-        if new {
-            self.met(&r);
-        }
+        let sh = self.shader_made(&r, st.address, &Drawing { code, rsrc2: st.rsrc2, pixel: pixel.copied(), start, formats: Formats::default() }).0;
+        self.met(&r);
         self.alike.fetch_add(before.is_some_and(|b| b.0.first == lies.first && !Arc::ptr_eq(&b.1, &sh)) as u64, Relaxed);
         self.shaders.lock().insert(key, (lies, sh.clone()));
         sh
@@ -1615,18 +1871,21 @@ impl Programs {
     /// The graphics pipeline of `vs` and `ps` with the fixed state `key` (made the first time; None:
     /// the device refused it, said once).
     pub fn pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Arc<Pipeline>, String> {
+        let p = self.pipeline_made(key, vs, ps);
+        self.met(&pipeline_record(key));
+        p
+    }
+    /// The same for whoever only makes it.
+    fn pipeline_made(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Arc<Pipeline>, String> {
         let mut why = "refused before".to_string();
-        let (p, new) = self.pipelines.get(*key, || match self.make_pipeline(key, vs, ps) {
+        let made = || match self.make_pipeline(key, vs, ps) {
             Ok(p) => Some(Arc::new(p)),
             Err(e) => {
                 why = e;
                 None
             }
-        });
-        if new {
-            self.met(&pipeline_record(key));
-        }
-        p.ok_or(why)
+        };
+        self.pipelines.get(*key, made).0.ok_or(why)
     }
 
     fn make_pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Pipeline, String> {
@@ -1732,8 +1991,12 @@ impl Programs {
         let w = |i: usize| self.woken[i].load(Relaxed);
         let (asked, waiting) = { let g = self.asked.lock(); (g.1.len(), g.0.len()) };
         format!(
-            "{} programs made, {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{}); {} came to lie where another had that begins with the same words, {} kept pipelines refused for good",
+            "{} programs made ({} in case they are wanted, {} of those used since, {:.1} s of their own threads, {} bundles in line), {} failed, {} vertex programs for their buffers' formats ({} pipelines of them asked for in play, {} still to make) ({} with their pipelines out of the store whole; {:.1} s translating, {:.1} s making pipelines, the longest {:.1} s{}); {} came to lie where another had that begins with the same words, {} kept pipelines refused for good",
             c(0),
+            self.guesses[0].load(Relaxed),
+            self.guesses[1].load(Relaxed),
+            self.guesses[2].load(Relaxed) as f64 / 1e6,
+            self.cases(),
             c(1),
             self.fixed.lock().len(),
             asked,
@@ -1742,7 +2005,7 @@ impl Programs {
             c(2) as f64 / 1e6,
             c(3) as f64 / 1e6,
             c(4) as f64 / 1e6,
-            if of > 0 { format!("; {done} of the store's {of} made ahead or finished on the disk, {} taken from there in {:.1} ms on the mean and {:.1} at the most, {} gone back; the engine has loaded {all} programs, {has} of the store's {} among them", w(0), w(1) as f64 / 1e3 / w(0).max(1) as f64, w(2) as f64 / 1e3, self.resting[1].load(Relaxed), self.firsts.lock().len()) } else { String::new() },
+            if of > 0 { format!("; {done} of the store's {of} made ahead or finished on the disk, {} taken from there in {:.1} ms on the mean and {:.1} at the most ({} as their file was read), {} gone back; the engine has loaded {all} programs, {has} of the store's {} among them", w(0), w(1) as f64 / 1e3 / w(0).max(1) as f64, w(2) as f64 / 1e3, self.early.load(Relaxed), self.resting[1].load(Relaxed), self.firsts.lock().len()) } else { String::new() },
             self.alike.load(Relaxed),
             self.gpu.refused()
         )
@@ -1856,6 +2119,24 @@ pub fn plain_spec(stage: Stage) -> Spec {
 mod tests {
     use super::*;
 
+    /// A file's drawing programs name the pipelines that were made of two of them, whatever formats the vertex program was made for.
+    #[test]
+    fn a_file_read_again_names_its_pipelines() {
+        let vs = |code: &[u32], formats: &[u32]| shader_record(code, 7, None, None, &Formats::of(formats));
+        let (a, b, a2, other) = (vs(&[1, 2, 3], &[]), vs(&[4, 5], &[]), vs(&[1, 2, 3], &[21]), vs(&[9], &[]));
+        assert_ne!(number(&a), number(&a2));
+        let key = |v: &[u8], p: Option<&[u8]>| GfxKey { vs: number(v), ps: p.map_or(0, number), ..read_pipeline(&mut In(&pipeline_record(&GfxKey { vs: 1, ps: 1, topology: 4, colors: [0; 8], blend: Default::default(), depth: 0, clamp: false, rect: None })[4..])).unwrap() };
+        let pipes = [key(&a, Some(&b)), key(&a2, Some(&b)), key(&a, None), key(&a, Some(&other)), key(&other, None)];
+        let mut x = Index::default();
+        for r in [&a, &b, &a2, &other, &a].into_iter().cloned().chain(pipes.iter().chain([&pipes[0]]).map(pipeline_record)) {
+            x.add(&r);
+        }
+        let mut l = x.of(&[digest_words(&[1, 2, 3]), digest_words(&[4, 5]), digest_words(&[77])]);
+        l.sort_by_key(|k| pipes.iter().position(|p| p == k));
+        assert_eq!(l, pipes[..3]);
+        assert!(x.of(&[digest_words(&[4, 5])]).is_empty());
+    }
+
     #[test]
     fn large_programs_beside_each_other_as_memory_allows() {
         let r = Room::default();
@@ -1870,7 +2151,8 @@ mod tests {
         r.give_back(5000);
         assert_eq!(*r.taken.lock(), (0, 0));
         let record = |words: usize| compute_record(&vec![0; words], [8, 8, 1], 0);
-        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w))), [0, 700, 1500, 5000]);
+        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w), false)), [0, 700, 1500, 5000]);
+        assert_eq!([500, 3000, 13_000, 15_000].map(|w| need(&record(w), true)), [0, 400, 900, 2100]);
     }
 
     #[test]

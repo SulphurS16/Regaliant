@@ -3,31 +3,35 @@
 Window Mode	Venstermodus
 Alt+Enter switches between a window and the whole screen.	Alt+Enter wisselt tussen venster en volledig scherm.
 Render Scale	Renderschaal
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Lager is sneller, hoger is scherper. Met DLSS, FSR of XeSS bepaalt Opschaling dit.
+Lower is faster. Higher is smoother.	Lager is sneller. Hoger is gladder.
 Anti-Aliasing	Anti-aliasing
-Smooths edges. DLSS, FSR and XeSS also upscale.	Maakt randen glad. DLSS, FSR en XeSS schalen ook op.
-Upscaling	Opschaling
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	Hoe groot DLSS, FSR en XeSS tekenen. Prestaties is sneller, Kwaliteit is scherper.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Maakt randen glad. DLSS, FSR en XeSS schalen ook op bij een lagere renderschaal.
 Frame Rate Limit	Beeldsnelheidslimiet
 The most frames per second.	Maximaal aantal beelden per seconde.
 Custom Frame Rate	Eigen beeldsnelheid
 The limit when Frame Rate Limit is set to Custom.	De limiet als Beeldsnelheidslimiet op Aangepast staat.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stopt tearing. Uit heeft de minste vertraging.
 Mouse Sensitivity	Muisgevoeligheid
 How fast the mouse turns the camera.	Hoe snel de muis de camera draait.
 Quality Preset	Kwaliteitsvoorinstelling
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Stelt details, schaduwen, filtering en schaal samen in. Hoog is zoals op de PS5.
+Sets filtering, shadows and detail together.	Stelt filtering, schaduwen en detail samen in.
 Field of View	Gezichtsveld
-How wide the camera sees. The game's own is 70.	Hoe breed de camera kijkt. Het spel zelf heeft 70.
+How much you see at once.	Hoeveel je tegelijk ziet.
 Camera Distance	Camera-afstand
 How far the camera stays behind you.	Hoe ver de camera achter je blijft.
 Geometry Detail	Geometriedetails
 How finely stone and walls are shaped.	Hoe fijn stenen en muren gevormd zijn.
 Shadow Distance	Schaduwafstand
-How far away the sun's shadows reach.	Hoe ver de schaduwen van de zon reiken.
+How far shadows reach.	Hoe ver schaduwen reiken.
+Detail Distance	Detailafstand
+How far away models keep their detail.	Hoe ver modellen hun detail houden.
 Texture Filtering	Textuurfiltering
 Keeps textures sharp at an angle.	Houdt schuin geziene texturen scherp.
-Texture Detail	Textuurdetails
-How much video memory textures may use.	Hoeveel videogeheugen texturen mogen gebruiken.
+Texture Quality	Textuurkwaliteit
+Low needs less graphics memory.	Laag heeft minder grafisch geheugen nodig.
+Shadow Quality	Schaduwkwaliteit
+How sharp shadows are.	Hoe scherp schaduwen zijn.
 Sharpening	Verscherping
 Makes the picture crisper.	Maakt het beeld scherper.
 DLSS Model	DLSS-model
@@ -38,17 +42,17 @@ Frames In Between	Tussenbeelden
 Draws more frames for smoother motion when the card has time.	Tekent extra beelden voor vloeiender beweging als de kaart tijd heeft.
 Low Latency	Lage latentie
 Starts each frame as late as possible for faster response.	Begint elk beeld zo laat mogelijk voor snellere reactie.
-Motion Blur Fix	Bewegingsonscherpte
-No Blur keeps everything sharp while the camera moves.	Zonder onscherpte blijft alles scherp terwijl de camera beweegt.
+Motion Blur	Bewegingsonscherpte
+Blurs fast movement.	Vervaagt snelle bewegingen.
 Bloom	Bloom
 A glow around bright lights.	Een gloed rond felle lichten.
 Depth of Field	Scherptediepte
-Blurs what is out of focus in scenes.	Vervaagt in scènes wat buiten de focus valt.
+Blurs what is out of focus.	Vervaagt wat buiten de focus ligt.
 Vignette	Vignettering
 Darker corners of the picture.	Donkerdere hoeken van het beeld.
 Needs HDR turned on in the system.	HDR moet in het systeem aanstaan.
 Aspect Ratio	Beeldverhouding
-The shape of the picture, from the next start.	De vorm van het beeld, vanaf de volgende start.
+The shape of the picture.	De verhouding tussen breedte en hoogte.
 Monitor	Monitor
 The screen the game is on.	Het scherm waarop de game staat.
 Resolution	Resolutie
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Toont beeldsnelheid en meer in de h
 Invert Mouse Y	Muis Y omkeren
 Moving the mouse forward looks down.	Muis naar voren kijkt omlaag.
 Vertical Sensitivity	Verticale gevoeligheid
-How fast the mouse looks up and down, compared to left and right.	Hoe snel de muis omhoog en omlaag kijkt vergeleken met opzij.
+How fast the mouse turns the camera up and down.	Hoe snel de muis de camera omhoog en omlaag draait.
 Invert Mouse X	Muis X omkeren
-Moving the mouse left looks right.	Muis naar links kijkt naar rechts.
+Moving the mouse right looks left.	Muis naar rechts kijkt naar links.
 Menu & HUD Size	Menu- en HUD-grootte
 The size of the menus and the HUD.	De grootte van de menu's en de HUD.
 HUD Edge Distance	HUD-randafstand
 How far the HUD stays from the screen's edges.	Hoe ver de HUD van de schermranden blijft.
 HUD Width	HUD-breedte
-Where the HUD sits on wide screens, from the next start.	Waar de HUD op brede schermen staat, vanaf de volgende start.
+Where the HUD sits on wide screens.	Waar de HUD staat op brede schermen.
 Button Prompts	Knoppenpictogrammen
-The buttons the menus show. Automatic follows the last device used.	De knoppen in de menu's. Automatisch volgt het laatst gebruikte apparaat.
-Audio Output	Audio-uitvoer
+The buttons the game shows. Automatic follows the last device used.	De knoppen die het spel toont. Automatisch volgt het laatst gebruikte apparaat.
+Speaker Setup	Luidsprekers
 Automatic follows the audio device.	Automatisch volgt het audioapparaat.
 Audio Device	Audioapparaat
 The device that plays the sound.	Het apparaat dat het geluid afspeelt.
-Controller Speaker	Controllerluidspreker
-Plays what the controller's speaker would say with the other sound.	Speelt wat de luidspreker van de controller zou zeggen met het andere geluid.
+Controller Sounds	Controllergeluiden
+Plays the sounds of the PS5 controller's speaker.	Speelt de geluiden van de luidspreker van de PS5-controller.
 Mute in Background	Dempen op de achtergrond
 Mutes the game while another window is in front.	Geen geluid als een ander venster vooraan staat.
 Pause in Background	Pauze op de achtergrond
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Pauzeert als een ander venster
 Skip Intro Logos	Intrologo's overslaan
 Starts at the title screen.	Start bij het titelscherm.
 Language Region	Taalregio
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	De talen die de game aanbiedt, vanaf de volgende start. Azië heeft Thais, Koreaans en Chinees.
+The languages the game offers. Asia has Thai, Korean and Chinese.	De talen die de game aanbiedt. Azië heeft Thais, Koreaans en Chinees.
 Save Folder	Opslagmap
-Where your saves are kept, from the next start.	Waar je opslag staat, vanaf de volgende start.
+Where saves are kept.	Waar saves worden bewaard.
 Import PS5 Saves	PS5-opslag importeren
-Takes the saves in the PS5 Saves folder at the next start.	Neemt bij de volgende start de opslag uit de map PS5 Saves over.
+Takes the saves in the PS5 Saves folder.	Neemt de opslag uit de map PS5 Saves over.
+Needs a restart.	Herstart nodig.
 # What they can be set to
 Off	Uit
 On	Aan
+Fast	Snel
+Same	Gelijk
 Windowed	In venster
 Borderless	Randloos
 Fullscreen	Volledig scherm
 Visual Mode	Visuele modus
-Quality	Kwaliteit
-Balanced	Gebalanceerd
-Performance	Prestaties
-Ultra Performance	Hoogste prestaties
-Display Rate	Schermsnelheid
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (native)
+{} % (Ultra Quality)	{} % (ultrakwaliteit)
+{} % (Quality)	{} % (kwaliteit)
+{} % (Balanced)	{} % (gebalanceerd)
+{} % (Performance)	{} % (prestaties)
+{} % (Ultra Performance)	{} % (ultraprestaties)
+Game's Filter	Filter van de game
+Display ({})	Scherm ({})
 Unlimited	Onbeperkt
 Custom	Aangepast
 Low	Laag
-Medium	Gemiddeld
-Standard	Normaal
 High	Hoog
-Very High	Zeer hoog
-Ultra	Ultra
+Max	Maximaal
 Full	Volledig
 Automatic	Automatisch
-Reduced	Verminderd
+Automatic ({})	Automatisch ({})
 Default	Standaard
-Game's Blur	Onscherpte van game
-Reduced Blur	Minder onscherpte
-No Blur	Geen onscherpte
 Small	Klein
 Full Width	Volle breedte
 Keyboard & Mouse	Toetsenbord en muis
@@ -129,19 +134,21 @@ Japan	Japan
 Asia	Azië
 Documents	Documenten
 Saved Games	Opgeslagen games
-Desktop	Bureaublad
 # The other rows of the game's pages
 Settings of the PC version.	Instellingen van de pc-versie.
-Graphics & Display	Graphics en beeld
-Quality, effects, HDR, aspect ratio and monitor.	Kwaliteit, effecten, HDR, beeldverhouding en monitor.
-Controls, Sound & Saves	Besturing, geluid, opslag
-Mouse, HUD, prompts, sound and saves.	Muis, HUD, knoppenpictogrammen, geluid en opslag.
+Frame rate, resolution, screen and window.	Beeldsnelheid, resolutie, scherm en venster.
+Quality, detail, shadows and the camera.	Kwaliteit, details, schaduwen en camera.
+Anti-aliasing, upscaling, HUD and menus.	Anti-aliasing, upscaling, HUD en menu's.
+Blur, glow and other effects.	Onscherpte, gloed en andere effecten.
+Mouse and button prompts.	Muis en knoppenpictogrammen.
+Sound, language and more.	Geluid, taal en meer.
+Save folder and PS5 saves.	Opslagmap en PS5-saves.
 Save and Quit to Desktop	Opslaan en naar bureaublad
 Saves the game and returns to the desktop.	Slaat de game op en gaat terug naar het bureaublad.
-Key Bindings	Toetsindeling
-The keys and mouse buttons for each action.	De toetsen en muisknoppen voor elke actie.
-Controller Bindings	Controllerindeling
-The controller buttons for each action.	De controllerknoppen voor elke actie.
+Rebind Keys	Toetsen instellen
+Choose an action, then press its new key or mouse button.	Kies een actie en druk op de nieuwe toets of muisknop.
+Rebind Controller	Controller instellen
+Choose an action, then press its new controller button.	Kies een actie en druk op de nieuwe controllerknop.
 Press Enter, then the new key or mouse button. Esc cancels.	Druk op Enter en dan op de nieuwe toets of muisknop. Esc annuleert.
 Press A or Cross, then the new button. Esc cancels.	Druk op A of kruis en dan op de nieuwe knop. Esc annuleert.
 Press a key...	Druk op een toets...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	De processor van deze pc is te oud 
 The game is already running.	De game draait al.
 Another program is in the way of the game. Close overlays and try again.	Een ander programma zit de game in de weg. Sluit overlays en probeer opnieuw.
 The graphics card can't be used. Restart the PC or update its driver.	De videokaart kan niet worden gebruikt. Start de pc opnieuw of werk het stuurprogramma bij.
-The game couldn't start. The logs show why.	De game kon niet starten. De logboeken tonen waarom.
+The game couldn't start. The logs show what happened.	Het spel kon niet starten. De logs tonen wat er gebeurde.
 The game stopped because of a fault. The logs show what happened.	De game is gestopt door een fout. De logboeken tonen wat er is gebeurd.
 The port can't write to its folder. The disk may be full.	De port kan niet in zijn map schrijven. Misschien is de schijf vol.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	De map {} is er niet. Sluit het station aan of kies een andere in de launcher.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Kies eerst de game in de launcher.
 {} is missing. Unzip the whole download again.	{} ontbreekt. Pak de hele download opnieuw uit.
 The port wasn't tested with this release, {}.	De port is niet getest met deze uitgave, {}.
 The game's program isn't the tested one. It may not work.	Het programma van de game is niet het geteste. Het werkt misschien niet.
-Shaders	Shaders
-Make Now	Nu maken
 Stop	Stoppen
 Checking...	Controleren...
-The shaders are ready.	De shaders zijn klaar.
-The game makes them at its start, or do it now.	De game maakt ze bij de start, of doe het nu.
+Preparing for your graphics card, {} %	Je videokaart wordt voorbereid, {} %
+Play now? The game may stutter until your graphics card is prepared.	Nu spelen? Het spel kan haperen tot je videokaart is voorbereid.
+Wait	Wachten
+Play Now	Nu spelen
+The game starts when your graphics card is prepared, {} %	Het spel start zodra je videokaart is voorbereid, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Het programma van de game is versie {}, de launcher {}. Pak de nieuwe versie opnieuw uit.
-Making the shaders, {} %	Shaders maken, {} %
-Making the shaders, {} %, {} min left	Shaders maken, {} %, nog {} min
 Stopping...	Stoppen...
-Stopped. The next time it goes on from there.	Gestopt. De volgende keer gaat het daar verder.
-Not all shaders could be made. The game makes the rest at its start.	Niet alle shaders konden worden gemaakt. De game maakt de rest bij de start.
-Press Play. The first start takes a few minutes.	Druk op Spelen. De eerste start duurt een paar minuten.
 Archive	Archief
 Compress...	Inpakken...
 A .zar file of the game takes a third less room.	Een .zar-bestand van de game neemt een derde minder ruimte in.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Gestopt. Er is geen archief bewaard.
 The archive can't be made. The disk may be full.	Het archief kan niet worden gemaakt. De schijf is misschien vol.
 There isn't enough room there.	Daar is niet genoeg ruimte.
 Safe Mode	Veilige modus
-Starts once with default settings, in a window.	Start één keer met standaardinstellingen, in een venster.
+Starts once in a window with default settings.	Start eenmaal in een venster met standaardinstellingen.
 Check for Updates	Controleren op updates
 Looks for a new version at every start.	Zoekt bij elke start naar een nieuwe versie.
 Desktop Shortcut	Snelkoppeling bureaublad
@@ -375,7 +378,6 @@ Reset	Herstellen
 Press the new key for {}. Escape keeps {}.	Druk op de nieuwe toets voor {}. Escape houdt {}.
 Press the new button for {}. Escape keeps {}.	Druk op de nieuwe knop voor {}. Escape houdt {}.
 All keys and buttons are back to default.	Alle toetsen en knoppen staan weer op standaard.
-Where your saves are kept.	Waar je opslag staat.
 Backup	Back-up
 Made	Gemaakt
 Why	Reden
@@ -403,7 +405,7 @@ There is no save in that folder.	Er staat geen opslag in die map.
 Not all saves could be imported.	Niet alle opslag kon worden geïmporteerd.
 The saves are imported.	De opslag is geïmporteerd.
 The saves are imported. The ones they replaced are backed up.	De opslag is geïmporteerd. Van wat is vervangen, is een back-up gemaakt.
-Put all settings and keys back to default?	Alle instellingen en toetsen terug naar standaard?
+Put all settings back to default?	Alle instellingen terug naar standaard?
 All settings are back to default.	Alle instellingen staan weer op standaard.
 The settings can't be read now.	De instellingen zijn nu niet te lezen.
 The settings can't be written. The disk may be full.	De instellingen kunnen niet worden opgeslagen. De schijf is misschien vol.

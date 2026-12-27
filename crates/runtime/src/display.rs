@@ -237,6 +237,11 @@ pub fn init(path: PathBuf) {
     let _ = LISTS.set(Lists { monitors: mons, resolutions, rates });
 }
 
+/// The game's screen's pictures a second (0: not known).
+pub fn rate() -> u32 {
+    target().and_then(|t| current_mode(&t.device)).map_or(0, |m| m.hz)
+}
+
 fn lists() -> Option<&'static Lists> {
     LISTS.get()
 }
@@ -249,7 +254,7 @@ fn short(s: &str, n: usize) -> String {
 pub fn monitor_options() -> Vec<String> {
     let l = lists().map(|l| l.monitors.as_slice()).unwrap_or(&[]);
     if l.is_empty() {
-        return vec!["Primary".into()];
+        return vec!["Automatic".into()];
     }
     // (The value column of the Graphics & Display list holds about 15 characters; one monitor
     // goes without its number.)
@@ -259,9 +264,9 @@ pub fn monitor_options() -> Vec<String> {
     l.iter().enumerate().map(|(i, m)| short(&format!("{}: {}", i + 1, m.name), 15)).collect()
 }
 
-/// The Resolution list's options: the desktop's, then the start monitor's resolutions.
+/// The Resolution list's options: the desktop's own, then the start monitor's resolutions.
 pub fn resolution_options() -> Vec<String> {
-    std::iter::once("Desktop".to_string()).chain(lists().map(|l| l.resolutions.as_slice()).unwrap_or(&[]).iter().map(|(w, h)| format!("{w} x {h}"))).collect()
+    std::iter::once("Automatic".to_string()).chain(lists().map(|l| l.resolutions.as_slice()).unwrap_or(&[]).iter().map(|(w, h)| format!("{w} x {h}"))).collect()
 }
 
 /// The Refresh Rate list's options: the desktop's (or the highest), then the rates.

@@ -29,7 +29,6 @@ pub enum For {
 /// The work of which only one is done at a time, as each of them needs the others to leave its files alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Doing {
-    Shaders,
     Compress,
     Move,
     /// The shaders of the version before, from another folder.
@@ -48,9 +47,11 @@ pub enum Told {
     Checked(Result<Answer, String>),
     /// Whether the game's own program is the one the port was made with.
     Tested(PathBuf, bool),
-    /// How far the work is, 0 to 1, and the minutes it may still take.
-    Far(f32, Option<u64>),
-    Made(Result<i32, String>),
+    /// How far the work is, 0 to 1.
+    Far(f32),
+    /// How far the shaders are, and that they aren't made any further: how it ended.
+    Preparing(f32),
+    Prepared(Result<i32, String>),
     Compressed(PathBuf, Result<(u64, u64), Failed>),
     Moved(Result<Moved, Failed>),
     Carried(Result<(), String>),
@@ -96,13 +97,14 @@ impl Work {
         std::thread::spawn(move || f(&tell));
     }
 
-    /// Starts the game; `Ended` comes when it has.
-    pub fn play(&self, p: &Paths, safe: bool) -> Result<(), String> {
+    /// Starts the game; `Ended` comes when it has. `at_once`: also where its shaders aren't made yet.
+    pub fn play(&self, p: &Paths, safe: bool, at_once: bool) -> Result<(), String> {
         let mut c = Command::new(dsconfig::paths::game_exe_in(&p.exe_dir));
-        c.current_dir(&p.exe_dir).args(safe.then_some("--safe-mode")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.current_dir(&p.exe_dir).args(safe.then_some("--safe-mode")).args(at_once.then_some("--at-once")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // (Tests hand the game more.)
         c.args(std::env::var("DS_LAUNCHER_ARGS").unwrap_or_default().split_whitespace());
         let mut child = c.spawn().map_err(|e| e.to_string())?;
+        crate::sys::let_in_front(child.id());
         self.on(move |t| t.tell(Told::Ended(child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32)));
         Ok(())
     }
@@ -130,16 +132,17 @@ impl Work {
             }
         });
     }
-    pub fn shaders(&self, p: &Paths, stop: Arc<AtomicBool>) {
+    /// Makes the shaders for this graphics card, until everything is there or it is asked to stop.
+    pub fn prepare(&self, p: &Paths, stop: Arc<AtomicBool>) {
         let p = p.clone();
-        self.on(move |t| t.tell(Told::Made(crate::shaders::make(&p, &|k, m| t.tell(Told::Far(k, m)), &stop))));
+        self.on(move |t| t.tell(Told::Prepared(crate::shaders::make(&p, &|k| t.tell(Told::Preparing(k)), &stop))));
     }
     pub fn compress(&self, from: &dsconfig::game::Game, to: &Path, stop: Arc<AtomicBool>) {
         let (from, to) = (from.clone(), to.to_path_buf());
         self.on(move |t| {
             // (Many threads count at once: each tells by itself.)
             let tell = std::sync::Mutex::new(t.clone());
-            let r = crate::game::compress(&from, &to, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k, None)), &stop);
+            let r = crate::game::compress(&from, &to, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k)), &stop);
             t.tell(Told::Compressed(to, r));
         });
     }
@@ -147,7 +150,7 @@ impl Work {
         let (p, picked) = (p.clone(), picked.to_path_buf());
         self.on(move |t| {
             let tell = std::sync::Mutex::new(t.clone());
-            let r = crate::cachemove::go(&p, &picked, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k, None)), &stop);
+            let r = crate::cachemove::go(&p, &picked, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k)), &stop);
             t.tell(Told::Moved(r));
         });
     }
@@ -157,14 +160,14 @@ impl Work {
             let far = |k: f32| {
                 if k - shown.get() >= 0.01 {
                     shown.set(k);
-                    t.tell(Told::Far(k, None));
+                    t.tell(Told::Far(k));
                 }
             };
             t.tell(Told::Carried(crate::carry::take_shaders(&from, &to, &far, &stop)));
         });
     }
     pub fn dlss(&self, folder: PathBuf) {
-        self.on(move |t| t.tell(Told::Dlss(crate::dlss::fetch(&folder, &|f| t.tell(Told::Far(f, None))))));
+        self.on(move |t| t.tell(Told::Dlss(crate::dlss::fetch(&folder, &|f| t.tell(Told::Far(f))))));
     }
     pub fn release(&self, address: String) {
         self.on(move |t| t.tell(Told::Release(update::check(&address))));
@@ -172,7 +175,7 @@ impl Work {
     pub fn fetch(&self, p: &Paths, o: &Offer) {
         let (p, o) = (p.clone(), o.clone());
         self.on(move |t| {
-            let r = update::fetch(&p, &o, &|f| t.tell(Told::Far(f, None)));
+            let r = update::fetch(&p, &o, &|f| t.tell(Told::Far(f)));
             t.tell(Told::Fetched(o, r));
         });
     }

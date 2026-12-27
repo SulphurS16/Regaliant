@@ -3,31 +3,35 @@
 Window Mode	ウィンドウモード
 Alt+Enter switches between a window and the whole screen.	Alt+Enterでウィンドウと全画面を切り替えます。
 Render Scale	レンダースケール
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	低いほど速く、高いほど鮮明です。DLSS、FSR、XeSSではアップスケーリングの設定に従います。
+Lower is faster. Higher is smoother.	低いと高速、高いとなめらか。
 Anti-Aliasing	アンチエイリアス
-Smooths edges. DLSS, FSR and XeSS also upscale.	輪郭のギザギザを抑えます。DLSS、FSR、XeSSは拡大も行います。
-Upscaling	アップスケーリング
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS、FSR、XeSSの描画サイズ。パフォーマンスは速く、画質優先は鮮明です。
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	輪郭をなめらかにします。DLSS、FSR、XeSSは低いレンダースケールから拡大もします。
 Frame Rate Limit	フレームレート上限
 The most frames per second.	毎秒の最大フレーム数。
 Custom Frame Rate	カスタムフレームレート
 The limit when Frame Rate Limit is set to Custom.	フレームレート上限がカスタムのときの上限です。
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	ティアリングを防ぎます。OFFは遅延が最小です。
 Mouse Sensitivity	マウス感度
 How fast the mouse turns the camera.	マウスでカメラが回る速さ。
 Quality Preset	画質プリセット
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	細部、影、フィルタリング、スケールをまとめて設定します。高はPS5と同じです。
+Sets filtering, shadows and detail together.	フィルタリング、影、細部をまとめて設定します。
 Field of View	視野角
-How wide the camera sees. The game's own is 70.	カメラに映る広さ。ゲーム本来の値は70です。
+How much you see at once.	一度に見える範囲。
 Camera Distance	カメラの距離
 How far the camera stays behind you.	背後からのカメラの距離。
 Geometry Detail	ジオメトリの細かさ
 How finely stone and walls are shaped.	石や壁の形の細かさ。
 Shadow Distance	影の描画距離
-How far away the sun's shadows reach.	太陽の影が届く距離。
+How far shadows reach.	影が届く距離。
+Detail Distance	ディテール距離
+How far away models keep their detail.	モデルが細部を保つ距離。
 Texture Filtering	テクスチャフィルタリング
 Keeps textures sharp at an angle.	斜めのテクスチャも鮮明に保ちます。
-Texture Detail	テクスチャの細かさ
-How much video memory textures may use.	テクスチャに使えるビデオメモリの量。
+Texture Quality	テクスチャ品質
+Low needs less graphics memory.	低はグラフィックメモリの使用が減ります。
+Shadow Quality	影の品質
+How sharp shadows are.	影の鮮明さ。
 Sharpening	シャープネス
 Makes the picture crisper.	映像をくっきりさせます。
 DLSS Model	DLSSモデル
@@ -38,17 +42,17 @@ Frames In Between	中間フレーム
 Draws more frames for smoother motion when the card has time.	GPUに余裕があるとき、追加のフレームを描画して動きをなめらかにします。
 Low Latency	低遅延
 Starts each frame as late as possible for faster response.	各フレームの開始をできるだけ遅らせ、反応を速くします。
-Motion Blur Fix	モーションブラー調整
-No Blur keeps everything sharp while the camera moves.	ブラーなしでは、カメラが動いても鮮明なままです。
+Motion Blur	モーションブラー
+Blurs fast movement.	速い動きをぼかします。
 Bloom	ブルーム
 A glow around bright lights.	明るい光のまわりの輝き。
 Depth of Field	被写界深度
-Blurs what is out of focus in scenes.	場面でピントの外をぼかします。
+Blurs what is out of focus.	ピントの外をぼかします。
 Vignette	ビネット
 Darker corners of the picture.	画面の端を暗くします。
 Needs HDR turned on in the system.	システム側でHDRをONにしてください。
 Aspect Ratio	アスペクト比
-The shape of the picture, from the next start.	画面の形。次の起動から有効です。
+The shape of the picture.	映像の縦横比。
 Monitor	モニター
 The screen the game is on.	ゲームを表示する画面。
 Resolution	解像度
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	画面の端にフレームレー�
 Invert Mouse Y	マウス上下反転
 Moving the mouse forward looks down.	マウスを前に動かすと下を向きます。
 Vertical Sensitivity	上下の感度
-How fast the mouse looks up and down, compared to left and right.	左右に対する、マウスで上下を向く速さ。
+How fast the mouse turns the camera up and down.	マウスでカメラが上下する速さ。
 Invert Mouse X	マウス左右反転
-Moving the mouse left looks right.	マウスを左に動かすと右を向きます。
+Moving the mouse right looks left.	マウスを右に動かすと左を向きます。
 Menu & HUD Size	メニューとHUDの大きさ
 The size of the menus and the HUD.	メニューとHUDの大きさ。
 HUD Edge Distance	HUDの端からの距離
 How far the HUD stays from the screen's edges.	HUDを画面の端から離す量。
 HUD Width	HUDの幅
-Where the HUD sits on wide screens, from the next start.	ワイド画面でのHUDの位置。次の起動から有効です。
+Where the HUD sits on wide screens.	横長の画面でのHUDの位置。
 Button Prompts	ボタン表示
-The buttons the menus show. Automatic follows the last device used.	メニューに表示するボタン。自動は最後に使った機器に合わせます。
-Audio Output	音声出力
+The buttons the game shows. Automatic follows the last device used.	ゲームが表示するボタン。自動は最後に使った機器に合わせます。
+Speaker Setup	スピーカー構成
 Automatic follows the audio device.	自動は音声機器の設定に合わせます。
 Audio Device	音声デバイス
 The device that plays the sound.	音を出力する機器。
-Controller Speaker	コントローラースピーカー
-Plays what the controller's speaker would say with the other sound.	コントローラーのスピーカーの音を、ほかの音と一緒に再生します。
+Controller Sounds	コントローラーの音
+Plays the sounds of the PS5 controller's speaker.	PS5コントローラーのスピーカー音を再生します。
 Mute in Background	非アクティブ時に消音
 Mutes the game while another window is in front.	別のウィンドウが前面にある間はゲームを消音します。
 Pause in Background	非アクティブ時に一時停止
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	別のウィンドウが前面
 Skip Intro Logos	起動ロゴをスキップ
 Starts at the title screen.	タイトル画面から始めます。
 Language Region	言語の地域
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	ゲームで選べる言語。次の起動から有効です。アジアにはタイ語、韓国語、中国語があります。
+The languages the game offers. Asia has Thai, Korean and Chinese.	ゲームで選べる言語。アジアにはタイ語、韓国語、中国語があります。
 Save Folder	セーブ先フォルダ
-Where your saves are kept, from the next start.	セーブの保存先。次の起動から有効です。
+Where saves are kept.	セーブを保存する場所。
 Import PS5 Saves	PS5のセーブを取り込む
-Takes the saves in the PS5 Saves folder at the next start.	次の起動時に、PS5 Savesフォルダのセーブを取り込みます。
+Takes the saves in the PS5 Saves folder.	PS5 Savesフォルダのセーブを取り込みます。
+Needs a restart.	再起動が必要です。
 # What they can be set to
 Off	OFF
 On	ON
+Fast	高速
+Same	左右と同じ
 Windowed	ウィンドウ
 Borderless	ボーダーレス
 Fullscreen	フルスクリーン
 Visual Mode	ビジュアルモード
-Quality	画質優先
-Balanced	バランス
-Performance	パフォーマンス
-Ultra Performance	最高パフォーマンス
-Display Rate	画面に合わせる
+{} % (Supersampling)	{} %（スーパーサンプリング）
+{} % (Native)	{} %（ネイティブ）
+{} % (Ultra Quality)	{} %（最高品質）
+{} % (Quality)	{} %（品質）
+{} % (Balanced)	{} %（バランス）
+{} % (Performance)	{} %（パフォーマンス）
+{} % (Ultra Performance)	{} %（最高パフォーマンス）
+Game's Filter	ゲーム標準フィルター
+Display ({})	画面に合わせる（{}）
 Unlimited	無制限
 Custom	カスタム
 Low	低
-Medium	中
-Standard	標準
 High	高
-Very High	とても高い
-Ultra	最高
+Max	最高
 Full	フル
 Automatic	自動
-Reduced	低め
+Automatic ({})	自動（{}）
 Default	標準
-Game's Blur	ゲームのブラー
-Reduced Blur	ブラー弱め
-No Blur	ブラーなし
 Small	小
 Full Width	画面全幅
 Keyboard & Mouse	キーボードとマウス
@@ -129,19 +134,21 @@ Japan	日本
 Asia	アジア
 Documents	ドキュメント
 Saved Games	保存したゲーム
-Desktop	デスクトップ
 # The other rows of the game's pages
 Settings of the PC version.	PC版の設定。
-Graphics & Display	グラフィックと画面
-Quality, effects, HDR, aspect ratio and monitor.	画質、効果、HDR、アスペクト比、モニター。
-Controls, Sound & Saves	操作、音声、セーブ
-Mouse, HUD, prompts, sound and saves.	マウス、HUD、ボタン表示、音声、セーブ。
+Frame rate, resolution, screen and window.	フレームレート、解像度、画面とウィンドウ。
+Quality, detail, shadows and the camera.	画質、ディテール、影、カメラ。
+Anti-aliasing, upscaling, HUD and menus.	アンチエイリアス、アップスケーリング、HUDとメニュー。
+Blur, glow and other effects.	ブラー、輝きなどのエフェクト。
+Mouse and button prompts.	マウスとボタン表示。
+Sound, language and more.	サウンド、言語など。
+Save folder and PS5 saves.	セーブフォルダとPS5のセーブ。
 Save and Quit to Desktop	セーブしてデスクトップに戻る
 Saves the game and returns to the desktop.	ゲームをセーブしてデスクトップに戻ります。
-Key Bindings	キー設定
-The keys and mouse buttons for each action.	各アクションのキーとマウスボタン。
-Controller Bindings	コントローラー設定
-The controller buttons for each action.	各アクションのコントローラーのボタン。
+Rebind Keys	キー設定の変更
+Choose an action, then press its new key or mouse button.	操作を選び、新しいキーかマウスボタンを押します。
+Rebind Controller	コントローラ設定の変更
+Choose an action, then press its new controller button.	操作を選び、新しいコントローラーボタンを押してください。
 Press Enter, then the new key or mouse button. Esc cancels.	Enterを押してから、新しいキーかマウスボタンを押します。Escで取り消します。
 Press A or Cross, then the new button. Esc cancels.	Aか×を押してから、新しいボタンを押します。Escで取り消します。
 Press a key...	キーを押す...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	このPCのプロセッサは古す
 The game is already running.	ゲームはすでに実行中です。
 Another program is in the way of the game. Close overlays and try again.	他のプログラムがゲームを妨げています。オーバーレイを閉じて再試行してください。
 The graphics card can't be used. Restart the PC or update its driver.	グラフィックカードを使えません。PCを再起動するか、ドライバーを更新してください。
-The game couldn't start. The logs show why.	起動できませんでした。原因はログに記録されています。
+The game couldn't start. The logs show what happened.	ゲームを起動できませんでした。ログに原因があります。
 The game stopped because of a fault. The logs show what happened.	エラーによりゲームが停止しました。詳しくはログを確認してください。
 The port can't write to its folder. The disk may be full.	移植版のフォルダに書き込めません。ディスクの空き容量がない可能性があります。
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	フォルダ{}がありません。ドライブを接続するか、ランチャーで別の場所を選んでください。
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	先にランチャーでゲームを選�
 {} is missing. Unzip the whole download again.	{}がありません。ダウンロードしたファイルをもう一度すべて展開してください。
 The port wasn't tested with this release, {}.	移植版はこの版では確認されていません、{}。
 The game's program isn't the tested one. It may not work.	ゲームのプログラムが確認済みのものと違います。動かないことがあります。
-Shaders	シェーダー
-Make Now	今すぐ作る
 Stop	停止
 Checking...	確認中...
-The shaders are ready.	シェーダーの準備ができています。
-The game makes them at its start, or do it now.	起動時にゲームが作ります。今すぐ作ることもできます。
+Preparing for your graphics card, {} %	グラフィックカード用に準備中、{} %
+Play now? The game may stutter until your graphics card is prepared.	今すぐ遊びますか？準備が終わるまで動きが途切れることがあります。
+Wait	待つ
+Play Now	今すぐプレイ
+The game starts when your graphics card is prepared, {} %	グラフィックカードの準備が終わると始まります、{} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	ゲームのプログラムは{}、ランチャーは{}です。新しい版をもう一度展開してください。
-Making the shaders, {} %	シェーダーを作成中、{} %
-Making the shaders, {} %, {} min left	シェーダーを作成中、{} %、残り{}分
 Stopping...	停止中...
-Stopped. The next time it goes on from there.	停止しました。次回は続きから始めます。
-Not all shaders could be made. The game makes the rest at its start.	作れないシェーダーがありました。残りは起動時にゲームが作ります。
-Press Play. The first start takes a few minutes.	プレイを押してください。初回の起動は数分かかります。
 Archive	アーカイブ
 Compress...	圧縮...
 A .zar file of the game takes a third less room.	ゲームの.zarファイルは容量が3分の1ほど減ります。
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	停止しました。アーカイブは残して�
 The archive can't be made. The disk may be full.	アーカイブを作れません。ディスクがいっぱいの可能性があります。
 There isn't enough room there.	その場所には十分な空きがありません。
 Safe Mode	セーフモード
-Starts once with default settings, in a window.	標準の設定のウィンドウで一度だけ起動します。
+Starts once in a window with default settings.	初期設定のウィンドウで一度だけ起動します。
 Check for Updates	更新を確認
 Looks for a new version at every start.	起動のたびに新しい版を確認します。
 Desktop Shortcut	デスクトップショートカット
@@ -375,7 +378,6 @@ Reset	初期化
 Press the new key for {}. Escape keeps {}.	{}に割り当てる新しいキーを押してください。Escで{}のままにします。
 Press the new button for {}. Escape keeps {}.	{}に割り当てる新しいボタンを押してください。Escで{}のままにします。
 All keys and buttons are back to default.	すべてのキーとボタンを初期状態に戻しました。
-Where your saves are kept.	セーブの保存先。
 Backup	バックアップ
 Made	作成日時
 Why	理由
@@ -403,7 +405,7 @@ There is no save in that folder.	そのフォルダにセーブはありませ�
 Not all saves could be imported.	取り込めないセーブがありました。
 The saves are imported.	セーブを取り込みました。
 The saves are imported. The ones they replaced are backed up.	セーブを取り込みました。置き換えた分はバックアップしました。
-Put all settings and keys back to default?	すべての設定とキーを初期状態に戻しますか？
+Put all settings back to default?	すべての設定を初期状態に戻しますか？
 All settings are back to default.	すべての設定を初期状態に戻しました。
 The settings can't be read now.	今は設定を読み込めません。
 The settings can't be written. The disk may be full.	設定を書き込めません。ディスクがいっぱいの可能性があります。

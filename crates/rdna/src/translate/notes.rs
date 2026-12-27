@@ -1,5 +1,5 @@
-//! The notes that the game's programs which let particles be born or move them take for the pictures between two frames (docs/native/AGC.md, section 26; the idea is another port of the owner's
-//! port's, `crates/shaders/src/emit/moves.rs`: docs/PROVENANCE.md).
+//! The notes that the game's programs which let particles be born or move them take for the pictures between two frames (docs/native/AGC.md, section 26; the idea is another port of the owner's,
+//! `crates/shaders/src/emit/moves.rs`: docs/PROVENANCE.md).
 //!
 //! Each lane of such a program has one particle: it reads it as the frame before left it (one that is just born has nothing there), puts a record of it into the list all draws read, where it can be
 //! seen, and then the particle itself into the list the next frame reads. A record holds neither a speed nor the place before. So beside each record the program notes how far its particle

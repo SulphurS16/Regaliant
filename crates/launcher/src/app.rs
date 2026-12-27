@@ -21,7 +21,7 @@ use dsconfig::{exit, game::Game};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where the launcher leads.
 const LINKS: [(&str, &str); 1] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ")];
@@ -37,12 +37,18 @@ const KEYS: usize = 6;
 const GENERAL: usize = 7;
 const SAVES: usize = 8;
 
+/// The setting beside which a number of the player's own can be written.
+const LIMIT: &str = "FrameLimit";
+
 /// Where a page's controls begin, and how wide they can be.
 const LEFT: f32 = 16.0;
 const WIDE: f32 = 748.0;
 /// The lists beside their names.
 const LIST: (f32, f32) = (220.0, 340.0);
 const FIRST: f32 = 62.0;
+
+/// As long as it may stay open how much there is to prepare for the graphics card: the game's program is asked first, which opens a device for it. (With everything there it is known by then.)
+const A_MOMENT: Duration = Duration::from_millis(4000);
 
 /// What the window has to do for the launcher.
 #[derive(Debug, PartialEq)]
@@ -84,14 +90,14 @@ enum Then {
     Lost,
     /// The copy before this one still runs, and has things to take over.
     Again,
+    /// Play, though the shaders aren't made yet.
+    PlayNow,
 }
 
 /// What is being done, of which there is only one at a time.
 struct Job {
     what: Doing,
     far: f32,
-    /// The minutes it may still take.
-    left: Option<u64>,
     stop: Arc<AtomicBool>,
 }
 impl Job {
@@ -137,6 +143,14 @@ pub struct App {
     /// Its own program isn't the one the port was made with.
     other: bool,
     answer: Option<Result<Answer, String>>,
+    /// How far the shaders are that the game needs for this graphics card (1: play needs nothing more), since when they are made, and the word to stop.
+    preparing: Option<f32>,
+    since: Instant,
+    halt: Option<Arc<AtomicBool>>,
+    /// The game starts once they are there.
+    waits: bool,
+    /// When Play was pressed before it was known how much there is to make.
+    pressed: Option<Instant>,
     running: bool,
     job: Option<Job>,
     /// The launcher closes once what is being done has stopped.
@@ -165,8 +179,8 @@ impl App {
     pub fn new(paths: Paths, carried: Carried, own: PathBuf, work: Work) -> App {
         let mut a = App {
             launch: Launch::load(&paths), own, settings: Settings::default(), stamps: Vec::new(), unread: false, monitors: Vec::new(), choice: Choice::default(), resolutions: Vec::new(), rates: Vec::new(),
-            sound: sys::audio_devices(), device: String::new(), layout: Layout::read(bindings::DEFAULT).expect("the default keys"), layout_text: String::new(), tab: GAME, turned: false, chosen: None, game: None,
-            wrong: None, other: false, answer: None, running: false, job: None, closes: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), offer: None, ready: None,
+            sound: sys::audio_devices(), device: String::new(), layout: Layout::read(bindings::default_text()).expect("the default keys"), layout_text: String::new(), tab: GAME, turned: false, chosen: None, game: None,
+            wrong: None, other: false, answer: None, preparing: None, since: Instant::now(), halt: None, waits: false, pressed: None, running: false, job: None, closes: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), offer: None, ready: None,
             earlier: None, catching: None, work, acts: Vec::new(), paths,
         };
         let pc = game::this_pc().iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ");
@@ -309,9 +323,9 @@ impl App {
             self.choice = display::read_choice(&self.paths.display_file());
             self.modes();
             self.device = files::read_text(&self.paths.user.join("audio-device.txt")).ok().flatten().unwrap_or_default().trim().to_string();
-            self.layout_text = files::read_text(&self.paths.controls_file()).ok().flatten().unwrap_or_else(|| bindings::DEFAULT.to_string());
+            self.layout_text = files::read_text(&self.paths.controls_file()).ok().flatten().unwrap_or_else(|| bindings::default_text().to_string());
             // (A file with a line the game doesn't know: the game plays with its own keys then, and so they are shown.)
-            self.layout = Layout::read(&self.layout_text).or_else(|| Layout::read(bindings::DEFAULT)).expect("the default keys");
+            self.layout = Layout::read(&self.layout_text).or_else(|| Layout::read(bindings::default_text())).expect("the default keys");
             self.stamps = stamps;
         }
         self.backups = saves::backups(&self.save_folder());
@@ -357,29 +371,62 @@ impl App {
         self.paths.layout != Where::Dev
     }
 
-    /// Asks the game's program for its shaders.
+    /// Asks the game's program for its shaders. What is missing is made then.
     fn check(&mut self) {
-        self.answer = None;
+        (self.answer, self.preparing, self.since) = (None, None, Instant::now());
         if self.game.is_some() && !self.running && self.job.is_none() && dsconfig::paths::game_exe_in(&self.paths.exe_dir).is_file() {
             self.work.check(&self.paths);
         } else {
             self.answer = Some(Err(String::new()));
         }
     }
+    /// The game's files are right, and nobody else needs the graphics card: its driver gets to work while the player looks round.
+    fn prepare(&mut self) {
+        let Some(Ok(a)) = &self.answer else {
+            // (The game says itself what is wrong with the card.)
+            self.preparing = Some(1.0);
+            return;
+        };
+        // (All of them, not those alone that tests have met: an effect nobody has seen yet takes seconds, whenever it is.)
+        self.preparing = Some(if a.all || a.version != VERSION { 1.0 } else { 0.0 });
+        self.since = Instant::now();
+        if !a.all && a.version == VERSION && self.halt.is_none() && !self.running && self.job.is_none() {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.halt = Some(stop.clone());
+            self.work.prepare(&self.paths, stop);
+        }
+    }
+    /// Ends that, for whoever needs its files or the graphics card. (What is made by then is kept. `shaders::wait_check` waits for its end.)
+    fn leave_it(&mut self) {
+        if let Some(h) = self.halt.take() {
+            h.store(true, Relaxed);
+        }
+    }
+    /// How far it is, if it takes its time. (With everything there it is over at once.)
+    fn prepared(&self) -> Option<f32> {
+        self.preparing.filter(|p| *p < 1.0 && (self.waits || self.pressed.is_some() || self.since.elapsed() > Duration::from_millis(1500)))
+    }
 
     // ---- What comes from outside -------------------------------------------------------------------------------------------------------------------------
 
     fn begin(&mut self, what: Doing) -> Arc<AtomicBool> {
+        // (It reads the game's files or changes the port's own.)
+        if what != Doing::Dlss {
+            self.leave_it();
+        }
         let stop = Arc::new(AtomicBool::new(false));
-        self.job = Some(Job { what, far: 0.0, left: None, stop: stop.clone() });
+        self.job = Some(Job { what, far: 0.0, stop: stop.clone() });
         self.status = Default::default();
         stop
     }
     /// It is done, or has stopped. Whether the launcher closes now.
     fn end(&mut self) -> bool {
-        self.job = None;
+        let did = self.job.take().map(|j| j.what);
         if self.closes {
             self.acts.push(Act::Close);
+        } else if did.is_some_and(|d| d != Doing::Dlss) && !self.running {
+            // (What waited for it goes on.)
+            self.check();
         }
         self.closes
     }
@@ -401,35 +448,38 @@ impl App {
             Told::Ended(code) => self.ended(code),
             Told::Checked(r) => {
                 match &r {
-                    Ok(a) => log(&self.paths, &format!("the game's program {}, {}, shaders {}", a.version, a.card, if a.ready { "made" } else { "to be made" })),
+                    Ok(a) => log(&self.paths, &format!("the game's program {}, {}, shaders {}", a.version, a.card, if a.all { "made" } else if a.ready { "made but for the rare ones" } else { "to be made" })),
                     Err(e) => log(&self.paths, &format!("the game's program doesn't answer, {e}")),
                 }
                 self.answer = Some(r);
+                self.prepare();
+                self.go_on();
+            }
+            Told::Preparing(k) if self.halt.is_some() => {
+                self.preparing = Some(k.max(self.preparing.unwrap_or(0.0)));
+                self.go_on();
+            }
+            Told::Preparing(_) => {}
+            Told::Prepared(r) => {
+                log(&self.paths, &format!("shaders: ended, {r:?}"));
+                // (Asked to stop: somebody else goes on.)
+                if self.halt.take().is_some() {
+                    self.preparing = Some(1.0);
+                    if let (Some(Ok(a)), Ok(crate::shaders::DONE)) = (&mut self.answer, &r) {
+                        (a.ready, a.all) = (true, true);
+                    }
+                    self.go_on();
+                }
             }
             Told::Tested(p, same) => {
                 if self.game.as_ref().is_some_and(|g| g.app == p) {
                     self.other = !same;
                 }
             }
-            Told::Far(k, left) => {
+            Told::Far(k) => {
                 if let Some(j) = &mut self.job {
-                    (j.far, j.left) = (k, left);
+                    j.far = k;
                 }
-            }
-            Told::Made(r) => {
-                log(&self.paths, &format!("shaders: ended, {r:?}"));
-                if self.end() {
-                    return;
-                }
-                match r {
-                    Ok(shaders::DONE) => self.say("The shaders are ready."),
-                    // (The game that was started meanwhile goes on with them.)
-                    Ok(shaders::STOPPED) if self.running => {}
-                    Ok(shaders::STOPPED) => self.say("Stopped. The next time it goes on from there."),
-                    Ok(shaders::GAME_RUNS) => self.fail("Close the game first."),
-                    _ => self.fail("Not all shaders could be made. The game makes the rest at its start."),
-                }
-                self.check();
             }
             Told::Compressed(to, r) => {
                 if self.end() {
@@ -455,17 +505,13 @@ impl App {
                     }
                     Err(e) => self.failed("shaders and logs", e),
                 }
-                if !self.end() {
-                    self.check();
-                }
+                self.end();
             }
             Told::Carried(r) => {
                 if let Err(e) = r {
                     log(&self.paths, &format!("taking over: the shaders stay behind, {e}"));
                 }
-                if !self.end() {
-                    self.check();
-                }
+                self.end();
             }
             Told::Dlss(r) => {
                 match r {
@@ -506,6 +552,7 @@ impl App {
             Told::Installed(Ok(())) => self.acts.push(Act::Close),
             Told::Installed(Err(e)) => {
                 self.job = None;
+                self.check();
                 self.ready = None;
                 self.earlier = update::earlier(&self.paths);
                 self.failed("the update", e);
@@ -541,12 +588,42 @@ impl App {
         }
     }
 
+    /// Play was pressed.
     pub fn play(&mut self) {
         if !self.can_play() {
             return;
         }
+        match self.preparing {
+            Some(p) if p >= 1.0 => self.start(false),
+            // (Close to its end it isn't worth a question: the game waits for the rest.)
+            Some(p) if p >= 0.98 => self.wait_for_it(),
+            // (Right after the launcher opened nobody knows yet how much there is to do. With everything there that is over in a moment, and the game starts; else the player is asked.)
+            None if self.pressed.get_or_insert_with(Instant::now).elapsed() <= A_MOMENT => {}
+            _ => {
+                self.pressed = None;
+                self.ask = Some(Ask { text: t("Play now? The game may stutter until your graphics card is prepared."), buttons: vec!["Wait", "Play Now", "Cancel"], tick: None, then: Then::PlayNow });
+            }
+        }
+    }
+    fn wait_for_it(&mut self) {
+        (self.waits, self.pressed) = (true, None);
+        self.status = Default::default();
+    }
+    /// The shaders have got further: whoever waited for them plays.
+    fn go_on(&mut self) {
+        if self.waits && self.preparing.is_some_and(|p| p >= 1.0) {
+            self.start(false);
+        }
+    }
+    /// `at_once`: also where the shaders aren't made yet.
+    fn start(&mut self, at_once: bool) {
+        (self.waits, self.pressed) = (false, None);
+        if !self.can_play() {
+            return;
+        }
+        self.leave_it();
         let safe = self.launch.safe_mode;
-        match self.work.play(&self.paths, safe) {
+        match self.work.play(&self.paths, safe, at_once) {
             Ok(()) => {
                 self.running = true;
                 self.say("The game is running.");
@@ -564,8 +641,12 @@ impl App {
         }
     }
     fn can_play(&self) -> bool {
-        // (Shaders being made don't keep it: the game goes on with them itself. Files that are being replaced or moved do.)
-        !self.running && self.game.is_some() && dsconfig::paths::game_exe_in(&self.paths.exe_dir).is_file() && self.job.as_ref().is_none_or(|j| matches!(j.what, Doing::Shaders | Doing::Dlss))
+        // (Not while files are being replaced or moved.)
+        !self.running && self.game.is_some() && dsconfig::paths::game_exe_in(&self.paths.exe_dir).is_file() && self.job.as_ref().is_none_or(|j| j.what == Doing::Dlss)
+    }
+    /// Something moves by itself: another picture is wanted soon.
+    pub fn busy(&self) -> bool {
+        self.pressed.is_some() || self.preparing.is_some_and(|p| p < 1.0) && self.since.elapsed() < Duration::from_secs(3)
     }
     fn save_launch(&mut self) {
         if let Err(e) = self.launch.save(&self.paths) {
@@ -599,6 +680,7 @@ impl App {
 
     /// A folder or an archive with the game, or without.
     fn choose(&mut self, p: &Path) {
+        self.leave_it();
         let g = match dsconfig::game::check(p) {
             Ok(g) => g,
             Err(e) => {
@@ -703,31 +785,28 @@ impl App {
     fn list(&self, id: &str, kind: Kind) -> Option<List> {
         let now = self.settings.number(id);
         let plain = |names: Vec<String>, now: usize| Some(List { values: (0..names.len()).map(|i| i as f32).collect(), names, now });
+        let of = |l: Vec<(u32, String)>| Some(List { names: l.iter().map(|o| t(&o.1)).collect(), now: l.iter().position(|o| o.0 == now as u32).unwrap_or(0), values: l.iter().map(|o| o.0 as f32).collect() });
         match kind {
             Kind::Toggle(_) | Kind::Number(..) => None,
-            Kind::Choice(_, _) if id == "LowLatency" => {
+            Kind::Choice(..) if id == "LowLatency" => {
                 let maker = sys::gpu().map_or(0, |g| g.vendor);
                 let l = table::low_latency(maker == sys::VENDOR_NVIDIA, maker == sys::VENDOR_AMD);
-                plain(l.iter().map(|n| t(n)).collect(), (now as usize).min(l.len() - 1))
+                of(table::offered(l, now as u32))
             }
-            Kind::Choice(l, _) => plain(l.iter().map(|n| t(n)).collect(), now as usize),
-            Kind::Slider(from, to, _) => {
-                // (In tenths; and what it was set to in the game, where that is between them.)
-                let mut v: Vec<f32> = (0..=((to - from) * 10.0).round() as u32).map(|i| ((from * 10.0).round() + i as f32) / 10.0).collect();
-                if !v.iter().any(|x| (x - now).abs() < 0.005) {
-                    v.push(now);
-                    v.sort_by(f32::total_cmp);
+            Kind::Choice(l, _) => {
+                let mut l = table::offered(l, now as u32);
+                if id == LIMIT {
+                    // (With the screen's rate.)
+                    let hz = self.monitors.get(self.screen()).and_then(|m| display::current_mode(&m.device)).map_or(0, |m| m.hz);
+                    l.iter_mut().filter(|o| display::LIMITS.get(o.0 as usize) == Some(&0)).for_each(|o| o.1 = table::display_rate(hz));
                 }
-                let two = |x: f32| {
-                    let s = format!("{x:.2}");
-                    s.strip_suffix('0').unwrap_or(&s).to_string()
-                };
-                Some(List { names: v.iter().map(|x| two(*x)).collect(), now: v.iter().position(|x| (x - now).abs() < 0.005)?, values: v })
+                of(l)
             }
-            Kind::AntiAliasing => {
-                let l: Vec<(u32, &str)> = table::AA.iter().filter(|a| self.offers(a.0) || a.0 == now as u32).copied().collect();
-                Some(List { names: l.iter().map(|a| t(a.1)).collect(), now: l.iter().position(|a| a.0 == now as u32).unwrap_or(0), values: l.iter().map(|a| a.0 as f32).collect() })
+            Kind::Share(l, _) => {
+                let l = table::shares(l, now);
+                Some(List { names: l.iter().map(|o| o.1.clone()).collect(), now: l.iter().position(|o| (o.0 - now).abs() < 0.005)?, values: l.iter().map(|o| o.0).collect() })
             }
+            Kind::AntiAliasing => of(table::AA.iter().filter(|a| self.offers(a.0) || a.0 == now as u32).map(|a| (a.0, a.1.to_string())).collect()),
             Kind::Preset => {
                 // (Custom is what it is when it is none of them, not something to choose.)
                 let l: Vec<usize> = (0..table::PRESET_NAMES.len()).filter(|i| *i > 0 || now == 0.0).collect();
@@ -743,13 +822,15 @@ impl App {
             }
             Kind::Resolution => {
                 let at = self.choice.res.and_then(|r| self.resolutions.iter().position(|x| *x == r)).map_or(0, |i| i + 1);
-                plain(std::iter::once(t("Desktop")).chain(self.resolutions.iter().map(|(w, h)| format!("{w} x {h}"))).collect(), at)
+                let own = self.monitors.get(self.screen()).and_then(|m| display::current_mode(&m.device));
+                let own = own.map_or_else(|| t("Automatic"), |m| put("Automatic ({})", &[&format!("{} x {}", m.w, m.h)]));
+                plain(std::iter::once(own).chain(self.resolutions.iter().map(|(w, h)| format!("{w} x {h}"))).collect(), at)
             }
             Kind::RefreshRate => {
                 let at = self.rates.iter().position(|x| *x == self.choice.hz).map_or(0, |i| i + 1);
                 plain(std::iter::once(t("Automatic")).chain(self.rates.iter().map(|hz| format!("{hz} Hz"))).collect(), at)
             }
-            Kind::AudioDevice => plain(std::iter::once(t("Default")).chain(self.sound.iter().map(|d| d.1.clone())).collect(), self.sound.iter().position(|d| d.0 == self.device).map_or(0, |i| i + 1)),
+            Kind::AudioDevice => plain(std::iter::once(t("Automatic")).chain(self.sound.iter().map(|d| d.1.clone())).collect(), self.sound.iter().position(|d| d.0 == self.device).map_or(0, |i| i + 1)),
         }
     }
     /// The upscalers that can be had here: their makers' files are there, and for DLSS a card of NVIDIA's. (The game itself looks closer.)
@@ -759,6 +840,14 @@ impl App {
             2 => sys::gpu().is_ok_and(|g| g.vendor == sys::VENDOR_NVIDIA) && there(&[dlss::FILE]),
             3 => there(&["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]),
             4 => there(&["libxess.dll"]),
+            _ => true,
+        }
+    }
+    /// Whether a setting is of any use on this PC.
+    fn shows(&self, id: &str) -> bool {
+        match id {
+            "DlssModel" => self.offers(2),
+            "FrameGeneration" => ["nvngx_dlssg.dll", "amd_fidelityfx_framegeneration_vk.dll"].iter().any(|n| self.paths.upscalers().join(n).is_file()),
             _ => true,
         }
     }
@@ -801,11 +890,15 @@ impl App {
 
     /// Draws the window's picture and does what the player did in it. Whether another picture has to follow at once.
     pub fn draw(&mut self, mut ui: Ui) -> bool {
+        // (Pressed before it was known what there is to prepare.)
+        if self.pressed.is_some() {
+            if self.can_play() { self.play() } else { self.pressed = None }
+        }
         ui.deaf = self.ask.is_some() || self.catching.is_some();
         let names: Vec<String> = TABS.iter().map(|n| t(n)).collect();
         if let Some(n) = ui.tabs((12.0, 10.0, 756.0, 30.0), &names, self.tab) {
             (self.tab, self.custom_rate, self.turned) = (n, false, true);
-            if !self.running {
+            if !self.running && !self.waits {
                 self.status = Default::default();
             }
         }
@@ -832,10 +925,6 @@ impl App {
         let k = ((j.far * 100.0) as u32).to_string();
         Some(match j.what {
             _ if j.stopping() => t("Stopping..."),
-            Doing::Shaders => match j.left {
-                Some(m) => put("Making the shaders, {} %, {} min left", &[&k, &m.to_string()]),
-                None => put("Making the shaders, {} %", &[&k]),
-            },
             Doing::Compress => put("Making the archive, {} %", &[&k]),
             Doing::Move => put("Moving shaders and logs, {} %", &[&k]),
             Doing::Carry => put("Taking over the shaders, {} %", &[&k]),
@@ -855,6 +944,11 @@ impl App {
             (h.clone(), DIM)
         } else if let Some(far) = self.far() {
             (far, TEXT)
+        } else if let Some(p) = self.prepared().filter(|_| self.waits || !self.status.1) {
+            let k = ((p * 100.0) as u32).to_string();
+            (put(if self.waits { "The game starts when your graphics card is prepared, {} %" } else { "Preparing for your graphics card, {} %" }, &[&k]), TEXT)
+        } else if self.pressed.is_some() {
+            (t("Checking..."), TEXT)
         } else if !self.status.0.is_empty() {
             (self.status.0.clone(), if self.status.1 { BAD } else { TEXT })
         } else if self.game.is_none() && self.tab != GAME {
@@ -862,8 +956,6 @@ impl App {
             (t("Choose the game on the Game page first."), TEXT)
         } else if let Some(o) = &self.offer {
             (put("Version {} is out.", &[&o.version]), TEXT)
-        } else if matches!(&self.answer, Some(Ok(a)) if !a.ready) {
-            (t("Press Play. The first start takes a few minutes."), TEXT)
         } else {
             (String::new(), TEXT)
         };
@@ -905,7 +997,7 @@ impl App {
     fn pressed(&mut self, k: &str) {
         match k {
             "play" => self.play(),
-            "reset" => self.ask = Some(Ask { text: t("Put all settings and keys back to default?"), buttons: vec!["Reset", "Cancel"], tick: None, then: Then::Reset }),
+            "reset" => self.ask = Some(Ask { text: t("Put all settings back to default?"), buttons: vec!["Reset", "Cancel"], tick: None, then: Then::Reset }),
             "logs" => self.logs(),
             "dlss" => self.ask = Some(Ask { text: t("Download DLSS from NVIDIA? By doing so you accept NVIDIA's license."), buttons: vec!["Download", "License", "Cancel"], tick: None, then: Then::Dlss }),
             "remove" => {
@@ -917,6 +1009,7 @@ impl App {
                 if sys::game_in(&self.paths.exe_dir) {
                     return self.fail("Close the game first.");
                 }
+                self.leave_it();
                 shaders::wait_check();
                 match update::go_back(&self.paths) {
                     Ok(()) => self.acts.push(Act::StartAgain),
@@ -994,6 +1087,11 @@ impl App {
     fn answered(&mut self, a: Ask, i: usize) {
         match (a.then, i) {
             (Then::Close, _) => self.acts.push(Act::Close),
+            (Then::PlayNow, 0) => {
+                self.wait_for_it();
+                self.go_on();
+            }
+            (Then::PlayNow, 1) => self.start(true),
             (Then::Again, 0) => self.acts.push(Act::StartAgain),
             (Then::Fault, 0) => self.logs(),
             (Then::Fault, 1) => self.acts.push(Act::Open(REPORTS.to_string())),
@@ -1049,6 +1147,7 @@ impl App {
             },
             (Then::Reset, 0) => self.reset(),
             (Then::Remove, 0) => {
+                self.leave_it();
                 shaders::wait_check();
                 let left = uninstall::perform(&self.paths, &uninstall::other_save_folders(&self.paths), a.tick.is_some_and(|t| t.1));
                 let text = if left.is_empty() { t("The port is removed.") } else { put("The port is removed. Delete what is left by hand. {}", &[&left.join(", ")]) };
@@ -1091,8 +1190,8 @@ impl App {
 
     /// A setting: a tick, or its name and what it is set to. How much further down the next one is.
     fn row(&mut self, ui: &mut Ui, y: f32, key: &'static str) -> f32 {
-        let Some(d) = table::def(key) else { return 0.0 };
-        let (help, name) = (t(d.help), t(d.label));
+        let Some(d) = table::def(key).filter(|_| !table::ELSEWHERE.contains(&key)) else { return 0.0 };
+        let (help, name) = (d.help(t), t(d.label));
         let Some(l) = self.list(key, d.kind) else {
             if let Some(on) = ui.check(id(key), (LEFT, y + 1.0, 540.0, 22.0), &name, self.settings.get(key) == 1, &help) {
                 self.settings.set(key, on as u32 as f32);
@@ -1103,12 +1202,12 @@ impl App {
         ui.label((LEFT, y, LIST.0 - LEFT - 8.0, 23.0), &name, TEXT);
         if let Some(i) = ui.combo(id(key), (LIST.0, y, LIST.1, 26.0), &l.names, l.now, &help) {
             self.pick(key, d.kind, i, l.values[i]);
-            if key == "FrameLimit" {
-                self.custom_rate = display::LIMITS[i].1 == display::CUSTOM;
+            if key == LIMIT {
+                self.custom_rate = display::LIMITS[i] == display::CUSTOM;
             }
         }
         // (A rate of the player's own.)
-        if key == "FrameLimit" && display::LIMITS[self.settings.get(key) as usize].1 == display::CUSTOM {
+        if key == LIMIT && display::LIMITS[self.settings.get(key) as usize] == display::CUSTOM {
             let (from, to, _) = display::NUMBERS;
             let help = put("Enter a number from {} to {}.", &[&from.to_string(), &to.to_string()]);
             let now = self.settings.get("FrameLimitNumber").to_string();
@@ -1124,7 +1223,6 @@ impl App {
                     None => self.status = (help, true),
                 }
             }
-            ui.label((LIST.0 + LIST.1 + 74.0, y, 60.0, 24.0), "FPS", TEXT);
         }
         40.0
     }
@@ -1187,9 +1285,10 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui, tab: usize) {
         let mut y = FIRST;
-        for k in PAGE_OF[tab].map_or(&[][..], |p| PAGES[p].ids) {
+        let rows: Vec<&'static str> = PAGE_OF[tab].map_or(&[][..], |p| PAGES[p].ids).iter().copied().filter(|k| self.shows(k)).collect();
+        for k in rows {
             // (A card that can do DLSS, without NVIDIA's files for it.)
-            if tab == IMAGE && *k == "AntiAliasing" && sys::gpu().is_ok_and(|g| g.vendor == sys::VENDOR_NVIDIA) && dlss::wanted(&self.paths.upscalers()) {
+            if tab == IMAGE && k == "AntiAliasing" && sys::gpu().is_ok_and(|g| g.vendor == sys::VENDOR_NVIDIA) && dlss::wanted(&self.paths.upscalers()) {
                 let free = self.job.is_none() && !self.running;
                 if self.buttons(ui, LIST.0 + LIST.1 + 12.0, y - 3.0, &[("dlss", t("Download DLSS") + "...", free)]).is_some() {
                     self.pressed("dlss");
@@ -1252,19 +1351,9 @@ impl App {
         }
         y += 14.0;
         if self.game.is_some() {
-            let stands = match &self.answer {
-                None => t("Checking..."),
-                Some(Ok(a)) if a.version != VERSION => put("The game's program is version {}, the launcher {}. Unzip the new version again.", &[&a.version, VERSION]),
-                Some(Ok(a)) if a.ready => t("The shaders are ready."),
-                Some(Ok(_)) => t("The game makes them at its start, or do it now."),
-                Some(Err(_)) => String::new(),
-            };
-            let makes = free && matches!(&self.answer, Some(Ok(a)) if !a.ready && a.version == VERSION);
-            if self.work_row(ui, y, Doing::Shaders, "Shaders", &stands, "Make Now", makes) {
-                let stop = self.begin(Doing::Shaders);
-                self.work.shaders(&self.paths, stop);
+            if let Some(Ok(a)) = self.answer.as_ref().filter(|a| a.as_ref().is_ok_and(|a| a.version != VERSION)) {
+                y = ui.paragraph(LEFT, y - 12.0, WIDE, &put("The game's program is version {}, the launcher {}. Unzip the new version again.", &[&a.version, VERSION]), BAD) + 14.0;
             }
-            y += 34.0;
             if let Some(from) = self.game.as_ref().filter(|g| !g.source.is_archive()).map(|g| g.app.clone()) {
                 if self.work_row(ui, y, Doing::Compress, "Archive", &t("A .zar file of the game takes a third less room."), "Compress...", free) {
                     self.acts.push(Act::Pick(For::Compress, Some(game::archive_of(&from))));
@@ -1273,7 +1362,7 @@ impl App {
             }
         }
         y += 8.0;
-        if let Some(on) = self.switch(ui, y, "Safe Mode", self.launch.safe_mode, "Starts once with default settings, in a window.") {
+        if let Some(on) = self.switch(ui, y, "Safe Mode", self.launch.safe_mode, "Starts once in a window with default settings.") {
             self.launch.safe_mode = on;
             self.save_launch();
         }
@@ -1320,7 +1409,7 @@ impl App {
         // Where they are: one of the folders the game's own setting has, and its place.
         let d = table::def("SaveFolder").unwrap();
         let folder = self.save_folder();
-        let (name, help) = (t(d.label), t("Where your saves are kept."));
+        let (name, help) = (t(d.label), t("Where saves are kept."));
         let from = LEFT + (ui.width(&name) + 12.0).max(100.0);
         ui.label((LEFT, 64.0, from - LEFT, 24.0), &name, TEXT);
         if let Some(l) = self.list("SaveFolder", d.kind)
@@ -1410,7 +1499,7 @@ impl App {
                 self.write_keys();
             }
             Some(_) => {
-                self.layout = Layout::read(bindings::DEFAULT).expect("the default keys");
+                self.layout = Layout::read(bindings::default_text()).expect("the default keys");
                 self.write_keys();
                 self.say("All keys and buttons are back to default.");
             }
@@ -1466,8 +1555,9 @@ mod tests {
             // The settings: a name beside its list, a name beside its tick, what the lists have.
             for d in table::DEFS.iter().filter(|d| !table::ELSEWHERE.contains(&d.id)) {
                 fits(d.label, of(d.label), if matches!(d.kind, Kind::Toggle(_)) { 520.0 } else { LIST.0 - LEFT - 8.0 });
+                fits(d.help, wide(&d.help(|t| say(l, t))), WIDE);
                 if let Kind::Choice(v, _) = d.kind {
-                    v.iter().for_each(|v| fits(v, of(v), LIST.1 - 24.0));
+                    v.iter().for_each(|v| fits(v.1, of(v.1), LIST.1 - 24.0));
                 }
             }
             for (_, n) in ACTIONS.iter().chain(PAD_ACTIONS) {
@@ -1478,17 +1568,12 @@ mod tests {
                 fits(head, of(head), room - 13.0);
             }
             // Work: how it stands lies between its name and its button.
-            for (name, button, stands) in [
-                ("Shaders", "Make Now", &["Checking...", "The shaders are ready.", "The game makes them at its start, or do it now."][..]),
-                ("Archive", "Compress...", &["A .zar file of the game takes a third less room."][..]),
-            ] {
-                let room = LEFT + WIDE - (of(button) + 20.0).max(96.0) - LEFT - (of(name) + 12.0).max(100.0) - 8.0;
-                stands.iter().for_each(|s| fits(s, of(s), room));
-            }
+            let room = LEFT + WIDE - (of("Compress...") + 20.0).max(96.0) - LEFT - (of("Archive") + 12.0).max(100.0) - 8.0;
+            fits("the archive's line", of("A .zar file of the game takes a third less room."), room);
             // Every sentence but those that are only said where there is room for several lines.
             let several = [
                 "Choose the folder or .zar file with", "The game isn't in this", "The archive can't be read", "This is another game", "The folder {}", "The game's files are incomplete", "The graphics card can't be used", "The game's program is version",
-                "Make an archive", "Restore {}", "The archive is ready", "The launcher can't open", "The folder for shaders", "Download DLSS from", "Remove the port", "The port is removed", "{} is missing. Unzip", "Lower is faster",
+                "Make an archive", "Restore {}", "The archive is ready", "The launcher can't open", "The folder for shaders", "Download DLSS from", "Remove the port", "The port is removed", "{} is missing. Unzip", "Play now? The game may stutter",
             ];
             for t in known.iter().filter(|t| t.ends_with(['.', '?']) && !t.ends_with("...") && !several.iter().any(|s| t.starts_with(s))) {
                 fits(t, of(t), WIDE);

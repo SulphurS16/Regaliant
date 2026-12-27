@@ -3,31 +3,35 @@
 Window Mode	Fönsterläge
 Alt+Enter switches between a window and the whole screen.	Alt+Enter växlar mellan fönster och helskärm.
 Render Scale	Renderingsskala
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Lägre är snabbare, högre är skarpare. Med DLSS, FSR eller XeSS styr Uppskalning det.
+Lower is faster. Higher is smoother.	Lägre är snabbare. Högre är mjukare.
 Anti-Aliasing	Kantutjämning
-Smooths edges. DLSS, FSR and XeSS also upscale.	Jämnar ut kanter. DLSS, FSR och XeSS skalar också upp.
-Upscaling	Uppskalning
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	Hur stort DLSS, FSR och XeSS ritar. Prestanda är snabbare, Kvalitet är skarpare.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Jämnar kanter. DLSS, FSR och XeSS skalar även upp vid lägre renderingsskala.
 Frame Rate Limit	Gräns för bildfrekvens
 The most frames per second.	Högsta antal bilder per sekund.
 Custom Frame Rate	Egen bildfrekvens
 The limit when Frame Rate Limit is set to Custom.	Gränsen när Gräns för bildfrekvens är satt till Anpassad.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stoppar bildrivning. Av ger minst fördröjning.
 Mouse Sensitivity	Muskänslighet
 How fast the mouse turns the camera.	Hur snabbt musen vrider kameran.
 Quality Preset	Kvalitetsförval
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Ställer in detaljer, skuggor, filtrering och skala tillsammans. Hög är som på PS5.
+Sets filtering, shadows and detail together.	Ställer in filtrering, skuggor och detaljer ihop.
 Field of View	Synfält
-How wide the camera sees. The game's own is 70.	Hur brett kameran ser. Spelets eget är 70.
+How much you see at once.	Hur mycket du ser på en gång.
 Camera Distance	Kameraavstånd
 How far the camera stays behind you.	Hur långt bakom dig kameran håller sig.
 Geometry Detail	Geometridetaljer
 How finely stone and walls are shaped.	Hur fint sten och murar är formade.
 Shadow Distance	Skuggavstånd
-How far away the sun's shadows reach.	Hur långt solens skuggor når.
+How far shadows reach.	Hur långt skuggorna når.
+Detail Distance	Detaljavstånd
+How far away models keep their detail.	Hur långt bort modeller behåller detaljer.
 Texture Filtering	Texturfiltrering
 Keeps textures sharp at an angle.	Håller texturer skarpa i vinkel.
-Texture Detail	Texturdetaljer
-How much video memory textures may use.	Hur mycket grafikminne texturer får använda.
+Texture Quality	Texturkvalitet
+Low needs less graphics memory.	Låg kräver mindre grafikminne.
+Shadow Quality	Skuggkvalitet
+How sharp shadows are.	Hur skarpa skuggorna är.
 Sharpening	Skärpning
 Makes the picture crisper.	Gör bilden skarpare.
 DLSS Model	DLSS-modell
@@ -38,17 +42,17 @@ Frames In Between	Mellanbilder
 Draws more frames for smoother motion when the card has time.	Ritar fler bilder för mjukare rörelser när kortet hinner.
 Low Latency	Låg latens
 Starts each frame as late as possible for faster response.	Börjar varje bild så sent som möjligt för snabbare respons.
-Motion Blur Fix	Rörelseoskärpa
-No Blur keeps everything sharp while the camera moves.	Utan oskärpa är allt skarpt medan kameran rör sig.
+Motion Blur	Rörelseoskärpa
+Blurs fast movement.	Gör snabba rörelser oskarpa.
 Bloom	Bloom
 A glow around bright lights.	Ett sken kring starka ljus.
 Depth of Field	Skärpedjup
-Blurs what is out of focus in scenes.	Gör det som är ur fokus suddigt i scener.
+Blurs what is out of focus.	Gör det som är ur fokus oskarpt.
 Vignette	Vinjettering
 Darker corners of the picture.	Mörkare hörn i bilden.
 Needs HDR turned on in the system.	Kräver att HDR är på i systemet.
 Aspect Ratio	Bildförhållande
-The shape of the picture, from the next start.	Bildens form, från nästa start.
+The shape of the picture.	Bildens form.
 Monitor	Skärm
 The screen the game is on.	Skärmen som spelet visas på.
 Resolution	Upplösning
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Visar bildfrekvens med mera i hörn
 Invert Mouse Y	Invertera mus Y
 Moving the mouse forward looks down.	Musen framåt tittar neråt.
 Vertical Sensitivity	Lodrät känslighet
-How fast the mouse looks up and down, compared to left and right.	Hur snabbt musen tittar upp och ner jämfört med åt sidorna.
+How fast the mouse turns the camera up and down.	Hur snabbt musen vrider kameran upp och ner.
 Invert Mouse X	Invertera mus X
-Moving the mouse left looks right.	Musen åt vänster tittar åt höger.
+Moving the mouse right looks left.	Musen åt höger tittar åt vänster.
 Menu & HUD Size	Meny- och HUD-storlek
 The size of the menus and the HUD.	Storleken på menyer och HUD.
 HUD Edge Distance	HUD-kantavstånd
 How far the HUD stays from the screen's edges.	Hur långt HUD hålls från skärmens kanter.
 HUD Width	HUD-bredd
-Where the HUD sits on wide screens, from the next start.	Var HUD sitter på breda skärmar, från nästa start.
+Where the HUD sits on wide screens.	Var HUD ligger på breda skärmar.
 Button Prompts	Knappsymboler
-The buttons the menus show. Automatic follows the last device used.	Knapparna i menyerna. Automatiskt följer den senast använda enheten.
-Audio Output	Ljudutgång
+The buttons the game shows. Automatic follows the last device used.	Knapparna som spelet visar. Automatiskt följer den senast använda enheten.
+Speaker Setup	Högtalaruppsättning
 Automatic follows the audio device.	Automatiskt följer ljudenheten.
 Audio Device	Ljudenhet
 The device that plays the sound.	Enheten som spelar upp ljudet.
-Controller Speaker	Handkontrollens högtalare
-Plays what the controller's speaker would say with the other sound.	Spelar det som handkontrollens högtalare skulle säga med det övriga ljudet.
+Controller Sounds	Kontrolljud
+Plays the sounds of the PS5 controller's speaker.	Spelar ljuden från PS5-kontrollens högtalare.
 Mute in Background	Tyst i bakgrunden
 Mutes the game while another window is in front.	Tyst när ett annat fönster är överst.
 Pause in Background	Pausa i bakgrunden
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Pausar när ett annat fönster
 Skip Intro Logos	Hoppa över introloggor
 Starts at the title screen.	Startar vid titelskärmen.
 Language Region	Språkregion
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Språken som spelet erbjuder, från nästa start. Asien har thai, koreanska och kinesiska.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Språken som spelet erbjuder. Asien har thai, koreanska och kinesiska.
 Save Folder	Sparmapp
-Where your saves are kept, from the next start.	Var dina sparfiler ligger, från nästa start.
+Where saves are kept.	Var sparningarna finns.
 Import PS5 Saves	Hämta PS5-sparfiler
-Takes the saves in the PS5 Saves folder at the next start.	Hämtar sparfilerna i mappen PS5 Saves vid nästa start.
+Takes the saves in the PS5 Saves folder.	Hämtar sparfilerna i mappen PS5 Saves.
+Needs a restart.	Kräver omstart.
 # What they can be set to
 Off	Av
 On	På
+Fast	Snabb
+Same	Samma
 Windowed	I fönster
 Borderless	Kantlöst
 Fullscreen	Helskärm
 Visual Mode	Bildläge
-Quality	Kvalitet
-Balanced	Balanserad
-Performance	Prestanda
-Ultra Performance	Högsta prestanda
-Display Rate	Skärmens frekvens
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (inbyggd)
+{} % (Ultra Quality)	{} % (ultrakvalitet)
+{} % (Quality)	{} % (kvalitet)
+{} % (Balanced)	{} % (balanserad)
+{} % (Performance)	{} % (prestanda)
+{} % (Ultra Performance)	{} % (ultraprestanda)
+Game's Filter	Spelets filter
+Display ({})	Skärmens ({})
 Unlimited	Obegränsad
 Custom	Anpassad
 Low	Låg
-Medium	Medel
-Standard	Normal
 High	Hög
-Very High	Mycket hög
-Ultra	Ultra
+Max	Max
 Full	Fullständig
 Automatic	Automatiskt
-Reduced	Minskad
+Automatic ({})	Automatiskt ({})
 Default	Standard
-Game's Blur	Spelets oskärpa
-Reduced Blur	Mindre oskärpa
-No Blur	Ingen oskärpa
 Small	Liten
 Full Width	Full bredd
 Keyboard & Mouse	Tangentbord och mus
@@ -129,19 +134,21 @@ Japan	Japan
 Asia	Asien
 Documents	Dokument
 Saved Games	Sparade spel
-Desktop	Skrivbord
 # The other rows of the game's pages
 Settings of the PC version.	Inställningar för PC-versionen.
-Graphics & Display	Grafik och skärm
-Quality, effects, HDR, aspect ratio and monitor.	Kvalitet, effekter, HDR, bildförhållande och skärm.
-Controls, Sound & Saves	Styrning, ljud, sparfiler
-Mouse, HUD, prompts, sound and saves.	Mus, HUD, knappsymboler, ljud och sparfiler.
+Frame rate, resolution, screen and window.	Bildfrekvens, upplösning, skärm och fönster.
+Quality, detail, shadows and the camera.	Kvalitet, detaljer, skuggor och kamera.
+Anti-aliasing, upscaling, HUD and menus.	Kantutjämning, uppskalning, HUD och menyer.
+Blur, glow and other effects.	Oskärpa, sken och andra effekter.
+Mouse and button prompts.	Mus och knappsymboler.
+Sound, language and more.	Ljud, språk och mer.
+Save folder and PS5 saves.	Sparmapp och PS5-sparningar.
 Save and Quit to Desktop	Spara och gå till skrivbordet
 Saves the game and returns to the desktop.	Sparar spelet och återgår till skrivbordet.
-Key Bindings	Tangentbindningar
-The keys and mouse buttons for each action.	Tangenterna och musknapparna för varje handling.
-Controller Bindings	Handkontrollens knappar
-The controller buttons for each action.	Handkontrollens knappar för varje handling.
+Rebind Keys	Byt tangenter
+Choose an action, then press its new key or mouse button.	Välj en handling och tryck på ny tangent eller musknapp.
+Rebind Controller	Byt knappar på kontrollen
+Choose an action, then press its new controller button.	Välj en handling och tryck på ny knapp på kontrollen.
 Press Enter, then the new key or mouse button. Esc cancels.	Tryck på Enter och sedan den nya tangenten eller musknappen. Esc avbryter.
 Press A or Cross, then the new button. Esc cancels.	Tryck på A eller kryss och sedan den nya knappen. Esc avbryter.
 Press a key...	Välj tangent...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	Datorns processor är för gammal f
 The game is already running.	Spelet körs redan.
 Another program is in the way of the game. Close overlays and try again.	Ett annat program är i vägen. Stäng överlägg och försök igen.
 The graphics card can't be used. Restart the PC or update its driver.	Grafikkortet kan inte användas. Starta om datorn eller uppdatera drivrutinen.
-The game couldn't start. The logs show why.	Spelet kunde inte starta. Loggarna visar varför.
+The game couldn't start. The logs show what happened.	Spelet kunde inte starta. Loggarna visar vad som hände.
 The game stopped because of a fault. The logs show what happened.	Spelet stoppade på grund av ett fel. Loggarna visar vad som hände.
 The port can't write to its folder. The disk may be full.	Porten kan inte skriva till sin mapp. Disken kan vara full.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Mappen {} finns inte. Anslut dess enhet eller välj en annan i launchern.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Välj först spelet i launchern.
 {} is missing. Unzip the whole download again.	{} saknas. Packa upp hela nedladdningen igen.
 The port wasn't tested with this release, {}.	Porten har inte testats med den här utgåvan, {}.
 The game's program isn't the tested one. It may not work.	Spelets program är inte det testade. Det kanske inte fungerar.
-Shaders	Shaders
-Make Now	Skapa nu
 Stop	Stoppa
 Checking...	Kontrollerar...
-The shaders are ready.	Shaders är klara.
-The game makes them at its start, or do it now.	Spelet skapar dem vid start, eller gör det nu.
+Preparing for your graphics card, {} %	Förbereder ditt grafikkort, {} %
+Play now? The game may stutter until your graphics card is prepared.	Spela nu? Spelet kan hacka tills grafikkortet är förberett.
+Wait	Vänta
+Play Now	Spela nu
+The game starts when your graphics card is prepared, {} %	Spelet startar när grafikkortet är förberett, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Spelets program är version {}, launchern {}. Packa upp den nya versionen igen.
-Making the shaders, {} %	Skapar shaders, {} %
-Making the shaders, {} %, {} min left	Skapar shaders, {} %, {} min kvar
 Stopping...	Stoppar...
-Stopped. The next time it goes on from there.	Stoppat. Nästa gång fortsätter det därifrån.
-Not all shaders could be made. The game makes the rest at its start.	Alla shaders kunde inte skapas. Spelet skapar resten vid start.
-Press Play. The first start takes a few minutes.	Tryck på Spela. Första starten tar några minuter.
 Archive	Arkiv
 Compress...	Komprimera...
 A .zar file of the game takes a third less room.	En .zar-fil med spelet tar en tredjedel mindre plats.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Stoppat. Inget arkiv behölls.
 The archive can't be made. The disk may be full.	Arkivet kan inte skapas. Disken kan vara full.
 There isn't enough room there.	Det finns inte tillräckligt med plats där.
 Safe Mode	Felsäkert läge
-Starts once with default settings, in a window.	Startar en gång med standardinställningar, i ett fönster.
+Starts once in a window with default settings.	Startar en gång i ett fönster med standardinställningar.
 Check for Updates	Sök efter uppdateringar
 Looks for a new version at every start.	Letar efter en ny version vid varje start.
 Desktop Shortcut	Genväg på skrivbordet
@@ -375,7 +378,6 @@ Reset	Återställ
 Press the new key for {}. Escape keeps {}.	Tryck på ny tangent för {}. Escape behåller {}.
 Press the new button for {}. Escape keeps {}.	Tryck på ny knapp för {}. Escape behåller {}.
 All keys and buttons are back to default.	Alla tangenter och knappar är återställda.
-Where your saves are kept.	Var dina sparfiler ligger.
 Backup	Säkerhetskopia
 Made	Skapad
 Why	Orsak
@@ -403,7 +405,7 @@ There is no save in that folder.	Det finns ingen sparfil i den mappen.
 Not all saves could be imported.	Alla sparfiler kunde inte importeras.
 The saves are imported.	Sparfilerna är importerade.
 The saves are imported. The ones they replaced are backed up.	Sparfilerna är importerade. De som ersattes är säkerhetskopierade.
-Put all settings and keys back to default?	Återställa alla inställningar och tangenter till standard?
+Put all settings back to default?	Återställa alla inställningar till standard?
 All settings are back to default.	Alla inställningar är återställda till standard.
 The settings can't be read now.	Inställningarna kan inte läsas just nu.
 The settings can't be written. The disk may be full.	Inställningarna kan inte skrivas. Disken kan vara full.

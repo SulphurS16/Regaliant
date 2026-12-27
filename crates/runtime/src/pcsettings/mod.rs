@@ -26,6 +26,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use dsconfig::table::{self, Def, Kind};
 use dsconfig::words::{capitals, say};
 use value::{Body, Node, Payload, h};
 
@@ -47,11 +48,10 @@ pub enum ItemKind {
     /// Off and On (the title's own `BOOL_OFF` and `BOOL_ON` text, in every language), an int
     /// setting of 0 or 1: the title's choice item, whose value shows from the first frame.
     Toggle(bool),
-    /// Options and the default's index.
-    Choice(Vec<String>, u32),
-    Slider { min: f32, max: f32, default: f32 },
-    /// A whole number from one to another, each an option with this text after it. Kept as the number.
-    Number { min: u32, max: u32, default: u32, unit: &'static str },
+    /// One of what a setting of the port's table offers here (`offered`).
+    Offered(&'static Def),
+    /// A whole number from one to another, each an option. Kept as the number.
+    Number { min: u32, max: u32, default: u32 },
     /// A trophy's state (Locked, Unlocked: the port answers it live, changes are ignored).
     Status(u32),
     /// The trophies of a grade unlocked: "k / all" (live, read-only).
@@ -65,12 +65,44 @@ pub enum ItemKind {
     /// The monitor (0), fullscreen resolution (1) or refresh rate (2): lists made at the start
     /// (`crate::display`; live, kept in display.txt).
     Display(u8),
-    /// Anti-Aliasing: the title's TAA, Off, then the upscalers ready in this session (`aa_list`;
-    /// the choice kept by its code, `AA_*`).
-    AntiAliasing,
     /// The Quality Preset (`presets`): Custom and the presets as options (live: the preset the
     /// settings match; a change sets its settings).
     Preset(Vec<String>),
+}
+
+/// What a setting offers in this session: the numbers it is kept as (a share as a float's bits), and what the player reads of each. Made when the game's menu asks for it
+/// first: what the graphics card can do is known by then, and a value of the player's own stands among the others.
+pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
+    type List = &'static [(u32, String)];
+    static ALL: Mutex<std::collections::BTreeMap<&'static str, List>> = Mutex::new(std::collections::BTreeMap::new());
+    if let Some(l) = ALL.lock().get(d.id) {
+        return l;
+    }
+    let now = store::value(&d.key());
+    let mut l = match d.kind {
+        Kind::Choice(_, at) if d.id == "LowLatency" => {
+            let (reflex, anti_lag) = crate::latency::offers();
+            table::offered(table::low_latency(reflex, anti_lag), at)
+        }
+        Kind::Choice(l, at) => table::offered(l, now.unwrap_or(at)),
+        Kind::Share(l, at) => table::shares(l, now.map_or(at as f32 / 100.0, f32::from_bits)).into_iter().map(|(v, n)| (v.to_bits(), n)).collect(),
+        Kind::AntiAliasing => aa_list().iter().map(|(c, n)| (*c, n.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    if d.id == "FrameLimit"
+        && let Some(o) = l.iter_mut().find(|o| dsconfig::display::LIMITS.get(o.0 as usize) == Some(&0))
+    {
+        o.1 = table::display_rate(crate::display::rate());
+    }
+    let l: List = l.leak();
+    // (While the menus are only looked at by the port itself, before there is a graphics card, nothing is kept.)
+    if d.id == "LowLatency" || d.kind == Kind::AntiAliasing {
+        if crate::render::gpu().is_none() {
+            return l;
+        }
+    }
+    ALL.lock().insert(d.id, l);
+    l
 }
 
 impl Item {
@@ -85,21 +117,20 @@ impl Item {
         let t = |s: &str| Some(say(language, s));
         match &self.kind {
             ItemKind::Toggle(_) => vec![("BOOL_OFF".into(), None), ("BOOL_ON".into(), None)],
-            ItemKind::Choice(opts, _) | ItemKind::Preset(opts) => opts.iter().enumerate().map(|(i, o)| (self.text_key(&format!("_{i}")), t(o))).collect(),
-            ItemKind::Slider { .. } => Vec::new(),
-            ItemKind::Number { min, max, unit, .. } => (*min..=*max).map(|n| (self.text_key(&format!("_{n}")), Some(format!("{n}{unit}")))).collect(),
+            ItemKind::Offered(d) => offered(d).iter().enumerate().map(|(i, o)| (self.text_key(&format!("_{i}")), t(&o.1))).collect(),
+            ItemKind::Preset(opts) => opts.iter().enumerate().map(|(i, o)| (self.text_key(&format!("_{i}")), t(o))).collect(),
+            ItemKind::Number { min, max, .. } => (*min..=*max).map(|n| (self.text_key(&format!("_{n}")), Some(n.to_string()))).collect(),
             ItemKind::Status(_) => vec![("PC_TROPHY_LOCKED".into(), t("Locked")), ("PC_TROPHY_UNLOCKED".into(), t("Unlocked"))],
             ItemKind::Count(g, all) => (0..=*all).map(|k| (format!("PC_TROPHY_COUNT_{g}_{k}"), Some(format!("{k} / {all}")))).collect(),
             ItemKind::Binding(_) => bindings::inputs().iter().enumerate().map(|(n, i)| (format!("PC_INPUT_{n}"), Some(bindings::label(*i, language)))).chain(std::iter::once(("PC_INPUT_PRESS".to_string(), t("Press a key...")))).collect(),
             ItemKind::PadBinding(_) => bindings::pad_options(language).into_iter().enumerate().map(|(n, label)| (format!("PC_PAD_{n}"), Some(label))).collect(),
-            ItemKind::AudioDevice => std::iter::once(("PC_AUDIODEVICE_0".to_string(), t("Default")))
+            ItemKind::AudioDevice => std::iter::once(("PC_AUDIODEVICE_0".to_string(), t("Automatic")))
                 .chain(crate::audio::output_devices().iter().enumerate().map(|(k, (_, name))| {
                     // Long device names shortened for the value column.
                     let short: String = if name.chars().count() > 26 { name.chars().take(23).collect::<String>() + "..." } else { name.clone() };
                     (format!("PC_AUDIODEVICE_{}", k + 1), Some(short))
                 }))
                 .collect(),
-            ItemKind::AntiAliasing => aa_list().iter().enumerate().map(|(n, (_, o))| (self.text_key(&format!("_{n}")), t(o))).collect(),
             ItemKind::Display(k) => {
                 let opts = match k {
                     // (A number and the screen's name.)
@@ -114,53 +145,66 @@ impl Item {
     fn def(&self) -> store::Def {
         let (kind, default, live) = match &self.kind {
             ItemKind::Toggle(on) => (store::Kind::Int, *on as u32, None),
-            ItemKind::Choice(_, d) => (store::Kind::Int, *d, None),
-            ItemKind::Slider { default, .. } => (store::Kind::Float, default.to_bits(), None),
-            ItemKind::Number { min, max, default, .. } => (store::Kind::Int, *default, Some(store::Live::Number(*min, *max))),
+            ItemKind::Offered(d) => {
+                let (kind, at) = match d.kind {
+                    Kind::Share(_, at) => (store::Kind::Float, (at as f32 / 100.0).to_bits()),
+                    Kind::Choice(_, at) => (store::Kind::Int, at),
+                    _ => (store::Kind::Int, 0),
+                };
+                (kind, at, Some(store::Live::Offered(d)))
+            }
+            ItemKind::Number { min, max, default } => (store::Kind::Int, *default, Some(store::Live::Number(*min, *max))),
             ItemKind::Status(id) => (store::Kind::Int, 0, Some(store::Live::Trophy(*id))),
             ItemKind::Count(g, _) => (store::Kind::Int, 0, Some(store::Live::Count(*g))),
             ItemKind::Binding(a) => (store::Kind::Int, 0, Some(store::Live::Binding(*a))),
             ItemKind::PadBinding(a) => (store::Kind::Int, 0, Some(store::Live::PadBinding(*a))),
             ItemKind::AudioDevice => (store::Kind::Int, 0, Some(store::Live::AudioDevice)),
             ItemKind::Display(k) => (store::Kind::Int, 0, Some(store::Live::Display(*k))),
-            ItemKind::AntiAliasing => (store::Kind::Int, AA_TAA, Some(store::Live::AntiAliasing)),
             ItemKind::Preset(_) => (store::Kind::Int, presets::DEFAULT, Some(store::Live::Preset)),
         };
         store::Def { name: self.key(), kind, default, live }
     }
+    /// How many options its row has, and which of them is the one it is at first. (None: neither is asked for.)
+    fn choices(&self) -> (u32, u32) {
+        match &self.kind {
+            ItemKind::Toggle(on) => (2, *on as u32),
+            ItemKind::Offered(d) => {
+                let (l, at) = (offered(d), self.def().default);
+                (l.len() as u32, l.iter().position(|o| o.0 == at).unwrap_or(0) as u32)
+            }
+            ItemKind::Number { min, max, default } => (max - min + 1, default - min),
+            ItemKind::Status(_) => (2, 0),
+            ItemKind::Count(_, all) => (all + 1, 0),
+            ItemKind::Binding(_) => (bindings::capture_option() + 1, 0),
+            ItemKind::PadBinding(_) => (bindings::pad_capture_option() + 1, 0),
+            ItemKind::AudioDevice => (crate::audio::output_devices().len() as u32 + 1, 0),
+            ItemKind::Display(k) => (match k {
+                0 => crate::display::monitor_options().len(),
+                1 => crate::display::resolution_options().len(),
+                _ => crate::display::refresh_options().len(),
+            } as u32, 0),
+            ItemKind::Preset(opts) => (opts.len() as u32, presets::DEFAULT),
+        }
+    }
 }
 
 pub use dsconfig::settings::SHARPNESS;
-pub use dsconfig::table::{RENDER_SCALES, UI_SIZES};
-
-/// The Upscaling modes' factors, the screen's size over the render size per side, x100 (the
-/// vendors' own: Native AA 1, Quality 1.5, Balanced 1.72, Performance 2, Ultra Performance 3).
-pub const UPSCALE_FACTORS: [u32; 5] = [100, 150, 172, 200, 300];
+/// Menu & HUD Size's percentages, by its numbers.
+pub const UI_SIZES: [u32; 4] = [100, 90, 80, 70];
 
 /// The rows the PC tab's page shows. More are reached but never drawn: the four list openers were on 2026-11-13, Save and Quit to
 /// Desktop on 2026-12-24.
 #[cfg(test)]
 const PAGE_ROWS: usize = 12;
 
-/// The PC tab's items, in order (each one works: what it changes is in `apply`): these, the openers of the Graphics & Display, Controls,
-/// Sound & Saves, Key Bindings and Controller Bindings lists, and Save and Quit to Desktop, no more than `PAGE_ROWS` together.
-pub fn items() -> Vec<Item> {
-    dsconfig::table::TAB.iter().map(|id| item(id)).collect()
-}
-
 /// A setting as an item of the menu. (Its names and texts, and what it can be, are in the table the launcher shows them from too, `dsconfig::table`.)
 fn item(id: &str) -> Item {
-    use dsconfig::table::{Kind, PRESET_NAMES, def};
-    let d = def(id).unwrap_or_else(|| panic!("no PC setting {id}"));
-    let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let d = table::def(id).unwrap_or_else(|| panic!("no PC setting {id}"));
     let kind = match d.kind {
         Kind::Toggle(on) => ItemKind::Toggle(on),
-        Kind::Choice(_, at) if d.id == "LowLatency" => ItemKind::Choice(names(dsconfig::table::low_latency(crate::latency::offers().0, crate::latency::offers().1)), at),
-        Kind::Choice(l, at) => ItemKind::Choice(names(l), at),
-        Kind::Slider(min, max, default) => ItemKind::Slider { min, max, default },
-        Kind::Number(min, max, default, unit) => ItemKind::Number { min, max, default, unit },
-        Kind::AntiAliasing => ItemKind::AntiAliasing,
-        Kind::Preset => ItemKind::Preset(names(&PRESET_NAMES)),
+        Kind::Choice(..) | Kind::Share(..) | Kind::AntiAliasing => ItemKind::Offered(d),
+        Kind::Number(min, max, default) => ItemKind::Number { min, max, default },
+        Kind::Preset => ItemKind::Preset(table::PRESET_NAMES.map(String::from).to_vec()),
         Kind::Monitor => ItemKind::Display(0),
         Kind::Resolution => ItemKind::Display(1),
         Kind::RefreshRate => ItemKind::Display(2),
@@ -169,17 +213,10 @@ fn item(id: &str) -> Item {
     Item { id: d.id.into(), label: d.label.into(), tooltip: d.help.into(), kind }
 }
 
-/// Shadow Distance's caps per option on the sun shadows' reach (`sunShadowMaxDistance`, in the
-/// title's units, metres; `None`: the title's own, 250 in World 1-1 with its last cascade ending
-/// at 100). At a heavy Castlewall view 60 runs x1.03, 40 x1.08 and 25 x1.11 (FINDINGS.md
-/// 2026-11-17 late night): the static items' draws into the cascades are the largest block of
-/// commands there.
-pub const SHADOW_REACH: [Option<f32>; 4] = [None, Some(60.0), Some(40.0), Some(25.0)];
-
-/// The Graphics & Display list's items (a scrolling list opened from the PC tab: `GRAPHICS_LIST`).
-pub fn graphics_items() -> Vec<Item> {
+/// The items of one of the table's pages.
+fn page_items(page: &table::Page) -> Vec<Item> {
     // (Frame Generation where a maker's library for it is there and the device can run it, DLSS Model where DLSS is.)
-    dsconfig::table::GRAPHICS
+    page.ids
         .iter()
         .filter(|id| **id != "FrameGeneration" || crate::render::generate::offers())
         .filter(|id| **id != "DlssModel" || crate::render::upscale::offers(crate::render::chosen::Kind::Dlss))
@@ -187,27 +224,35 @@ pub fn graphics_items() -> Vec<Item> {
         .collect()
 }
 
-/// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
-/// the Visual Mode's own; Low as the title's PS4 Pro config (misc/renderconfig_ps4_neo.txt),
-/// Standard to Very High as its PS5 modes', Ultra beyond them.
-pub const GEOMETRY_DETAIL: [Option<(f32, f32, f32)>; 6] =
-    [None, Some((5.0, 9.0, 0.05)), Some((8.0, 12.0, 0.04)), Some((13.0, 13.0, 0.04)), Some((18.0, 15.0, 0.02)), Some((24.0, 18.0, 0.015))];
-
-/// The Controls, Sound & Saves list's items (`GAME_LIST`).
-pub fn game_items() -> Vec<Item> {
-    dsconfig::table::GAME.iter().map(|id| item(id)).collect()
+/// Every setting of the pages, offered here or not (what the file keeps of them).
+fn all_items() -> Vec<Item> {
+    table::DEFS.iter().map(|d| item(d.id)).collect()
 }
 
-/// So many frames a second at most: 60 the title's own way, 0 as the display shows them, `u32::MAX` none.
-fn set_limit(fps: u32) {
-    crate::host::tune::set_default("frame_cap", if fps == 60 || fps == u32::MAX { 0 } else { fps as u64 });
-    crate::host::tune::set_default("uncapped", (fps == 0 || fps > 60) as u64);
+/// Geometry Detail's tessellation by its numbers (density, fade-out start, smallest edge): None for the title's own, which goes by its Visual Mode; 1 Low as the title's PS4 Pro config
+/// (misc/renderconfig_ps4_neo.txt), 2 and 3 as its PS5 modes', 4 High and 5 Max beyond them.
+pub const GEOMETRY_DETAIL: [Option<(f32, f32, f32)>; 6] =
+    [None, Some((5.0, 9.0, 0.05)), Some((8.0, 12.0, 0.04)), Some((13.0, 13.0, 0.04)), Some((18.0, 15.0, 0.02)), Some((24.0, 18.0, 0.015))];
+/// Shadow Quality's points a side of each of the sun's shadow maps, by its numbers (the title's own 1024).
+pub const SHADOW_SIZES: [u32; 4] = [1024, 512, 2048, 4096];
+/// The share of the game's own Motion Blur that is left, by the setting's numbers (None: all of it).
+pub const BLUR_LEFT: [Option<f32>; 5] = [None, Some(0.25), Some(0.0), Some(0.5), Some(0.75)];
+
+/// So many frames a second at most: 60 the title's own way, 0 as the display shows them, `u32::MAX` none. `aside`: it doesn't hold now.
+fn set_limit(fps: u32, aside: bool) {
+    let now = if aside { u32::MAX } else { fps };
+    crate::host::tune::set_default("frame_cap", if now == 60 || now == u32::MAX { 0 } else { now as u64 });
+    crate::host::tune::set_default("uncapped", (now == 0 || now > 60) as u64);
     crate::render::present::beyond(fps == u32::MAX);
+    crate::render::present::hurry(aside);
+}
+/// The player's limit in frames a second (0: the display's rate, `u32::MAX`: none).
+fn limit_set() -> u32 {
+    dsconfig::display::limit_fps(store::value("Setting_PC_FrameLimit").unwrap_or(1), store::value("Setting_PC_FrameLimitNumber").unwrap_or(dsconfig::display::NUMBERS.2))
 }
 /// While a place loads (`loading`) no frame waits for the limit; the player's holds again after.
 pub fn limit(aside: bool) {
-    let fps = dsconfig::display::limit_fps(store::value("Setting_PC_FrameLimit").unwrap_or(1), store::raw_value("Setting_PC_FrameLimitNumber").unwrap_or(dsconfig::display::NUMBERS.2));
-    set_limit(if aside { u32::MAX } else { fps });
+    set_limit(limit_set(), aside);
 }
 
 /// Applies the PC settings to the title (its console variables, while the game runs) and to
@@ -217,6 +262,7 @@ pub fn apply() {
     let aniso = match get("TextureFiltering") {
         Some(1) => 8,
         Some(2) => 16,
+        Some(3) => 4,
         _ => 0,
     };
     crate::render::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
@@ -230,18 +276,27 @@ pub fn apply() {
     crate::input::PC_SENSITIVITY.store(sens.to_bits(), std::sync::atomic::Ordering::Relaxed);
     crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
     crate::input::PC_INVERT_X.store(get("InvertMouseX") == Some(1), std::sync::atomic::Ordering::Relaxed);
-    let vertical = get("MouseSensitivityY").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+    // (Up and down as fast as from side to side, or so many percent of its own: a share of the other one there.)
+    let vertical = get("MouseSensitivityUpDown").filter(|v| *v > 0).map_or(1.0, |v| v as f32 / 100.0 / sens);
     crate::input::PC_SENSITIVITY_Y.store(vertical.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    let chosen = |id: &str, l: &[u32]| get(id).and_then(|v| l.get((v as usize).wrapping_sub(1)).copied());
-    crate::camhook::choose(chosen("FieldOfView", &dsconfig::table::FIELDS_OF_VIEW), chosen("CameraDistance", &dsconfig::table::CAMERA_DISTANCES));
+    let chosen = |id: &str| get(id).and_then(|v| table::stands_for(id, v));
+    crate::camhook::choose(chosen("FieldOfView"), chosen("CameraDistance"));
     prompts::MODE.store(get("ButtonPrompts").unwrap_or(0).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
-    MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(2) as u8, std::sync::atomic::Ordering::Relaxed);
+    MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(BLUR_LEFT.len() as u32 - 1) as u8, std::sync::atomic::Ordering::Relaxed);
     crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);
     let geo = GEOMETRY_DETAIL.get(get("GeometryDetail").unwrap_or(0) as usize).copied().flatten();
     convar::want("r_tessellationDensity", geo.map(|g| convar::float(g.0)));
     convar::want("r_tessellationFadeOutStart", geo.map(|g| convar::float(g.1)));
     convar::want("r_tessellationSmallestEdgeLength", geo.map(|g| convar::float(g.2)));
-    convar::want_capped("sunShadowMaxDistance", SHADOW_REACH.get(get("ShadowDistance").unwrap_or(0) as usize).copied().flatten());
+    // Shadow Distance: how far the sun's shadows reach, each level's own distances times this. Nearer than the title's: all of its maps smaller, so sharper as well, and fewer draws into them (the
+    // largest block of commands at the heavy places, FINDINGS.md 2026-11-17). Further: only the last map larger, those before it as sharp as they were. (After another port's `quality.rs`.)
+    let reach = table::stands_for("ShadowDistance", get("ShadowDistance").unwrap_or(0)).map(|p| p as f32 / 100.0);
+    for (k, name) in ["sunShadowCascadeDistance0", "sunShadowCascadeDistance1", "sunShadowCascadeDistance2", "sunShadowCascadeDistance3", "sunShadowMaxDistance"].into_iter().enumerate() {
+        convar::want_scaled(name, reach.filter(|r| *r < 1.0 || k >= 3));
+    }
+    crate::dispmode::SHADOWS.store(SHADOW_SIZES.get(get("ShadowQuality").unwrap_or(0) as usize).copied().unwrap_or(1024), std::sync::atomic::Ordering::Relaxed);
+    // Detail Distance: the picture's height by which the title picks how detailed a model is and how small a thing may be to be drawn at all: 1080 lines on the PS5, however large it draws.
+    convar::want("r_forceViewportHeightForPixelSizeCalc", get("DetailDistance").filter(|p| *p != 100).map(|p| 1080 * p / 100));
     // Anti-Aliasing by its code: the title's TAA, Off (r_aaMethod: EAAMethods::Off 0, TAA 1), or
     // an upscaler in the TAA's place (the TAA stays on: its dispatch is what they replace, its
     // jitter what they need). The upscaler stays chosen while it is not ready yet: these settings
@@ -250,7 +305,7 @@ pub fn apply() {
     // it never is (`upscale::active`). Until 0.1.6 a code whose upscaler was not ready fell back to
     // the TAA here, which at the start it always was: a saved DLSS, FSR or XeSS never took effect
     // after a restart, while the menu still showed it (players' "DLSS not working", 2026-11-25).
-    let aa = store::raw_value("Setting_PC_AntiAliasing").unwrap_or(AA_TAA);
+    let aa = get("AntiAliasing").unwrap_or(AA_TAA);
     convar::want("r_aaMethod", (aa == AA_OFF).then_some(0));
     // (`DS_UPSCALER` decides in development runs.)
     if std::env::var_os("DS_UPSCALER").is_none() { crate::render::chosen::choose(match aa {
@@ -285,12 +340,12 @@ pub fn apply() {
     // (Kept as what it stands for: the frames a second, 0 the display's rate, `u32::MAX` none.)
     static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NOT_YET);
     const NOT_YET: u32 = u32::MAX - 7;
-    let fps = dsconfig::display::limit_fps(get("FrameLimit").unwrap_or(1), store::raw_value("Setting_PC_FrameLimitNumber").unwrap_or(dsconfig::display::NUMBERS.2));
+    let fps = limit_set();
     // (More than the title's own 60 a second.)
     let above = |fps: u32| fps == 0 || fps > 60;
     let was = FRAME_LIMIT.swap(fps, std::sync::atomic::Ordering::Relaxed);
     if was != fps && !(was == NOT_YET && fps == 60) {
-        set_limit(fps);
+        set_limit(fps, crate::loading::on());
         crate::info!("pc settings: Frame Rate Limit {}", match fps {
             0 => "the display's rate".to_string(),
             u32::MAX => "none".to_string(),
@@ -304,20 +359,12 @@ pub fn apply() {
         }
     }
     UI_SIZE.store(UI_SIZES.get(get("UiSize").unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
-    // Option 0: the title's own render size (0); 1-9 the percentages.
-    let scale = get("RenderScale").unwrap_or(0).checked_sub(1).and_then(|i| RENDER_SCALES.get(i as usize).copied()).unwrap_or(0);
-    crate::dispmode::SCALE_PCT.store(scale, std::sync::atomic::Ordering::Relaxed);
-    // While DLSS, FSR or XeSS replaces the TAA, the Upscaling mode sets the render size instead:
-    // the screen's over the mode's factor, the upscaler's output at the screen's (`dispmode::tick`).
-    // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
-    // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
-    // frames").
-    let mode = get("UpscaleMode").unwrap_or(1).min(UPSCALE_FACTORS.len() as u32 - 1);
-    let factor = UPSCALE_FACTORS[mode as usize];
-    crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
-    crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    // Render Scale: percent of the screen's size, or (`table::OWN_SIZE`) the title's own for its Visual Mode. While DLSS, FSR or XeSS replaces the TAA they bring that up to the screen's
+    // (`dispmode::tick`).
+    crate::dispmode::SCALE_PCT.store(get("Scale").unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
+    crate::render::present::V_SYNC.store(get("VSync").unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
-    crate::render::between::choose(get("InBetweenFrames") != Some(0));
+    crate::render::between::choose(get("InBetweenFrames").unwrap_or(1));
     crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
     crate::latency::MODE.store(get("LowLatency").unwrap_or(1).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
     // The window: applied when it changes (the window opens with it, `window_mode`).
@@ -333,18 +380,14 @@ pub fn apply() {
     }
 }
 
-/// Motion Blur Fix (`MouseMotionBlur`): 0 Game's Blur (the game's own Motion Blur; "Off" until
-/// 2026-11-25), 1 Reduced Blur (MOUSE_BLUR_REDUCED of it), 2 No Blur ("On" until then; no motion
-/// blur: the default; at the game's default a mouse
+/// Motion Blur (`MouseMotionBlur`), by its numbers: how much of the game's own is left (`BLUR_LEFT`); none at first. (At the game's own a mouse
 /// turn of 1,500 counts a second kept 10% of a still frame's detail, a tenth of the blur 49%,
-/// none 54%; at 4,000 a second 9%, 16% and 63%: FINDINGS.md 2026-11-07). With every device since
+/// none 54%; at 4,000 a second 9%, 16% and 63%: FINDINGS.md 2026-11-07.) With every device since
 /// 2026-11-13 night (the user: on by default with a controller too; mouse and keyboard only before).
 pub static MOUSE_BLUR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-/// Reduced Blur: the share of the game's Motion Blur kept.
-pub const MOUSE_BLUR_REDUCED: f32 = 0.1;
 
 /// Each flip (the vblank thread, before `convar::tick`): the game's motion blur scaled by the
-/// Motion Blur Fix, whatever the device in use.
+/// port's Motion Blur, whatever the device in use.
 pub fn mouse_blur_tick() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -352,20 +395,14 @@ pub fn mouse_blur_tick() {
     if LAST.swap(state, Relaxed) == state {
         return;
     }
-    let factor = match state {
-        1 => Some(MOUSE_BLUR_REDUCED),
-        2 => Some(0.0),
-        _ => None,
-    };
-    convar::want_scaled("r_motionBlurAmount", factor);
-    crate::info!(
-        "pc settings: motion blur {} (Motion Blur Fix)",
-        match state {
-            1 => "reduced",
-            2 => "off",
-            _ => "as the game's setting",
-        }
-    );
+    let left = BLUR_LEFT.get(state as usize).copied().flatten();
+    // (The title's own amount at 0 is no picture without blur: its exposure is a hundredth of a second at the least, and a quick turn of the mouse smeared the picture by 150 pixels. Until 2026-12-27 that was
+    // what Off came to.)
+    convar::want("r_motionBlurEnable", (left == Some(0.0)).then_some(0));
+    for name in ["r_motionBlurExposureMin", "r_motionBlurExposureMax"] {
+        convar::want_scaled(name, left.filter(|k| *k > 0.0));
+    }
+    crate::info!("pc settings: Motion Blur {}", left.map_or("as the game's setting".into(), |k| format!("{} % of the game's", k * 100.0)));
 }
 
 /// The window mode the window opens with (the PC tab's; `None`: the window's own default).
@@ -376,17 +413,18 @@ pub const AA_DLSS: u32 = 2;
 pub const AA_FSR: u32 = 3;
 pub const AA_XESS: u32 = 4;
 
-/// The Anti-Aliasing list of this session: TAA, Off, then each upscaler ready when the menu is
-/// first made (codes and labels).
+/// The Anti-Aliasing list of this session: the game's own, each upscaler ready when the menu is
+/// first made, and none (codes and names).
 pub fn aa_list() -> &'static [(u32, &'static str)] {
     static L: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        let mut v = vec![(AA_TAA, "TAA"), (AA_OFF, "Off")];
-        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS")] {
-            if crate::render::upscale::offers(crate::render::chosen::Kind::parse(name)) {
-                v.push((code, label));
-            }
-        }
+        let maker = |code: u32| match code {
+            AA_DLSS => Some("dlss"),
+            AA_FSR => Some("fsr"),
+            AA_XESS => Some("xess"),
+            _ => None,
+        };
+        let v: Vec<(u32, &'static str)> = table::AA.into_iter().filter(|(code, _)| maker(*code).is_none_or(|m| crate::render::upscale::offers(crate::render::chosen::Kind::parse(m)))).collect();
         crate::info!("pc settings: Anti-Aliasing offers {}", v.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", "));
         v
     })
@@ -408,7 +446,7 @@ static UI_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 
 /// The display safe area for the PC tab's HUD Margin (None: the whole screen).
 pub fn safe_area() -> Option<f32> {
-    let v = store::raw_value("Setting_PC_HudMargin")?;
+    let v = store::value("Setting_PC_HudMargin")?;
     HUD_MARGINS.get(v as usize).copied().filter(|r| *r < 1.0)
 }
 
@@ -460,18 +498,18 @@ pub fn state_report() {
         format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::host::window::window_mode()),
         format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
-        format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
-        format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::render::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
+        format!("Scale {} (upscaler in use {}, output {:?}, render {:?})", v("Scale"), crate::render::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
+        format!("VSync {}, InBetweenFrames {}, FrameGeneration {}", v("VSync"), v("InBetweenFrames"), v("FrameGeneration")),
         format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::render::present::SHARPEN.load(Relaxed))),
         format!("MouseSensitivity {} (in effect {:.2})", f("MouseSensitivity"), f32::from_bits(crate::input::PC_SENSITIVITY.load(Relaxed))),
         format!("InvertMouseY {} (in effect {})", v("InvertMouseY"), crate::input::PC_INVERT_Y.load(Relaxed)),
         format!("AudioOutput {} (in effect {})", v("AudioOutput"), crate::hle::libs::audio2::OUTPUT_CHOICE.load(Relaxed)),
         format!("QualityPreset (shown {})", presets::current()),
         format!("GeometryDetail {}", v("GeometryDetail")),
-        format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),
+        format!("ShadowQuality {} ({} points), ShadowDistance {}, DetailDistance {}", v("ShadowQuality"), crate::dispmode::SHADOWS.load(Relaxed), v("ShadowDistance"), v("DetailDistance")),
         format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::render::ANISO.load(Relaxed)),
         format!("TextureDetail {}", v("TextureDetail")),
-        format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
+        format!("AntiAliasing {} (upscaler {up:?})", v("AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameLimit {} (frame cap {}, uncapped {})", v("FrameLimit"), crate::host::tune::frame_cap(), crate::host::tune::uncapped()),
         format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
@@ -503,7 +541,8 @@ pub fn tabs() -> Vec<Tab> {
         scene: "PCSettings",
         label: ("PC_SETTINGS_HEADING", "PC"),
         tooltip: ("PC_SETTINGS_TOOLTIP_TAB", "Settings of the PC version."),
-        items: items(),
+        // (Its rows open the table's pages: `lists`.)
+        items: Vec::new(),
     }];
     let trophies = trophy_items();
     if !trophies.is_empty() {
@@ -569,7 +608,7 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
         }
     }
     let mut defs: Vec<store::Def> = tabs().iter().flat_map(|t| t.items.iter().map(Item::def)).collect();
-    defs.extend(graphics_items().iter().chain(game_items().iter()).map(Item::def));
+    defs.extend(all_items().iter().map(Item::def));
     defs.extend(binding_items().iter().map(Item::def));
     defs.extend(pad_binding_items().iter().map(Item::def));
     // The achievement pop-up's (`popup`, `hud`).
@@ -582,7 +621,7 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     if safe {
         // (HDR off besides the defaults: an HDR swapchain is the display path most likely to
         // differ between drivers.)
-        store::init_session(defs, &[("Setting_PC_HdrOutput", 1)]);
+        store::init_session(defs, &[("Setting_PC_HdrOutput", 1), ("Setting_PC_WindowMode", 0)]);
     } else {
         store::init(path, defs);
     }
@@ -612,7 +651,7 @@ fn setting_name(hash: u32) -> Option<String> {
     if let Some(n) = TITLE.iter().find(|n| setting_hash(n) == hash) {
         return Some(n.to_string());
     }
-    tabs().iter().flat_map(|t| t.items.iter().map(Item::key)).find(|k| setting_hash(k) == hash)
+    tabs().iter().flat_map(|t| t.items.iter()).chain(&all_items()).map(Item::key).find(|k| setting_hash(k) == hash)
 }
 
 /// Hook at the entry of the title's handler of a changed setting (eboot+0xb4700, an observer
@@ -652,12 +691,10 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_PC_MENU").ok().as_deref() != Some("0"))
 }
 
-/// How many times as wide as 16:9 the output is, when it is not 16:9 (the UI files then
-/// adapted: wider, or narrower as 16:10).
-fn wide_factor() -> Option<f32> {
-    let (w, h) = crate::dispmode::output_size();
-    let k = w as f32 / h as f32 / (16.0 / 9.0);
-    (!(0.99..=1.01).contains(&k)).then_some(k)
+/// The interface's canvas, when it is not 16:9 (the UI files then adapted: wider, or higher as at 16:10).
+fn other_canvas() -> Option<(f32, f32)> {
+    let c = crate::dispmode::canvas();
+    (!(0.99..=1.01).contains(&(c.0 / c.1 / (16.0 / 9.0)))).then_some(c)
 }
 
 fn ui_file(guest: &str) -> bool {
@@ -666,7 +703,7 @@ fn ui_file(guest: &str) -> bool {
 
 /// Whether the port extends this guest path (a cheap test: every file lookup asks).
 fn extends(guest: &str) -> bool {
-    guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && wide_factor().is_some())
+    guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && other_canvas().is_some())
 }
 
 static GENERATED: Mutex<Option<HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
@@ -711,8 +748,8 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
             Ok(text(&orig, language_of(guest)))
         }
     })();
-    // A wide output: the UI's 16:9 elements centred, its full-screen fills widened.
-    let built = match (built, wide_factor()) {
+    // An output of another shape: the UI's 16:9 elements centred, its full-screen fills as large as it.
+    let built = match (built, other_canvas()) {
         (Ok(d), Some(k)) if ui_file(guest) => match wide::adapt(&d, k) {
             Ok((out, centred, widened)) => {
                 crate::info!("wide screen: {guest}: {centred} 16:9 frames centred, {widened} fills widened");
@@ -762,7 +799,6 @@ struct Template {
 }
 
 const CHOICE: Template = Template { entity: "VisualMode", setting: "Setting_VisualMode", label: "SETTINGS_ENTRY_VISUAL_MODE", tooltip: "SETTINGS_TOOLTIP_DISPLAY_VISUAL_MODE" };
-const SLIDER: Template = Template { entity: "MotionBlur", setting: "Setting_MotionBlur", label: "SETTINGS_ENTRY_MOTION_BLUR", tooltip: "SETTINGS_TOOLTIP_DISPLAY_MOTION_BLUR" };
 
 /// Data source fields (FNV-1a of their names where known).
 const DS_ENTRIES: [u32; 2] = [0x3b8e_9522, 0xc5ad_cd62]; // int, float (`Floats`)
@@ -796,30 +832,8 @@ fn edit_data_source(p: &mut Payload, item: &Item) -> Result<(), String> {
     fn fld(e: &mut [(u32, Node)], k: u32) -> Result<&mut Node, String> {
         e.iter_mut().find(|(x, _)| *x == k).map(|(_, v)| v).ok_or_else(|| format!("no field {k:#x}"))
     }
-    let (default, min, max) = match &item.kind {
-        ItemKind::Toggle(on) => (raw_u32(*on as u32), Some(raw_u32(0)), Some(raw_u32(1))),
-        ItemKind::Status(_) => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(1))),
-        ItemKind::Count(_, all) => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(*all))),
-        ItemKind::Binding(_) => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(bindings::capture_option()))),
-        ItemKind::PadBinding(_) => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(bindings::pad_capture_option()))),
-        ItemKind::AudioDevice => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(crate::audio::output_devices().len() as u32))),
-        ItemKind::AntiAliasing => (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(aa_list().len().max(1) as u32 - 1))),
-        ItemKind::Display(k) => {
-            let n = match k {
-                0 => crate::display::monitor_options().len(),
-                1 => crate::display::resolution_options().len(),
-                _ => crate::display::refresh_options().len(),
-            };
-            (raw_u32(0), Some(raw_u32(0)), Some(raw_u32(n.max(1) as u32 - 1)))
-        }
-        ItemKind::Preset(opts) => (raw_u32(presets::DEFAULT), Some(raw_u32(0)), Some(raw_u32(opts.len().max(1) as u32 - 1))),
-        ItemKind::Choice(opts, d) => {
-            let n = opts.len().max(1) as u32;
-            (raw_u32(*d), Some(raw_u32(0)), Some(raw_u32(n - 1)))
-        }
-        ItemKind::Number { min, max, default, .. } => (raw_u32(default - min), Some(raw_u32(0)), Some(raw_u32(max - min))),
-        ItemKind::Slider { min, max, default } => (raw_u32(default.to_bits()), Some(raw_u32(min.to_bits())), Some(raw_u32(max.to_bits()))),
-    };
+    let (n, at) = item.choices();
+    let (default, min, max) = (raw_u32(at), Some(raw_u32(0)), Some(raw_u32(n.max(1) - 1)));
     *fld(e, F_DEFAULT)? = default.clone();
     if let Some(b) = fld(e, F_BINDING)?.field_mut(F_BINDING_DEFAULT) {
         set_value(b, default);
@@ -1042,25 +1056,47 @@ fn pad_binding_items() -> Vec<Item> {
 
 /// A list's names: its screen, the PC tab's item that opens it and their text keys.
 struct ListNames {
-    screen: &'static str,
-    opener: &'static str,
-    open_key: &'static str,
-    tip_key: &'static str,
-    heading_key: &'static str,
+    screen: String,
+    opener: String,
+    open_key: String,
+    tip_key: String,
+    heading_key: String,
     /// Its rows' design width (`bindings::focused_row` knows the bindings lists by theirs).
     width: f32,
 }
 
+/// One of the lists behind the PC tab: what it is called there and over its own page, what is on it, its rows.
+struct List {
+    names: ListNames,
+    name: &'static str,
+    help: &'static str,
+    items: Vec<Item>,
+}
+
+/// The PC tab's rows, in order: a list for each of the table's pages, and behind the controls' the keys and the controller's buttons.
+fn lists() -> Vec<List> {
+    let list = |id: &str, width: f32, name, help, items| List {
+        names: ListNames { screen: format!("PC{id}"), opener: format!("PC_{id}Open"), open_key: format!("PC_{}_OPEN", id.to_ascii_uppercase()), tip_key: format!("PC_{}_OPEN_TIP", id.to_ascii_uppercase()), heading_key: format!("PC_{}_HEADING", id.to_ascii_uppercase()), width },
+        name,
+        help,
+        items,
+    };
+    let mut l: Vec<List> = Vec::new();
+    for p in &table::PAGES {
+        l.push(list(p.name, bindings::ROW_WIDTH, p.name, p.help, page_items(p)));
+        if p.name == "Controls" {
+            l.push(list("KeyBindings", bindings::KEYS_WIDTH, "Rebind Keys", "Choose an action, then press its new key or mouse button.", binding_items()));
+            l.push(list("PadBindings", bindings::PAD_WIDTH, "Rebind Controller", "Choose an action, then press its new controller button.", pad_binding_items()));
+        }
+    }
+    l
+}
+
 /// How much wider the lists' own side is than the HELP screen's (540 units beside a description of 1160, which gives them up): names and values are longer in other
 /// languages than English, and "Menu & HUD Size" touched its arrow in English already.
-const WIDER: f32 = 220.0;
-/// The rows' value column in them: its frame's start and width as shares of the row, and the text's width between the arrows. (Names have about 335 units, values 245: `tools/words.py`.)
-const VALUE: (f32, f32, f32) = (0.655, 0.332, 250.0);
-
-const KEY_LIST: ListNames = ListNames { screen: "PCKeyBindings", opener: "PC_BindingsOpen", open_key: "PC_BINDINGS_OPEN", tip_key: "PC_BINDINGS_OPEN_TIP", heading_key: "PC_BINDINGS_HEADING", width: bindings::KEYS_WIDTH };
-const PAD_LIST: ListNames = ListNames { screen: "PCPadBindings", opener: "PC_PadBindingsOpen", open_key: "PC_PADBIND_OPEN", tip_key: "PC_PADBIND_OPEN_TIP", heading_key: "PC_PADBIND_HEADING", width: bindings::PAD_WIDTH };
-const GRAPHICS_LIST: ListNames = ListNames { screen: "PCGraphics", opener: "PC_GraphicsOpen", open_key: "PC_GRAPHICS_OPEN", tip_key: "PC_GRAPHICS_OPEN_TIP", heading_key: "PC_GRAPHICS_HEADING", width: bindings::ROW_WIDTH };
-const GAME_LIST: ListNames = ListNames { screen: "PCGame", opener: "PC_GameOpen", open_key: "PC_GAME_OPEN", tip_key: "PC_GAME_OPEN_TIP", heading_key: "PC_GAME_HEADING", width: bindings::ROW_WIDTH };
+const WIDER: f32 = 300.0;
+/// The rows' value column in them: its frame's start and width as shares of the row, and the text's width between the arrows. (Names have about 335 units, values 325: `tools/words.py`.)
+const VALUE: (f32, f32, f32) = (0.591, 0.397, 330.0);
 
 /// The key binding rows (`bindings::ACTIONS`).
 fn binding_items() -> Vec<Item> {
@@ -1103,7 +1139,7 @@ fn bindings_browser(f: &mut cgpr::File, choice: &cgpr::Entity, names: &ListNames
         (b"HelpMenuRoot".to_vec(), format!("{}Root", names.screen).into_bytes()),
         (b"HELP_MENU_HEADING_MAIN".to_vec(), names.heading_key.as_bytes().to_vec()),
     ];
-    let salt = cgpr::salt(names.screen);
+    let salt = cgpr::salt(&names.screen);
     let mut copies = cgpr::clone_group(&mut f.comps, &[f.roots[pages_ri].at(&opener_path), &f.roots[help_i]], &repl, &salt);
     let mut screen = copies.pop().unwrap();
     let mut opener = copies.pop().unwrap();
@@ -1197,6 +1233,21 @@ fn quit_button(f: &mut cgpr::File) -> Result<cgpr::Entity, String> {
     let mut copy = cgpr::clone_entity(&mut f.comps, &button, &repl, &salt);
     copy.name = b"QuitGameButton".to_vec();
     edit_descendant(f, &mut copy, "QuitGameButton", h("Element"), |p| set_float(p, h("Height"), crate::quit::BUTTON_HEIGHT))?;
+    // (On its own page it is always the one that is chosen. Otherwise its text is black, on a plate that is nearly black itself here: the chosen one's colour, darker.)
+    edit_descendant(f, &mut copy, "QuitGameButton", h("Text"), |p| {
+        const CHOSEN: u32 = 0xb672_875b;
+        const USUAL: u32 = 0xc81d_7941;
+        let Body::Fields(fields) = &mut p.value.body else { return Err("no fields".into()) };
+        let Some((_, Node::Obj { fields, .. })) = fields.iter_mut().find(|x| x.0 == h("Color")) else { return Err("a text without a colour".into()) };
+        let mut dim = fields.iter().find(|x| x.0 == CHOSEN).map(|x| x.1.clone()).ok_or("no colour for the chosen one")?;
+        let Some(Node::Raw(rgba)) = dim.field_mut(h("Value")) else { return Err("a colour of another kind".into()) };
+        for c in rgba.chunks_exact_mut(4).take(3) {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * 0.6;
+            c.copy_from_slice(&v.to_le_bytes());
+        }
+        fields.iter_mut().find(|x| x.0 == USUAL).ok_or("no colour for the others")?.1 = dim;
+        Ok(())
+    })?;
     copy.comps.push((cgpr::salted(&copy.guid, &cgpr::salt("QuitGameHide")), hide as u32));
     let mut idx = Vec::new();
     cgpr::comp_indices(&copy, &mut idx);
@@ -1276,11 +1327,7 @@ fn start_menu(orig: &[u8]) -> Result<Vec<u8>, String> {
     page_path.push(pi);
     let (bi, bp) = button_path.clone();
     let contents_rel = f.roots[ri].at(&page_path).path_to("MenuContents").ok_or("no MenuContents")?;
-    let (ti_choice, ti_slider) = {
-        let templates = f.roots[ri].at(&page_path).at(&contents_rel);
-        let template = |name: &str| templates.kids.iter().position(|k| k.name == name.as_bytes()).ok_or(format!("no {name} item"));
-        (template(CHOICE.entity)?, template(SLIDER.entity)?)
-    };
+    let ti_choice = f.roots[ri].at(&page_path).at(&contents_rel).kids.iter().position(|k| k.name == CHOICE.entity.as_bytes()).ok_or(format!("no {} item", CHOICE.entity))?;
     // Links from outside into the DISPLAY page (the Settings scene hides every page on close)
     // get copies for each new page; the DISPLAY tab's own are copied with it.
     let mut page_guids = std::collections::HashSet::new();
@@ -1306,20 +1353,16 @@ fn start_menu(orig: &[u8]) -> Result<Vec<u8>, String> {
         // The page's items, copied from the DISPLAY page's own.
         let mut kids = Vec::new();
         for item in &tab.items {
-            let (ti, t) = match item.kind {
-                ItemKind::Toggle(_) | ItemKind::Choice(..) | ItemKind::Number { .. } | ItemKind::Status(_) | ItemKind::Count(..) | ItemKind::Binding(_) | ItemKind::PadBinding(_) | ItemKind::AudioDevice | ItemKind::Display(_) | ItemKind::AntiAliasing | ItemKind::Preset(_) => (ti_choice, &CHOICE),
-                ItemKind::Slider { .. } => (ti_slider, &SLIDER),
-            };
-            let tpl = f.roots[ri].at(&page_path).at(&contents_rel).kids[ti].clone();
-            kids.push(build_item(&mut f, &tpl, t, item)?);
+            let tpl = f.roots[ri].at(&page_path).at(&contents_rel).kids[ti_choice].clone();
+            kids.push(build_item(&mut f, &tpl, &CHOICE, item)?);
         }
         page.at_mut(&contents_rel).kids = kids;
         if tab.id == "PCTab" {
             let tpl = f.roots[ri].at(&page_path).at(&contents_rel).kids[ti_choice].clone();
-            for (names, items) in [(&GRAPHICS_LIST, graphics_items()), (&GAME_LIST, game_items()), (&KEY_LIST, binding_items()), (&PAD_LIST, pad_binding_items())] {
-                match bindings_browser(&mut f, &tpl, names, &items) {
+            for l in lists() {
+                match bindings_browser(&mut f, &tpl, &l.names, &l.items) {
                     Ok(opener) => page.at_mut(&contents_rel).kids.push(opener),
-                    Err(e) => crate::warn!("pc settings: no {} list ({e})", names.screen),
+                    Err(e) => crate::warn!("pc settings: no {} list ({e})", l.names.screen),
                 }
             }
             // Save and Quit to Desktop at the page's end (`quit`).
@@ -1412,7 +1455,7 @@ fn lines(language: &str) -> Vec<(String, String)> {
     let mut lines: Vec<(String, String)> = Vec::new();
     let row = |lines: &mut Vec<(String, String)>, item: &Item| {
         lines.push((item.text_key(""), t(&item.label)));
-        lines.push((item.text_key("_TIP"), t(&item.tooltip)));
+        lines.push((item.text_key("_TIP"), table::def(&item.id).map_or_else(|| t(&item.tooltip), |d| d.help(t))));
         lines.extend(item.options(language).into_iter().filter_map(|(k, t)| t.map(|t| (k, t))));
     };
     for tab in tabs() {
@@ -1420,16 +1463,11 @@ fn lines(language: &str) -> Vec<(String, String)> {
         lines.push((tab.tooltip.0.into(), t(tab.tooltip.1)));
         tab.items.iter().for_each(|i| row(&mut lines, i));
     }
-    for (names, open, tip, items) in [
-        (&GRAPHICS_LIST, "Graphics & Display", "Quality, effects, HDR, aspect ratio and monitor.", graphics_items()),
-        (&GAME_LIST, "Controls, Sound & Saves", "Mouse, HUD, prompts, sound and saves.", game_items()),
-        (&KEY_LIST, "Key Bindings", "The keys and mouse buttons for each action.", binding_items()),
-        (&PAD_LIST, "Controller Bindings", "The controller buttons for each action.", pad_binding_items()),
-    ] {
-        lines.push((names.open_key.into(), t(open)));
-        lines.push((names.tip_key.into(), t(tip)));
-        lines.push((names.heading_key.into(), heading(open)));
-        items.iter().for_each(|i| row(&mut lines, i));
+    for l in lists() {
+        lines.push((l.names.open_key, t(l.name)));
+        lines.push((l.names.tip_key, t(l.help)));
+        lines.push((l.names.heading_key, heading(l.name)));
+        l.items.iter().for_each(|i| row(&mut lines, i));
     }
     lines.push(("PC_QUIT_GAME_LINE".into(), t("Save and Quit to Desktop")));
     lines.push(("PC_QUIT_GAME_TIP".into(), t("Saves the game and returns to the desktop.")));
@@ -1453,10 +1491,10 @@ fn lines(language: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    /// Nothing of the PC tab's page is pushed off its end: its items, the four lists' openers, Save and Quit to Desktop.
+    /// Nothing of the PC tab's page is pushed off its end: the lists' openers, Save and Quit to Desktop.
     #[test]
     fn the_page_shows_all_its_rows() {
-        assert!(super::items().len() + 4 + 1 <= super::PAGE_ROWS, "{} items of its own", super::items().len());
+        assert!(super::lists().len() + 1 <= super::PAGE_ROWS, "{} lists", super::lists().len());
     }
 
     #[test]
@@ -1465,13 +1503,14 @@ mod tests {
         assert_eq!((language_of("/app0/text/common/_cmn/ui.pt-br.ctxt"), language_of("/app0/text/common/_cmn/ui.global.ctxt")), ("pt-br", "global"));
         let line = |l: &str, k: &str| lines(l).into_iter().find(|x| x.0 == k).unwrap().1;
         assert_eq!((line("en-gb", "PC_WINDOWMODE"), line("de", "PC_WINDOWMODE"), line("global", "PC_BLOOM")), ("Window Mode".to_string(), say("de", "Window Mode"), "Bloom".to_string()));
-        assert_eq!(line("de", "PC_BINDINGS_HEADING"), say("de", "Key Bindings").to_uppercase());
+        assert_eq!(line("de", "PC_KEYBINDINGS_HEADING"), say("de", "Rebind Keys").to_uppercase());
         // The same keys in each, a line each, and no colon or semicolon in what the port says itself.
         let keys: Vec<String> = lines("en").into_iter().map(|l| l.0).collect();
         for l in dsconfig::words::languages() {
             let all = lines(l);
             assert!(all.iter().map(|x| &x.0).eq(&keys), "{l}");
-            for (k, v) in all.iter().filter(|x| !x.0.starts_with("PC_TROPHY_") && !x.0.starts_with("PC_AUDIODEVICE_") && !x.0.starts_with("PC_MONITOR_")) {
+            // (A key's own sign is what it is.)
+            for (k, v) in all.iter().filter(|x| !x.0.starts_with("PC_INPUT_") || x.1.chars().count() > 1).filter(|x| !x.0.starts_with("PC_TROPHY_") && !x.0.starts_with("PC_AUDIODEVICE_") && !x.0.starts_with("PC_MONITOR_")) {
                 assert!(!v.contains(['\n', '\r', ';', '\u{FF1A}', '\u{FF1B}', '\u{61B}']) && (!v.contains(':') || k.starts_with("PC_ASPECTRATIO_") || k.starts_with("PC_HUDAREA_")), "{l} {k} {v}");
             }
         }
@@ -1484,19 +1523,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("regaliant-pcsettings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (game, launcher) = (dir.join("game.txt"), dir.join("launcher.txt"));
-        let all: Vec<Item> = tabs().into_iter().flat_map(|t| t.items).chain(graphics_items()).chain(game_items()).collect();
+        let all = all_items();
         store::init(game.clone(), all.iter().map(Item::def).collect());
         let mut s = dsconfig::settings::Settings::default();
         for i in &all {
             // What the menu gives for something other than the default, and what the launcher does.
+            let (n, at) = i.choices();
             let (menu, own) = match &i.kind {
                 ItemKind::Toggle(on) => (!*on as u32, !*on as u32 as f32),
-                ItemKind::Choice(o, d) => ((*d + 1) % o.len() as u32, ((*d + 1) % o.len() as u32) as f32),
-                ItemKind::Slider { .. } => (0.7f32.to_bits(), 0.7),
+                ItemKind::Offered(d) => {
+                    let (menu, l) = ((at + 1) % n, offered(d));
+                    let v = l[menu as usize].0;
+                    (menu, if matches!(d.kind, Kind::Share(..)) { f32::from_bits(v) } else { v as f32 })
+                }
                 ItemKind::Number { min, .. } => (111 - min, 111.0),
                 _ => continue,
             };
-            assert!(store::set_value(&i.key(), menu), "{}", i.id);
+            assert!(store::set_by_menu(&i.key(), menu) && (store::value(&i.key()), store::shown(&i.key())) != (None, None), "{}", i.id);
+            assert_eq!(store::shown(&i.key()), Some(menu), "{}", i.id);
             s.set(&i.id, own);
         }
         s.write(&launcher).unwrap();
@@ -1527,7 +1571,7 @@ mod tests {
                 }
             })
         };
-        for l in [&GRAPHICS_LIST, &GAME_LIST, &KEY_LIST, &PAD_LIST] {
+        for l in lists().iter().map(|l| &l.names) {
             let s = f.roots.iter().find(|r| r.name == l.screen.as_bytes()).unwrap_or_else(|| panic!("no {}", l.screen));
             let sides: Vec<_> = s.kids.iter().filter(|k| k.name == b"SettingsPageBG").collect();
             let wide = |e: &cgpr::Entity| number(e, h("Element"), h("Width")).unwrap();

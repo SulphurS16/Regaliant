@@ -9,8 +9,8 @@ use crate::keep::{In, Out};
 use crate::programs::{dead, digest_of, COMPUTE, FORMATS, PIPELINE, SHADER, STORE};
 use std::collections::HashMap;
 
-/// An outline's first bytes (its form's number last); after them its records, compressed.
-const OUTLINE: &[u8; 8] = b"AGCLST01";
+/// An outline's first bytes (its form's number last); after them, compressed, the rules for programs that aren't in it (`guess::written`) and its records.
+const OUTLINE: &[u8; 8] = b"AGCLST02";
 /// Words a program is first looked up by.
 const FIRST: usize = 16;
 
@@ -34,9 +34,26 @@ fn split(record: &[u8]) -> Option<(&[u8], Vec<u32>)> {
     (record.len() == 4 * (head + 1 + n)).then(|| (&record[..4 * head], (head + 1..head + 1 + n).map(|i| at(i).unwrap()).collect()))
 }
 
-/// The outline of what the stores `files` hold, in their order, each record once.
-pub fn of(files: &[Vec<u8>]) -> Vec<u8> {
+/// The programs a store holds, by the digest of their words (for tools).
+pub fn programs(file: &[u8]) -> Vec<u64> {
+    let mut l = Vec::new();
+    let mut i = In(file.strip_prefix(&STORE[..]).unwrap_or(&[]));
+    while let Some(r) = i.bytes() {
+        l.extend(split(r).map(|(_, w)| digest(&w)));
+    }
+    l
+}
+
+/// A store's records (for tools).
+pub fn records(file: &[u8]) -> Vec<Vec<u8>> {
+    let mut i = In(file.strip_prefix(&STORE[..]).unwrap_or(&[]));
+    std::iter::from_fn(|| i.bytes().map(|b| b.to_vec())).collect()
+}
+
+/// The outline of what the stores `files` hold, in their order, each record once, and of the rules `passes`.
+pub fn of(files: &[Vec<u8>], passes: &[crate::guess::Pass]) -> Vec<u8> {
     let mut o = Out::default();
+    o.bytes(&crate::guess::written(passes));
     let mut seen = std::collections::HashSet::new();
     for f in files.iter().filter(|f| f.starts_with(STORE)) {
         let mut i = In(&f[STORE.len()..]);
@@ -65,6 +82,14 @@ pub fn of(files: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+fn body(bytes: &[u8]) -> Option<Vec<u8>> {
+    zstd::bulk::decompress(bytes.strip_prefix(&OUTLINE[..])?, 64 << 20).ok()
+}
+/// The rules an outline brings.
+pub fn passes(bytes: &[u8]) -> Vec<crate::guess::Pass> {
+    body(bytes).and_then(|b| In(&b).bytes().map(crate::guess::read)).unwrap_or_default()
+}
+
 /// What an outline asks for, being filled with the player's programs.
 pub struct Outline {
     /// Each record: its bytes (before the words' number, or whole), and the program it wants.
@@ -78,10 +103,11 @@ pub struct Outline {
 
 impl Outline {
     pub fn read(bytes: &[u8]) -> Option<Outline> {
-        let body = zstd::bulk::decompress(bytes.strip_prefix(&OUTLINE[..])?, 64 << 20).ok()?;
+        let body = body(bytes)?;
         let mut o = Outline { records: Vec::new(), programs: Vec::new(), by_first: HashMap::new(), short: Vec::new() };
         let mut known: HashMap<(u32, u64), usize> = HashMap::new();
         let mut i = In(&body);
+        i.bytes()?;
         while let Some(kind) = i.u32() {
             let head = i.bytes()?.to_vec();
             if kind == 0 {
@@ -172,7 +198,7 @@ mod tests {
         }];
         let mut store = Out(STORE.to_vec());
         records.iter().chain(&records[..1]).for_each(|r| store.bytes(r));
-        let outline = of(&[store.0]);
+        let outline = of(&[store.0], &[]);
         // (None of the words is in it.)
         let body = zstd::bulk::decompress(&outline[8..], 1 << 20).unwrap();
         assert!(!body.windows(8).any(|b| b == [77, 0, 0, 0, 154, 0, 0, 0]));

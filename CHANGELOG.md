@@ -2,70 +2,76 @@
 
 ## Unreleased
 
-- A new renderer of the port's own draws the whole game. The preparation before the first start
-  takes a few minutes now instead of up to half an hour, and later starts take seconds for it.
-- Real pictures between two of the game's own make motion smoother (In-Between Frames). DLSS and FSR
-  Frame Generation work beside them.
-- New frame rate limits of 90, 120, 144, 165 and 240, the display's own rate and a number of your own.
-- Cloth moves as on the PS5 at every frame rate. Before, it was stiff and trembled at high ones.
-- What falls, rolls or slides comes to rest after as long as on the PS5. Before, it stopped too early
-  at high frame rates.
-- Holding a direction in a menu moves as fast as on the PS5. Before, it went up to a quarter faster at
-  high frame rates.
-- Areas load about a third faster. The game's files are read several at once now, as the PS5 does, and
-  the frame rate limit steps aside meanwhile.
-- When a slow PC can't keep up with the sound, it no longer clicks.
+- The port is native now. A renderer of its own draws the whole game, made for PC graphics cards,
+  and takes over from everything that still followed the PS5's.
+- The launcher prepares the whole game for your graphics card by itself, every effect in it, and
+  asks when you press Play before that is done. It takes a few minutes on a fast PC, where it took
+  about 20, and longer on others.
+- A first play no longer stutters while shaders are made, on the first visit to a place either.
+- Frames In Between draws real pictures between the game's own for smoother motion, and starts on
+  Automatic. DLSS and FSR Frame Generation work beside it.
+- New frame rate limits of 90, 120, 144, 165 and 240, the display's own rate and a number of your
+  own.
+- V-Sync is a setting now, with On, Fast and Off.
 - What you do shows on the screen sooner. Low Latency is on from the start and works with every
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
-- The picture no longer turns black for a moment as an area begins to load.
-- The game needs less than half as much of the PC's memory and some of the graphics card's less, and
-  gives back what it no longer needs. Cards with 4 and 6 GB hold only what is in use.
-- At the same frame rate it takes about 40 percent less of the processor, so more is left for other
-  programs.
-- The picture is sharper on screens below 4K, and so are menus and text.
-- The performance overlay no longer counts some of the game's memory twice.
-- The first start picks the settings that suit your graphics card and screen.
-- Field of View, Camera Distance and Depth of Field are new settings, in the game and in the launcher.
-- The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
-- On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66). Not
-  yet tested on such a card.
-- DLSS no longer turns itself off on some laptops (issue #73). Not yet tested on such a laptop.
-- The game starts even when another program has taken some of its memory addresses (issue #15).
+- At the same frame rate the game takes about 40 percent less of the processor, less than half as
+  much of the PC's memory and less of the graphics card's.
+- Cards with 4 and 6 GB of memory hold only what is in use.
+- On Intel processors the game's own code no longer slows down the rest. Not yet tested on one.
+- Areas load about a third faster.
+- Shadow Quality, Shadow Distance, Detail Distance and Geometry Detail go beyond the PS5, or below
+  it for more frames.
+- Field of View, Camera Distance and Depth of Field are new settings.
+- Render Scale is one setting now, for the upscalers too. Your settings are taken over.
 - A new launcher. It has every setting of the game's PC tab and all keys and buttons, and mouse,
   keyboard or controller each do for all of it.
+- The game's PC tab has a page for each kind of setting, in the same order as the launcher.
 - The launcher and the port's own pages and messages in the game are in all the game's languages.
+- The first start picks the settings that suit your graphics card and screen.
 - A new version unpacked beside a portable one takes over its settings, saves and shaders.
-- The game can be muted or paused while another window is in front (Mute in Background, Pause in
-  Background).
-- A key the port has no name for no longer resets all key bindings at the next start.
-- In the PC tab's lists there is more room for the names. Menu & HUD Size ran into its value.
-- Up to 2 percent more frames in places with much scenery.
-- The backs of cloth, hair, leaves and branches get their own light. Before, some were black or too
-  dark.
-- Reset on Quality Preset gives High, the game's own settings. Before, it showed Custom.
-- Enemies hear just as far at every frame rate. Before, they heard less far above 60 frames a second.
-- Films play at their own speed at every frame rate (issue #76). Before, the opening, the films on loading
-  screens and the credits ran too fast above 60 frames a second and too slow below.
-- Your blows and those of enemies reach as far and hit as hard as on the PS5 at every frame rate, and
-  push as far. Before, they reached and pushed a little less far at high frame rates.
-- Going up stairs is smooth at high frame rates. Before, everybody was drawn jumping from step to step.
+- The picture is sharper on screens below 4K, and so are menus and text.
+- The menus fit on 16:10 screens. Before, they were cut off at the sides.
+- With Motion Blur on, a fast mouse no longer smears the whole picture. Off is off everywhere now.
+- The backs of cloth, hair, leaves and branches get their own light. Before, some were black or
+  too dark.
+- Cloth moves as on the PS5 at every frame rate. Before, it was stiff and trembled at high ones.
+- Films play at their own speed at every frame rate (issue #76). Before, the opening, the films on
+  loading screens and the credits ran too fast above 60 frames a second and too slow below.
+- Your blows and those of enemies reach as far and hit as hard as on the PS5 at every frame rate.
+- Enemies hear just as far at every frame rate.
+- What falls, rolls or slides comes to rest after as long as on the PS5.
+- Going up stairs is smooth at high frame rates. Before, everybody was drawn jumping from step to
+  step.
 - Whoever gets stuck in a wall no longer shoots up along it at high frame rates.
-- Letting go of the stick just before the button still gives a roll at high frame rates. Before, it
-  often became a step back.
-- Knights and soldiers heal as slowly as on the PS5, and Ed's Grindstone repairs as much. Before, both
-  changed with the frame rate.
-- Wet and dirty clothes dry again at high frame rates. Before, they never did above about 120 frames a
-  second.
-- Sliding down steep ground, the ballista, clouds of poison and acid, grass under your feet, water around
-  you and tracks in soft ground behave as on the PS5 at every frame rate.
-- The camera turns after you as fast as on the PS5 when you run sideways, and no longer comes too close
-  in narrow places when the frame rate jumps.
+- Letting go of the stick just before the button still gives a roll at high frame rates. Before,
+  it often became a step back.
+- Healing knights and soldiers, Ed's Grindstone, drying clothes, sliding down steep ground, the
+  ballista, clouds of poison and acid, grass, water and tracks go by the PS5's time at every frame
+  rate.
+- The camera turns after you as fast as on the PS5 when you run sideways, and no longer comes too
+  close in narrow places when the frame rate jumps.
+- Holding a direction in a menu moves as fast as on the PS5.
+- In the game's menus a slider follows the mouse while you hold the button, and an arrow goes on
+  while you hold it. A click on another page's name goes straight there.
+- The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
+  In the mirrored world it turns the right way.
+- The mouse and the keys work again right after you come back from another window, and a
+  controller moves nothing while another window is in front.
+- On French and other keyboards the default keys stay in their places. More keys can be bound,
+  those of the number block too.
+- A key the port has no name for no longer resets all key bindings at the next start.
+- The game can be muted or paused while another window is in front.
+- When a slow PC can't keep up with the sound, it no longer clicks.
+- When the graphics driver stops answering the game says so and ends. Before, it stood still for
+  good.
+- On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66).
+  Not yet tested on such a card.
+- DLSS no longer turns itself off on some laptops (issue #73). Not yet tested on such a laptop.
+- The game starts even when another program has taken some of its memory addresses (issue #15).
 - Every region's release of the game works, with its newest update, whether the update is in the
   game's folder or in a folder of its own. Releases from Japan and Asia are not yet tested.
-- At high frame rates the game no longer gives memory back too early while an area loads. That could
-  crash it.
-- A rare crash shortly after an area loads is fixed. The game could read what the graphics card had
-  worked out before all of it was there.
+- Two rare crashes around loading an area are fixed.
 - Settings, controls and saves are safe when Windows can't open their file for a moment.
 
 ## 0.2.3

@@ -160,6 +160,16 @@ pub fn read(id: u32, whole: u64, dest: u64, size: u64, offset: u64, file: &dyn F
 
 /// `read`, and how many bytes were put there just now (0: they were there before).
 fn shown(id: u32, whole: u64, dest: u64, size: u64, offset: u64, file: &dyn Fn() -> Option<std::sync::Arc<std::fs::File>>) -> Option<u64> {
+    let fits = |at: u64, asked: u64| dest == at && offset == 0 && whole >= LEAST && whole <= asked;
+    // (Opened before the lock is taken: whoever watches over files, as Windows' own guard does, may take a while with each, and one after another they'd hold up every load. Seen on 2026-12-27: 2.5 s before the
+    // first logo.)
+    let of = |f: std::sync::Arc<std::fs::File>| Section::of(&f);
+    let ready = {
+        let g = PIECES.read();
+        let (&at, p) = g.range(..=dest).next_back().filter(|x| dest < x.0 + x.1.size)?;
+        fits(at, p.asked) && !matches!(p.shows, Shows::File { id: has, .. } if has == id)
+    };
+    let mut ready = ready.then(|| file().map(of));
     let mut g = PIECES.write();
     let (&at, p) = g.range_mut(..=dest).next_back().filter(|x| dest < x.0 + x.1.size)?;
     if let Shows::File { id: has, .. } = p.shows {
@@ -173,8 +183,8 @@ fn shown(id: u32, whole: u64, dest: u64, size: u64, offset: u64, file: &dyn Fn()
             return None;
         }
     }
-    if matches!(p.shows, Shows::Nothing) && dest == at && offset == 0 && whole >= LEAST && whole <= p.asked {
-        match file().ok_or_else(String::new).and_then(|f| show(at, p, &f, 0, whole)) {
+    if matches!(p.shows, Shows::Nothing) && fits(at, p.asked) {
+        match ready.take().unwrap_or_else(|| file().map(of)).unwrap_or_else(|| Err(String::new())).and_then(|f| show(at, p, &f, 0, whole)) {
             Ok(len) => {
                 p.shows = Shows::File { len, id, size: whole, from: 0, written: Written::new(), next: Instant::now() + NEW };
                 COUNTS[0].fetch_add(1, Relaxed);
@@ -194,21 +204,33 @@ fn shown(id: u32, whole: u64, dest: u64, size: u64, offset: u64, file: &dyn Fn()
     None
 }
 
+/// What views of an open file are made of.
+struct Section(windows_sys::Win32::Foundation::HANDLE);
+impl Section {
+    fn of(f: &std::fs::File) -> Result<Section, String> {
+        // SAFETY: a file that is open.
+        let s = unsafe { CreateFileMappingW(f.as_raw_handle() as _, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
+        if s.is_null() { Err(why("a section of it")) } else { Ok(Section(s)) }
+    }
+}
+impl Drop for Section {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, which isn't needed beside its views.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// The view of `size` bytes of a file from `from` on (whole 64 KiB) at `at`, with memory behind it where more was asked for. How many bytes of addresses it takes.
-fn show(at: u64, p: &mut Piece, f: &std::fs::File, from: u64, size: u64) -> Result<u64, String> {
+fn show(at: u64, p: &mut Piece, f: &Section, from: u64, size: u64) -> Result<u64, String> {
     let len = size.next_multiple_of(PAGE);
     crate::sections::isolate(at, len)?;
-    // SAFETY: a section of a file that is open, and a view of it into a placeholder just as large; the section's handle isn't needed beside its view.
+    // SAFETY: a view of a section into a placeholder just as large.
     unsafe {
-        let s = CreateFileMappingW(f.as_raw_handle() as _, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
-        if s.is_null() {
-            return Err(why("a section of it"));
-        }
         // (Its bytes, not whole pages: a view may not reach beyond the file's end. The rest of the last page is there all the same.)
-        let v = MapViewOfFile3(s, GetCurrentProcess(), at as _, from, size as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, std::ptr::null_mut(), 0);
-        let r = if v.Value.is_null() { Err(why("its view")) } else { Ok(()) };
-        CloseHandle(s);
-        r?;
+        let v = MapViewOfFile3(f.0, GetCurrentProcess(), at as _, from, size as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, std::ptr::null_mut(), 0);
+        if v.Value.is_null() {
+            return Err(why("its view"));
+        }
     }
     if p.asked > len {
         behind(at, p, len)?;
@@ -258,9 +280,10 @@ pub fn again(src: u64, n: u64) -> Option<u64> {
     let (from, into) = (at & !(GRAIN - 1), at & (GRAIN - 1));
     let asked = into + n;
     let base = take(asked)?;
+    let f = Section::of(&f);
     let mut g = PIECES.write();
     let p = g.get_mut(&base)?;
-    match show(base, p, &f, from, asked) {
+    match f.and_then(|f| show(base, p, &f, from, asked)) {
         Ok(len) => {
             p.given = base + into;
             p.shows = Shows::File { len, id, size: asked, from, written: Written::new(), next: Instant::now() + NEW };

@@ -1,7 +1,7 @@
-//! The game's shaders made ahead for this graphics card and its driver, by the game's own program run without the game (`--prepare`). The game does the same at its start, in its window, where
-//! they aren't made yet. Here it can be done before.
+//! The game's shaders made ahead for this graphics card and its driver, by the game's own program run without the game (`--prepare`): as soon as the game's files are right, while the player looks
+//! round (the owner, 2026-12-26). The game does the same at its start, in its window, where they aren't made yet.
 //!
-//! Whether they are made is asked of the game's program too (`--check`, as the launcher opens and after each game): it knows the card, the driver and what it has kept. All of this runs on the
+//! Whether they are made is asked of the game's program first (`--check`, as the launcher opens and after each game): it knows the card, the driver and what it has kept. All of this runs on the
 //! launcher's working threads (`work`).
 
 use crate::sys;
@@ -19,12 +19,13 @@ pub const GAME_RUNS: i32 = 9;
 /// The longest the check may take. (It asks the driver for a device: a second or two, more after a driver update. The program itself gives up after 100 s.)
 const CHECK: Duration = Duration::from_secs(120);
 
-/// What the game's program says of itself and its shaders.
+/// What the game's program says of itself and its shaders: whether those play is known to need are there, and all others too.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Answer {
     pub version: String,
     pub card: String,
     pub ready: bool,
+    pub all: bool,
 }
 
 /// The program is asked by one at a time, and isn't asked while its file is being replaced.
@@ -36,7 +37,7 @@ pub fn wait_check() {
 
 fn read_answer(out: &str) -> Option<Answer> {
     let get = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k)?.trim_start().strip_prefix('=')).map(|v| v.trim().to_string());
-    Some(Answer { version: get("version")?, card: format!("{}, driver {}", get("device")?, get("driver")?), ready: get("prepared")? == "yes" })
+    Some(Answer { version: get("version")?, card: format!("{}, driver {}", get("device")?, get("driver")?), ready: get("prepared")? != "no", all: get("prepared")? == "all" })
 }
 
 /// Asks the game's program.
@@ -70,9 +71,13 @@ pub fn ask(p: &Paths) -> Result<Answer, String> {
     read_answer(&out).ok_or_else(|| format!("no answer (exit code {code:?})"))
 }
 
-/// Has them made, from the start of it to its end: how the program ended. `far`: how much is done (0 to 1), and the minutes it may still take. What is made stays when it is stopped.
-pub fn make(p: &Paths, far: &dyn Fn(f32, Option<u64>), stop: &AtomicBool) -> Result<i32, String> {
+/// Has them made, from the start of it to its end: how the program ended. `far`: how much is done (0 to 1; first what play is known to need, then every other one of the game's). What is made stays when it
+/// is stopped.
+pub fn make(p: &Paths, far: &dyn Fn(f32), stop: &AtomicBool) -> Result<i32, String> {
     let _one = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    if stop.load(Relaxed) {
+        return Ok(STOPPED);
+    }
     let file = p.shader_progress();
     let asked = file.with_extension("stop");
     let _ = std::fs::create_dir_all(&p.cache);
@@ -85,37 +90,44 @@ pub fn make(p: &Paths, far: &dyn Fn(f32, Option<u64>), stop: &AtomicBool) -> Res
     cmd.arg("--prepare").arg("--progress").arg(&file).current_dir(&p.exe_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = sys::spawn_quiet(&mut cmd).map_err(|e| e.to_string())?;
     sys::keep_awake(true);
-    let since = Instant::now();
-    let mut told = false;
+    let mut told: Option<Instant> = None;
+    let mut last = -1.0f32;
     let code = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code().unwrap_or(-1),
             Ok(None) => {}
             Err(_) => break -1,
         }
-        if stop.load(Relaxed) && !std::mem::replace(&mut told, true) {
-            let _ = std::fs::write(&asked, "stop\n");
+        if stop.load(Relaxed) {
+            let since = *told.get_or_insert_with(|| {
+                let _ = std::fs::write(&asked, "stop\n");
+                Instant::now()
+            });
+            // (One long shader may take the driver a quarter of a minute, and somebody waits for the game.)
+            if since.elapsed() > PATIENCE {
+                let _ = child.kill();
+                let _ = child.wait();
+                break STOPPED;
+            }
         }
-        if let Some(k) = std::fs::read_to_string(&file).ok().as_deref().and_then(done) {
-            far(k, minutes(k, since.elapsed().as_secs_f32()));
+        if let Some(k) = std::fs::read_to_string(&file).ok().as_deref().and_then(done).filter(|k| *k != last) {
+            last = k;
+            far(k);
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(if stop.load(Relaxed) { 20 } else { 200 }));
     };
     sys::keep_awake(false);
     clean();
     Ok(code)
 }
+/// So long whoever asks it to stop waits for what is just being made.
+const PATIENCE: Duration = Duration::from_millis(2500);
 
 /// How far it is ("<done> <of>" in the file's first line).
 fn done(s: &str) -> Option<f32> {
     let mut w = s.lines().next()?.split_whitespace().map(|x| x.parse::<u64>());
     let (n, of) = (w.next()?.ok()?, w.next()?.ok()?);
     (of > 0).then(|| n.min(of) as f32 / of as f32)
-}
-
-/// What is left to do, in whole minutes, `k` of it done in `secs`; None: too early to tell.
-fn minutes(k: f32, secs: f32) -> Option<u64> {
-    (k >= 0.05 && secs > 10.0).then(|| (secs * (1.0 - k.min(1.0)) / k / 60.0).ceil() as u64)
 }
 
 #[cfg(test)]
@@ -125,14 +137,14 @@ mod tests {
     #[test]
     fn the_programs_answer_is_read() {
         let a = read_answer("version = 0.3.0\r\ndevice = Radeon RX 6700 XT\ndriver = AMD 26.1\nprepared = yes\n").unwrap();
-        assert_eq!(a, Answer { version: "0.3.0".into(), card: "Radeon RX 6700 XT, driver AMD 26.1".into(), ready: true });
+        assert_eq!(a, Answer { version: "0.3.0".into(), card: "Radeon RX 6700 XT, driver AMD 26.1".into(), ready: true, all: false });
+        assert!(read_answer("version = 1\ndevice = a\ndriver = b\nprepared = all").is_some_and(|a| a.ready && a.all));
         assert!(!read_answer("version = 1\ndevice = a\ndriver = b\nprepared = no").unwrap().ready);
         assert_eq!(read_answer("version = 1\n"), None);
     }
 
     #[test]
-    fn progress_and_what_is_left() {
+    fn progress_is_read() {
         assert_eq!((done("250 1000\n250 1000\n"), done("0 0\n"), done("")), (Some(0.25), None, None));
-        assert_eq!((minutes(0.5, 60.0), minutes(0.25, 60.0), minutes(0.01, 60.0)), (Some(1), Some(3), None));
     }
 }

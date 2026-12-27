@@ -5,7 +5,7 @@
 //! stack pointer, over whatever lies there. The port makes the game's code fault on purpose (memory that is there once something touches it, buffers in the card's
 //! memory that the processor looks at, pages that are watched), so a function in the middle of such work went on with other numbers after it, now and then.
 //! (`exception::tests::handled_fault_below_the_stack_pointer` shows what is written. The renderers before 2026-12-24 had such faults handled by a second process for
-//! that reason. That it is worth looking at again is another port of the owner's find.)
+//! that reason. That it is worth looking at again was found in another port of the owner's.)
 //!
 //! So these functions get their stack lowered: each that keeps something below it and goes through a pointer is put elsewhere as it is, with the stack pointer 128
 //! bytes lower for as long as it keeps something there, and a jump leads from its old place to it.

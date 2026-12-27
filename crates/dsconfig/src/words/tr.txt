@@ -3,31 +3,35 @@
 Window Mode	Pencere Modu
 Alt+Enter switches between a window and the whole screen.	Alt+Enter pencere ile tam ekran arasında geçiş yapar.
 Render Scale	Render Ölçeği
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Düşük daha hızlı, yüksek daha keskindir. DLSS, FSR veya XeSS ile bunu Ölçek Yükseltme belirler.
+Lower is faster. Higher is smoother.	Düşük daha hızlıdır. Yüksek daha pürüzsüzdür.
 Anti-Aliasing	Kenar Yumuşatma
-Smooths edges. DLSS, FSR and XeSS also upscale.	Kenarları yumuşatır. DLSS, FSR ve XeSS ölçeği de yükseltir.
-Upscaling	Ölçek Yükseltme
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS, FSR ve XeSS hangi boyutta çizer. Performans daha hızlı, Kalite daha keskindir.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Kenarları yumuşatır. DLSS, FSR ve XeSS düşük render ölçeğinde yükseltme de yapar.
 Frame Rate Limit	Kare Hızı Sınırı
 The most frames per second.	Saniyedeki en yüksek kare sayısı.
 Custom Frame Rate	Özel Kare Hızı
 The limit when Frame Rate Limit is set to Custom.	Kare Hızı Sınırı Özel iken geçerli sınır.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Yırtılmayı önler. Kapalıyken gecikme en azdır.
 Mouse Sensitivity	Fare Hassasiyeti
 How fast the mouse turns the camera.	Farenin kamerayı döndürme hızı.
 Quality Preset	Kalite Ön Ayarı
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Ayrıntı, gölge, filtreleme ve ölçeği birlikte ayarlar. Yüksek, PS5'teki gibidir.
+Sets filtering, shadows and detail together.	Filtreleme, gölge ve ayrıntıyı birlikte ayarlar.
 Field of View	Görüş Alanı
-How wide the camera sees. The game's own is 70.	Kameranın ne kadar geniş gördüğü. Oyunun kendi değeri 70.
+How much you see at once.	Bir bakışta ne kadar gördüğün.
 Camera Distance	Kamera Mesafesi
 How far the camera stays behind you.	Kameranın arkanda ne kadar uzakta durduğu.
 Geometry Detail	Geometri Ayrıntısı
 How finely stone and walls are shaped.	Taşların ve duvarların ne kadar ince işlendiği.
 Shadow Distance	Gölge Uzaklığı
-How far away the sun's shadows reach.	Güneş gölgelerinin ulaştığı uzaklık.
+How far shadows reach.	Gölgelerin ne kadar uzağa ulaştığı.
+Detail Distance	Ayrıntı Uzaklığı
+How far away models keep their detail.	Modellerin ayrıntıyı koruduğu uzaklık.
 Texture Filtering	Doku Filtreleme
 Keeps textures sharp at an angle.	Açılı görülen dokuları keskin tutar.
-Texture Detail	Doku Ayrıntısı
-How much video memory textures may use.	Dokuların en fazla ne kadar video belleği kullanabileceği.
+Texture Quality	Doku Kalitesi
+Low needs less graphics memory.	Düşük daha az grafik belleği ister.
+Shadow Quality	Gölge Kalitesi
+How sharp shadows are.	Gölgelerin keskinliği.
 Sharpening	Keskinleştirme
 Makes the picture crisper.	Görüntüyü keskinleştirir.
 DLSS Model	DLSS Modeli
@@ -38,17 +42,17 @@ Frames In Between	Ara Kareler
 Draws more frames for smoother motion when the card has time.	Kartın vakti varsa daha akıcı hareket için fazladan kare çizer.
 Low Latency	Düşük Gecikme
 Starts each frame as late as possible for faster response.	Daha hızlı tepki için her kareyi olabildiğince geç başlatır.
-Motion Blur Fix	Bulanıklık Düzeltmesi
-No Blur keeps everything sharp while the camera moves.	Bulanıklık olmadan kamera hareket ederken her şey keskin kalır.
+Motion Blur	Hareket Bulanıklığı
+Blurs fast movement.	Hızlı hareketi bulanıklaştırır.
 Bloom	Işık Taşması
 A glow around bright lights.	Parlak ışıkların çevresinde parıltı.
 Depth of Field	Alan Derinliği
-Blurs what is out of focus in scenes.	Sahnelerde odak dışında kalanı bulanıklaştırır.
+Blurs what is out of focus.	Odak dışını bulanıklaştırır.
 Vignette	Kenar Karartma
 Darker corners of the picture.	Görüntünün koyu köşeleri.
 Needs HDR turned on in the system.	Sistemde HDR açık olmalıdır.
 Aspect Ratio	En Boy Oranı
-The shape of the picture, from the next start.	Görüntünün biçimi, sonraki açılıştan itibaren.
+The shape of the picture.	Görüntünün genişlik ve yükseklik oranı.
 Monitor	Monitör
 The screen the game is on.	Oyunun bulunduğu ekran.
 Resolution	Çözünürlük
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Kare hızını ve dahasını köşe
 Invert Mouse Y	Fare Y Ters
 Moving the mouse forward looks down.	Fareyi ileri götürmek aşağı baktırır.
 Vertical Sensitivity	Dikey Hassasiyet
-How fast the mouse looks up and down, compared to left and right.	Farenin yanlara göre yukarı ve aşağı bakma hızı.
+How fast the mouse turns the camera up and down.	Farenin kamerayı yukarı ve aşağı döndürme hızı.
 Invert Mouse X	Fare X Ters
-Moving the mouse left looks right.	Fareyi sola götürmek sağa baktırır.
+Moving the mouse right looks left.	Fareyi sağa götürmek sola baktırır.
 Menu & HUD Size	Menü ve Gösterge Boyutu
 The size of the menus and the HUD.	Menülerin ve göstergelerin boyutu.
 HUD Edge Distance	Gösterge Kenar Payı
 How far the HUD stays from the screen's edges.	Göstergelerin ekran kenarlarından uzaklığı.
 HUD Width	Gösterge Genişliği
-Where the HUD sits on wide screens, from the next start.	Geniş ekranlarda göstergelerin yeri, sonraki açılıştan itibaren.
+Where the HUD sits on wide screens.	Geniş ekranlarda HUD'un yeri.
 Button Prompts	Düğme İpuçları
-The buttons the menus show. Automatic follows the last device used.	Menülerdeki düğmeler. Otomatik, son kullanılan aygıta uyar.
-Audio Output	Ses Çıkışı
+The buttons the game shows. Automatic follows the last device used.	Oyunun gösterdiği tuşlar. Otomatik, son kullanılan cihazı izler.
+Speaker Setup	Hoparlör Düzeni
 Automatic follows the audio device.	Otomatik, ses aygıtına uyar.
 Audio Device	Ses Aygıtı
 The device that plays the sound.	Sesi çalan aygıt.
-Controller Speaker	Kumanda Hoparlörü
-Plays what the controller's speaker would say with the other sound.	Kumandanın hoparlöründen çıkacak sesi diğer seslerle birlikte çalar.
+Controller Sounds	Kontrolcü sesleri
+Plays the sounds of the PS5 controller's speaker.	PS5 kontrolcüsünün hoparlör seslerini çalar.
 Mute in Background	Arka Planda Sessiz
 Mutes the game while another window is in front.	Başka bir pencere öndeyken oyunun sesini kapatır.
 Pause in Background	Arka Planda Duraklat
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Başka bir pencere öndeyken o
 Skip Intro Logos	Açılış Logolarını Atla
 Starts at the title screen.	Giriş ekranında başlar.
 Language Region	Dil Bölgesi
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Oyunun sunduğu diller, sonraki açılıştan itibaren. Asya'da Tayca, Korece ve Çince var.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Oyunun sunduğu diller. Asya'da Tayca, Korece ve Çince var.
 Save Folder	Kayıt Klasörü
-Where your saves are kept, from the next start.	Kayıtlarının yeri, sonraki açılıştan itibaren.
+Where saves are kept.	Kayıtların tutulduğu yer.
 Import PS5 Saves	PS5 Kayıtlarını Al
-Takes the saves in the PS5 Saves folder at the next start.	Sonraki açılışta PS5 Saves klasöründeki kayıtları alır.
+Takes the saves in the PS5 Saves folder.	PS5 Saves klasöründeki kayıtları alır.
+Needs a restart.	Yeniden başlatma gerekir.
 # What they can be set to
 Off	Kapalı
 On	Açık
+Fast	Hızlı
+Same	Aynı
 Windowed	Pencereli
 Borderless	Çerçevesiz
 Fullscreen	Tam Ekran
 Visual Mode	Görsel Mod
-Quality	Kalite
-Balanced	Dengeli
-Performance	Performans
-Ultra Performance	En Yüksek Performans
-Display Rate	Ekran Hızı
+{} % (Supersampling)	%{} (Süper Örnekleme)
+{} % (Native)	%{} (Doğal)
+{} % (Ultra Quality)	%{} (Ultra Kalite)
+{} % (Quality)	%{} (Kalite)
+{} % (Balanced)	%{} (Dengeli)
+{} % (Performance)	%{} (Performans)
+{} % (Ultra Performance)	%{} (Ultra Performans)
+Game's Filter	Oyunun Filtresi
+Display ({})	Ekranınki ({})
 Unlimited	Sınırsız
 Custom	Özel
 Low	Düşük
-Medium	Orta
-Standard	Normal
 High	Yüksek
-Very High	Çok Yüksek
-Ultra	Ultra
+Max	En Yüksek
 Full	Tam
 Automatic	Otomatik
-Reduced	Azaltılmış
+Automatic ({})	Otomatik ({})
 Default	Varsayılan
-Game's Blur	Oyunun Kendi Ayarı
-Reduced Blur	Az Bulanıklık
-No Blur	Bulanıklık Yok
 Small	Küçük
 Full Width	Tam Genişlik
 Keyboard & Mouse	Klavye ve Fare
@@ -129,19 +134,21 @@ Japan	Japonya
 Asia	Asya
 Documents	Belgeler
 Saved Games	Kayıtlı Oyunlar
-Desktop	Masaüstü
 # The other rows of the game's pages
 Settings of the PC version.	PC sürümünün ayarları.
-Graphics & Display	Grafik ve Görüntü
-Quality, effects, HDR, aspect ratio and monitor.	Kalite, efektler, HDR, en boy oranı ve monitör.
-Controls, Sound & Saves	Kontroller, Ses ve Kayıtlar
-Mouse, HUD, prompts, sound and saves.	Fare, göstergeler, düğme ipuçları, ses ve kayıtlar.
+Frame rate, resolution, screen and window.	Kare hızı, çözünürlük, ekran ve pencere.
+Quality, detail, shadows and the camera.	Kalite, ayrıntı, gölgeler ve kamera.
+Anti-aliasing, upscaling, HUD and menus.	Kenar yumuşatma, ölçekleme, HUD ve menüler.
+Blur, glow and other effects.	Bulanıklık, parıltı ve diğer efektler.
+Mouse and button prompts.	Fare ve düğme ipuçları.
+Sound, language and more.	Ses, dil ve daha fazlası.
+Save folder and PS5 saves.	Kayıt klasörü ve PS5 kayıtları.
 Save and Quit to Desktop	Kaydet ve Masaüstüne Çık
 Saves the game and returns to the desktop.	Oyunu kaydeder ve masaüstüne döner.
-Key Bindings	Tuş Atamaları
-The keys and mouse buttons for each action.	Her eylemin tuşları ve fare düğmeleri.
-Controller Bindings	Kumanda Atamaları
-The controller buttons for each action.	Her eylemin kumanda düğmeleri.
+Rebind Keys	Tuşları Değiştir
+Choose an action, then press its new key or mouse button.	Bir eylem seç, sonra yeni tuşa veya fare düğmesine bas.
+Rebind Controller	Kumandayı Değiştir
+Choose an action, then press its new controller button.	Bir eylem seç, sonra kumandadaki yeni düğmeye bas.
 Press Enter, then the new key or mouse button. Esc cancels.	Enter'a, sonra yeni tuşa veya fare düğmesine bas. Esc iptal eder.
 Press A or Cross, then the new button. Esc cancels.	A'ya veya çarpıya, sonra yeni düğmeye bas. Esc iptal eder.
 Press a key...	Bir tuşa bas...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	Bu PC'nin işlemcisi oyun için ço
 The game is already running.	Oyun zaten çalışıyor.
 Another program is in the way of the game. Close overlays and try again.	Başka bir program oyuna engel oluyor. Katmanları kapatıp tekrar dene.
 The graphics card can't be used. Restart the PC or update its driver.	Ekran kartı kullanılamıyor. PC'yi yeniden başlat veya sürücüsünü güncelle.
-The game couldn't start. The logs show why.	Oyun başlayamadı. Nedeni günlüklerde yazıyor.
+The game couldn't start. The logs show what happened.	Oyun başlayamadı. Günlükler ne olduğunu gösterir.
 The game stopped because of a fault. The logs show what happened.	Oyun bir hata yüzünden durdu. Ne olduğu günlüklerde yazar.
 The port can't write to its folder. The disk may be full.	Port kendi klasörüne yazamıyor. Disk dolu olabilir.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	{} klasörü yok. Sürücüsünü bağla veya başlatıcıda başka bir klasör seç.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Önce başlatıcıda oyunu seç.
 {} is missing. Unzip the whole download again.	{} eksik. İndirilen dosyanın tamamını yeniden çıkar.
 The port wasn't tested with this release, {}.	Port bu baskıyla denenmedi, {}.
 The game's program isn't the tested one. It may not work.	Oyunun programı denenmiş olan değil. Çalışmayabilir.
-Shaders	Gölgelendiriciler
-Make Now	Şimdi Oluştur
 Stop	Durdur
 Checking...	Denetleniyor...
-The shaders are ready.	Gölgelendiriciler hazır.
-The game makes them at its start, or do it now.	Oyun bunları açılışta oluşturur, ya da şimdi yap.
+Preparing for your graphics card, {} %	Ekran kartın için hazırlanıyor, {} %
+Play now? The game may stutter until your graphics card is prepared.	Şimdi oynansın mı? Ekran kartın hazırlanana dek oyun takılabilir.
+Wait	Bekle
+Play Now	Şimdi oyna
+The game starts when your graphics card is prepared, {} %	Oyun, ekran kartın hazırlanınca başlar, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Oyunun programı {} sürümü, başlatıcı {}. Yeni sürümü yeniden çıkar.
-Making the shaders, {} %	Gölgelendiriciler oluşturuluyor, %{}
-Making the shaders, {} %, {} min left	Gölgelendiriciler oluşturuluyor, %{}, {} dk kaldı
 Stopping...	Durduruluyor...
-Stopped. The next time it goes on from there.	Durduruldu. Bir dahaki sefere oradan devam eder.
-Not all shaders could be made. The game makes the rest at its start.	Bazı gölgelendiriciler oluşturulamadı. Oyun kalanları açılışta oluşturur.
-Press Play. The first start takes a few minutes.	Oyna'ya bas. İlk açılış birkaç dakika sürer.
 Archive	Arşiv
 Compress...	Sıkıştır...
 A .zar file of the game takes a third less room.	Oyunun .zar dosyası üçte bir daha az yer kaplar.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Durduruldu. Arşiv saklanmadı.
 The archive can't be made. The disk may be full.	Arşiv oluşturulamıyor. Disk dolu olabilir.
 There isn't enough room there.	Orada yeterli yer yok.
 Safe Mode	Güvenli Mod
-Starts once with default settings, in a window.	Bir kez varsayılan ayarlarla, pencerede başlar.
+Starts once in a window with default settings.	Bir kez pencerede varsayılan ayarlarla başlar.
 Check for Updates	Güncellemeleri Denetle
 Looks for a new version at every start.	Her açılışta yeni sürüm arar.
 Desktop Shortcut	Masaüstü Kısayolu
@@ -375,7 +378,6 @@ Reset	Sıfırla
 Press the new key for {}. Escape keeps {}.	{} için yeni tuşa bas. Escape ile {} kalır.
 Press the new button for {}. Escape keeps {}.	{} için yeni düğmeye bas. Escape ile {} kalır.
 All keys and buttons are back to default.	Tüm tuş ve düğmeler varsayılana döndü.
-Where your saves are kept.	Kayıtlarının yeri.
 Backup	Yedek
 Made	Oluşturuldu
 Why	Neden
@@ -403,7 +405,7 @@ There is no save in that folder.	O klasörde kayıt yok.
 Not all saves could be imported.	Bazı kayıtlar içe aktarılamadı.
 The saves are imported.	Kayıtlar içe aktarıldı.
 The saves are imported. The ones they replaced are backed up.	Kayıtlar içe aktarıldı. Yerlerine geçtikleri yedeklendi.
-Put all settings and keys back to default?	Tüm ayarlar ve tuşlar varsayılana döndürülsün mü?
+Put all settings back to default?	Tüm ayarlar varsayılana dönsün mü?
 All settings are back to default.	Tüm ayarlar varsayılana döndü.
 The settings can't be read now.	Ayarlar şu an okunamıyor.
 The settings can't be written. The disk may be full.	Ayarlar yazılamıyor. Disk dolu olabilir.

@@ -549,8 +549,18 @@ struct GsState {
 }
 
 fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
-    let _reading = Reading::new();
     let f = file(file_id).ok_or(EBADF)?;
+    read_file(&f, file_id, dest, size, offset)?;
+    // (Shader programs, whole: the renderer has a look at them before the engine does.)
+    if offset == 0 && size == f.size && f.path.ends_with(".csdr") {
+        // SAFETY: just read there, and the engine isn't told yet.
+        crate::render::ahead::bundle(unsafe { std::slice::from_raw_parts(dest as *const u8, size as usize) });
+    }
+    Ok(())
+}
+
+fn read_file(f: &Arc<AprFile>, file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
+    let _reading = Reading::new();
     if offset.checked_add(size).is_none_or(|e| e > f.size) {
         crate::warn!("apr: read of {} [{offset:#x}+{size:#x}] past end of file ({:#x})", f.path, f.size);
         return Err(EINVAL);
@@ -581,7 +591,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         return Ok(());
     }
     // (A whole file into a piece of its own: the file itself is shown there, `filemap`.)
-    if crate::filemap::read(file_id, f.size, dest, size, offset, &|| open_handle(&f).ok()) {
+    if crate::filemap::read(file_id, f.size, dest, size, offset, &|| open_handle(f).ok()) {
         if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
             crate::info!("apr: {} [{offset:#x}+{size:#x}] is shown at {dest:#x}", f.path);
         }
@@ -589,7 +599,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         STATS[2].fetch_add(size, Ordering::Relaxed);
         return Ok(());
     }
-    let h = open_handle(&f)?;
+    let h = open_handle(f)?;
     if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
         crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x}", f.path);
     }

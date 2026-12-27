@@ -3,31 +3,35 @@
 Window Mode	Modo de ventana
 Alt+Enter switches between a window and the whole screen.	Alt+Enter cambia entre ventana y pantalla completa.
 Render Scale	Escala de renderizado
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Más bajo es más rápido, más alto es más nítido. Con DLSS, FSR o XeSS lo decide Reescalado.
+Lower is faster. Higher is smoother.	Más bajo es más rápido. Más alto es más suave.
 Anti-Aliasing	Antialiasing
-Smooths edges. DLSS, FSR and XeSS also upscale.	Suaviza los bordes. DLSS, FSR y XeSS también reescalan.
-Upscaling	Reescalado
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	El tamaño al que dibujan DLSS, FSR y XeSS. Rendimiento es más rápido, Calidad es más nítido.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Suaviza bordes. DLSS, FSR y XeSS también reescalan con una escala de renderizado menor.
 Frame Rate Limit	Límite de fotogramas
 The most frames per second.	El máximo de fotogramas por segundo.
 Custom Frame Rate	Fotogramas a medida
 The limit when Frame Rate Limit is set to Custom.	El límite cuando Límite de fotogramas está en Personalizado.
+V-Sync	Sincronía vertical
+Stops tearing. Off has the least delay.	Evita los cortes. No tiene el menor retardo.
 Mouse Sensitivity	Sensibilidad del ratón
 How fast the mouse turns the camera.	Lo rápido que el ratón gira la cámara.
 Quality Preset	Ajuste de calidad
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Ajusta a la vez detalle, sombras, filtrado y escala. Alto es como en PS5.
+Sets filtering, shadows and detail together.	Ajusta a la vez filtrado, sombras y detalle.
 Field of View	Campo de visión
-How wide the camera sees. The game's own is 70.	Cuánto abarca la cámara a lo ancho. El del juego es 70.
+How much you see at once.	Cuánto se ve a la vez.
 Camera Distance	Distancia de la cámara
 How far the camera stays behind you.	A qué distancia queda la cámara detrás de ti.
 Geometry Detail	Detalle de geometría
 How finely stone and walls are shaped.	Lo fino que es el relieve de piedras y muros.
 Shadow Distance	Distancia de las sombras
-How far away the sun's shadows reach.	Hasta qué distancia llegan las sombras del sol.
+How far shadows reach.	Hasta dónde llegan las sombras.
+Detail Distance	Distancia de detalle
+How far away models keep their detail.	Hasta qué distancia conservan detalle los modelos.
 Texture Filtering	Filtrado de texturas
 Keeps textures sharp at an angle.	Mantiene nítidas las texturas vistas en ángulo.
-Texture Detail	Detalle de texturas
-How much video memory textures may use.	Cuánta memoria de vídeo pueden usar las texturas.
+Texture Quality	Calidad de las texturas
+Low needs less graphics memory.	Bajo necesita menos memoria gráfica.
+Shadow Quality	Calidad de las sombras
+How sharp shadows are.	Lo nítidas que son las sombras.
 Sharpening	Nitidez
 Makes the picture crisper.	Hace la imagen más nítida.
 DLSS Model	Modelo de DLSS
@@ -38,17 +42,17 @@ Frames In Between	Fotogramas intermedios
 Draws more frames for smoother motion when the card has time.	Dibuja más fotogramas para mayor fluidez cuando la tarjeta tiene tiempo.
 Low Latency	Baja latencia
 Starts each frame as late as possible for faster response.	Empieza cada fotograma lo más tarde posible para responder antes.
-Motion Blur Fix	Corrección del desenfoque
-No Blur keeps everything sharp while the camera moves.	Sin desenfoque, todo se ve nítido mientras se mueve la cámara.
+Motion Blur	Desenfoque de movimiento
+Blurs fast movement.	Desenfoca el movimiento rápido.
 Bloom	Resplandor (bloom)
 A glow around bright lights.	Un halo en las luces intensas.
 Depth of Field	Profundidad de campo
-Blurs what is out of focus in scenes.	Desenfoca lo que está fuera de foco en las escenas.
+Blurs what is out of focus.	Desenfoca lo que no está enfocado.
 Vignette	Viñeteado
 Darker corners of the picture.	Esquinas de la imagen más oscuras.
 Needs HDR turned on in the system.	Requiere activar el HDR en el sistema.
 Aspect Ratio	Relación de aspecto
-The shape of the picture, from the next start.	La forma de la imagen, desde el próximo inicio.
+The shape of the picture.	Las proporciones de la imagen.
 Monitor	Monitor
 The screen the game is on.	La pantalla en la que está el juego.
 Resolution	Resolución
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Muestra los fotogramas y más en la
 Invert Mouse Y	Invertir ratón Y
 Moving the mouse forward looks down.	Al mover el ratón adelante se mira abajo.
 Vertical Sensitivity	Sensibilidad vertical
-How fast the mouse looks up and down, compared to left and right.	Lo rápido que el ratón mira arriba y abajo frente a los lados.
+How fast the mouse turns the camera up and down.	Velocidad vertical con el ratón.
 Invert Mouse X	Invertir ratón X
-Moving the mouse left looks right.	Al mover el ratón a la izquierda se mira a la derecha.
+Moving the mouse right looks left.	Al mover el ratón a la derecha se mira a la izquierda.
 Menu & HUD Size	Tamaño de menús y HUD
 The size of the menus and the HUD.	El tamaño de los menús y del HUD.
 HUD Edge Distance	Margen del HUD
 How far the HUD stays from the screen's edges.	Distancia del HUD a los bordes de la pantalla.
 HUD Width	Anchura del HUD
-Where the HUD sits on wide screens, from the next start.	Dónde está el HUD en pantallas anchas, desde el próximo inicio.
+Where the HUD sits on wide screens.	Dónde va la interfaz en pantallas anchas.
 Button Prompts	Iconos de botones
-The buttons the menus show. Automatic follows the last device used.	Los botones de los menús. Automático sigue al último dispositivo usado.
-Audio Output	Salida de audio
+The buttons the game shows. Automatic follows the last device used.	Los botones que muestra el juego. Automático sigue al último dispositivo usado.
+Speaker Setup	Configuración de altavoces
 Automatic follows the audio device.	Automático sigue al dispositivo de audio.
 Audio Device	Dispositivo de audio
 The device that plays the sound.	Dispositivo que emite el sonido.
-Controller Speaker	Altavoz del mando
-Plays what the controller's speaker would say with the other sound.	Reproduce con el resto del sonido lo que diría el altavoz del mando.
+Controller Sounds	Sonidos del mando
+Plays the sounds of the PS5 controller's speaker.	Reproduce los sonidos del altavoz del mando de PS5.
 Mute in Background	Silencio en segundo plano
 Mutes the game while another window is in front.	Silencia el juego cuando otra ventana está en primer plano.
 Pause in Background	Pausa en segundo plano
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Pausa el juego cuando otra ven
 Skip Intro Logos	Saltar logotipos iniciales
 Starts at the title screen.	Empieza en la pantalla de título.
 Language Region	Región de idiomas
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Los idiomas que ofrece el juego, desde el próximo inicio. Asia tiene tailandés, coreano y chino.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Los idiomas que ofrece el juego. Asia tiene tailandés, coreano y chino.
 Save Folder	Carpeta de guardado
-Where your saves are kept, from the next start.	Dónde están tus partidas guardadas, desde el próximo inicio.
+Where saves are kept.	Dónde se guardan las partidas.
 Import PS5 Saves	Importar de PS5
-Takes the saves in the PS5 Saves folder at the next start.	Toma las partidas de la carpeta PS5 Saves en el próximo inicio.
+Takes the saves in the PS5 Saves folder.	Toma las partidas de la carpeta PS5 Saves.
+Needs a restart.	Requiere reiniciar.
 # What they can be set to
 Off	No
 On	Sí
+Fast	Rápida
+Same	Igual
 Windowed	En ventana
 Borderless	Sin bordes
 Fullscreen	Pantalla completa
 Visual Mode	Modo de visualización
-Quality	Calidad
-Balanced	Equilibrado
-Performance	Rendimiento
-Ultra Performance	Máximo rendimiento
-Display Rate	Tasa de la pantalla
+{} % (Supersampling)	{} % (supermuestreo)
+{} % (Native)	{} % (nativa)
+{} % (Ultra Quality)	{} % (ultracalidad)
+{} % (Quality)	{} % (calidad)
+{} % (Balanced)	{} % (equilibrado)
+{} % (Performance)	{} % (rendimiento)
+{} % (Ultra Performance)	{} % (ultrarrendimiento)
+Game's Filter	Filtro del juego
+Display ({})	Pantalla ({})
 Unlimited	Sin límite
 Custom	Personalizado
 Low	Bajo
-Medium	Medio
-Standard	Normal
 High	Alto
-Very High	Muy alto
-Ultra	Ultra
+Max	Máx.
 Full	Completo
 Automatic	Automático
-Reduced	Reducido
+Automatic ({})	Automático ({})
 Default	Predeterminado
-Game's Blur	El del juego
-Reduced Blur	Menos desenfoque
-No Blur	Sin desenfoque
 Small	Pequeño
 Full Width	Anchura completa
 Keyboard & Mouse	Teclado y ratón
@@ -129,19 +134,21 @@ Japan	Japón
 Asia	Asia
 Documents	Documentos
 Saved Games	Juegos guardados
-Desktop	Escritorio
 # The other rows of the game's pages
 Settings of the PC version.	Opciones de la versión de PC.
-Graphics & Display	Gráficos y pantalla
-Quality, effects, HDR, aspect ratio and monitor.	Calidad, efectos, HDR, relación de aspecto y monitor.
-Controls, Sound & Saves	Controles, audio, partidas
-Mouse, HUD, prompts, sound and saves.	Ratón, HUD, iconos de botones, sonido y partidas guardadas.
+Frame rate, resolution, screen and window.	Fotogramas, resolución, pantalla y ventana.
+Quality, detail, shadows and the camera.	Calidad, detalle, sombras y cámara.
+Anti-aliasing, upscaling, HUD and menus.	Suavizado, reescalado, HUD y menús.
+Blur, glow and other effects.	Desenfoque, resplandor y otros efectos.
+Mouse and button prompts.	Ratón e iconos de botones.
+Sound, language and more.	Sonido, idioma y más.
+Save folder and PS5 saves.	Carpeta de guardado y partidas de PS5.
 Save and Quit to Desktop	Guardar y salir
 Saves the game and returns to the desktop.	Guarda la partida y vuelve al escritorio.
-Key Bindings	Teclas
-The keys and mouse buttons for each action.	Las teclas y los botones del ratón de cada acción.
-Controller Bindings	Botones del mando
-The controller buttons for each action.	Los botones del mando de cada acción.
+Rebind Keys	Reasignar teclas
+Choose an action, then press its new key or mouse button.	Elige una acción y pulsa su nueva tecla o botón del ratón.
+Rebind Controller	Reasignar mando
+Choose an action, then press its new controller button.	Elige una acción y presiona su nuevo botón del control.
 Press Enter, then the new key or mouse button. Esc cancels.	Pulsa Intro y luego la nueva tecla o botón del ratón. Esc cancela.
 Press A or Cross, then the new button. Esc cancels.	Pulsa A o cruz y luego el nuevo botón. Esc cancela.
 Press a key...	Pulsa una tecla...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	El procesador de este PC es demasia
 The game is already running.	El juego ya está en marcha.
 Another program is in the way of the game. Close overlays and try again.	Otro programa estorba al juego. Cierra las superposiciones e inténtalo de nuevo.
 The graphics card can't be used. Restart the PC or update its driver.	No se puede usar la tarjeta gráfica. Reinicia el PC o actualiza su controlador.
-The game couldn't start. The logs show why.	El juego no pudo iniciarse. Los registros muestran el motivo.
+The game couldn't start. The logs show what happened.	El juego no pudo iniciarse. Los registros muestran qué pasó.
 The game stopped because of a fault. The logs show what happened.	El juego se detuvo por un fallo. Los registros muestran qué pasó.
 The port can't write to its folder. The disk may be full.	El port no puede escribir en su carpeta. Puede que el disco esté lleno.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	La carpeta {} no está. Conecta su unidad o elige otra en el launcher.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Elige antes el juego en el launcher.
 {} is missing. Unzip the whole download again.	Falta {}. Descomprime de nuevo toda la descarga.
 The port wasn't tested with this release, {}.	El port no se ha probado con esta edición, {}.
 The game's program isn't the tested one. It may not work.	El programa del juego no es el probado. Puede que no funcione.
-Shaders	Shaders
-Make Now	Crear ahora
 Stop	Detener
 Checking...	Comprobando...
-The shaders are ready.	Los shaders están listos.
-The game makes them at its start, or do it now.	El juego los crea al iniciarse, o créalos ahora.
+Preparing for your graphics card, {} %	Preparando tu tarjeta gráfica, {} %
+Play now? The game may stutter until your graphics card is prepared.	¿Jugar ya? El juego puede ir a tirones hasta que tu tarjeta gráfica esté lista.
+Wait	Esperar
+Play Now	Jugar ya
+The game starts when your graphics card is prepared, {} %	El juego empieza cuando tu tarjeta gráfica esté lista, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	El programa del juego es la versión {}, el launcher la {}. Descomprime de nuevo la versión nueva.
-Making the shaders, {} %	Creando los shaders, {} %
-Making the shaders, {} %, {} min left	Creando los shaders, {} %, quedan {} min
 Stopping...	Deteniendo...
-Stopped. The next time it goes on from there.	Detenido. La próxima vez seguirá desde ahí.
-Not all shaders could be made. The game makes the rest at its start.	No se pudieron crear todos los shaders. El juego crea el resto al iniciarse.
-Press Play. The first start takes a few minutes.	Pulsa Jugar. El primer inicio tarda unos minutos.
 Archive	Archivo
 Compress...	Comprimir...
 A .zar file of the game takes a third less room.	Un archivo .zar del juego ocupa un tercio menos.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Detenido. No se guardó ningún archivo.
 The archive can't be made. The disk may be full.	No se puede crear el archivo. El disco puede estar lleno.
 There isn't enough room there.	Ahí no hay espacio suficiente.
 Safe Mode	Modo seguro
-Starts once with default settings, in a window.	Se inicia una vez con los ajustes predeterminados, en ventana.
+Starts once in a window with default settings.	Se inicia una vez en ventana con los ajustes predeterminados.
 Check for Updates	Buscar actualizaciones
 Looks for a new version at every start.	Busca una versión nueva en cada inicio.
 Desktop Shortcut	Acceso directo de escritorio
@@ -375,7 +378,6 @@ Reset	Restablecer
 Press the new key for {}. Escape keeps {}.	Pulsa la nueva tecla para {}. Esc conserva {}.
 Press the new button for {}. Escape keeps {}.	Pulsa el nuevo botón para {}. Esc conserva {}.
 All keys and buttons are back to default.	Todas las teclas y botones vuelven a ser los predeterminados.
-Where your saves are kept.	Dónde están tus partidas guardadas.
 Backup	Copia
 Made	Creada
 Why	Motivo
@@ -403,7 +405,7 @@ There is no save in that folder.	No hay ninguna partida en esa carpeta.
 Not all saves could be imported.	No se pudieron importar todas las partidas.
 The saves are imported.	Las partidas están importadas.
 The saves are imported. The ones they replaced are backed up.	Las partidas están importadas. Hay copia de las reemplazadas.
-Put all settings and keys back to default?	¿Restablecer todos los ajustes y teclas a los valores predeterminados?
+Put all settings back to default?	¿Restablecer todos los ajustes?
 All settings are back to default.	Todos los ajustes vuelven a ser los predeterminados.
 The settings can't be read now.	Ahora no se pueden leer los ajustes.
 The settings can't be written. The disk may be full.	No se pueden escribir los ajustes. El disco puede estar lleno.

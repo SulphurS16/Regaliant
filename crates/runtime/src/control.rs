@@ -184,7 +184,7 @@ pub fn poll(path: &Path, offset: &mut u64) {
             "pointer" => {
                 // Tests: `pointer <x> <y>` moves the menu pointer to canvas coordinates (1920x1080);
                 // `pointer screen <x> <y>` to a point of the picture as shown, through the window;
-                // `pointer click|right|wheel <n>`.
+                // `pointer click|right|wheel <n>`; `pointer hold` presses the left button and keeps it down until `pointer release`.
                 use pcsettings::pointer::{Event, event, test_move, test_screen};
                 match (parts.next(), parts.next()) {
                     (Some("screen"), Some(x)) => match (x.parse::<f32>(), parts.next().and_then(|y| y.parse::<f32>().ok())) {
@@ -193,6 +193,13 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     },
                     (Some("click"), _) => {
                         event(Event::Left);
+                        Ok(())
+                    }
+                    (Some(k @ ("hold" | "release")), _) => {
+                        pcsettings::pointer::HELD.store(k == "hold", std::sync::atomic::Ordering::Relaxed);
+                        if k == "hold" {
+                            event(Event::Left);
+                        }
                         Ok(())
                     }
                     (Some("right"), _) => {
@@ -458,6 +465,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 render::present::burst(format!("window-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), 1, 0);
                 Ok(())
             }
+            // `deaf`: as if the graphics driver never answered again (once no frame comes, `DS_SIM_HANG_AT`).
+            "deaf" => {
+                render::DEAF.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "window" => {
                 // `window fullscreen|windowed|toggle`: what Alt+Enter does;
                 // `window size <w>x<h>`: the windowed window's client size.
@@ -471,6 +483,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     // (the window's own activation messages).
                     (Some("background"), _) => Ok(host::window::simulate_activation(false)),
                     (Some("foreground"), _) => Ok(host::window::simulate_activation(true)),
+                    // `window hand`: what the mouse is for now.
+                    (Some("hand"), _) => {
+                        info!("the mouse: {}", host::window::whose_hand());
+                        Ok(())
+                    }
                     // `window displaychange`: what a monitor's mode change sends the window.
                     (Some("displaychange"), _) => Ok(host::window::simulate_display_change()),
                     (Some("size"), Some(v)) if size(v).is_some() => {
@@ -605,6 +622,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     }
                     _ => Err("usage: mousemove <dx/s> <dy/s> <ms>".into()),
                 }
+            }
+            // `hand <seconds>`: the mouse as a hand moves it, quickly and unevenly (`capture on` first).
+            "hand" => {
+                input::inject_hand(std::time::Duration::from_secs_f64(parts.next().and_then(|v| v.parse().ok()).unwrap_or(3.0)));
+                Ok(())
             }
             "mouse" => {
                 // Diagnosis: `mouse <dx> <dy>` mouse motion in counts.

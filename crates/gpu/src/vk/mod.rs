@@ -257,8 +257,26 @@ fn without(what: &str) -> bool {
 }
 
 impl Gpu {
-    /// Opens the best device. `cache`: the pipeline cache kept from earlier runs.
+    /// Opens the best device, or the next one where that lacks something or can't be opened. `cache`: the pipeline cache kept from earlier runs.
     pub fn new(cache: &[u8], validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
+        let mut first = None;
+        for k in 0.. {
+            match Self::open(cache, validate, extras, k) {
+                Ok(Some(g)) => return Ok(g),
+                Ok(None) => break,
+                // (No fault of the card's: Vulkan itself isn't there.)
+                Err(e) if first.as_ref() == Some(&e) => break,
+                Err(e) => {
+                    gpu_log!(1, "{e}");
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        Err(first.unwrap_or_else(|| "no graphics device with Vulkan 1.3".into()))
+    }
+
+    /// Opens the device that is the best but `after`. None: there is none.
+    fn open(cache: &[u8], validate: bool, extras: Option<&dyn Extras>, after: usize) -> Result<Option<&'static Gpu>, String> {
         // SAFETY: Vulkan's own rules, followed throughout this function.
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("no Vulkan: {e}"))?;
@@ -316,7 +334,7 @@ impl Gpu {
             };
             // The device: one that does Vulkan 1.3 with what the base path needs, a discrete one before an integrated one.
             let offline = std::env::var("GPU_OFFLINE").is_ok_and(|v| v == "1");
-            let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
+            let mut there: Vec<(u32, vk::PhysicalDevice, u32)> = Vec::new();
             for p in err("devices", instance.enumerate_physical_devices())? {
                 let props = instance.get_physical_device_properties(p);
                 let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
@@ -334,11 +352,10 @@ impl Gpu {
                     vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                     _ => 0,
                 } + if wanted { 100 } else { 0 };
-                if best.is_none_or(|b| score > b.0) {
-                    best = Some((score, p, fam as u32));
-                }
+                there.push((score, p, fam as u32));
             }
-            let (_, pdev, family) = best.ok_or("no graphics device with Vulkan 1.3")?;
+            there.sort_by_key(|x| std::cmp::Reverse(x.0));
+            let Some(&(_, pdev, family)) = there.get(after) else { return Ok(None) };
             let dev_exts: Vec<vk::ExtensionProperties> = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
             let dhas = |n: &CStr| dev_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut f_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
@@ -885,7 +902,7 @@ impl Gpu {
                 graves::MOST.store(n << 20, Relaxed);
                 std::thread::Builder::new().name("graves".into()).spawn(move || g.keep_graves()).map_err(|e| e.to_string())?;
             }
-            Ok(g)
+            Ok(Some(g))
         }
     }
 

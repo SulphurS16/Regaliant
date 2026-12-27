@@ -45,6 +45,8 @@ pub struct Jitter {
     pub cam: Option<Cam>,
     /// The game's time in it and how long its step is, in seconds (what 0xa00eb0 puts into the view's block at +0x300 and +0x308); zeros: not known.
     pub time: (f32, f32),
+    /// So many degrees the mouse has turned the camera since the view before.
+    pub hand: f32,
 }
 
 /// A view's camera from its per-frame constants (`[view+0x40]`, two 8 KiB blocks taking turns;
@@ -225,11 +227,11 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
     // SAFETY: the view's own object, read above.
     let time = unsafe { (((rdi + 0x130) as *const f32).read_volatile(), ((rdi + 0x134) as *const f32).read_volatile()) };
-    let j = Jitter { cam: cam_of(vc), time: if time.0.is_finite() && time.1.is_finite() && time.1 >= 0.0 { time } else { (0.0, 0.0) }, ..j };
+    let mut j = Jitter { cam: cam_of(vc), hand: crate::camhook::by_hand(), time: if time.0.is_finite() && time.1.is_finite() && time.1 >= 0.0 { time } else { (0.0, 0.0) }, ..j };
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {
-        q.pop_back();
+        j.hand += q.pop_back().map_or(0.0, |l| l.hand);
     }
     let (prev_vc, prev_frame) = *LAST_VIEW.lock();
     if prev_frame != j.frame {
@@ -247,7 +249,10 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     *LAST_VIEW.lock() = (vc, j.frame);
     if let Some(now) = &j.cam {
         crate::latency::viewed(now.fwd);
-        crate::render::between::turned(vc, now, q.back().filter(|l| l.frame + 1 == j.frame).and_then(|l| l.cam.as_ref()));
+        let last = q.back().filter(|l| l.frame + 1 == j.frame);
+        let hand = j.hand + last.map_or(0.0, |l| l.hand);
+        crate::camhook::blurs(hand, j.time.1 + last.map_or(0.0, |l| l.time.1));
+        crate::render::between::turned(vc, now, last.and_then(|l| l.cam.as_ref()), hand);
     }
     q.push_back(j);
     while q.len() > KEPT {
@@ -292,7 +297,7 @@ unsafe fn long_point(base: u64, rdi: u64, rsi: u64, regs: *const u64, n: u32, sc
         let sp = rsi as *mut u32;
         sp.write_volatile(((2.0 * px - 1.0) * scale.0 / fx).to_bits());
         sp.add(1).write_volatile(((2.0 * py - 1.0) * scale.1 / fy).to_bits());
-        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: n, scale, frame: j.frame, cam: None, time: (0.0, 0.0) })
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: n, scale, frame: j.frame, cam: None, time: (0.0, 0.0), hand: 0.0 })
     }
 }
 
@@ -323,7 +328,7 @@ unsafe fn compute(base: u64, rdi: u64, rsi: u64, edx: u32) -> Option<Jitter> {
         let (sx, sy) = (f32::from_bits((rsi as *const u32).read_volatile()), f32::from_bits(((rsi + 4) as *const u32).read_volatile()));
         // Clip space spans 2 units over the image: with the scale a pixel's width in clip
         // space halved (1 / size), the offset in pixels is (2p - 1) / 2 (the logged scale tells).
-        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame, cam: None, time: (0.0, 0.0) })
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame, cam: None, time: (0.0, 0.0), hand: 0.0 })
     }
 }
 
@@ -346,6 +351,11 @@ pub fn marked(m: u64) -> Option<Jitter> {
 /// View `f`'s camera and time, as soon as the engine has worked them out: first thing of its frame.
 pub fn view(f: u64) -> Option<(Cam, (f32, f32))> {
     QUEUE.lock().iter().rev().find(|j| j.frame == f).and_then(|j| Some((j.cam?, j.time)))
+}
+
+/// So many degrees the mouse turned the camera towards view `f`. (The game takes its counts on another thread than the one that makes the view: those of the views beside it count too.)
+pub fn by_hand(f: u64) -> f32 {
+    QUEUE.lock().iter().rev().take_while(|j| j.frame + 1 >= f).filter(|j| j.frame <= f + 1).map(|j| j.hand).sum()
 }
 
 /// Whether one of the last views looked from there: right, up, ahead and place in columns.

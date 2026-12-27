@@ -15,6 +15,16 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The upper halves of the wide registers emptied. The game's code uses those registers and never empties them behind itself, as neither the console's processor nor AMD's others mind. On Intel's
+/// every plain vector instruction from then on waits for the one before it, or costs some 70 steps at each change from the one kind of code to the other: ours, Rust's, Windows' and the graphics
+/// driver's. So they are emptied where the game hands over to ours: here in every function it imports, and at the jumps to those that take the place of its own (`own`). Nobody hands anything on in
+/// those halves. (Another port of the owner's found it by reading on 2026-12-26; no Intel processor has tried it here.)
+#[inline(always)]
+pub fn rest_wide() {
+    // SAFETY: the game needs AVX itself (`cpucheck`); the lower halves and everything else stay.
+    unsafe { std::arch::asm!("vzeroupper", options(nomem, nostack, preserves_flags)) };
+}
+
 /// Defines HLE functions with the System V ABI and optional entry tracing.
 /// Called on a fiber's own (title-sized) stack, the body runs on the
 /// fiber's host stack (see `libs::fiber`).
@@ -25,6 +35,7 @@ macro_rules! sysv {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
+                $crate::hle::rest_wide();
                 if $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
                     $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
                 }
@@ -47,6 +58,7 @@ macro_rules! sysv_on_guest_stack {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
+                $crate::hle::rest_wide();
                 if $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
                     $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
                 }
@@ -323,7 +335,9 @@ pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
         type F6 = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64) -> u64;
         let f: F6 = std::mem::transmute(addr as usize);
         let g = |i: usize| args.get(i).copied().unwrap_or(0);
-        libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)))
+        let r = libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)));
+        rest_wide();
+        r
     }
 }
 

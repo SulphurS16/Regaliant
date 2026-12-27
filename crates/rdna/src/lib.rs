@@ -681,28 +681,50 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
 /// code is reached and no branch targets lie beyond it).
 pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut max_target = 0usize;
-    while i < code.len() {
-        let inst = decode(code, i)?;
-        i += inst.len as usize;
-        if inst.enc == Enc::Sopp {
-            if let Some(n) = inst.name() {
-                if n.starts_with("s_branch") || n.starts_with("s_cbranch") {
-                    let t = (i as i64 + (inst.simm16() as i16) as i64) as usize;
-                    max_target = max_target.max(t);
-                }
-                let end = n == "s_endpgm";
-                out.push(inst);
-                if end && i > max_target {
-                    break;
-                }
-                continue;
-            }
-        }
+    let mut e = End::default();
+    while e.at < code.len() {
+        let inst = decode(code, e.at)?;
+        let last = e.goes_on(&inst);
         out.push(inst);
+        if last {
+            break;
+        }
     }
     Ok(out)
+}
+
+/// Where a program ends: at an `s_endpgm` nothing branches past. For whoever reads a program piece by piece.
+#[derive(Default)]
+pub struct End {
+    /// The word looked at next.
+    at: usize,
+    max_target: usize,
+}
+impl End {
+    /// Whether this instruction, the next one, is the last.
+    fn goes_on(&mut self, inst: &Inst) -> bool {
+        self.at += inst.len as usize;
+        if inst.enc != Enc::Sopp {
+            return false;
+        }
+        let Some(n) = inst.name() else { return false };
+        if n.starts_with("s_branch") || n.starts_with("s_cbranch") {
+            let t = (self.at as i64 + (inst.simm16() as i16) as i64) as usize;
+            self.max_target = self.max_target.max(t);
+        }
+        n == "s_endpgm" && self.at > self.max_target
+    }
+    /// The program's length in words, once `code`, its words so far, holds its end. (Asked again with more of them, it goes on where it was.)
+    pub fn find(&mut self, code: &[u32]) -> Option<usize> {
+        while self.at < code.len() {
+            // (An instruction may go on in the next piece.)
+            let inst = decode(code, self.at).ok()?;
+            if self.goes_on(&inst) {
+                return (self.at <= code.len()).then_some(self.at);
+            }
+        }
+        None
+    }
 }
 
 pub fn operand_name(o: u16) -> String {
@@ -967,5 +989,24 @@ mod name_tests {
             }
         }
         assert_eq!(names()[Enc::Sopp as usize][1], name_searched(Enc::Sopp, 1));
+    }
+}
+
+#[cfg(test)]
+mod end {
+    /// A program's end is found wherever the pieces it is read in are cut, past an end that something branches over, and a literal cut in two.
+    #[test]
+    fn a_program_ends_where_nothing_goes_on() {
+        let code = [0xBF84_0002, 0xBF81_0000, 0xBF80_0000, 0xBE80_03FF, 0x1234_5678, 0xBF81_0000, 0xBF80_0000, 0xFFFF_FFFF];
+        let whole = super::decode_program(&code).unwrap();
+        assert_eq!(whole.last().map(|l| l.pc / 4 + l.len as u32), Some(6));
+        for cut in 1..code.len() {
+            let mut e = super::End::default();
+            let first = e.find(&code[..cut]);
+            assert_eq!(first, (cut >= 6).then_some(6), "cut at {cut}");
+            assert_eq!(first.or_else(|| e.find(&code)), Some(6), "cut at {cut}");
+        }
+        // (Without an end, and with words that are none.)
+        assert_eq!((super::End::default().find(&code[..5]), super::End::default().find(&[0xFFFF_FFFF, 0xBF81_0000])), (None, None));
     }
 }

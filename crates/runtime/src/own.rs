@@ -100,6 +100,13 @@ pub fn calls(p: &mut crate::patch::Patcher, table: &[Call]) -> usize {
     n
 }
 
+/// The jump to one of ours, wherever it lies; the wide registers' upper halves empty from there on (`hle::rest_wide` says why).
+fn hop(ours: usize) -> Vec<u8> {
+    let mut c = vec![0xC5, 0xF8, 0x77, 0xFF, 0x25, 0, 0, 0, 0]; // vzeroupper; jmp [rip]
+    c.extend_from_slice(&(ours as u64).to_le_bytes());
+    c
+}
+
 fn call(p: &mut crate::patch::Patcher, c: &Call) -> Result<(), String> {
     let o = c.at as usize;
     let Some(code) = p.image.get(o..o + 5) else { return Err("past the module's end".into()) };
@@ -107,9 +114,7 @@ fn call(p: &mut crate::patch::Patcher, c: &Call) -> Result<(), String> {
     if code[0] != 0xE8 || to != c.of as i64 {
         return Err(format!("another instruction is there ({code:02x?})"));
     }
-    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
-    hop.extend_from_slice(&(c.ours as u64).to_le_bytes());
-    let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
+    let hop = p.emit_trampoline(&hop(c.ours)).ok_or("no room near the game's code")?;
     let rel = i32::try_from(hop as i64 - (p.base as i64 + c.at as i64 + 5)).map_err(|_| "out of reach")?;
     p.image[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
     Ok(())
@@ -138,9 +143,7 @@ fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
         }
         None => 5,
     };
-    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
-    hop.extend_from_slice(&(r.ours as u64).to_le_bytes());
-    let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
+    let hop = p.emit_trampoline(&hop(r.ours)).ok_or("no room near the game's code")?;
     let rel = i32::try_from(hop as i64 - (ip as i64 + 5)).map_err(|_| "out of reach")?;
     p.image[o] = 0xE9;
     p.image[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());

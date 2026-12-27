@@ -1415,13 +1415,13 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     crate::warn!("driver fault {code:#010x} at {module} while it compiles a pipeline");
                     crate::log::try_flush();
                 }
-                // (An access violation deep inside NVIDIA's driver, left to its handlers: under
+                // (An access violation deep inside the graphics driver, NVIDIA's, AMD's or Intel's, left to its handlers: under
                 // the port's host, a debugger, no unhandled-exception filter runs, so when none
                 // takes it the game ends with no report of ours (DLSS's sessions of 2026-11-25:
                 // only Streamline's minidump). Logged at first chance with our frames, each site
                 // once, eight at most.)
                 if code == 0xC0000005
-                    && let Some((m, o)) = module_offset(rip).filter(|(m, _)| m.to_ascii_lowercase().starts_with("nv"))
+                    && let Some((m, o)) = module_offset(rip).filter(|(m, _)| ["nv", "amd", "ati", "ig", "vulkan"].iter().any(|v| m.to_ascii_lowercase().starts_with(v)))
                     && new_driver_fault_site(rip)
                 {
                     let (access, target) = if rec.NumberParameters >= 2 {

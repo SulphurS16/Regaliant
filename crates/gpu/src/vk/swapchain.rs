@@ -233,10 +233,10 @@ impl Swapchain {
             let plain = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
             let f = wide.map(|w| w.0).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::B8G8R8A8_UNORM)).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::R8G8B8A8_UNORM)).or(formats.first()).ok_or("the window has no format")?;
             let modes = g.surface.get_physical_device_surface_present_modes(g.pdev, self.surface.raw).unwrap_or_default();
-            // (Asked for the newest at each refresh, a window that has no such thing shows them at once.)
+            // (Asked for the newest at each refresh, a window that has no such thing, as with AMD's driver, shows each: a picture that is torn is only for who asked for that.)
             let want: &[vk::PresentModeKHR] = match how.mode {
                 Present::Wait => &[],
-                Present::Newest => &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
+                Present::Newest => &[vk::PresentModeKHR::MAILBOX],
                 Present::Immediate => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
             };
             let pm = want.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);

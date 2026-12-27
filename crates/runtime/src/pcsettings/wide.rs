@@ -1,12 +1,12 @@
-//! Wide screens (the PC tab's Aspect Ratio): the title's UI files adapted as they load when the
-//! output is wider than 16:9. The UI lays itself out on a canvas of the output's size (2160
-//! high, so its 4K sprites keep their size; 1080 units high, 2 pixels a unit): elements anchored
+//! Screens of another shape (the PC tab's Aspect Ratio): the title's UI files adapted as they load when the
+//! output isn't 16:9. The UI lays itself out on a canvas of the output's size (`dispmode::canvas`: 1080 units high where it is
+//! wider, 1920 wide and higher where it is less wide, since 2026-12-27): elements anchored
 //! to an edge of a screen-sized parent (the HUD, the start menu's panels) reach the screen's
 //! edges, but elements of a fixed 1920x1080 (the 16:9 frame: movies, logos, the title screen,
-//! dialogs and messages, the crosshair) sit at the canvas's left. The outermost such element of
-//! each branch is moved right by half the extra width (its `X`: the frame centred; what is inside
-//! moves with it), and a fill of that size is made as wide as the canvas and moved back to its
-//! left edge, so it covers the screen: a `Quad` without a texture (black backings, dims, fades)
+//! dialogs and messages, the crosshair) sit at the canvas's left, or its top. The outermost such element of
+//! each branch is moved by half of what is over (its `X` and `Y`: the frame centred; what is inside
+//! moves with it), and a fill of that size is made as large as the canvas and moved back to its
+//! corner, so it covers the screen: a `Quad` without a texture (black backings, dims, fades)
 //! or showing a render target (a texture named without a path: the loading screen's fog,
 //! drawn by particles into 'loading_fog'). The render target's own element stays where it is.
 //! (The title's `AlignRelativeToParent` cannot centre them: their parents are scene roots of no
@@ -71,10 +71,10 @@ fn is_path(s: &[u8]) -> bool {
 struct Pass<'a> {
     f: &'a cgpr::File,
     classes: Vec<Option<u32>>,
-    /// Half the extra width, in UI units.
-    dx: f32,
-    /// The canvas's width in UI units.
-    width: f32,
+    /// Half of what is over beside and above a 16:9 frame, in UI units.
+    over: (f32, f32),
+    /// The canvas in UI units.
+    canvas: (f32, f32),
     element: u32,
     quad: u32,
     own_layout: [u32; 4],
@@ -91,8 +91,8 @@ impl Pass<'_> {
         self.classes.get(i as usize).copied().flatten()
     }
 
-    /// `shift`: how far an ancestor was moved right (UI units).
-    fn visit(&mut self, e: &mut cgpr::Entity, shift: f32) {
+    /// `shift`: how far an ancestor was moved right and down (UI units).
+    fn visit(&mut self, e: &mut cgpr::Entity, shift: (f32, f32)) {
         let mut shift_kids = shift;
         let own = e.comps.iter().any(|(_, i)| self.cls(*i).is_some_and(|c| self.own_layout.contains(&c)));
         let slot = e.comps.iter().position(|(_, i)| self.cls(*i) == Some(self.element));
@@ -109,20 +109,23 @@ impl Pass<'_> {
                 // The 16:9 frame (within a few units: the loading screen's fog quad is 1921 wide).
                 let full = matches!((get_f32(&el, h("Width")), get_f32(&el, h("Height"))), (Some(w), Some(hh)) if (w - 1920.0).abs() <= 8.0 && (hh - 1080.0).abs() <= 8.0);
                 if full {
-                    let x = get_f32(&el, X).unwrap_or(0.0);
+                    let (x, y) = (get_f32(&el, X).unwrap_or(0.0), get_f32(&el, h("Y")).unwrap_or(0.0));
                     // A fill: a Quad without a texture, or showing a render target.
                     let solid = e.comps.iter().any(|(_, i)| {
                         self.cls(*i) == Some(self.quad) && Payload::parse(&self.f.comps[*i as usize].payload).is_some_and(|p| payload_strings(&p).iter().all(|s| !is_path(s)))
                     });
                     let changed = if solid {
-                        // The whole canvas: from its left edge (the ancestors' shift undone).
+                        // The whole canvas: from its corner (the ancestors' shift undone).
                         self.widened += 1;
-                        set_f32(&mut el, h("Width"), self.width) && set_f32(&mut el, X, x - shift)
-                    } else if shift == 0.0 {
+                        // (What there is room for already stays as the title has it.)
+                        let wide = self.over.0 == 0.0 || set_f32(&mut el, h("Width"), self.canvas.0) && set_f32(&mut el, X, x - shift.0);
+                        let high = self.over.1 == 0.0 || set_f32(&mut el, h("Height"), self.canvas.1) && set_f32(&mut el, h("Y"), y - shift.1);
+                        wide && high
+                    } else if shift == (0.0, 0.0) {
                         // The outermost 16:9 frame of its branch: centred.
                         self.moved += 1;
-                        shift_kids = self.dx;
-                        set_f32(&mut el, X, x + self.dx)
+                        shift_kids = self.over;
+                        (self.over.0 == 0.0 || set_f32(&mut el, X, x + self.over.0)) && (self.over.1 == 0.0 || set_f32(&mut el, h("Y"), y + self.over.1))
                     } else {
                         false
                     };
@@ -139,10 +142,9 @@ impl Pass<'_> {
     }
 }
 
-/// Adapts a UI file for a canvas `factor` times as wide as 16:9 (below 1 for 16:10: the frames
-/// then overhang both sides equally): the file, the count of 16:9 frames centred and of fills
+/// Adapts a UI file for a canvas of so many units, wider or higher than 1920x1080: the file, the count of 16:9 frames centred and of fills
 /// fitted.
-pub fn adapt(d: &[u8], factor: f32) -> Result<(Vec<u8>, usize, usize), String> {
+pub fn adapt(d: &[u8], canvas: (f32, f32)) -> Result<(Vec<u8>, usize, usize), String> {
     let mut f = cgpr::parse(d).ok_or("not a UI file")?;
     let classes: Vec<Option<u32>> = f.comps.iter().map(|c| Payload::parse(&c.payload).map(|p| p.value.hash)).collect();
     let quad = h("Quad");
@@ -154,13 +156,14 @@ pub fn adapt(d: &[u8], factor: f32) -> Result<(Vec<u8>, usize, usize), String> {
             }
         }
     }
-    let width = 1920.0 * factor;
+    // (A height is a whole number: the width may be a little over 1920 where only the height is meant.)
+    let over = |n: f32, own: f32| if n - own < 2.0 { 0.0 } else { (n - own) / 2.0 };
     let mut roots = std::mem::take(&mut f.roots);
     let mut pass = Pass {
         f: &f,
         classes,
-        dx: (width - 1920.0) / 2.0,
-        width,
+        over: (over(canvas.0, 1920.0), over(canvas.1, 1080.0)),
+        canvas,
         element: h("Element"),
         quad,
         own_layout: [h("AlignRelativeToParent"), h("FitRelativeToParent"), h("FitSizeToParent"), h("UpdateElementPosAndSize")],
@@ -170,7 +173,7 @@ pub fn adapt(d: &[u8], factor: f32) -> Result<(Vec<u8>, usize, usize), String> {
         widened: 0,
     };
     for r in roots.iter_mut() {
-        pass.visit(r, 0.0);
+        pass.visit(r, (0.0, 0.0));
     }
     let (added, moved, widened) = (std::mem::take(&mut pass.added), pass.moved, pass.widened);
     f.roots = roots;
@@ -333,6 +336,32 @@ mod tests {
     /// A screen-anchored HUD scene gets one centred area element holding its old children, sized
     /// by the parent; a scene that follows the world (a Viewport with an option) and one holding
     /// a 16:9 frame stay as they were.
+    /// A 16:9 frame with a picture in it and a black fill, beside a fill of its own: on a wider and on a higher canvas.
+    #[test]
+    fn frames_are_centred_and_fills_cover_the_canvas() {
+        let raw = |v: f32| Node::Raw(v.to_le_bytes().to_vec());
+        let frame = |x: f32| comp("Element", vec![(X, raw(x)), (h("Width"), raw(1920.0)), (h("Height"), raw(1080.0))]);
+        let f = cgpr::File {
+            comps: vec![frame(0.0), comp("Quad", vec![(h("Texture"), Node::Str(b"$/logo.ctxr".to_vec()))]), comp("Quad", vec![]), frame(4.0)],
+            roots: vec![ent("scene", 1, vec![], vec![ent("frame", 20, vec![0, 1], vec![ent("black", 40, vec![0, 2], vec![])]), ent("fade", 60, vec![3, 2], vec![])])],
+            footer: *b"PRPG\x86\0\0\0\0\0\0\0",
+        };
+        let d = cgpr::serialize(&f);
+        let at = |canvas: (f32, f32)| -> Vec<[f32; 4]> {
+            let (out, centred, widened) = adapt(&d, canvas).expect("adapted");
+            assert_eq!((centred, widened), (1, 2));
+            let f = cgpr::parse(&out).expect("readable");
+            let of = |e: &cgpr::Entity| {
+                let p = e.comps.iter().filter_map(|(_, i)| Payload::parse(&f.comps[*i as usize].payload)).find(|p| p.value.hash == h("Element")).unwrap();
+                [X, h("Y"), h("Width"), h("Height")].map(|k| get_f32(&p, k).unwrap_or(0.0))
+            };
+            let s = &f.roots[0];
+            vec![of(&s.kids[0]), of(&s.kids[0].kids[0]), of(&s.kids[1])]
+        };
+        assert_eq!(at((2560.0, 1080.0)), [[320.0, 0.0, 1920.0, 1080.0], [-320.0, 0.0, 2560.0, 1080.0], [4.0, 0.0, 2560.0, 1080.0]]);
+        assert_eq!(at((1920.0, 1200.0)), [[0.0, 60.0, 1920.0, 1080.0], [0.0, -60.0, 1920.0, 1200.0], [4.0, 0.0, 1920.0, 1200.0]]);
+    }
+
     #[test]
     fn hud_area_wraps_screen_scenes() {
         let comps = vec![

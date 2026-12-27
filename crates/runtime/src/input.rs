@@ -4,7 +4,7 @@
 //! a scripted timeline for reproducible runs.
 //!
 //! Keyboard and mouse (`Layout`, window focused): the layout is read from
-//! local-data/controls.txt, written with the defaults (`DEFAULT_LAYOUT`) on
+//! local-data/controls.txt, written with the defaults (`default_text`) on
 //! first start; each line binds a key, mouse button or wheel direction
 //! (optionally with Shift+, Ctrl+ or Alt+) to a pad button, a stick
 //! direction or `walk`. A binding with modifiers wins over the plain one of
@@ -287,17 +287,57 @@ pub fn control_now(line: &str) -> bool {
 
 /// The menu pointer's presses (`press_quiet`): the game's alone (the system text box takes the
 /// pad's and the control channel's, never these: a click or a hover step there would cancel
-/// or move it).
-static QUIET_TIMED: parking_lot::Mutex<Vec<(std::time::Instant, Step)>> = parking_lot::Mutex::new(Vec::new());
+/// or move it). One after another, each until its time is up and the game has read it, and let go for a flip after it: a frame longer than a press missed it, or took two for one.
+static QUIET: parking_lot::Mutex<Quiet> = parking_lot::Mutex::new(Quiet { line: std::collections::VecDeque::new(), free: 0, last: 0 });
+struct Quiet {
+    line: std::collections::VecDeque<QuietPress>,
+    /// The first flip the next one may begin in, and the one the last began in.
+    free: u64,
+    last: u64,
+}
+struct QuietPress {
+    step: Step,
+    dur: std::time::Duration,
+    asked: std::time::Instant,
+    /// When it is over, and the flip the game first read it in.
+    began: Option<(std::time::Instant, u64)>,
+}
+impl Quiet {
+    /// What is held as the game reads the pad in `flip`.
+    fn held(&mut self, now: std::time::Instant, flip: u64) -> Option<&Step> {
+        // (Nobody has read the pad for so long: what was meant then isn't any more.)
+        while self.line.front().is_some_and(|p| p.began.is_none() && now.duration_since(p.asked) > std::time::Duration::from_secs(1)) {
+            self.line.pop_front();
+        }
+        let p = self.line.front_mut()?;
+        let Some((until, first)) = p.began else {
+            if flip < self.free {
+                return None;
+            }
+            p.began = Some((now + p.dur, flip));
+            self.last = flip;
+            return self.line.front().map(|p| &p.step);
+        };
+        if now < until || flip == first {
+            return self.line.front().map(|p| &p.step);
+        }
+        self.free = flip + 1;
+        self.line.pop_front();
+        None
+    }
+}
 
 /// `press_for` without making the pad the device in use (the menu pointer's presses).
 pub fn press_quiet(names: &str, dur: std::time::Duration) -> Result<(), String> {
     let steps = parse_script(&format!("0:{names}:1"))?;
-    let now = std::time::Instant::now();
-    let mut live = QUIET_TIMED.lock();
-    live.retain(|x| x.0 > now);
-    live.extend(steps.into_iter().map(|s| (now + dur, s)));
+    let asked = std::time::Instant::now();
+    QUIET.lock().line.extend(steps.into_iter().map(|step| QuietPress { step, dur, asked, began: None }));
     Ok(())
+}
+/// Every one of those is through, and the last began so many flips ago or more: the game has had the time to act on it.
+pub fn quiet_through(flips: u64) -> bool {
+    let q = QUIET.lock();
+    q.line.is_empty() && crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed) >= q.last + flips
 }
 
 /// Presses `names` from now for `dur`.
@@ -337,12 +377,10 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
 fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
     let now = std::time::Instant::now();
     if quiet {
-        for (until, step) in QUIET_TIMED.lock().iter() {
-            if now < *until {
-                st.buttons |= step.buttons;
-                for &s in &step.sticks {
-                    apply_stick(st, s);
-                }
+        if let Some(step) = QUIET.lock().held(now, flip) {
+            st.buttons |= step.buttons;
+            for &s in &step.sticks {
+                apply_stick(st, s);
             }
         }
     }
@@ -552,6 +590,11 @@ pub fn xinput_state() -> Option<XINPUT_STATE> {
             used_ps |= pad_busy(&g);
         }
     }
+    // (Another window is in front: whatever is played there has the controllers. They stay known here.)
+    if crate::host::window::away() {
+        m = unsafe { std::mem::zeroed() };
+        (used_ps, used_xbox) = (false, false);
+    }
     XI_ON.store(bits, Relaxed);
     // The kind of pad in use: the one with input now, a PlayStation controller first (Steam
     // Input's pad for the same controller has the same input); with none yet, a PlayStation
@@ -705,77 +748,8 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
 // ---------------------------------------------------------------------------
 // Keyboard and mouse
 
-/// The default keyboard and mouse layout, also written to controls.txt on
-/// first start: Dark Souls III's PC defaults on the PS5 pad's buttons.
-pub const DEFAULT_LAYOUT: &str = "\
-# Keyboard and mouse layout of Regaliant (Dark Souls III-style PC
-# controls), and the controller's buttons where remapped. The menu's Key
-# Bindings and Controller Bindings write it; or edit it and restart; delete it
-# to get the defaults back.
-#
-# Lines: <input> = <pad target>. Inputs: key names (A..Z, 0..9, Space, Enter,
-# Esc, Tab, Backspace, Up, Down, Left, Right, Shift, LShift, RShift, Ctrl,
-# LCtrl, RCtrl, Alt, LAlt, RAlt, F2..F12, Insert, Delete, Home, End, PageUp,
-# PageDown, CapsLock), mouse buttons (Mouse1 left, Mouse2 right, Mouse3
-# middle, Mouse4 and Mouse5 the side buttons), WheelUp, WheelDown; each may
-# have Shift+, Ctrl+ or Alt+ in front (that binding then wins while the
-# modifier is held). Targets: cross circle square triangle l1 r1 l2 r2 l3 r3
-# options touchpad (the touch pad's left half) touchpad_r (its right half; the
-# game's Left and Right TouchPad Mode settings choose what each half does),
-# up down left right (d-pad), ls_up ls_down ls_left
-# ls_right (left stick), rs_up rs_down rs_left rs_right (right stick, the
-# camera), walk (the left stick at walking tilt).
-# Controller buttons (an Xbox controller's names: PadA PadB PadX PadY PadLB
-# PadRB PadLT PadRT PadLS PadRS PadView PadMenu PadUp PadDown PadLeft
-# PadRight) take a button target each: PadA = cross is the default.
-# F1 releases the mouse cursor or takes it back.
-
-# Mouse look: 1 on, 0 off; raw (1: the mouse turns the camera by its counts,
-# without acceleration, smoothing or a speed cap; 0: through the right stick,
-# with the game's response curve and top speed); sensitivity (1.0: 2000 mouse
-# counts turn the camera as far as a second of full right stick at the game's
-# base camera speed); the vertical axis's own sensitivity (optional, the same
-# as mouse_sensitivity when left out); invert the vertical axis (1).
-mouse_look = 1
-mouse_look_raw = 1
-mouse_sensitivity = 1.0
-# mouse_sensitivity_y = 1.0
-mouse_invert_y = 0
-
-W = ls_up
-S = ls_down
-A = ls_left
-D = ls_right
-LAlt = walk
-Space = circle          # dash (hold), backstep, roll; back in menus
-Mouse1 = r1             # attack (right hand)
-Shift+Mouse1 = r2       # strong attack
-Mouse2 = l1             # guard (left hand)
-LCtrl = l2              # parry / left-hand strong attack
-F = triangle            # two-hand
-R = square              # use item
-E = cross               # interact; confirm in menus
-Q = r3                  # lock on / reset camera
-Mouse3 = r3
-G = touchpad            # tool belt
-Esc = options           # menu
-Up = up                 # switch spell
-Down = down             # switch item
-Right = right           # switch right-hand weapon
-Left = left             # switch left-hand weapon
-WheelUp = up
-WheelDown = down
-Shift+WheelUp = right
-Shift+WheelDown = left
-Shift+Left = l1         # menus: previous page
-Shift+Right = r1        # menus: next page
-Enter = cross
-Backspace = circle
-I = rs_up               # camera without a mouse
-K = rs_down
-J = rs_left
-L = rs_right
-";
+/// The keyboard and mouse layout at first, also written to controls.txt then, on the player's own keyboard.
+use dsconfig::bindings::{default_text, key_code};
 
 /// Modifier bits of a binding.
 const MOD_SHIFT: u8 = 1;
@@ -824,51 +798,6 @@ struct Layout {
     pad: [u32; 16],
     /// The file has the pad's lines (they are written again; else only once remapped).
     pad_lines: bool,
-}
-
-/// A key name's virtual-key code.
-fn key_code(name: &str) -> Option<u8> {
-    let n = name.trim().to_ascii_lowercase();
-    if n.len() == 1 {
-        let c = n.as_bytes()[0];
-        if c.is_ascii_lowercase() {
-            return Some(c.to_ascii_uppercase());
-        }
-        if c.is_ascii_digit() {
-            return Some(c);
-        }
-    }
-    if let Some(f) = n.strip_prefix('f').and_then(|d| d.parse::<u8>().ok()) {
-        return (1..=24).contains(&f).then_some(0x6F + f);
-    }
-    Some(match n.as_str() {
-        "space" => 0x20,
-        "enter" | "return" => 0x0D,
-        "esc" | "escape" => 0x1B,
-        "tab" => 0x09,
-        "backspace" => 0x08,
-        "up" => 0x26,
-        "down" => 0x28,
-        "left" => 0x25,
-        "right" => 0x27,
-        "shift" => 0x10,
-        "lshift" => 0xA0,
-        "rshift" => 0xA1,
-        "ctrl" | "control" => 0x11,
-        "lctrl" => 0xA2,
-        "rctrl" => 0xA3,
-        "alt" => 0x12,
-        "lalt" => 0xA4,
-        "ralt" => 0xA5,
-        "capslock" => 0x14,
-        "insert" => 0x2D,
-        "delete" => 0x2E,
-        "home" => 0x24,
-        "end" => 0x23,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
-        _ => return None,
-    })
 }
 
 fn parse_src(s: &str) -> Option<(Src, u8)> {
@@ -955,14 +884,15 @@ static LAYOUT_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 pub static LAYOUT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn layout() -> std::sync::Arc<Layout> {
-    LAYOUT.lock().get_or_insert_with(|| std::sync::Arc::new(parse_layout(DEFAULT_LAYOUT).expect("default layout"))).clone()
+    LAYOUT.lock().get_or_insert_with(|| std::sync::Arc::new(parse_layout(default_text()).expect("default layout"))).clone()
 }
 
 /// Reads the keyboard and mouse layout from `path` (written with the
 /// defaults when missing; the defaults on errors, logged).
 pub fn init(path: &std::path::Path) {
+    dsconfig::bindings::know_keyboard();
     if !path.exists() {
-        if let Err(e) = std::fs::write(path, DEFAULT_LAYOUT) {
+        if let Err(e) = std::fs::write(path, default_text()) {
             crate::warn!("input: {} not written ({e})", path.display());
         }
     }
@@ -974,12 +904,12 @@ pub fn init(path: &std::path::Path) {
             }
             Err(e) => {
                 crate::warn!("input: {}: {e}; the default layout is used", path.display());
-                parse_layout(DEFAULT_LAYOUT).expect("default layout")
+                parse_layout(default_text()).expect("default layout")
             }
         },
         Err(e) => {
             crate::warn!("input: {} can't be read now ({e}): the default layout for this session", path.display());
-            parse_layout(DEFAULT_LAYOUT).expect("default layout")
+            parse_layout(default_text()).expect("default layout")
         }
     };
     if let Ok(v) = std::env::var("DS_MOUSE_RAW") {
@@ -1082,21 +1012,13 @@ pub fn prompt_name(i: PromptInput, mods: u8) -> String {
 
 /// A virtual-key code's name in the layout file.
 fn key_name(k: u8) -> String {
-    match k {
-        b'A'..=b'Z' | b'0'..=b'9' => (k as char).to_string(),
-        0x70..=0x87 => format!("F{}", k - 0x6F),
-        _ => ["Space", "Enter", "Esc", "Tab", "Backspace", "Up", "Down", "Left", "Right", "Shift", "LShift", "RShift", "Ctrl", "LCtrl", "RCtrl", "Alt", "LAlt", "RAlt", "CapsLock", "Insert", "Delete", "Home", "End", "PageUp", "PageDown"]
-            .into_iter()
-            .find(|n| key_code(n) == Some(k))
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{k:#04x}")),
-    }
+    dsconfig::bindings::name(dsconfig::bindings::Input::Key(k), 0)
 }
 
 /// The layout file written again (`render`).
 fn save(l: &Layout) -> Result<(), String> {
     let Some(path) = LAYOUT_PATH.lock().clone() else { return Ok(()) };
-    let text = files::read_text(&path).map_err(|e| format!("{} can't be read now ({e}): nothing written", path.display()))?.unwrap_or_else(|| DEFAULT_LAYOUT.to_string());
+    let text = files::read_text(&path).map_err(|e| format!("{} can't be read now ({e}): nothing written", path.display()))?.unwrap_or_else(|| default_text().to_string());
     files::replace(&path, render(l, &text).as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -1216,6 +1138,36 @@ pub fn inject_motion_for(dx_per_s: f64, dy_per_s: f64, dur: Duration) {
     let now = Instant::now();
     note_device(DEVICE_KBM);
     *MOTION.lock() = Some((dx_per_s, dy_per_s, now + dur, now, 0.0, 0.0));
+}
+
+/// Tests (`hand <seconds>`): the mouse as a hand moves it, in quick and uneven strokes with short rests, reported at moments of no rule.
+pub fn inject_hand(dur: Duration) {
+    let _ = std::thread::Builder::new().name("hand".into()).spawn(move || {
+        let (began, mut seed) = (Instant::now(), 0x2545_F491u32);
+        let mut any = move |lo: f64, hi: f64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            lo + (hi - lo) * (seed as f64 / u32::MAX as f64)
+        };
+        while began.elapsed() < dur {
+            // (A stroke: so far, in so long. It speeds up and slows down smoothly.)
+            let (dx, dy, long) = (any(-900.0, 900.0), any(-150.0, 150.0), any(0.06, 0.35));
+            let (from, mut gone) = (Instant::now(), (0i64, 0i64));
+            loop {
+                let u = (from.elapsed().as_secs_f64() / long).min(1.0);
+                let f = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
+                let to = ((dx * f).round() as i64, (dy * f).round() as i64);
+                inject_motion(to.0 - gone.0, to.1 - gone.1, 0);
+                gone = to;
+                if u >= 1.0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs_f64(any(0.0005, 0.004)));
+            }
+            std::thread::sleep(Duration::from_secs_f64(any(0.0, 0.2)));
+        }
+    });
 }
 
 /// The vblank thread's tick: the steady motion's counts since the last tick.
@@ -1341,14 +1293,7 @@ pub fn bound_inputs() -> Vec<(PromptInput, u8)> {
 
 /// Every key the layout file accepts (virtual-key codes): the prompts' glyphs for any binding.
 pub fn bindable_keys() -> Vec<u8> {
-    let mut v: Vec<u8> = (b'A'..=b'Z').chain(b'0'..=b'9').collect();
-    for f in 1..=12u8 {
-        v.push(0x6F + f);
-    }
-    for name in ["space", "enter", "esc", "tab", "backspace", "up", "down", "left", "right", "shift", "lshift", "rshift", "ctrl", "lctrl", "rctrl", "alt", "lalt", "ralt", "capslock", "insert", "delete", "home", "end", "pageup", "pagedown"] {
-        v.push(key_code(name).expect("key name"));
-    }
-    v
+    dsconfig::bindings::keys().collect()
 }
 
 /// Wheel taps not yet given to the title, and the one being given: its
@@ -1647,6 +1592,40 @@ pub fn pad_state() -> PadState {
 mod tests {
     use super::*;
 
+    /// The pointer's presses one by one, each seen by the game and let go of before the next, in frames of a tenth of a second and of four milliseconds.
+    #[test]
+    fn quiet_presses_are_seen_one_by_one() {
+        use std::time::{Duration, Instant};
+        for ms in [100u64, 4] {
+            let t0 = Instant::now();
+            let mut q = Quiet { line: Default::default(), free: 0, last: 0 };
+            let step = |b: &str| parse_script(&format!("0:{b}:1")).unwrap().remove(0);
+            for b in ["left", "left", "cross"] {
+                q.line.push_back(QuietPress { step: step(b), dur: Duration::from_millis(20), asked: t0, began: None });
+            }
+            let (left, cross) = (step("left").buttons, step("cross").buttons);
+            // (The pad is read twice in each frame.)
+            let seen: Vec<u32> = (1..60u64).map(|f| (0..2).map(|k| q.held(t0 + Duration::from_millis(f * ms + k), f).map_or(0, |s| s.buttons)).fold(0, |a, b| a | b)).collect();
+            let mut runs: Vec<(u32, usize)> = Vec::new();
+            for b in seen {
+                match runs.last_mut().filter(|r| r.0 == b) {
+                    Some(r) => r.1 += 1,
+                    None => runs.push((b, 1)),
+                }
+            }
+            let what: Vec<u32> = runs.iter().map(|r| r.0).collect();
+            assert_eq!(what, [left, 0, left, 0, cross, 0], "{runs:?}");
+            assert!(runs[0].1 as u64 * ms >= 20 && runs[1].1 >= 1);
+        }
+        // (Asked for long ago, when nobody read the pad: gone.)
+        let t0 = Instant::now();
+        let mut q = Quiet { line: Default::default(), free: 0, last: 0 };
+        q.line.push_back(QuietPress { step: parse_script("0:left:1").unwrap().remove(0), dur: Duration::from_millis(20), asked: t0, began: None });
+        assert!(q.held(t0 + Duration::from_millis(1500), 9).is_none());
+    }
+
+    use dsconfig::bindings::DEFAULT;
+
     #[test]
     fn script_parses_and_applies() {
         let s = parse_script("700:cross; 760:down+ls_left:3 ;800:Cross").unwrap();
@@ -1661,7 +1640,7 @@ mod tests {
 
     #[test]
     fn default_layout_parses() {
-        let l = parse_layout(DEFAULT_LAYOUT).unwrap();
+        let l = parse_layout(DEFAULT).unwrap();
         assert!(l.mouse_look && !l.invert_y && l.sensitivity == 1.0 && l.mouse_raw);
         // Files written before the key existed get raw mouse look too.
         assert!(parse_layout("mouse_look = 1\n").unwrap().mouse_raw);
@@ -1678,7 +1657,7 @@ mod tests {
 
     #[test]
     fn pad_lines_parse_and_write_back() {
-        let text = format!("{DEFAULT_LAYOUT}\nPadA = circle\nPadB = cross\n");
+        let text = format!("{DEFAULT}\nPadA = circle\nPadB = cross\n");
         let l = parse_layout(&text).unwrap();
         assert_eq!(l.pad[0], BTN_CIRCLE);
         assert_eq!(l.pad[1], BTN_CROSS);
@@ -1694,13 +1673,13 @@ mod tests {
 
     #[test]
     fn layout_file_round_trips() {
-        let l = parse_layout(DEFAULT_LAYOUT).unwrap();
-        assert_eq!(render(&l, DEFAULT_LAYOUT), DEFAULT_LAYOUT);
+        let l = parse_layout(DEFAULT).unwrap();
+        assert_eq!(render(&l, DEFAULT), DEFAULT);
         // A rebinding keeps the other lines and every comment where it was.
         let mut m = l.clone();
         let i = m.binds.iter().position(|b| b.dst == Dst::Button(BTN_R1)).unwrap();
         m.binds[i].src = Src::Mouse(1);
-        let text = render(&m, DEFAULT_LAYOUT);
+        let text = render(&m, DEFAULT);
         let again = parse_layout(&text).unwrap();
         assert_eq!(again.binds.len(), l.binds.len());
         assert_eq!(again.binds[i].src, Src::Mouse(1));
@@ -1727,7 +1706,7 @@ mod tests {
         assert!(parse_layout("mouse_sensitivity_y = 0").is_err());
         let l = parse_layout("mouse_sensitivity = 2\nmouse_sensitivity_y = 0.5").unwrap();
         assert!(l.sensitivity == 2.0 && l.sensitivity_y == Some(0.5));
-        assert_eq!(parse_layout(DEFAULT_LAYOUT).unwrap().sensitivity_y, None);
+        assert_eq!(parse_layout(DEFAULT).unwrap().sensitivity_y, None);
         assert_eq!(key_code("f12"), Some(0x7B));
         assert_eq!(key_code("LAlt"), Some(0xA4));
         assert_eq!(parse_src("shift+wheelup"), Some((Src::WheelUp, MOD_SHIFT)));

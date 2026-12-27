@@ -1,5 +1,5 @@
 //! Whether the game loads a place at the moment. It takes its loading in steps, some each frame, so a frame limit makes it longer: while a place loads, frames come as fast as
-//! they can, and the player's limit holds again once it is there. (The idea is another port of the owner's, by way of another port, 2026-12-24.)
+//! they can, and the player's limit holds again once it is there. (The idea is another port's of the owner's, 2026-12-24.)
 
 use crate::own::{base, rd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -18,6 +18,11 @@ static DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// A place is on its way, and frames needn't wait for the limit.
 pub fn on() -> bool {
     ON.load(Relaxed) && !KEEP.load(Relaxed)
+}
+
+/// A place is on its way.
+pub fn busy() -> bool {
+    ON.load(Relaxed)
 }
 
 /// Looked at once a frame, by the game's own thread that steps it.

@@ -72,15 +72,24 @@ const STEP: f32 = 0.17;
 /// A frame of the game in 1-1's courtyard on that card, drawn at so many million points: milliseconds. (6.3 at 1440 lines on a free PC; the others by how much more or less they took beside other
 /// programs, the least of many, run 20261225-051708.)
 const FRAMES: [(f32, f32); 4] = [(0.92, 3.9), (2.07, 4.9), (3.69, 6.3), (8.29, 10.7)];
-/// What a frame there may take, for 60 a second also where more goes on; and with room for finer textures.
+/// What a frame there may take, for 60 a second also where more goes on; and with room for finer shadows and stone.
 const GOAL: f32 = 13.5;
-const FAST: f32 = 9.0;
+const FAST: f32 = 8.0;
+
+/// What of such a frame is work that takes a slower card longer: a part of its own, and one by the points. The rest of a frame on that fast card is the engine's and what lies between one piece of work and
+/// the next, and no slower card takes more of it. (Told by the console, which draws the same with the same programs: by its arithmetic a PS5 is an eighth of that card, and has 1440 lines in 16.7 ms.
+/// This says 25, half as much again, for whatever a PC does worse. Until 2026-12-26 the whole frame counted as work: 50 ms, and an RTX 2070 would have been given 360 lines. After another port's `auto.rs`.)
+const WORK: (f32, f32) = (0.5, 0.59);
 
 /// Milliseconds a frame of so many million points takes on a card `slower` times as slow as that one.
 fn frame_ms(points: f32, slower: f32) -> f32 {
     let i = FRAMES.iter().position(|f| points <= f.0).unwrap_or(FRAMES.len() - 1).max(1);
     let ((x0, y0), (x1, y1)) = (FRAMES[i - 1], FRAMES[i]);
-    (y0 + (points - x0) * (y1 - y0) / (x1 - x0)).max(1.5) * slower
+    (y0 + (points - x0) * (y1 - y0) / (x1 - x0)).max(1.5) + (slower - 1.0) * (WORK.0 + WORK.1 * points)
+}
+/// Milliseconds it takes to bring a picture up to so many million points (on that card some 0.4 to 0.7 for 2560x1440, by the maker).
+fn upscaled_ms(points: f32, slower: f32) -> f32 {
+    0.3 + 0.035 * points * slower
 }
 
 /// How many times as slow as that card. (Not measured: by its memory and kind.)
@@ -99,54 +108,31 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, u32)>, String) {
     let slow = slower(h);
     let (w, lines, hz) = h.screen.unwrap_or((1920, 1080, 60));
     let points = (w * lines) as f32 / 1e6;
-    let whole = frame_ms(points, slow);
-    // (The whole screen, without taking it for the game alone.)
-    let mut v: Vec<(&'static str, u32)> = vec![("WindowMode", 1)];
-    // As large as the screen where the card can: else smaller, and brought up to it (which costs, too: by the screen's points).
-    let by = [(2u32, h.upscalers[0]), (4, h.upscalers[2] && h.vendor == 0x8086), (3, h.upscalers[1]), (4, h.upscalers[2])].into_iter().find(|x| x.1).map(|x| x.0);
-    let up = |k: f32| frame_ms(points / (k * k), slow) + 0.12 * points * slow;
-    const MODES: [f32; 5] = [1.0, 1.5, 1.72, 2.0, 3.0];
-    let mut takes = whole;
-    if whole > GOAL {
-        match by {
-            Some(aa) => {
-                let mode = (1..4).find(|&m| up(MODES[m]) <= GOAL).unwrap_or(if up(MODES[3]) > 25.0 { 4 } else { 3 });
-                takes = up(MODES[mode]);
-                v.extend([("AntiAliasing", aa), ("UpscaleMode", mode as u32)]);
-            }
-            None => {
-                // (By the game's own means: percent of the screen, by the options of Render Scale.)
-                let k = (1..=6).rev().find(|&k| frame_ms(points * (crate::table::RENDER_SCALES[k - 1] as f32 / 100.0).powi(2), slow) <= GOAL).unwrap_or(1);
-                takes = frame_ms(points * (crate::table::RENDER_SCALES[k - 1] as f32 / 100.0).powi(2), slow);
-                v.push(("RenderScale", k as u32));
-            }
-        }
-    } else if lines != 1440 || w * 9 != lines * 16 {
-        // (The game's own size is 1440 lines on every screen. As large as this one: sharper on a larger one, and no more work than it can show on a smaller one.)
-        v.push(("RenderScale", 6));
-    }
+    let takes = |percent: u32| {
+        let k = 100.0 / crate::table::factor(percent) as f32;
+        frame_ms(points * k * k, slow) + if percent < 100 { upscaled_ms(points, slow) } else { 0.0 }
+    };
+    // As large as the screen where the card can: else smaller, and brought up to it.
+    let upscaler = [(2u32, h.upscalers[0]), (4, h.upscalers[2] && h.vendor == 0x8086), (3, h.upscalers[1]), (4, h.upscalers[2])].into_iter().find(|x| x.1).map(|x| x.0);
+    let scales: &[u32] = if upscaler.is_some() { &[100, 77, 67, 58, 50] } else { &[100, 77, 67, 58, 50, 33] };
+    let scale = scales.iter().copied().find(|&s| takes(s) <= GOAL).unwrap_or(if takes(50) > 25.0 { 33 } else { 50 });
+    let frame = takes(scale);
+    let mut v: Vec<(&'static str, u32)> = vec![("Scale", scale)];
+    v.extend(upscaler.filter(|_| scale < 100).map(|code| ("AntiAliasing", code)));
     // Finer than on the PS5 where there is room for it, coarser where the picture is brought up from half its size or less.
-    if takes <= 6.5 {
-        v.extend([("GeometryDetail", 5), ("TextureFiltering", 2)]);
-    } else if takes <= FAST {
+    let preset = if frame <= FAST && scale >= 100 { 3 } else if frame <= GOAL { crate::table::PRESET_DEFAULT } else { 1 };
+    v.extend(crate::table::PRESETS[preset as usize - 1].iter().filter(|x| x.1 as f32 != crate::settings::first(x.0)));
+    if preset == crate::table::PRESET_DEFAULT && frame <= FAST + 3.0 {
         v.push(("TextureFiltering", 2));
-    } else if takes <= GOAL {
-        v.push(("TextureFiltering", 1));
-    } else {
-        v.extend([("GeometryDetail", 1), ("ShadowDistance", 3)]);
     }
     // (Shadows are the processor's work as well.)
     if h.threads > 0 && h.threads < 8 && !v.iter().any(|x| x.0 == "ShadowDistance") {
-        v.push(("ShadowDistance", 2));
-    }
-    // As many as the screen shows. (Where the game makes fewer, the pictures between them fill it evenly; a limit of 60 would hold those back, too.)
-    if hz > 65 {
-        v.push(("FrameLimit", 7));
+        v.push(("ShadowDistance", 1));
     }
     let speed = h.step_ms.map_or("its speed not measured".to_string(), |s| format!("a step of work in {s:.2} ms, {slow:.1} times an RTX 4090's"));
     let said = v.iter().map(|(k, o)| format!("{k} {o}")).collect::<Vec<_>>().join(", ");
     let line = format!(
-        "{} ({}, {} MiB, {speed}), {} logical processors, a screen of {w}x{lines} at {hz} Hz: about {takes:.0} ms a frame on the card in a heavy place, {}",
+        "{} ({}, {} MiB, {speed}), {} logical processors, a screen of {w}x{lines} at {hz} Hz: about {frame:.0} ms a frame in a heavy place, {}",
         h.card,
         if h.discrete { "a card of its own" } else { "in the processor" },
         h.vram_mib,
@@ -169,22 +155,24 @@ mod tests {
 
     #[test]
     fn as_large_as_the_card_can() {
-        // The fastest: as large as the screen, finer than the PS5, as often as the screen shows.
+        // The fastest: as large as the screen, finer than the PS5.
         let (v, _) = choose(&pc(1.0, 0x10de, (2560, 1440, 165), [true; 3]));
-        assert_eq!((of(&v, "AntiAliasing"), of(&v, "RenderScale"), of(&v, "GeometryDetail"), of(&v, "FrameLimit")), (None, None, Some(5), Some(7)));
-        // Well slower at 1080p: the screen's own size.
-        let (v, _) = choose(&pc(2.7, 0x10de, (1920, 1080, 144), [false, true, true]));
-        assert_eq!((of(&v, "AntiAliasing"), of(&v, "RenderScale"), of(&v, "FrameLimit")), (None, Some(6), Some(7)));
+        assert_eq!((of(&v, "AntiAliasing"), of(&v, "Scale"), of(&v, "GeometryDetail"), of(&v, "ShadowQuality")), (None, Some(100), Some(4), Some(2)));
+        // An RTX 3070 or a PS5's own card at 1440 and 1080 lines: whole, or little less.
+        let (v, _) = choose(&pc(4.0, 0x10de, (2560, 1440, 144), [true; 3]));
+        assert!(of(&v, "Scale").is_some_and(|s| s >= 67) && of(&v, "AntiAliasing").is_none_or(|a| a == 2), "{v:?}");
+        let (v, _) = choose(&pc(4.0, 0x10de, (1920, 1080, 144), [false, true, true]));
+        assert_eq!((of(&v, "AntiAliasing"), of(&v, "Scale"), of(&v, "ShadowDistance")), (None, Some(100), None));
         // Slower ones draw smaller, each with what it has to bring the picture up.
-        let (v, _) = choose(&pc(3.5, 0x10de, (2560, 1440, 60), [true; 3]));
-        assert!(of(&v, "AntiAliasing") == Some(2) && of(&v, "UpscaleMode").is_some_and(|m| m >= 1));
-        assert_eq!(of(&choose(&pc(3.5, 0x1002, (2560, 1440, 60), [false, true, true])).0, "AntiAliasing"), Some(3));
-        assert_eq!(of(&choose(&pc(8.0, 0x8086, (1920, 1080, 60), [false, true, true])).0, "AntiAliasing"), Some(4));
+        let (v, _) = choose(&pc(8.0, 0x10de, (2560, 1440, 60), [true; 3]));
+        assert!(of(&v, "AntiAliasing") == Some(2) && of(&v, "Scale").is_some_and(|s| (50..100).contains(&s)), "{v:?}");
+        assert_eq!(of(&choose(&pc(8.0, 0x1002, (2560, 1440, 60), [false, true, true])).0, "AntiAliasing"), Some(3));
+        assert_eq!(of(&choose(&pc(9.0, 0x8086, (1920, 1080, 60), [false, true, true])).0, "AntiAliasing"), Some(4));
         // Without any, the game's own way; the slowest from as few lines as there are.
-        let (v, _) = choose(&pc(4.0, 0x1002, (1920, 1080, 60), [false; 3]));
-        assert!(of(&v, "AntiAliasing").is_none() && of(&v, "RenderScale").is_some_and(|k| (1..6).contains(&k)));
-        let (v, s) = choose(&pc(20.0, 0x1002, (1920, 1080, 60), [false, true, true]));
-        assert!(of(&v, "UpscaleMode") == Some(4) && of(&v, "GeometryDetail") == Some(1) && s.contains("in the processor"));
+        let (v, _) = choose(&pc(8.0, 0x1002, (1920, 1080, 60), [false; 3]));
+        assert!(of(&v, "AntiAliasing").is_none() && of(&v, "Scale").is_some_and(|s| s < 100));
+        let (v, s) = choose(&pc(40.0, 0x1002, (1920, 1080, 60), [false, true, true]));
+        assert!(of(&v, "Scale") == Some(33) && of(&v, "GeometryDetail") == Some(1) && s.contains("in the processor"), "{v:?}");
     }
 
     /// Whatever the PC, only what the settings know: each option is one of the setting's own.
@@ -195,17 +183,16 @@ mod tests {
                 for up in [[false; 3], [true; 3], [false, true, false]] {
                     for (id, o) in choose(&pc(slow, 0x1002, screen, up)).0 {
                         let d = crate::table::def(id).unwrap_or_else(|| panic!("{id}"));
-                        let n = match d.kind {
-                            crate::table::Kind::Choice(l, _) => l.len() as u32,
-                            crate::table::Kind::AntiAliasing => crate::table::AA.len() as u32,
-                            _ => 0,
+                        let l = match d.kind {
+                            crate::table::Kind::Choice(l, _) => l,
+                            crate::table::Kind::AntiAliasing => &crate::table::AA[..],
+                            _ => &[],
                         };
-                        assert!(o < n, "{id} {o}");
+                        assert!(l.iter().any(|x| x.0 == o), "{id} {o}");
                     }
                 }
             }
         }
         assert!(choose(&Hardware::default()).1.contains("not measured"));
-        assert_eq!(of(&choose(&pc(1.0, 0x10de, (2560, 1440, 60), [true; 3])).0, "FrameLimit"), None);
     }
 }

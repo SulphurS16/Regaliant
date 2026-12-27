@@ -476,7 +476,7 @@ pub struct Spec {
     pub numbers: bool,
     /// Of typed buffers whose descriptor is known when the program is chosen, by their number: the bits of its fourth word that say how an element
     /// is read ([`FIXED_BITS`], and [`FIXED`]). The program takes them as they are and looks up nothing. 0, or none: read when it runs. (A
-    /// vertex program's five to eleven streams; most of what it did was finding out how to read them. The idea is another port of the owner's.)
+    /// vertex program's five to eleven streams; most of what it did was finding out how to read them. The idea is another port's of the owner's.)
     pub fixed: Vec<u32>,
     /// Pixel stage: the program can ask the other three pixels of its block of 2x2 (Vulkan's quad operations). Those that failed a test stay with the others then, as long as
     /// something behind needs them (`together`).
@@ -1015,6 +1015,8 @@ pub(crate) struct T<'a> {
     pub lod_stats_native: bool,
     /// `Spec::numbers`: whether this lane measures this time, and the round's phase (`native::LOD_PHASES`).
     pub lod_turn: Option<(Word, Word)>,
+    /// Compute: the images whose level this stretch of the program (it begins at that address) has told of already.
+    pub lod_told: (u32, crate::HashSet<usize>),
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
@@ -1288,6 +1290,8 @@ impl<'a> T<'a> {
             return Ok(());
         }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
+            // (Other lanes from here on: their levels are told anew.)
+            self.lod_told.1.clear();
             self.active_cache = None;
         }
         if let Some(n) = self.sreg_writes.get_mut(idx as usize) {
@@ -3110,6 +3114,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         lod_stats_var: None,
         lod_stats_native: false,
         lod_turn: None,
+        lod_told: Default::default(),
         helper_var: None,
         wg_id: None,
         w2_held: None,
@@ -3823,7 +3828,7 @@ fn held_together(code: &[Inst], i: &Inst) -> bool {
 /// texture's level, and a quad's swizzle its numbers, from the registers of all four, those included that failed a test before (`s_wqm` switches them on again). A PC's
 /// card has nothing from a pixel that went another way: whatever comes out, along every line where the one ends and the other begins. So the four go the same way; what
 /// those without the bit find there counts for nothing, as each write asks for its own lane (`T::active`) and the last export lets only the living through. (The owner's
-/// another port port's finding, 2026-12-24: rows of bright dashes along decals' rims.)
+/// another port's finding, 2026-12-24: rows of bright dashes along decals' rims.)
 fn together(tr: &mut T, i: &Inst, before: &[Inst]) -> R<Option<Word>> {
     let bt = tr.t.bool_;
     let name = i.name().unwrap_or("");
@@ -4056,6 +4061,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
 }
 
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
+    tr.lod_told = (start, Default::default());
     // LDS accesses of other blocks are unknown here, and what they looked up.
     tr.lds_state = 3;
     tr.known.clear();

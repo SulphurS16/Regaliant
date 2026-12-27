@@ -93,7 +93,7 @@ pub const CTRL: u8 = 2;
 pub const ALT: u8 = 4;
 
 /// The keys' names in the file, F1 to F24, letters and digits apart, with their codes and what the player reads.
-const KEYS: [(&str, u8, &str); 25] = [
+const KEYS: [(&str, u8, &str); 53] = [
     ("Space", 0x20, "Space"),
     ("Enter", 0x0D, "Enter"),
     ("Esc", 0x1B, "Esc"),
@@ -119,7 +119,95 @@ const KEYS: [(&str, u8, &str); 25] = [
     ("End", 0x23, "End"),
     ("PageUp", 0x21, "Page Up"),
     ("PageDown", 0x22, "Page Down"),
+    ("Numpad0", 0x60, "Num 0"),
+    ("Numpad1", 0x61, "Num 1"),
+    ("Numpad2", 0x62, "Num 2"),
+    ("Numpad3", 0x63, "Num 3"),
+    ("Numpad4", 0x64, "Num 4"),
+    ("Numpad5", 0x65, "Num 5"),
+    ("Numpad6", 0x66, "Num 6"),
+    ("Numpad7", 0x67, "Num 7"),
+    ("Numpad8", 0x68, "Num 8"),
+    ("Numpad9", 0x69, "Num 9"),
+    ("NumpadMultiply", 0x6A, "Num *"),
+    ("NumpadAdd", 0x6B, "Num +"),
+    ("NumpadSubtract", 0x6D, "Num -"),
+    ("NumpadDecimal", 0x6E, "Num ."),
+    ("NumpadDivide", 0x6F, "Num /"),
+    // (What stands on these differs from keyboard to keyboard, `sign`. Here is what a US one has.)
+    ("Minus", 0xBD, "-"),
+    ("Equals", 0xBB, "="),
+    ("LBracket", 0xDB, "["),
+    ("RBracket", 0xDD, "]"),
+    ("Semicolon", 0xBA, ";"),
+    ("Quote", 0xDE, "'"),
+    ("Comma", 0xBC, ","),
+    ("Period", 0xBE, "."),
+    ("Slash", 0xBF, "/"),
+    ("Backslash", 0xDC, "\\"),
+    ("Grave", 0xC0, "`"),
+    ("Oem8", 0xDF, "!"),
+    ("Oem102", 0xE2, "<"),
 ];
+
+/// Which key the player's keyboard has where a US one has a letter (both by their codes, A is 0x41), and what stands on one whose sign differs from keyboard to keyboard. Set once, before anybody asks for the keys
+/// at first (`know_keyboard`). Unset it is a US keyboard. (This and what goes with it after another port of the owner's.)
+static PLACE: std::sync::OnceLock<fn(u8) -> Option<u8>> = std::sync::OnceLock::new();
+static SIGN: std::sync::OnceLock<fn(u8) -> Option<char>> = std::sync::OnceLock::new();
+
+/// The system is asked what the player's keyboard has. (Elsewhere than on Windows nobody is asked yet.)
+pub fn know_keyboard() {
+    #[cfg(windows)]
+    {
+        fn there(letter: u8) -> Option<u8> {
+            /// The scan codes of a US keyboard's letters, A to Z.
+            const LETTERS: [u8; 26] = [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C];
+            at_place(*LETTERS.get(letter.wrapping_sub(b'A') as usize)?)
+        }
+        fn sign(key: u8) -> Option<char> {
+            // SAFETY: a plain question. (2: from a key's code to its sign. The highest bit of the answer: it only puts an accent on the next letter.)
+            char::from_u32(unsafe { MapVirtualKeyW(key as u32, 2) } & 0xFFFF).filter(|c| !c.is_control() && !c.is_whitespace())
+        }
+        let _ = (PLACE.set(there), SIGN.set(sign));
+    }
+}
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MapVirtualKeyW(code: u32, how: u32) -> u32;
+}
+/// The key that sits at this scan code on the player's keyboard.
+#[cfg(windows)]
+pub fn at_place(scan: u8) -> Option<u8> {
+    // SAFETY: a plain question. (3: from a scan code to a key's code.)
+    Some(unsafe { MapVirtualKeyW(scan as u32, 3) } as u8).filter(|k| *k != 0)
+}
+#[cfg(not(windows))]
+pub fn at_place(scan: u8) -> Option<u8> {
+    [(0x0C, 0xBD), (0x0D, 0xBB), (0x1A, 0xDB), (0x1B, 0xDD), (0x27, 0xBA), (0x28, 0xDE), (0x29, 0xC0), (0x2B, 0xDC), (0x33, 0xBC), (0x34, 0xBE), (0x35, 0xBF), (0x56, 0xE2)].iter().find(|p| p.0 == scan).map(|p| p.1)
+}
+/// What is written on a key whose sign differs from keyboard to keyboard; None: it isn't one of those.
+pub fn sign(key: u8) -> Option<String> {
+    let us = KEYS.iter().find(|k| k.1 == key && k.2.len() == 1)?.2;
+    Some(SIGN.get().and_then(|f| f(key)).map_or(us.to_string(), |c| c.to_uppercase().to_string()))
+}
+
+/// The file as the game first writes it, on the player's own keyboard: the keys stay where they are, whatever is written on them. (W, A, S and D are Z, Q, S and D on a French one.)
+pub fn default_text() -> &'static str {
+    static OURS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OURS.get_or_init(|| by_place(DEFAULT, |k| PLACE.get().and_then(|f| f(k))))
+}
+/// The file with each letter replaced by what `there` has in its place.
+fn by_place(text: &str, there: impl Fn(u8) -> Option<u8>) -> String {
+    let line = |l: &str| {
+        let Some((key, rest)) = l.split_once('=').filter(|_| !l.starts_with('#')) else { return l.to_string() };
+        let Some((Input::Key(k @ b'A'..=b'Z'), mods)) = input(key) else { return l.to_string() };
+        // (One the file has no name for stays a letter.)
+        let to = there(k).filter(|&t| keys().any(|x| x == t)).unwrap_or(k);
+        format!("{} ={rest}", name(Input::Key(to), mods))
+    };
+    text.lines().map(|l| line(l) + "\n").collect()
+}
 const TARGETS: [&str; 26] = [
     "cross", "circle", "square", "triangle", "up", "down", "left", "right", "l1", "r1", "l2", "r2", "l3", "r3", "options", "touchpad", "touchpad_r", "ls_up", "ls_down", "ls_left", "ls_right", "rs_up", "rs_down",
     "rs_left", "rs_right", "walk",
@@ -128,7 +216,7 @@ const TARGETS: [&str; 26] = [
 const PAD_TARGETS: usize = 17;
 
 /// A key name's virtual-key code.
-fn key_code(name: &str) -> Option<u8> {
+pub fn key_code(name: &str) -> Option<u8> {
     let n = name.trim();
     if let [c] = n.as_bytes() && c.is_ascii_alphanumeric() {
         return Some(c.to_ascii_uppercase());
@@ -180,7 +268,7 @@ pub fn label(i: Option<(Input, u8)>, language: &str) -> String {
     s += &match i {
         Input::Key(k @ (b'A'..=b'Z' | b'0'..=b'9')) => (k as char).to_string(),
         Input::Key(k @ 0x70..=0x87) => format!("F{}", k - 0x6F),
-        Input::Key(k) => KEYS.iter().find(|n| n.1 == k).map_or_else(|| format!("{k:#04x}"), |n| t(n.2)),
+        Input::Key(k) => sign(k).or(KEYS.iter().find(|n| n.1 == k).map(|n| t(n.2))).unwrap_or_else(|| format!("{k:#04x}")),
         Input::Mouse(0) => t("Left Mouse"),
         Input::Mouse(1) => t("Right Mouse"),
         Input::Mouse(2) => t("Middle Mouse"),
@@ -195,40 +283,39 @@ pub fn keys() -> impl Iterator<Item = u8> {
     (b'A'..=b'Z').chain(b'0'..=b'9').chain(0x70..=0x7B).chain(KEYS.iter().map(|k| k.1))
 }
 
-/// The file as the game first writes it: Dark Souls III's PC defaults on the PS5 pad's buttons. (The runtime's `input::DEFAULT_LAYOUT`, held to it by its tests.)
+/// The file as the game first writes it: Dark Souls III's PC defaults on the PS5 pad's buttons. (On the player's own keyboard: `default_text`.)
 pub const DEFAULT: &str = "\
-# Keyboard and mouse layout of Regaliant (Dark Souls III-style PC
-# controls), and the controller's buttons where remapped. The menu's Key
-# Bindings and Controller Bindings write it; or edit it and restart; delete it
-# to get the defaults back.
+# The keys and buttons of Regaliant. The launcher and the game's menu write this file.
+# Delete it to get the default ones back.
 #
-# Lines: <input> = <pad target>. Inputs: key names (A..Z, 0..9, Space, Enter,
-# Esc, Tab, Backspace, Up, Down, Left, Right, Shift, LShift, RShift, Ctrl,
-# LCtrl, RCtrl, Alt, LAlt, RAlt, F2..F12, Insert, Delete, Home, End, PageUp,
-# PageDown, CapsLock), mouse buttons (Mouse1 left, Mouse2 right, Mouse3
-# middle, Mouse4 and Mouse5 the side buttons), WheelUp, WheelDown; each may
-# have Shift+, Ctrl+ or Alt+ in front (that binding then wins while the
-# modifier is held). Targets: cross circle square triangle l1 r1 l2 r2 l3 r3
-# options touchpad (the touch pad's left half) touchpad_r (its right half; the
-# game's Left and Right TouchPad Mode settings choose what each half does),
-# up down left right (d-pad), ls_up ls_down ls_left
-# ls_right (left stick), rs_up rs_down rs_left rs_right (right stick, the
-# camera), walk (the left stick at walking tilt).
-# Controller buttons (an Xbox controller's names: PadA PadB PadX PadY PadLB
-# PadRB PadLT PadRT PadLS PadRS PadView PadMenu PadUp PadDown PadLeft
-# PadRight) take a button target each: PadA = cross is the default.
-# F1 releases the mouse cursor or takes it back.
+# Each line is an input and what it does, with = in between.
+#
+# Inputs are A to Z, 0 to 9, F2 to F12, Space, Enter, Esc, Tab, Backspace, Up, Down, Left,
+# Right, Shift, LShift, RShift, Ctrl, LCtrl, RCtrl, Alt, LAlt, RAlt, CapsLock, Insert,
+# Delete, Home, End, PageUp, PageDown, Numpad0 to Numpad9, NumpadAdd, NumpadSubtract,
+# NumpadMultiply, NumpadDivide, NumpadDecimal, Minus, Equals, LBracket, RBracket, Semicolon,
+# Quote, Comma, Period, Slash, Backslash, Grave, Mouse1 (left), Mouse2 (right), Mouse3
+# (middle), Mouse4, Mouse5, WheelUp and WheelDown.
+# With Shift+, Ctrl+ or Alt+ in front an input counts while that key is held.
+#
+# What they do has the names of the PS5 controller. cross, circle, square, triangle, l1, r1,
+# l2, r2, l3, r3, options, touchpad (its left half), touchpad_r (its right half), up, down,
+# left and right are its buttons. ls_up, ls_down, ls_left and ls_right are the left stick,
+# rs_up, rs_down, rs_left and rs_right the right one. walk is walking instead of running.
+#
+# A controller's own buttons are PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadLS,
+# PadRS, PadView, PadMenu, PadUp, PadDown, PadLeft and PadRight. PadA = cross is the default.
+#
+# F1 lets go of the mouse or takes it back.
 
-# Mouse look: 1 on, 0 off; raw (1: the mouse turns the camera by its counts,
-# without acceleration, smoothing or a speed cap; 0: through the right stick,
-# with the game's response curve and top speed); sensitivity (1.0: 2000 mouse
-# counts turn the camera as far as a second of full right stick at the game's
-# base camera speed); the vertical axis's own sensitivity (optional, the same
-# as mouse_sensitivity when left out); invert the vertical axis (1).
+# The mouse turns the camera with 1 and doesn't with 0.
 mouse_look = 1
+# It turns it directly with 1 and like the right stick with 0.
 mouse_look_raw = 1
+# How fast it turns the camera, and up and down where that is to differ.
 mouse_sensitivity = 1.0
 # mouse_sensitivity_y = 1.0
+# With 1 moving the mouse forward looks down.
 mouse_invert_y = 0
 
 W = ls_up
@@ -236,14 +323,14 @@ S = ls_down
 A = ls_left
 D = ls_right
 LAlt = walk
-Space = circle          # dash (hold), backstep, roll; back in menus
+Space = circle          # dash while held, roll, back in menus
 Mouse1 = r1             # attack (right hand)
 Shift+Mouse1 = r2       # strong attack
 Mouse2 = l1             # guard (left hand)
 LCtrl = l2              # parry / left-hand strong attack
 F = triangle            # two-hand
 R = square              # use item
-E = cross               # interact; confirm in menus
+E = cross               # interact, confirm in menus
 Q = r3                  # lock on / reset camera
 Mouse3 = r3
 G = touchpad            # tool belt
@@ -256,8 +343,8 @@ WheelUp = up
 WheelDown = down
 Shift+WheelUp = right
 Shift+WheelDown = left
-Shift+Left = l1         # menus: previous page
-Shift+Right = r1        # menus: next page
+Shift+Left = l1         # previous page in menus
+Shift+Right = r1        # next page in menus
 Enter = cross
 Backspace = circle
 I = rs_up               # camera without a mouse
@@ -433,6 +520,20 @@ mod tests {
         // (A file whose settings are the player's own keeps them.)
         let t = l.write("mouse_look = 1\nmouse_sensitivity = 2.5\nW = r1\nPadA = circle\n");
         assert!(t.starts_with("mouse_look = 1\nmouse_sensitivity = 2.5\nW = ls_up\n") && !t.contains("Pad"), "{t}");
+    }
+
+    #[test]
+    fn keys_stay_where_they_are() {
+        // A French keyboard: Z and Q where a US one has W and A, and the other way round; a comma where a US one has M.
+        let french = |k: u8| Some(match k { b'W' => b'Z', b'Z' => b'W', b'A' => b'Q', b'Q' => b'A', b'M' => 0xBC, k => k });
+        let l = Layout::read(&by_place(DEFAULT, french)).unwrap();
+        let at = |t: &str| l.of(t).map(|b| name(b.0, b.1));
+        assert_eq!(["ls_up", "ls_left", "ls_down", "ls_right", "r3", "cross", "walk"].map(|t| at(t).unwrap()), ["Z", "Q", "S", "D", "A", "E", "LAlt"]);
+        assert_eq!(by_place(DEFAULT, |k| Some(k)), DEFAULT);
+        assert_eq!(by_place("Shift+W = r1 # W = x\n", french), "Shift+Z = r1 # W = x\n");
+        // What this PC's keyboard has is a whole file as well.
+        know_keyboard();
+        assert!(Layout::read(default_text()).is_some_and(|l| l.of("ls_up").is_some()));
     }
 
     #[test]

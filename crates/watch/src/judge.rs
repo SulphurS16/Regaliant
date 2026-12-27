@@ -248,7 +248,7 @@ const BACK_BY: f32 = 25.0;
 /// A cell that by so much (255ths a point) shows what both its neighbours don't, or lacks it, in such a part of them.
 const CHANGES: f32 = 2.0;
 const OFTEN: f32 = 0.25;
-/// A cell whose light goes on by so much from one picture to the next, and so far up as well as down a picture on average. (another port's street, 2026-12-23,
+/// A cell whose light goes on by so much from one picture to the next, and so far up as well as down a picture on average. (Another port's street, 2026-12-23,
 /// 100 pictures with the camera standing: a pot and two bollards that had other things' light in two of five frames 1.2 to 2.6, everything else below 0.1.)
 const STEP: f32 = 0.8;
 const UP_AND_DOWN: f32 = 0.12;

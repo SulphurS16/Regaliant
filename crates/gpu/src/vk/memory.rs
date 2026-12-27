@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// device writes.
 ///
 /// (On 2026-12-26 blocks of 64 MiB for images, those of a quarter of it and more by themselves, held 5,440 MiB for 3,230 in the first area, and a gigabyte too much as on a small card. Large ones lie alone now
-/// and go when they are given up, small ones leave small holes. After another port of the owner's, which do it so on small cards, and found by trying it on what a run asked
+/// and go when they are given up, small ones leave small holes. After two other ports of the owner's, which do it so on small cards, and found by trying it on what a run asked
 /// for: local-data/scripts/newr/memsim.py on `GPU_MEMORY_LOG`.)
 fn shares(linear: bool, card: bool, written: bool) -> (u64, u64) {
     match (linear, card, written) {

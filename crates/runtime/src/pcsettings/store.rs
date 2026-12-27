@@ -57,9 +57,8 @@ pub enum Live {
     /// The display choices (`crate::display`): 0 the monitor, 1 the fullscreen resolution, 2
     /// the refresh rate (kept in local-data/display.txt).
     Display(u8),
-    /// Anti-Aliasing: the menu shows the session list's index of the code kept
-    /// (`super::aa_list`); a change keeps the code.
-    AntiAliasing,
+    /// One of what a setting of the port's table offers (`super::offered`): the menu shows which one, its number is kept.
+    Offered(&'static dsconfig::table::Def),
     /// A whole number between two: the menu shows how far it is from the least, the number is kept.
     Number(u32, u32),
     /// The Quality Preset: the preset the settings match (`presets::current`); a change sets
@@ -98,13 +97,11 @@ fn parse(kind: Kind, s: &str) -> Option<u32> {
     }
 }
 
-/// Loads the values (`name = value` lines; unknown names and bad values are logged and left
-/// out) for these definitions.
+/// Loads the values (`name = value` lines, as `dsconfig::settings::renewed` has them: what earlier versions kept
+/// otherwise carried over; unknown names and bad values are logged and left out) for these definitions.
 pub fn init(path: PathBuf, defs: Vec<Def>) {
     let mut values = HashMap::new();
     let by_name: HashMap<String, (u32, Kind)> = defs.iter().map(|d| (d.name.clone(), (super::setting_hash(&d.name), d.kind))).collect();
-    // Renamed settings: their values carried over unless the new name is set too.
-    let mut carried: Vec<(u32, u32)> = Vec::new();
     let (text, readable) = match files::read_text(&path) {
         Ok(t) => (t, true),
         Err(e) => {
@@ -112,38 +109,16 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
             (None, false)
         }
     };
-    if let Some(text) = text {
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            // Sharpening (until 2026-11-14 an amount 0..1): the Sharpness option nearest to it.
-            if k.trim() == "Setting_PC_Sharpening" && by_name.contains_key("Setting_PC_Sharpness") {
-                if let Some(x) = v.trim().parse::<f32>().ok().filter(|x| x.is_finite()) {
-                    let i = super::SHARPNESS.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i as u32);
-                    carried.push((super::setting_hash("Setting_PC_Sharpness"), i));
-                    crate::info!("pc settings: Sharpening {x} carried over as Sharpness option {i}");
+    for (k, v) in dsconfig::settings::renewed(&text.unwrap_or_default()) {
+        match by_name.get(&k) {
+            Some(&(h, kind)) => match parse(kind, &v) {
+                Some(bits) => {
+                    values.insert(h, bits);
                 }
-                continue;
-            }
-            // Frame Rate Limit (until 0.2.3 one of three): the same among those there are now.
-            if k.trim() == "Setting_PC_FrameRateLimit" && by_name.contains_key("Setting_PC_FrameLimit") {
-                if let Ok(x) = v.trim().parse::<u32>() {
-                    carried.push((super::setting_hash("Setting_PC_FrameLimit"), dsconfig::display::limit_of_old(x)));
-                }
-                continue;
-            }
-            match by_name.get(k.trim()) {
-                Some(&(h, kind)) => match parse(kind, v.trim()) {
-                    Some(bits) => {
-                        values.insert(h, bits);
-                    }
-                    None => crate::warn!("pc settings: {}: bad value '{}' for {k}", path.display(), v.trim()),
-                },
-                None => crate::warn!("pc settings: {}: unknown setting '{}'", path.display(), k.trim()),
-            }
+                None => crate::warn!("pc settings: {}: bad value '{v}' for {k}", path.display()),
+            },
+            None => crate::warn!("pc settings: {}: unknown setting '{k}'", path.display()),
         }
-    }
-    for (h, v) in carried {
-        values.entry(h).or_insert(v);
     }
     let n = values.len();
     let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
@@ -160,7 +135,7 @@ pub fn init_session(defs: Vec<Def>, set: &[(&str, u32)]) {
     *STORE.lock() = Some(Store { path: None, defs, values });
 }
 
-/// The value of a PC key (its default when unset); `None` for other keys.
+/// What the menu shows of a PC key: its value (its default when unset), or which of the row's options it is; `None` for other keys.
 pub fn get(hash: u32) -> Option<u32> {
     let g = STORE.lock();
     let s = g.as_ref()?;
@@ -184,10 +159,10 @@ pub fn get(hash: u32) -> Option<u32> {
             let id = crate::audio::output_device();
             return Some(id.and_then(|id| crate::audio::output_devices().iter().position(|d| d.0 == id)).map(|k| k as u32 + 1).unwrap_or(0));
         }
-        Some(Live::AntiAliasing) => {
-            let code = s.values.get(&hash).copied().unwrap_or(d.default);
+        Some(Live::Offered(of)) => {
+            let (now, kind) = (s.values.get(&hash).copied().unwrap_or(d.default), d.kind);
             drop(g);
-            return Some(super::aa_list().iter().position(|(c, _)| *c == code).unwrap_or(0) as u32);
+            return Some(place(super::offered(of), kind, now));
         }
         // (Its option: how far the number is from the least.)
         Some(Live::Number(min, max)) => return Some(s.values.get(&hash).copied().unwrap_or(d.default).clamp(min, max) - min),
@@ -203,8 +178,17 @@ pub fn get(hash: u32) -> Option<u32> {
     Some(s.values.get(&hash).copied().unwrap_or(d.default))
 }
 
-/// The value kept for a PC setting (its code, not what a live row shows).
-pub fn raw_value(name: &str) -> Option<u32> {
+/// Which of the options a value is: itself, or the nearest one of numbers.
+fn place(l: &[(u32, String)], kind: Kind, now: u32) -> u32 {
+    let far = |v: u32| match kind {
+        Kind::Float => (f32::from_bits(v) - f32::from_bits(now)).abs(),
+        Kind::Int => (v as f32 - now as f32).abs(),
+    };
+    l.iter().position(|o| o.0 == now).or_else(|| (0..l.len()).min_by(|a, b| far(l[*a].0).total_cmp(&far(l[*b].0)))).unwrap_or(0) as u32
+}
+
+/// The value kept for a PC setting (its number in the file, not which of a row's options it is).
+pub fn value(name: &str) -> Option<u32> {
     let hash = super::setting_hash(name);
     let g = STORE.lock();
     let s = g.as_ref()?;
@@ -225,17 +209,23 @@ pub fn changed() -> String {
     l.join(" ")
 }
 
-/// The value of a PC setting by name.
-pub fn value(name: &str) -> Option<u32> {
+/// Sets a PC setting by name to a number as the file keeps it; false when unknown.
+pub fn set_value(name: &str, bits: u32) -> bool {
+    set(super::setting_hash(name), bits, false)
+}
+
+/// The same to one of its row's options, and which one the row shows (tests).
+#[cfg(test)]
+pub fn set_by_menu(name: &str, option: u32) -> bool {
+    set(super::setting_hash(name), option, true)
+}
+#[cfg(test)]
+pub fn shown(name: &str) -> Option<u32> {
     get(super::setting_hash(name))
 }
 
-/// Sets a PC setting by name (as the menu does: kept in pcsettings.txt); false when unknown.
-pub fn set_value(name: &str, bits: u32) -> bool {
-    set(super::setting_hash(name), bits)
-}
-
-fn set(hash: u32, bits: u32) -> bool {
+/// Sets one; `menu`: to one of its row's options, else to a number as the file keeps it.
+fn set(hash: u32, bits: u32, menu: bool) -> bool {
     let mut g = STORE.lock();
     let Some(s) = g.as_mut() else { return false };
     let Some(d) = s.defs.get(&hash).cloned() else { return false };
@@ -268,8 +258,12 @@ fn set(hash: u32, bits: u32) -> bool {
         crate::audio::set_output_device(id);
         return true;
     }
-    // Anti-Aliasing: the menu's index becomes the code kept (the normal path below stores it).
-    let bits = if let Some(Live::AntiAliasing) = d.live { super::aa_list().get(bits as usize).map_or(super::AA_TAA, |(c, _)| *c) } else { bits };
+    // (Which option: what that is kept as. Asked for without the lock, which the list is made with the first time.)
+    if let (Some(Live::Offered(of)), true) = (d.live, menu) {
+        drop(g);
+        let bits = super::offered(of).get(bits as usize).map_or(d.default, |o| o.0);
+        return set(hash, bits, false);
+    }
     if let Some(Live::Display(k)) = d.live {
         drop(g);
         match k {
@@ -279,8 +273,12 @@ fn set(hash: u32, bits: u32) -> bool {
         }
         return true;
     }
-    let bits = if let Some(Live::Number(min, max)) = d.live { min.saturating_add(bits).min(max) } else { bits };
-    if d.live.is_some() && !matches!(d.live, Some(Live::AntiAliasing | Live::Number(..))) {
+    let bits = match d.live {
+        Some(Live::Number(min, max)) if menu => min.saturating_add(bits).min(max),
+        Some(Live::Number(min, max)) => bits.clamp(min, max),
+        _ => bits,
+    };
+    if d.live.is_some() && !matches!(d.live, Some(Live::Offered(_) | Live::Number(..))) {
         // A row showing the achievements; the menu cannot change it.
         return true;
     }
@@ -391,13 +389,13 @@ pub fn set_by_name(name: &str, value: &str) -> Result<(), String> {
     let h = super::setting_hash(name);
     let kind = STORE.lock().as_ref().and_then(|s| s.defs.get(&h).map(|d| d.kind)).ok_or_else(|| format!("no PC setting {name}"))?;
     let bits = parse(kind, value).ok_or_else(|| format!("bad value '{value}' for {name}"))?;
-    set(h, bits);
+    set(h, bits, false);
     super::apply();
     Ok(())
 }
 
 fn taken(key: u32, bits: u32, kind: &str) {
-    if set(key, bits) {
+    if set(key, bits, true) {
         super::apply();
         STATS[3].fetch_add(1, Ordering::Relaxed);
     } else if STATS[4].fetch_add(1, Ordering::Relaxed) < 64 {

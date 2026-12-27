@@ -140,6 +140,17 @@ pub fn end_quiet() {
     system::end_job(3000);
 }
 
+/// Lets that program's window come to the front, which only the one in front may do.
+pub fn let_in_front(pid: u32) {
+    #[cfg(windows)]
+    // SAFETY: a number.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+    };
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 /// Keeps the PC from sleeping while something long runs (`on`), or lets it again. (Said on the window's thread: it holds as long as that one says so.)
 pub fn keep_awake(on: bool) {
     #[cfg(windows)]

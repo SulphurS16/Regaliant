@@ -120,7 +120,15 @@ pub fn beyond(on: bool) {
 }
 /// Whether there is no limit at all, not even the display's.
 pub fn unlimited() -> bool {
-    BEYOND.load(Relaxed)
+    BEYOND.load(Relaxed) || HURRY.load(Relaxed)
+}
+/// The player's V-Sync: 0 on, 1 fast (the newest at each refresh), 2 off (at once, torn).
+pub static V_SYNC: AtomicU32 = AtomicU32::new(0);
+/// A place loads, step by step with every frame: no frame waits for the window, those it has no image for aren't shown. The way the window's pictures are shown stays, though: until 2026-12-26 it went
+/// over to the newest at each refresh and back for every load, a new swapchain each time, and the game stood still for a fifth to a quarter of a second as the new place came into view.
+static HURRY: AtomicBool = AtomicBool::new(false);
+pub fn hurry(on: bool) {
+    HURRY.store(on, Relaxed);
 }
 
 /// How the frames are to be shown now; `hdr`: the game draws for an HDR10 display.
@@ -132,9 +140,15 @@ fn how(hdr: bool, shared: bool) -> Showing {
         "immediate" => Some(gpulayer::Present::Immediate),
         _ => None,
     });
-    // (Uncapped: the newest at each refresh, whole.)
+    // (With no limit the newest at each refresh, whole, where the player hasn't turned V-Sync off.)
     let tried = gpulayer::WINDOW_TRY.load(Relaxed);
-    let mode = asked.unwrap_or(if tried & 256 != 0 { gpulayer::Present::Immediate } else if BEYOND.load(Relaxed) { gpulayer::Present::Newest } else { gpulayer::Present::Wait });
+    let set = match V_SYNC.load(Relaxed) {
+        2 => gpulayer::Present::Immediate,
+        1 => gpulayer::Present::Newest,
+        _ if BEYOND.load(Relaxed) => gpulayer::Present::Newest,
+        _ => gpulayer::Present::Wait,
+    };
+    let mode = asked.unwrap_or(if tried & 256 != 0 { gpulayer::Present::Immediate } else { set });
     Showing { mode, hdr, alone: crate::host::window::exclusive_wanted().filter(|_| !shared), more: super::generate::images(super::between::images()) + if tried & 512 != 0 { 2 } else { 0 } }
 }
 
@@ -458,7 +472,7 @@ pub fn room(index: i32) -> bool {
     // (The window keeps its images, or whoever hands one over to it is held there: this frame isn't shown, and the game isn't held.)
     if why == 0 {
         ROW_WITHOUT.store(0, Relaxed);
-    } else if why >= 2 && (ROW_WITHOUT.load(Relaxed) > 0 || g.0.is_some_and(|(_, t)| now - t > PATIENCE)) {
+    } else if why >= 2 && (ROW_WITHOUT.load(Relaxed) > 0 || HURRY.load(Relaxed) || g.0.is_some_and(|(_, t)| now - t > PATIENCE)) {
         WITHOUT.fetch_add(1, Relaxed);
         ROW_WITHOUT.fetch_add(1, Relaxed);
         why = 0;

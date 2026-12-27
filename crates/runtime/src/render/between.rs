@@ -81,12 +81,21 @@ pub fn set(n: u32) {
     }
 }
 
-/// The player's setting. (`DS_RENDER_BETWEEN` holds over it for the whole run.)
-pub fn choose(on: bool) {
+/// The player's setting: 0 off, 1 as many as there is room for, 2 to 4 one to three. (`DS_RENDER_BETWEEN` holds over it for the whole run.)
+pub fn choose(option: u32) {
     static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
-    if std::env::var_os("DS_RENDER_BETWEEN").is_none() && LAST.swap(on as u32, Relaxed) != on as u32 {
-        set(if on { AUTO } else { 0 });
+    if std::env::var_os("DS_RENDER_BETWEEN").is_none() && LAST.swap(option, Relaxed) != option {
+        set(match option {
+            0 => 0,
+            1 => AUTO,
+            n => n - 1,
+        });
     }
+}
+
+/// Of so many that are asked for: no more than leave the engine thirty frames a second of its own under the limit, as on the console, or than there is room for beside generated ones.
+fn fixed(n: usize, limit: f64) -> usize {
+    (1..=n.min(super::generate::most_between())).take_while(|k| limit / (*k as f64 + 1.0) >= 29.5).last().unwrap_or(0)
 }
 
 /// Images the window needs beyond the usual.
@@ -236,12 +245,12 @@ static WIDER: AtomicU32 = AtomicU32::new(0);
 
 /// A frame's camera is known, and the one before it. The engine leaves out what this frame doesn't see before the next camera is known, so it is
 /// taken to go on as it went, somewhat faster; with that much more to every side nothing is missing along the edge it turns to.
-pub fn turned(constants: u64, now: &crate::jitter::Cam, last: Option<&crate::jitter::Cam>) {
+pub fn turned(constants: u64, now: &crate::jitter::Cam, last: Option<&crate::jitter::Cam>, hand: f32) {
     let step = last.map(|l| between::apart(&rows(l), &rows(now)));
     static BEFORE: Mutex<Option<(f32, f32)>> = Mutex::new(None);
     let mut b = BEFORE.lock();
     // (Behind a cut nobody knows where it goes on to.)
-    let step = step.filter(|d| !between::cut(*d, *b));
+    let step = step.filter(|d| !between::cut(*d, *b) || between::swung(*d, hand));
     *b = step;
     VIEW.store(constants, Relaxed);
     WIDER.store(step.map_or(0.0, |d| wider(d.0, d.1)).to_bits(), Relaxed);
@@ -710,6 +719,8 @@ struct State {
     seen: Seen,
     written: agc::depths::Written,
     plan: Option<Plan>,
+    /// So many frames in a row no picture could be put behind.
+    missed: u32,
     index: i32,
     number: u64,
     /// The camera a frame before, by number; what moved then: where each skinned mesh's corners were put, where each thing's record said it is.
@@ -1155,9 +1166,12 @@ pub fn pictures(tag: u64) -> usize {
     let room = s.room.frame();
     let n = match MODE.load(Relaxed) {
         AUTO => room,
-        n => n as usize,
+        n => fixed(n as usize, limit()),
     };
-    SHARE.store(if MODE.load(Relaxed) == AUTO { 1 + n as u32 } else { 1 }, Relaxed);
+    // (Where none can come, as in films and flat menus, the engine's frames have all the moments for themselves: a third of 60 frames a second would be all there is to see.)
+    let missed = s.missed;
+    s.missed = (missed + 1).min(MISSED);
+    SHARE.store(if missed < MISSED { 1 + n as u32 } else { 1 }, Relaxed);
     if n == 0 {
         SOON.store(0, Relaxed);
     }
@@ -1186,9 +1200,12 @@ pub fn pictures(tag: u64) -> usize {
     let (soon, line) = (patient(each, n, s.room.work.1), crate::hle::libs::videoout::line().min(Duration::from_millis(60)));
     SOON.store(soon.as_micros() as u64, Relaxed);
     PATIENCE.store((soon + line).as_micros() as u64, Relaxed);
+    s.missed = 0;
     s.plan = Some(Plan { noted, seen, view, cam, time, n, index: s.index, of: s.number });
     n
 }
+/// So many frames in a row nothing could be put behind until their pace is one without.
+const MISSED: u32 = 4;
 
 /// A camera as the interface needs it, which sees so much wider than the frame's own `cam`. The interface's layer is 16:9 whatever the picture is.
 fn eye(back: &Rows, cam: &crate::jitter::Cam, size: (u32, u32), wider: f32) -> between::marks::Eye {
@@ -1401,18 +1418,17 @@ pub fn made(waited: Duration, next_there: [bool; 2]) -> Option<Vec<Picture>> {
     let p = s.plan.take().unwrap();
     let a = rows(&p.cam);
     let before = s.last.replace((p.view, a)).filter(|l| l.0 + 1 == p.view).map(|l| l.1);
-    // (Without the next one: as far again as it went since the last.)
-    let b = match (&next, before) {
-        (Some((c, _)), _) => rows(c),
-        (None, Some(l)) => std::array::from_fn(|r| std::array::from_fn(|c| 2.0 * a[r][c] - l[r][c])),
-        _ => a,
-    };
-    let (far, turned) = between::apart(&a, &b);
     let came = before.map(|l| between::apart(&l, &a));
     // (This step and the next one, by their ways too: a camera that flies from the first picture of a shot on goes on.)
-    let (here, on) = (before.map(|l| between::way(&l, &a)), between::way(&a, &b));
+    let here = before.map(|l| between::way(&l, &a));
     let goes_on = |step, last: Option<_>| last.is_some_and(|l| between::goes_on(step, l));
-    let cut = came.is_none_or(|d| between::cut(d, s.came)) && !here.is_some_and(|w| goes_on(w, s.way));
+    let by_hand = |view, step: Option<_>| step.is_some_and(|d| between::swung(d, crate::jitter::by_hand(view)));
+    let cut = came.is_none_or(|d| between::cut(d, s.came)) && !here.is_some_and(|w| goes_on(w, s.way)) && !by_hand(p.view, came);
+    let b = match &next {
+        Some((c, _)) => rows(c),
+        None => between::guessed(before.as_ref(), &a, cut),
+    };
+    let ((far, turned), on) = (between::apart(&a, &b), between::way(&a, &b));
     s.came = came.filter(|_| !cut);
     (s.way, s.camera) = (here, on.0);
     // (How much more the next one sees to every side.)
@@ -1420,7 +1436,7 @@ pub fn made(waited: Duration, next_there: [bool; 2]) -> Option<Vec<Picture>> {
     // (And how long the game's step to it is, against the last one.)
     let step = next.as_ref().map_or(p.time.1, |(_, t)| t.1);
     let pace = pace(p.time.1, step);
-    if between::cut((far, turned), s.came) && !goes_on(on, here) || !(0.8..1.25).contains(&wider) {
+    if between::cut((far, turned), s.came) && !goes_on(on, here) && !by_hand(p.view + 1, Some((far, turned))) || !(0.8..1.25).contains(&wider) {
         COUNTS[5].fetch_add(1, Relaxed);
         return Some(Vec::new());
     }

@@ -36,7 +36,7 @@
 //! changes Visual Mode) and makes its targets at the new size each time (`tick`).
 //!
 //! The aspect ratio (the PC tab's Aspect Ratio, from the start; FINDINGS.md 2026-11-06 night):
-//! a shape other than 16:9 makes the output W x 2160 (the UI's canvas with it: its 4K sprites
+//! a shape other than 16:9 makes the output W x 2160, or 3840 x H where it is less wide (the UI's canvas with it: its 4K sprites
 //! keep their size, the HUD reaches the screen's edges), the render size the same shape, and the
 //! video-out object's aspect (+4, 16/9 as the title makes it) the output's, which its cameras
 //! hand their projection: the view widens (Hor+). The display targets are made once, at the
@@ -61,19 +61,19 @@ static RENDER_SET: AtomicU64 = AtomicU64::new(0);
 static GETTER_SET: AtomicU64 = AtomicU64::new(0);
 /// Frames the mode was held.
 static HELD: AtomicU64 = AtomicU64::new(0);
-/// The PC tab's render scale (percent of the window's 16:9 area; 0: the title's own size).
+/// The PC tab's Render Scale (percent of the window's 16:9 area; 0: the title's own size).
 pub static SCALE_PCT: AtomicU32 = AtomicU32::new(0);
-/// The Upscaling mode's factor, used while DLSS, FSR or XeSS replaces the TAA
-/// (`upscale::active`): the screen's size over the render size per side, x100
-/// (`pcsettings::UPSCALE_FACTORS`; 150 Quality).
-pub static UPSCALE_FACTOR: AtomicU32 = AtomicU32::new(150);
-/// The Upscaling mode itself (0 Native AA to 4 Ultra Performance), for the upscalers whose own
-/// ratios differ from the shared table's (`upscale_factor`).
-pub static UPSCALE_MODE: AtomicU32 = AtomicU32::new(1);
+/// Shadow Quality: points a side of each of the sun's shadow maps (the title makes them with 1024), and as they were made last.
+pub static SHADOWS: AtomicU32 = AtomicU32::new(1024);
+static SHADOWS_MADE: AtomicU32 = AtomicU32::new(1024);
 
-/// The Upscaling mode's factor.
-pub fn upscale_factor() -> u32 {
-    UPSCALE_FACTOR.load(Ordering::Relaxed)
+/// How many times as large per side as the render size the screen is, x100, while DLSS, FSR or XeSS replaces the TAA (`upscale::active`) and brings the picture up to `lines`: the
+/// player's Render Scale by the makers' own ratios; the title's own size for its Visual Mode over those lines, where that is what is set. (Never smaller than the picture it becomes.)
+fn upscale_factor(lines: u32) -> u32 {
+    match SCALE_PCT.load(Ordering::Relaxed) {
+        0 => (lines * 100 / sizes(TITLE_MODE.load(Ordering::Relaxed)).0.1.max(1)).clamp(100, 300),
+        n => dsconfig::table::factor(n).max(100),
+    }
 }
 /// The upscaler's output size while an upscaler runs (width << 32 | height; 0: none): the screen's
 /// size at the output's shape, at most the title's output. Above the render size the title's
@@ -123,7 +123,7 @@ fn test_screen() -> Option<(u32, u32)> {
     })
 }
 
-/// The render size and the upscaler's output size at the Upscaling mode's factor: the output the
+/// The render size and the upscaler's output size at Render Scale's factor: the output the
 /// screen's area at the output's shape (at most the title's output; the output itself without a
 /// screen), the render that over the factor, rounded up to a multiple of 4 lines (at least 360),
 /// so that each upscaler runs at its own mode's ratio.
@@ -133,7 +133,7 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
         Some((w, h)) => scaled_for(w, h, 100, ow, oh),
         None => (ow, oh),
     };
-    let f = upscale_factor().clamp(100, 400) as u64;
+    let f = upscale_factor(uh) as u64;
     let lines = (uh as u64 * 100).div_ceil(f).div_ceil(4) * 4;
     let rh = lines.clamp(360, uh.max(360) as u64) as u32;
     let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
@@ -217,6 +217,27 @@ pub fn output_size() -> (u32, u32) {
     if o == 0 { (3840, 2160) } else { ((o >> 32) as u32, o as u32) }
 }
 
+/// The interface's canvas in units of its own, as wide and high as the picture: 1080 high where the screen is 16:9 or wider, and never less than the 1920 wide its pages are made for. A screen that
+/// is less wide gets a higher one (1920x1200 at 16:10): until 2026-12-27 the pages lost their sides there. Always half the output (`shaped_output`): the pages' pictures come out larger otherwise.
+pub fn canvas() -> (f32, f32) {
+    let (w, h) = output_size();
+    let high = canvas_height((w, h)) as f32;
+    (high * w as f32 / h as f32, high)
+}
+fn canvas_height((w, h): (u32, u32)) -> u32 {
+    (1920 * h).div_ceil(w).max(1080)
+}
+
+/// eboot+0xddeac0, which makes the title's interface: how many units high its canvas is (ecx, a plain 1080 from its one caller) is that of `canvas`.
+pub extern "sysv64" fn hook_canvas_height(regs: *const u64, _arg: u32) {
+    let high = canvas_height(output_size());
+    // SAFETY: the registers the trampoline has put down and takes back afterwards.
+    unsafe { (regs as *mut u64).add(1).write(high as u64) };
+    if high != 1080 {
+        crate::info!("output size: the interface is laid out on {:?} units", canvas());
+    }
+}
+
 /// The render size for the output's shape at the title's own size (no window, or the Render
 /// Scale's Visual Mode): the mode's lines (1440 in mode 3) at the output's shape; 0 (the
 /// title's own) at 16:9.
@@ -240,7 +261,7 @@ fn shaped_lines(lines: u32, ow: u32, oh: u32) -> (u32, u32) {
     (w as u32, lines as u32)
 }
 
-/// The Aspect Ratio setting at start: Automatic takes the primary screen's shape when the
+/// The Aspect Ratio setting at start: Automatic takes the shape of the screen the game is on (of the chosen resolution, where it has the screen for itself) when the
 /// window opens fullscreen (16:9 in a window and in headless runs); a shape within 1% of 16:9
 /// leaves the title's own output.
 fn start_aspect() {
@@ -259,25 +280,30 @@ fn start_aspect() {
             if !crate::host::window::active() || !fullscreen {
                 return;
             }
-            use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-            if w <= 0 || h <= 0 {
-                return;
-            }
-            w as f32 / h as f32
+            use crate::display;
+            let Some(screen) = display::target() else { return };
+            let own = (crate::pcsettings::window_mode() == Some(2)).then(|| display::wanted_mode(&screen.device)).flatten();
+            let Some(m) = own.or_else(|| display::current_mode(&screen.device)).filter(|m| m.w > 0 && m.h > 0) else { return };
+            m.w as f32 / m.h as f32
         }
     };
     if (a / (16.0 / 9.0) - 1.0).abs() < 0.01 {
         return;
     }
     let a = a.clamp(1.5, 3.6);
-    let ow = (2160.0 * a / 8.0).round() as u32 * 8;
-    OUTPUT.store((ow as u64) << 32 | 2160, Ordering::Relaxed);
-    ASPECT.store((ow as f32 / 2160.0).to_bits(), Ordering::Relaxed);
+    let (ow, oh) = shaped_output(a);
+    OUTPUT.store((ow as u64) << 32 | oh as u64, Ordering::Relaxed);
+    ASPECT.store((ow as f32 / oh as f32).to_bits(), Ordering::Relaxed);
     if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::host::window::active() {
         RENDER.store(headless_render(), Ordering::Relaxed);
     }
-    crate::info!("aspect ratio {a:.3} (Aspect Ratio option {choice}): output {ow}x2160, the cameras' view widened, the UI centred where it is 16:9");
+    crate::info!("aspect ratio {a:.3} (Aspect Ratio option {choice}): output {ow}x{oh}, the cameras' view widened, the UI centred where it is 16:9");
+}
+/// The output at a shape `a` times as wide as high: the title's 2160 lines or its 3840 columns, whichever it has more room beside than at 16:9. (Never less of either: the interface's pages are as wide as
+/// 16:9, and its pictures are made for two pixels a unit of its canvas.)
+fn shaped_output(a: f32) -> (u32, u32) {
+    let eighths = |n: f32| (n / 8.0).round() as u32 * 8;
+    if a < 16.0 / 9.0 { (3840, eighths(3840.0 / a)) } else { (eighths(2160.0 * a), 2160) }
 }
 
 /// Reads `DS_DISPLAY_MODE` and `DS_RENDER_SIZE` (called before the hooks are
@@ -297,14 +323,14 @@ pub fn init() {
     if let Ok(v) = std::env::var("DS_OUTPUT_SIZE") {
         let size = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
         match size {
-            Some((w, h)) if (1920..=7680).contains(&w) && (1080..=2160).contains(&h) => {
+            Some((w, h)) if (1920..=7680).contains(&w) && (1080..=2560).contains(&h) => {
                 OUTPUT.store((w as u64) << 32 | h as u64, Ordering::Relaxed);
                 if std::env::var("DS_OUTPUT_ASPECT").ok().as_deref() != Some("0") {
                     ASPECT.store((w as f32 / h as f32).to_bits(), Ordering::Relaxed);
                 }
                 crate::info!("output size {w}x{h} (DS_OUTPUT_SIZE, experiment): the title's 3840x2160 output, display targets and UI canvas at that size");
             }
-            _ => crate::warn!("DS_OUTPUT_SIZE={v}: not a size (WxH, 1920x1080 to 7680x2160); the title's own is used"),
+            _ => crate::warn!("DS_OUTPUT_SIZE={v}: not a size (WxH, 1920x1080 to 7680x2560); the title's own is used"),
         }
     }
     start_aspect();
@@ -424,7 +450,7 @@ pub fn tick() {
             }
             if cur == 0 || OUT_TICKS.fetch_add(1, Ordering::Relaxed) >= 20 {
                 UPSCALE_OUT.store(out, Ordering::Relaxed);
-                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", upscale_factor() as f32 / 100.0);
+                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} ({:.2}x)", upscale_factor(uh) as f32 / 100.0);
             }
         }
         // (The title's own size needs no pulse while the port holds none.)
@@ -462,14 +488,17 @@ pub fn tick() {
         WANT_TICKS.store(0, Ordering::Relaxed);
         return;
     }
-    if WANT_TICKS.fetch_add(1, Ordering::Relaxed) < 20 || want == RENDER.load(Ordering::Relaxed) {
+    let shadows = SHADOWS.load(Ordering::Relaxed);
+    if WANT_TICKS.fetch_add(1, Ordering::Relaxed) < 20 || want == RENDER.load(Ordering::Relaxed) && shadows == SHADOWS_MADE.load(Ordering::Relaxed) {
         return;
     }
     let title = TITLE_MODE.load(Ordering::Relaxed);
     if !(3..=5).contains(&title) || MODE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    RENDER.store(want, Ordering::Relaxed);
+    if want == RENDER.swap(want, Ordering::Relaxed) {
+        crate::info!("shadow maps of {shadows}x{shadows} points instead of {}, applied by a mode pulse", SHADOWS_MADE.load(Ordering::Relaxed));
+    }
     PULSE_MODE.store(if title == 4 { 3 } else { 4 }, Ordering::Relaxed);
     PULSE_LEFT.store(2, Ordering::Relaxed);
     let n = PULSES.fetch_add(1, Ordering::Relaxed);
@@ -506,12 +535,33 @@ fn swap_output(at: u64, site: usize) {
     }
 }
 
+/// The size of the sun's shadow maps in the sizes the title makes its targets by (`ViewSharedRenderTargets::Resize`, eboot+0x917c30, takes it from +0x1C of them for
+/// `kRTT_CascadedShadow`; its views of other pictures copy them): the player's Shadow Quality.
+fn shadow_maps(at: u64) {
+    let n = SHADOWS.load(Ordering::Relaxed);
+    let p = at as *mut u32;
+    // SAFETY: the title's own numbers, on its stack or in its object, at the two places that build them.
+    unsafe {
+        let old = p.read_volatile();
+        if old != 1024 && old != SHADOWS_MADE.load(Ordering::Relaxed) {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 2 {
+                crate::warn!("shadow maps: {old} where their size was expected: left as they are");
+            }
+            return;
+        }
+        p.write_volatile(n);
+    }
+    SHADOWS_MADE.store(n, Ordering::Relaxed);
+}
+
 /// eboot+0x90a6fc, in set display mode after it built the sizes it hands the
 /// render resolution manager (eboot+0x90c430): the render size at
 /// [rbp-0x4C] (width) and [rbp-0x48] (height) becomes the chosen one; the
 /// output size ([rbp-0x3C]) the chosen one where it is 3840x2160.
 pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
     let rbp = unsafe { *regs.add(5) };
+    shadow_maps(rbp.wrapping_sub(0x34));
     swap_output(rbp.wrapping_sub(0x3C), 0);
     let r = RENDER.load(Ordering::Relaxed);
     let o = OUTPUT.load(Ordering::Relaxed);
@@ -554,6 +604,7 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
 /// output size (+0x14).
 pub extern "sysv64" fn hook_ctor_sizes(regs: *const u64, _arg: u32) {
     let r15 = unsafe { *regs.add(15) };
+    shadow_maps(r15.wrapping_add(0x1C));
     swap_output(r15.wrapping_add(0x14), 1);
 }
 
@@ -681,6 +732,10 @@ mod tests {
         // at most 1512 (issue #20: 21:9 and 32:9 at 1440-1524 lines played in, 1868 and 2160
         // stopped the title on its render-target pool).
         // (16:9 and 16:10 at most 2048 lines from 2026-11-25 night until issue #6's fix.)
+        assert_eq!([1.6, 1.5, 21.0 / 9.0, 32.0 / 9.0].map(shaped_output), [(3840, 2400), (3840, 2560), (5040, 2160), (7680, 2160)]);
+        assert_eq!([(3840, 2400), (3840, 2560), (3840, 2160), (7680, 2160)].map(canvas_height), [1200, 1280, 1080, 1080]);
+        // (A screen of 16:10 is drawn at its own size, up to the title's 2160 lines.)
+        assert_eq!((scaled_for(1920, 1200, 100, 3840, 2400), scaled_for(2560, 1600, 100, 3840, 2400), scaled_for(3840, 2400, 100, 3840, 2400)), ((1920, 1200), (2560, 1600), (3456, 2160)));
         assert_eq!(shaped_lines(2160, 3840, 2160), (3840, 2160));
         assert_eq!(shaped_lines(2048, 3840, 2160), (3640, 2048));
         assert_eq!(shaped_lines(1440, 3840, 2160), (2560, 1440));

@@ -4,7 +4,7 @@
 //! without reaching it. `pretend steps [low] [high]` follows every number in the game's own memory (nearly all of it may be seen by the card too) and the program's variables: what grows
 //! steadily over a second of the game's time at the low rate is followed over a second at the high one. What goes by time moves as far at both, what goes by the frame
 //! high / low times as far. `steps.txt` in the run's folder: each of those, where it lies, and the class of the object it is in, as far as its table of functions tells.
-//! (After another port of the owner's, their `steps.rs` and `bytime.rs`.)
+//! (After two other ports of the owner's, their `steps.rs` and `bytime.rs`.)
 
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};

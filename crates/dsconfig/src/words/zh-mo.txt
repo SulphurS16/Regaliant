@@ -3,31 +3,35 @@
 Window Mode	显示模式
 Alt+Enter switches between a window and the whole screen.	Alt+Enter 可切换全屏。
 Render Scale	绘制比例
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	数值越低越快，越高越清晰。使用 DLSS、FSR 或 XeSS 时由升频设置决定。
+Lower is faster. Higher is smoother.	越低越快，越高越平滑。
 Anti-Aliasing	边缘平滑
-Smooths edges. DLSS, FSR and XeSS also upscale.	让边缘平滑。DLSS、FSR 和 XeSS 也会升频。
-Upscaling	升频
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS、FSR 和 XeSS 的绘制大小。性能更快，质量更清晰。
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	平滑边缘。DLSS、FSR 和 XeSS 还可放大低绘制比例。
 Frame Rate Limit	FPS 上限
 The most frames per second.	每秒最多画面数（FPS）。
 Custom Frame Rate	自定义 FPS
 The limit when Frame Rate Limit is set to Custom.	FPS 上限设为自定义时的上限。
+V-Sync	垂直同步
+Stops tearing. Off has the least delay.	防止画面撕裂。关闭时延迟最低。
 Mouse Sensitivity	鼠标灵敏度
 How fast the mouse turns the camera.	鼠标转动视角的速度。
 Quality Preset	画质预设
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	一并设置细节、阴影、过滤和比例。高与 PS5 相同。
+Sets filtering, shadows and detail together.	一起设置过滤、阴影和细节。
 Field of View	视野范围
-How wide the camera sees. The game's own is 70.	镜头能看到的宽度。游戏原本为70。
+How much you see at once.	一次可见的范围。
 Camera Distance	镜头距离
 How far the camera stays behind you.	镜头离角色背后的距离。
 Geometry Detail	几何细节
 How finely stone and walls are shaped.	石头和墙面形状的精细程度。
 Shadow Distance	阴影距离
-How far away the sun's shadows reach.	日光阴影的延伸距离。
+How far shadows reach.	阴影延伸的距离。
+Detail Distance	细节距离
+How far away models keep their detail.	模型保持细节的距离。
 Texture Filtering	纹理过滤
 Keeps textures sharp at an angle.	让斜视角的纹理保持清晰。
-Texture Detail	纹理细节
-How much video memory textures may use.	纹理可使用的显存容量。
+Texture Quality	纹理质量
+Low needs less graphics memory.	低所需的显存较少。
+Shadow Quality	阴影质量
+How sharp shadows are.	阴影的清晰度。
 Sharpening	锐化
 Makes the picture crisper.	让画面更清晰。
 DLSS Model	DLSS 模型
@@ -38,17 +42,17 @@ Frames In Between	中间画面
 Draws more frames for smoother motion when the card has time.	显卡有余力时补充画面，动作更顺。
 Low Latency	低延迟
 Starts each frame as late as possible for faster response.	尽量推迟每个画面开始，反应更快。
-Motion Blur Fix	动态模糊修正
-No Blur keeps everything sharp while the camera moves.	无模糊可在视角移动时保持一切清晰。
+Motion Blur	动态模糊
+Blurs fast movement.	模糊快速移动的画面。
 Bloom	泛光
 A glow around bright lights.	明亮光源周围的光晕。
 Depth of Field	景深
-Blurs what is out of focus in scenes.	在场景中虚化焦点以外的部分。
+Blurs what is out of focus.	模糊焦点以外的事物。
 Vignette	暗角
 Darker corners of the picture.	让画面四角变暗。
 Needs HDR turned on in the system.	需在系统中开启 HDR。
 Aspect Ratio	宽高比
-The shape of the picture, from the next start.	画面的形状，下次启动时生效。
+The shape of the picture.	画面宽与高的比例。
 Monitor	显示器
 The screen the game is on.	显示游戏的屏幕。
 Resolution	分辨率
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	在角落显示 FPS 等信息。
 Invert Mouse Y	鼠标上下反转
 Moving the mouse forward looks down.	鼠标前移时向下看。
 Vertical Sensitivity	垂直灵敏度
-How fast the mouse looks up and down, compared to left and right.	鼠标上下看相对于左右看的速度。
+How fast the mouse turns the camera up and down.	鼠标上下转动视角的速度。
 Invert Mouse X	鼠标左右反转
-Moving the mouse left looks right.	鼠标左移时向右看。
+Moving the mouse right looks left.	鼠标右移时向左看。
 Menu & HUD Size	菜单与 HUD 大小
 The size of the menus and the HUD.	菜单与 HUD 的大小。
 HUD Edge Distance	HUD 边距
 How far the HUD stays from the screen's edges.	HUD 与屏幕边缘的距离。
 HUD Width	HUD 宽度
-Where the HUD sits on wide screens, from the next start.	HUD 在宽屏上的位置，下次启动时生效。
+Where the HUD sits on wide screens.	宽屏上 HUD 的位置。
 Button Prompts	按键提示
-The buttons the menus show. Automatic follows the last device used.	菜单按键。自动跟随最后的设备。
-Audio Output	音频输出
+The buttons the game shows. Automatic follows the last device used.	游戏显示的按键。自动会跟随最后使用的设备。
+Speaker Setup	扬声器配置
 Automatic follows the audio device.	自动跟随音频设备。
 Audio Device	音频设备
 The device that plays the sound.	播放声音的设备。
-Controller Speaker	控制器喇叭
-Plays what the controller's speaker would say with the other sound.	将控制器喇叭的声音与其他声音一起输出。
+Controller Sounds	控制器音效
+Plays the sounds of the PS5 controller's speaker.	播放 PS5 控制器扬声器的声音。
 Mute in Background	切出时静音
 Mutes the game while another window is in front.	使用其他程序时静音。
 Pause in Background	切出时暂停
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	使用其他程序时暂停。
 Skip Intro Logos	跳过开场标志
 Starts at the title screen.	从标题画面开始。
 Language Region	语言地区
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	游戏提供的语言，下次启动时生效。亚洲包含泰语、韩语和中文。
+The languages the game offers. Asia has Thai, Korean and Chinese.	游戏提供的语言。亚洲包含泰语、韩语和中文。
 Save Folder	存档位置
-Where your saves are kept, from the next start.	存档的位置，下次启动时生效。
+Where saves are kept.	存放存档的位置。
 Import PS5 Saves	导入 PS5 存档
-Takes the saves in the PS5 Saves folder at the next start.	下次启动时导入 PS5 Saves 中的存档。
+Takes the saves in the PS5 Saves folder.	导入 PS5 Saves 中的存档。
+Needs a restart.	需要重新启动。
 # What they can be set to
 Off	关闭
 On	开启
+Fast	快速
+Same	与水平相同
 Windowed	非全屏
 Borderless	无边全屏
 Fullscreen	全屏
 Visual Mode	视觉模式
-Quality	质量
-Balanced	平衡
-Performance	性能
-Ultra Performance	最高性能
-Display Rate	屏幕更新率
+{} % (Supersampling)	{} %（超级采样）
+{} % (Native)	{} %（原生）
+{} % (Ultra Quality)	{} %（超高质量）
+{} % (Quality)	{} %（质量）
+{} % (Balanced)	{} %（平衡）
+{} % (Performance)	{} %（性能）
+{} % (Ultra Performance)	{} %（超级性能）
+Game's Filter	游戏默认过滤
+Display ({})	跟随显示器（{}）
 Unlimited	无限制
 Custom	自定义
 Low	低
-Medium	中
-Standard	标准
 High	高
-Very High	非常高
-Ultra	超高
+Max	最高
 Full	完整
 Automatic	自动
-Reduced	降低
+Automatic ({})	自动（{}）
 Default	默认
-Game's Blur	游戏的模糊
-Reduced Blur	减少模糊
-No Blur	无模糊
 Small	小
 Full Width	全宽
 Keyboard & Mouse	键盘和鼠标
@@ -129,19 +134,21 @@ Japan	日本
 Asia	亚洲
 Documents	文档
 Saved Games	已保存的游戏
-Desktop	系统分辨率
 # The other rows of the game's pages
 Settings of the PC version.	PC 版的设置。
-Graphics & Display	画面与显示
-Quality, effects, HDR, aspect ratio and monitor.	质量、效果、HDR、宽高比和显示器。
-Controls, Sound & Saves	操作、声音与存档
-Mouse, HUD, prompts, sound and saves.	鼠标、HUD、按键提示、声音和存档。
+Frame rate, resolution, screen and window.	FPS、分辨率和屏幕。
+Quality, detail, shadows and the camera.	画质、细节、阴影和视角。
+Anti-aliasing, upscaling, HUD and menus.	边缘平滑、升频、HUD 和菜单。
+Blur, glow and other effects.	模糊、光晕等特效。
+Mouse and button prompts.	鼠标和按键提示。
+Sound, language and more.	音效、语言等。
+Save folder and PS5 saves.	存档位置和 PS5 存档。
 Save and Quit to Desktop	保存并结束游戏
 Saves the game and returns to the desktop.	保存游戏并结束。
-Key Bindings	按键设置
-The keys and mouse buttons for each action.	每个动作的按键和鼠标按键。
-Controller Bindings	控制器设置
-The controller buttons for each action.	每个动作的控制器按键。
+Rebind Keys	更改按键
+Choose an action, then press its new key or mouse button.	选择操作，然后按下新的按键或鼠标键。
+Rebind Controller	更改控制器按键
+Choose an action, then press its new controller button.	选择一个动作，再按下新的控制器按键。
 Press Enter, then the new key or mouse button. Esc cancels.	按 Enter，再按新的按键或鼠标按键。Esc 取消。
 Press A or Cross, then the new button. Esc cancels.	按 A 或 ×，再按新的按键。Esc 取消。
 Press a key...	请按下按键...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	此电脑的处理器过旧，无�
 The game is already running.	游戏已在运行。
 Another program is in the way of the game. Close overlays and try again.	有其他程序妨碍游戏。请关闭叠加层后重试。
 The graphics card can't be used. Restart the PC or update its driver.	无法使用显卡。请重新启动电脑或更新驱动程序。
-The game couldn't start. The logs show why.	游戏无法启动。原因请见日志。
+The game couldn't start. The logs show what happened.	游戏无法启动。日志中有原因。
 The game stopped because of a fault. The logs show what happened.	游戏因故障停止。日志中记录了发生的情况。
 The port can't write to its folder. The disk may be full.	移植版无法写入其文件夹。磁盘可能已满。
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	找不到文件夹 {}。请连接其驱动器，或在启动器中选择其他文件夹。
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	请先在启动器中选择游戏。
 {} is missing. Unzip the whole download again.	缺少 {}。请重新解压整个下载文件。
 The port wasn't tested with this release, {}.	移植版未在此版本上测试过，{}。
 The game's program isn't the tested one. It may not work.	游戏程序不是测试过的版本，可能无法运行。
-Shaders	着色器
-Make Now	立即制作
 Stop	停止
 Checking...	检查中...
-The shaders are ready.	着色器已就绪。
-The game makes them at its start, or do it now.	游戏会在启动时制作，也可以现在制作。
+Preparing for your graphics card, {} %	正在为你的显卡准备，{} %
+Play now? The game may stutter until your graphics card is prepared.	现在要玩吗？显卡准备好之前可能会卡顿。
+Wait	等待
+Play Now	立即游玩
+The game starts when your graphics card is prepared, {} %	显卡准备好后游戏就会开始，{} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	游戏程序的版本是 {}，启动器是 {}。请重新解压新版本。
-Making the shaders, {} %	正在制作着色器，{} %
-Making the shaders, {} %, {} min left	正在制作着色器，{} %，剩余 {} 分钟
 Stopping...	正在停止...
-Stopped. The next time it goes on from there.	已停止。下次会从这里继续。
-Not all shaders could be made. The game makes the rest at its start.	部分着色器无法制作。其余的会由游戏在启动时制作。
-Press Play. The first start takes a few minutes.	请按开始游戏。第一次启动需要几分钟。
 Archive	压缩包
 Compress...	压缩...
 A .zar file of the game takes a third less room.	游戏的 .zar 文件可少占三分之一的空间。
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	已停止。未保留压缩包。
 The archive can't be made. The disk may be full.	无法制作压缩包。磁盘可能已满。
 There isn't enough room there.	该位置空间不足。
 Safe Mode	安全模式
-Starts once with default settings, in a window.	以默认设置和窗口启动一次。
+Starts once in a window with default settings.	以默认设置在窗口中启动一次。
 Check for Updates	检查更新
 Looks for a new version at every start.	每次启动时查找新版本。
 Desktop Shortcut	桌面快捷方式
@@ -375,7 +378,6 @@ Reset	重置
 Press the new key for {}. Escape keeps {}.	按下{}的新按键。Esc 保留 {}。
 Press the new button for {}. Escape keeps {}.	按下{}的新按键。Esc 保留 {}。
 All keys and buttons are back to default.	所有按键已恢复默认。
-Where your saves are kept.	存档的位置。
 Backup	备份
 Made	创建时间
 Why	原因
@@ -403,7 +405,7 @@ There is no save in that folder.	该文件夹中没有存档。
 Not all saves could be imported.	部分存档无法导入。
 The saves are imported.	存档已导入。
 The saves are imported. The ones they replaced are backed up.	存档已导入。被替换的存档已备份。
-Put all settings and keys back to default?	是否要将所有设置和按键恢复默认？
+Put all settings back to default?	将所有设置恢复默认？
 All settings are back to default.	所有设置已恢复默认。
 The settings can't be read now.	目前无法读取设置。
 The settings can't be written. The disk may be full.	无法写入设置。磁盘可能已满。

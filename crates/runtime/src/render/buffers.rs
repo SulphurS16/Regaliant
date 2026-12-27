@@ -93,6 +93,8 @@ const ALLOCATE_SHORTEST: u32 = 0x80a4e0;
 const HEAP: [(u32, u32); 6] = [(0x902bb4, ALLOCATE_SHORT), (0x902bef, ALLOCATE_SHORT), (0x902e3b, ALLOCATE), (0x902e6d, ALLOCATE), (0x9d8977, ALLOCATE), (0xaa2270, ALLOCATE)];
 const FILLED: [u32; 11] = [0xa2304d, 0xa2312b, 0xa2352c, 0xa2354a, 0xa235e0, 0xa236a6, 0xa2373c, 0xa239b8, 0xa23ed4, 0xa23fc1, 0xadcf4d];
 const STREAMS: [u32; 9] = [0xaa0521, 0xaa05ed, 0xaa122e, 0xaa1696, 0xaa1c56, 0x9f7aeb, 0x9f7ba1, 0x9f7c78, 0x9f7d4f];
+/// What the draws of the static world and of its decals name instead: a list of where those lie, eight bytes for each part of each thing (0xa22f80), the V# of what is drawn piece by piece (0xa23810), and the decals' records.
+const LEADS: [u32; 3] = [0xa2304d, 0xa239b8, 0xadcf4d];
 
 /// What is lent goes back after this long without another one of its kind being taken; every time it comes again, after
 /// four times as long; after so many times it stays.
@@ -319,8 +321,10 @@ pub fn lent_upto(a: u64) -> u64 {
     ALL.lock().lent_upto(a)
 }
 
-/// The meshes' tables of their streams (`STREAMS`) as the processor left them, a window of each: they went back to the card for good, and every draw's recording asks how its mesh's streams are laid out.
-/// (Until 2026-12-26 nobody could read them any more two seconds after a place was there: every draw asked in vain, all recorders for one lock, and drew with the programs that find out by themselves.)
+/// The meshes' tables of their streams (`STREAMS`), and what leads there (`LEADS`), as the processor left them, a window of each: they went back to the card for good, and every draw's recording asks how its
+/// mesh's streams are laid out. (Until 2026-12-26 nobody could read them any more two seconds after a place was there: every draw asked in vain, all recorders for one lock, and drew with the programs that
+/// find out by themselves. The static world's draws did so until that evening: 130,000 times a second in 1-1's courtyard; and a new player's first place stood still for ten seconds, while the
+/// programs were compiled that nobody was to need any more, `agc::programs::covered`.)
 static KEPT: parking_lot::RwLock<BTreeMap<u64, Arc<Vec<u32>>>> = parking_lot::RwLock::new(BTreeMap::new());
 /// Counts up whenever one of them comes, goes or is written again.
 static CHANGES: AtomicU64 = AtomicU64::new(1);
@@ -336,13 +340,18 @@ pub fn steady(a: u64) -> Option<u64> {
     (ours(a) && KEPT.read().contains_key(&(a & !(GRAIN - 1)))).then_some(n)
 }
 
-/// What the window at `lo` holds is kept, or (None) isn't what it was.
-fn keep(lo: u64, words: Option<Vec<u32>>) {
+/// What the `n` bytes from the window at `lo` on hold is kept, or (None) isn't what it was.
+fn keep(lo: u64, n: u64, words: Option<&[u32]>) {
     let mut g = KEPT.write();
     match words {
-        Some(w) => drop(g.insert(lo, Arc::new(w))),
-        None if g.remove(&lo).is_none() => return,
-        None => {}
+        Some(w) => w.chunks(GRAIN as usize / 4).enumerate().for_each(|(k, w)| drop(g.insert(lo + k as u64 * GRAIN, Arc::new(w.to_vec())))),
+        None => {
+            let there: Vec<u64> = g.range(lo..lo + n).map(|x| *x.0).collect();
+            if there.is_empty() {
+                return;
+            }
+            there.iter().for_each(|k| drop(g.remove(k)));
+        }
     }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
@@ -610,7 +619,7 @@ impl All {
         let Some(l) = self.lies.remove(&at) else { return crate::error!("render: buffers: nothing lies at {at:#x}+{size:#x}, which was given up") };
         self.whose.remove(&l.place);
         self.copying.remove(&at);
-        keep(at, None);
+        keep(at, l.size, None);
         space.unmap(at, l.size);
         self.books[l.book()].give(l.place, l.size);
         self.addresses.give(at, l.size);
@@ -761,7 +770,7 @@ impl All {
         if loan.size() != hi - lo {
             return Err(format!("{lo:#x}: lent before with another size"));
         }
-        keep(lo, None);
+        keep(lo, hi - lo, None);
         self.changed(lo);
         // SAFETY: the loan's view, which stays until the card has let go of it (`tend`).
         let home = unsafe { space.share(lo, host, hi - lo, contents, &|| true) }?;
@@ -785,14 +794,14 @@ impl All {
         }
         let Some(mut l) = self.lent.remove(&lo) else { return Ok(()) };
         let n = l.loan.size();
-        if self.lies.get(&lo).is_some_and(|x| STREAMS.iter().any(|&at| at as u64 + 5 == x.maker)) {
+        if self.lies.get(&lo).is_some_and(|x| STREAMS.iter().chain(&LEADS).any(|&at| at as u64 + 5 == x.maker)) {
             // SAFETY: the loan's own view of its memory, all of it there.
-            keep(lo, Some(unsafe { std::slice::from_raw_parts(l.loan.host() as *const u32, n as usize / 4) }.to_vec()));
+            keep(lo, n, Some(unsafe { std::slice::from_raw_parts(l.loan.host() as *const u32, n as usize / 4) }));
         }
         l.loan.hide()?;
         if let Err(e) = space.back(lo, n, &l.home) {
             // (Still where it was, for the card and for the processor.)
-            keep(lo, None);
+            keep(lo, n, None);
             l.loan.show()?;
             self.lent.insert(lo, l);
             return Err(e);

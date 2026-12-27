@@ -37,6 +37,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Window {
@@ -69,10 +70,47 @@ pub static MOUSE_SWALLOW: AtomicU32 = AtomicU32::new(0);
 /// The cursor is captured (hidden and held in the client area).
 pub static CAPTURED: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
-/// Whether a focused window captures the cursor: from the first click into
-/// the client area on (not at launch: the window appears while the title
-/// boots); F1 toggles.
-static CAPTURE_WANTED: AtomicBool = AtomicBool::new(false);
+/// The game is being played, or was: from then on the mouse turns the view wherever no menu is open. (Not at launch: the window appears while the title boots, and the cursor is the player's.)
+static PLAYS: AtomicBool = AtomicBool::new(false);
+/// The player let go of the mouse with F1, until F1, a click or the window's coming back.
+static LET_GO: AtomicBool = AtomicBool::new(false);
+
+/// What the mouse is for. (After another port of the owner's, `window.rs`.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hand {
+    /// Nothing of the game's: another window is in front, or the player let go of it.
+    Away,
+    /// It turns the view, out of sight and kept in the window; what it says comes from the device itself.
+    Looks,
+    /// It is the system's own pointer: a menu is there, or nobody plays yet.
+    Points,
+}
+impl Hand {
+    /// `front`: the window is in front. `let_go`: with F1. `menu`: one is there to be pointed at. `plays`: `PLAYS`.
+    fn of(front: bool, let_go: bool, menu: bool, plays: bool) -> Hand {
+        if !front || let_go {
+            Hand::Away
+        } else if menu || !plays {
+            Hand::Points
+        } else {
+            Hand::Looks
+        }
+    }
+}
+fn hand() -> Hand {
+    Hand::of(FOCUSED.load(Ordering::Relaxed), LET_GO.load(Ordering::Relaxed), pointer_on(), PLAYS.load(Ordering::Relaxed))
+}
+/// The player's camera is there (each of its frames): the mouse is for it from now on, however they came into play. (Until 2026-12-26 only once they had clicked into the picture: whoever came in by the
+/// menu's pointer or by keys moved the mouse, and nothing happened.)
+pub fn plays() {
+    if !PLAYS.swap(true, Ordering::Relaxed) {
+        pointer_mode_changed();
+    }
+}
+/// Tests: what the mouse is for now.
+pub fn whose_hand() -> String {
+    format!("{:?} (in front {}, captured {})", hand(), FOCUSED.load(Ordering::Relaxed), CAPTURED.load(Ordering::Relaxed))
+}
 /// Diagnosis (control channel `capture`): input as if captured without a
 /// focused window (headless runs, injected motion).
 pub static CAPTURE_TEST: AtomicBool = AtomicBool::new(false);
@@ -258,7 +296,7 @@ fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
 unsafe fn update_capture(hwnd: HWND) {
     // (Never in a run that reads none of the system's devices, `input::SYSTEM_OFF`: a click of
     // the owner's into a test's window must not take their cursor.)
-    if FOCUSED.load(Ordering::Relaxed) && CAPTURE_WANTED.load(Ordering::Relaxed) && !pointer_on() && !crate::input::SYSTEM_OFF.load(Ordering::Relaxed) {
+    if hand() == Hand::Looks && !crate::input::SYSTEM_OFF.load(Ordering::Relaxed) {
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(hwnd, &mut r) };
         let mut p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
@@ -279,6 +317,20 @@ unsafe fn update_capture(hwnd: HWND) {
         MOUSE_BUTTONS.store(0, Ordering::Relaxed);
         MOUSE_WHEEL.store(0, Ordering::Relaxed);
     }
+}
+
+/// The window came to the front, or another did: by every message that says so, as they come in no fixed order (a window that is brought back from the task bar is told that it is active while it is still
+/// small, and that it has the keyboard only after). Nothing that is held down stays so.
+unsafe fn front(hwnd: HWND, is: bool) {
+    if FOCUSED.swap(is, Ordering::Relaxed) != is {
+        LET_GO.store(false, Ordering::Relaxed);
+    }
+    if !is {
+        KEYS.iter().for_each(|k| k.store(false, Ordering::Relaxed));
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        MOUSE_WHEEL.store(0, Ordering::Relaxed);
+    }
+    unsafe { update_capture(hwnd) };
 }
 
 /// Asks the window for borderless fullscreen (`Some(true)`), windowed
@@ -308,10 +360,18 @@ pub fn in_front() -> bool {
     FOCUSED.load(Ordering::Relaxed)
 }
 
-/// Tests (`window background|foreground`): the activation message Alt+Tab sends.
+/// Another program's window is in front of the game's. (Never of one that lies behind others for a test, nor of none.)
+pub fn away() -> bool {
+    WINDOW.get().is_some() && !BEHIND.load(Ordering::Relaxed) && !in_front()
+}
+
+/// Tests (`window background|foreground`): the messages Alt+Tab sends, in their order.
 pub fn simulate_activation(active: bool) {
     if let Some(w) = WINDOW.get() {
-        unsafe { PostMessageW(w.hwnd as HWND, WM_ACTIVATEAPP, active as WPARAM, 0) };
+        let l = if active { [(WM_ACTIVATEAPP, 1), (WM_ACTIVATE, WA_ACTIVE as WPARAM), (WM_SETFOCUS, 0)] } else { [(WM_ACTIVATE, WA_INACTIVE as WPARAM), (WM_ACTIVATEAPP, 0), (WM_KILLFOCUS, 0)] };
+        l.iter().for_each(|&(m, p)| unsafe {
+            PostMessageW(w.hwnd as HWND, m, p, 0);
+        });
     }
 }
 
@@ -637,7 +697,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 RESIZED.store(true, Ordering::SeqCst);
             }
             if wp as u32 == SIZE_MINIMIZED {
-                FOCUSED.store(false, Ordering::Relaxed);
+                unsafe { front(hwnd, false) };
+            } else if !BEHIND.load(Ordering::Relaxed) && unsafe { GetForegroundWindow() } == hwnd {
+                unsafe { front(hwnd, true) };
             }
             unsafe { update_capture(hwnd) };
             0
@@ -647,13 +709,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_ACTIVATE => {
-            // Active and not minimized.
-            FOCUSED.store((wp & 0xFFFF) as u32 != WA_INACTIVE && (wp >> 16) & 0xFFFF == 0, Ordering::Relaxed);
             // (The click that brings the window back is no choice in the save list.)
             if (wp & 0xFFFF) as u32 != WA_INACTIVE {
                 crate::hle::libs::savedata::note_activation();
             }
-            unsafe { update_capture(hwnd) };
+            // Active and not minimized.
+            unsafe { front(hwnd, (wp & 0xFFFF) as u32 != WA_INACTIVE && (wp >> 16) & 0xFFFF == 0) };
+            // (The system's own answer gives the window the keyboard: never a test's, behind others.)
+            if BEHIND.load(Ordering::Relaxed) {
+                return 0;
+            }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_SETCURSOR if CAPTURED.load(Ordering::Relaxed) && (lp & 0xFFFF) as u32 == HTCLIENT => {
@@ -719,6 +784,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             use crate::pcsettings::pointer::{Event, event};
             crate::input::note_device(crate::input::DEVICE_KBM);
             event(if msg == WM_LBUTTONDOWN { Event::Left } else { Event::Right });
+            if msg == WM_LBUTTONDOWN {
+                // (The button may be let go outside the window: it is told of that too.)
+                crate::pcsettings::pointer::HELD.store(true, Ordering::Relaxed);
+                unsafe { SetCapture(hwnd) };
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED if crate::pcsettings::pointer::HELD.swap(false, Ordering::Relaxed) => {
+            if msg == WM_LBUTTONUP {
+                unsafe { ReleaseCapture() };
+            }
             0
         }
         WM_MOUSEWHEEL if pointer_on() => {
@@ -730,9 +806,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !CAPTURED.load(Ordering::Relaxed) => {
-            // A click into the client area takes the cursor again.
-            CAPTURE_WANTED.store(true, Ordering::Relaxed);
-            FOCUSED.store(true, Ordering::Relaxed);
+            // A click into the client area takes the cursor (again).
+            PLAYS.store(true, Ordering::Relaxed);
+            unsafe { front(hwnd, true) };
+            LET_GO.store(false, Ordering::Relaxed);
             unsafe { update_capture(hwnd) };
             0
         }
@@ -793,7 +870,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             if wp as u16 == VK_F1_CODE && (lp >> 30) & 1 == 0 {
-                CAPTURE_WANTED.fetch_xor(true, Ordering::Relaxed);
+                LET_GO.fetch_xor(true, Ordering::Relaxed);
                 unsafe { update_capture(hwnd) };
             }
             // A key binding waiting for its key takes it (not repeats).
@@ -878,12 +955,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_SETFOCUS => {
+            unsafe { front(hwnd, true) };
+            0
+        }
         WM_KILLFOCUS => {
-            for k in KEYS.iter() {
-                k.store(false, Ordering::Relaxed);
-            }
-            FOCUSED.store(false, Ordering::Relaxed);
-            unsafe { update_capture(hwnd) };
+            unsafe { front(hwnd, false) };
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -1081,6 +1158,17 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
 
 #[cfg(test)]
 mod tests {
+    /// Whatever way somebody comes into play, the mouse turns the view; and after another window was in front it does again.
+    #[test]
+    fn the_mouse_is_for_what_is_there() {
+        use super::Hand;
+        let of = |front, let_go, menu, plays| Hand::of(front, let_go, menu, plays);
+        // At the start the cursor is the player's; in the title's menu it points; in play it looks; a menu in play has it back.
+        assert_eq!([of(true, false, false, false), of(true, false, true, false), of(true, false, false, true), of(true, false, true, true)], [Hand::Points, Hand::Points, Hand::Looks, Hand::Points]);
+        // Another window in front, and back; F1.
+        assert_eq!([of(false, false, false, true), of(true, false, false, true), of(true, true, false, true), of(true, true, true, true)], [Hand::Away, Hand::Looks, Hand::Away, Hand::Away]);
+    }
+
     #[test]
     fn pointer_arrow_draws() {
         let px = super::pointer_pixels(48);

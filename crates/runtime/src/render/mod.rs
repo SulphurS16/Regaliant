@@ -479,6 +479,48 @@ fn gpu_log(level: u8, text: &str) {
     }
 }
 
+/// A driver that never comes back from a call. A lost card says so to whoever asks (`gpulayer::ON_LOST`); but NVIDIA's driver has kept a call for good now and then (one that hands a picture over, inside
+/// Windows), and every other call with it, and then the game stood still for ever. So whenever no frame has come for two seconds somebody asks the card about its work, on a thread of their own,
+/// and another one sees whether that ever answers. (After another port of the owner's.)
+fn watch_the_driver(gpu: &'static gpulayer::Gpu) {
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    /// Seconds without an answer.
+    const SILENT: u32 = 30;
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let second = || std::thread::sleep(std::time::Duration::from_secs(1));
+    let ask = move || {
+        let (mut seen, mut still) = (0, 0);
+        loop {
+            second();
+            let n = crate::host::FRAMES.load(Relaxed);
+            still = if n == seen { still + 1 } else { 0 };
+            seen = n;
+            if still >= 2 {
+                ASKED.store(true, Release);
+                while DEAF.load(Relaxed) {
+                    second();
+                }
+                gpu.finished();
+                ASKED.store(false, Release);
+            }
+        }
+    };
+    let look = move || {
+        let mut looked = 0;
+        loop {
+            second();
+            looked = if ASKED.load(Acquire) { looked + 1 } else { 0 };
+            if looked >= SILENT {
+                crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the graphics driver doesn't answer any more");
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("asks-the-card".into()).spawn(ask);
+    let _ = std::thread::Builder::new().name("watches-the-card".into()).spawn(look);
+}
+/// For a test (`deaf`): as if the driver never answered again.
+pub static DEAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// At start, before the game's code runs (its first mapping of GPU memory must find the device): the
 /// device and the game's address space. Without them the game cannot run on this renderer: the
 /// player is told and the game ends.
@@ -582,6 +624,9 @@ pub fn init() {
             match agc::build::Builder::start(std::sync::Arc::new(GameHost), &parts.space, &parts.images) {
                 Ok(b) => {
                     let _ = BUILDER.set(b);
+                    if let Some(g) = gpu() {
+                        watch_the_driver(g);
+                    }
                     if gpu().is_some_and(|g| g.binaries().is_none()) {
                         let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keep_compiled);
                     } else {

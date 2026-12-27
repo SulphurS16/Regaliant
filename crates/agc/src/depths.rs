@@ -78,10 +78,11 @@ pub struct Written {
 impl Written {
     fn of(&mut self, host: &dyn Host, r: &ComputeRegs) -> &[Vec<Prov>] {
         let read = |a: u64, out: &mut [u32]| host.read(a, out);
-        let Some(lies) = Lies::now(r.address, host.readable_dwords(r.address), &read) else { return &[] };
+        let readable = host.readable_dwords(r.address).min(crate::programs::MOST_DWORDS);
+        let Some(lies) = Lies::now(r.address, readable, &read) else { return &[] };
         let known = self.programs.get(&r.address).is_some_and(|w| w.lies == lies);
         if !known {
-            let words = crate::programs::Programs::code(r.address, host.readable_dwords(r.address), &read);
+            let words = crate::programs::Programs::code(r.address, readable, &read);
             self.programs.insert(r.address, Writes { lies, images: written_by(&words, r.rsrc2) });
         }
         &self.programs[&r.address].images

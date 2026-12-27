@@ -192,11 +192,48 @@ fn now_ms() -> u64 {
 }
 
 /// The gameplay camera takes stick input freely (its last update, within
-/// 250 ms): mouse motion goes to `apply_hook` rather than to the stick.
+/// 250 ms, or three frames where those are longer): mouse motion goes to `apply_hook` rather than to the stick. (By the time alone until 2026-12-26: after a frame of a third of a
+/// second a mouse on the move pushed the stick over instead, and the camera swung.)
 pub fn live() -> bool {
-    let t = LAST_MS.load(Ordering::Relaxed);
-    let aim = AIM_MS.load(Ordering::Relaxed);
-    READY.load(Ordering::Acquire) && ((FREE.load(Ordering::Relaxed) && t != 0 && now_ms().saturating_sub(t) < 250) || (aim != 0 && now_ms().saturating_sub(aim) < 250))
+    let lately = |ms: &AtomicU64, flip: &AtomicU64| {
+        let t = ms.load(Ordering::Relaxed);
+        t != 0 && (now_ms().saturating_sub(t) < 250 || crate::host::FRAMES.load(Ordering::Relaxed).saturating_sub(flip.load(Ordering::Relaxed)) <= 3)
+    };
+    READY.load(Ordering::Acquire) && (FREE.load(Ordering::Relaxed) && lately(&LAST_MS, &LAST_FLIP) || lately(&AIM_MS, &AIM_FLIP))
+}
+/// Degrees the mouse has turned the camera since somebody asked last (f32 bits).
+static HAND: AtomicU32 = AtomicU32::new(0);
+pub fn by_hand() -> f32 {
+    f32::from_bits(HAND.swap(0, Ordering::Relaxed))
+}
+fn swings(yaw: f32, pitch: f32) {
+    let more = yaw.hypot(pitch).to_degrees();
+    let _ = HAND.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some((f32::from_bits(b) + more).to_bits()));
+}
+/// How much of the title's motion blur a view keeps (f32 bits): what the mouse turned smears no farther than the stick does at its fastest, though a hand turns the view many times as fast.
+static BLUR: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// The stick held all the way turns the camera so far in a second (degrees; measured, 4.67 rad).
+const STICK: f32 = 268.0;
+/// The view being made, and the one before it, were turned `degrees` by the mouse in `secs`.
+pub fn blurs(degrees: f32, secs: f32) {
+    BLUR.store(kept(degrees, secs).to_bits(), Ordering::Relaxed);
+}
+fn kept(degrees: f32, secs: f32) -> f32 {
+    let most = STICK * secs;
+    if degrees > most && most > 0.0 { most / degrees } else { 1.0 }
+}
+/// Before eboot+0x9e7369, `mov r15,[rbp-0C0h]`: half the exposure in seconds (xmm0) that the motion blur of a view goes by.
+pub fn blur_code(_: u64) -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    crate::bodies::with(&BLUR, |a| a.vmulss(xmm0, xmm0, dword_ptr(rax)))
+}
+/// The frames those two were updated in last.
+static LAST_FLIP: AtomicU64 = AtomicU64::new(0);
+static AIM_FLIP: AtomicU64 = AtomicU64::new(0);
+
+/// The mouse's counts the way the picture goes: in the mirrored world the title turns the sticks round as it reads the pad, which the mouse goes past.
+fn as_shown((dx, dy): (i64, i64)) -> (i64, i64) {
+    (if crate::pcsettings::convar::mirrored() { -dx } else { dx }, dy)
 }
 
 /// The player's position as the gameplay camera's controller keeps it (+0x90..+0x98; its
@@ -315,6 +352,10 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
     let free = ctl != 0 && unsafe { ((ctl + DEVICE) as *const u8).read_volatile() } == 1 && rd32(ctx + CTX_FLAGS) & 0x200 != 0;
     FREE.store(free, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
+    LAST_FLIP.store(crate::host::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+    if free {
+        crate::host::window::plays();
+    }
     let dt = rdf(ctx + CTX_SECONDS);
     if ctl != 0 {
         says(ctx, ctl);
@@ -409,7 +450,7 @@ pub extern "sysv64" fn apply_hook(regs: *const u64, _arg: u32) {
     if rd32(ctx + CTX_FLAGS) & 0x200 == 0 || !manual {
         return;
     }
-    let Some((dx, dy)) = crate::input::take_camera_motion() else { return };
+    let Some((dx, dy)) = crate::input::take_camera_motion().map(as_shown) else { return };
     if dx == 0 && dy == 0 {
         return;
     }
@@ -420,6 +461,7 @@ pub extern "sysv64" fn apply_hook(regs: *const u64, _arg: u32) {
     STATS[4].fetch_add(dx.unsigned_abs(), Ordering::Relaxed);
     STATS[5].fetch_add(dy.unsigned_abs(), Ordering::Relaxed);
     let (yaw_per, pitch_per) = crate::input::camera_radians_per_count(rdf(ctl + YAW_SPEED));
+    swings(dx as f32 * yaw_per, dy as f32 * pitch_per);
     let pi = std::f32::consts::PI;
     let mut yaw = rdf(ctl + YAW) + dx as f32 * yaw_per;
     yaw -= (yaw / (2.0 * pi)).round() * 2.0 * pi;
@@ -451,8 +493,9 @@ pub extern "sysv64" fn aim_hook(regs: *const u64, _arg: u32) {
         return;
     }
     AIM_MS.store(now_ms(), Ordering::Relaxed);
+    AIM_FLIP.store(crate::host::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     STATS[6].fetch_add(1, Ordering::Relaxed);
-    let Some((dx, dy)) = crate::input::take_camera_motion() else { return };
+    let Some((dx, dy)) = crate::input::take_camera_motion().map(as_shown) else { return };
     if dx == 0 && dy == 0 {
         return;
     }
@@ -462,6 +505,7 @@ pub extern "sysv64" fn aim_hook(regs: *const u64, _arg: u32) {
     let zoom = rdf(ctl + AIM_FOV) / rdf(ctl + AIM_FOV_BASE);
     let zoom = if zoom.is_finite() && zoom > 0.0 && zoom <= 4.0 { zoom } else { 1.0 };
     let (yaw_per, pitch_per) = crate::input::camera_radians_per_count(rdf(ctl + AIM_YAW_SPEED) * zoom);
+    swings(dx as f32 * yaw_per, dy as f32 * pitch_per);
     let pi = std::f32::consts::PI;
     let mut yaw = rdf(ctl + AIM_YAW) + dx as f32 * yaw_per;
     yaw -= (yaw / (2.0 * pi)).round() * 2.0 * pi;

@@ -142,6 +142,15 @@ fn game_key(key: u16, letter: Option<char>) -> Option<u8> {
         keys::LEFT => 0x25,
         keys::DOWN => 0x28,
         keys::UP => 0x26,
+        // (The number block, then the keys that carry other signs on other keyboards: by where they sit.)
+        84..=87 => [0x6F, 0x6A, 0x6D, 0x6B][key as usize - 84],
+        89..=97 => 0x61 + (key - 89) as u8,
+        98 => 0x60,
+        99 => 0x6E,
+        45..=54 => return bindings::at_place([0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33][key as usize - 45]),
+        55 => return bindings::at_place(0x34),
+        56 => return bindings::at_place(0x35),
+        100 => return bindings::at_place(0x56),
         _ => return None,
     })
 }
@@ -199,7 +208,7 @@ impl Catch {
 fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, update: Option<u32>) -> Result<bool, String> {
     let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut folders = vec![beside.clone()];
-    folders.extend(beside.ancestors().skip(1).take(3).map(|d| d.join("local-data").join("sdl3").join("out")));
+    folders.extend(paths.root.iter().map(|d| d.join("local-data").join("sdl3").join("out")));
     let s = sdl::load(&folders)?;
     s.class(CLASS);
     s.hint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
@@ -221,12 +230,15 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
     }
     light_frame(&w);
     let waker = w.waker();
+    bindings::know_keyboard();
     let mut app = App::new(paths.clone(), carried, own.to_path_buf(), Work::new(Arc::new(move || waker.wake())));
     let mut pads = if quiet { None } else { Pads::start(s, true, None).ok() };
     let fonts = font::best(dsconfig::words::spoken());
     let mut paper = Paper::new(1, 1);
     let mut stay = Stay::default();
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
+    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it.)
+    let mut leaves = None::<Instant>;
     let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
     let mut before = State::default();
     // When a direction held on a controller goes on.
@@ -308,7 +320,13 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
                     app.read_again();
                     light_frame(&w);
                 }
-                Event::Focus(false) => (shift, ctrl) = (false, false),
+                Event::Focus(false) => {
+                    (shift, ctrl) = (false, false);
+                    if leaves.take().is_some() {
+                        hidden = true;
+                        w.hide();
+                    }
+                }
                 // (Another start of the launcher has shown it.)
                 Event::Shown => hidden = false,
                 _ => {}
@@ -363,6 +381,11 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
             app.told(t);
             dirty = true;
         }
+        dirty |= app.busy();
+        if leaves.is_some_and(|l| l.elapsed() > Duration::from_secs(10)) {
+            (leaves, hidden) = (None, true);
+            w.hide();
+        }
         if !dirty && !hidden {
             continue;
         }
@@ -405,10 +428,13 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
                     w.close();
                     return Ok(true);
                 }
-                Act::Hide => {
+                // (A test's window is never in front.)
+                Act::Hide if quiet => {
                     hidden = true;
                     w.hide();
                 }
+                Act::Hide => leaves = Some(Instant::now()),
+                Act::Show if leaves.take().is_some() && !hidden => {}
                 Act::Show if hidden => {
                     (hidden, dirty) = (false, true);
                     if quiet { show_behind(&w) } else { w.raise() }
@@ -481,7 +507,7 @@ fn script(own: PathBuf, file: &Path) {
                 let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
                 while let Some(t) = app.work.wait(end.saturating_duration_since(Instant::now()).as_millis() as u64) {
                     let said = format!("{t:?}");
-                    if !matches!(t, Told::Far(..)) {
+                    if !matches!(t, Told::Far(..) | Told::Preparing(..)) {
                         out += &format!("told: {}\n", said.chars().take(200).collect::<String>());
                     }
                     app.told(t);
@@ -538,11 +564,11 @@ mod tests {
         assert_eq!((c.key(228, None, true, false), c.key(228, None, false, false)), (None, key(0xA3, 0)));
         assert_eq!(c.key(keys::ESCAPE, None, true, false), Some(None));
         // What a French keyboard types where a US one has Q; keys the game has no name for are waited past.
-        assert_eq!((game_key(20, Some('a')), game_key(30, Some('1')), game_key(58, None), game_key(51, None)), (Some(b'A'), Some(b'1'), Some(0x70), None));
-        assert_eq!(c.key(51, None, true, false), None);
+        assert_eq!((game_key(20, Some('a')), game_key(30, Some('1')), game_key(58, None), game_key(83, None)), (Some(b'A'), Some(b'1'), Some(0x70), None));
+        assert_eq!(c.key(83, None, true, false), None);
         // Every key the game's file can hold is one that can be given here, but for Shift, Ctrl and Alt of either side.
         let all: Vec<u8> = (4..=100).filter_map(|k| game_key(k, match k { 4..=29 => Some((b'a' + k as u8 - 4) as char), 30..=38 => Some((b'1' + k as u8 - 30) as char), 39 => Some('0'), _ => None })).chain(0xA0..=0xA5).collect();
-        assert!(bindings::keys().filter(|k| !matches!(k, 0x10..=0x12)).all(|k| all.contains(&k)));
+        assert!(bindings::keys().filter(|k| !matches!(k, 0x10..=0x12 | 0xDF)).all(|k| all.contains(&k)));
     }
 
     #[test]

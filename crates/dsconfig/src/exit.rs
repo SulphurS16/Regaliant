@@ -38,7 +38,7 @@ pub fn said(code: u32) -> Option<&'static str> {
         RUNNING => "The game is already running.",
         EARLY => "Another program is in the way of the game. Close overlays and try again.",
         NO_CARD => "The graphics card can't be used. Restart the PC or update its driver.",
-        START => "The game couldn't start. The logs show why.",
+        START => "The game couldn't start. The logs show what happened.",
         _ => FAULT,
     })
 }

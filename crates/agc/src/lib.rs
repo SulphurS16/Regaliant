@@ -17,6 +17,7 @@
 //! - [`keep`]: a stretch of frames kept on disk and drawn again without the game.
 //! - [`bundles`]: the files a game brings its programs in, read.
 //! - [`outline`]: which programs a game uses and how, without the programs: what a new player's first start makes ahead.
+//! - [`guess`]: how those will be used that no test run has met.
 
 pub mod bc7;
 pub mod build;
@@ -29,6 +30,7 @@ pub mod keep;
 pub mod known;
 pub mod made;
 mod mends;
+pub mod guess;
 pub mod outline;
 pub mod places;
 pub mod programs;

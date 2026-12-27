@@ -1,124 +1,82 @@
-Regaliant {VERSION} - an unofficial PC port of Demon's Souls for Windows (64-bit)
-=============================================================================
-
-Regaliant is an unofficial PC port of Demon's Souls for PS5. It runs the game's own program
-from your copy of the game and draws it with a renderer made for PC graphics cards. Nothing
-of the game is included.
-
-Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games,
-FromSoftware or any other rights holder.
-
-This is an early version. Read "Known issues" below before you play.
+Regaliant {VERSION}
+===============
+An unofficial PC port of Demon's Souls (Bluepoint, PS5, 2020). It plays your own
+copy of the game. Nothing of the game is included.
 
 Join the Discord at https://discord.gg/rSr5JhxxtZ for news, help and more ports.
 Report bugs at https://github.com/SulphurS16/Regaliant/issues
 
 
-What you need
--------------
-- Your own copy of Demon's Souls for PS5, PPSA01341 or the US release PPSA01342, at version
-  01.007.000. It can be a folder or one .zar archive of that folder.
-- Its eboot.bin, libc.prx and libSceNpCppWebApi.prx decrypted. Regaliant decrypts nothing.
-- Windows 10 or 11, 64-bit.
-- A graphics card and driver with Vulkan 1.3.
-- An Intel processor from 2013 on or an AMD Ryzen.
-- About 3 GB of disk space besides the game.
+PLAY
+1. Unzip everything into a folder of its own, not into Program Files.
+2. Start regaliant-launcher.exe.
+3. Choose your game folder and press Play.
+
+Windows may warn about an unknown program. Choose "More info" and "Run anyway".
+To check your download, compare its SHA-256 with the one on the release page.
+    certutil -hashfile Regaliant-{VERSION}.zip SHA256
+
+The launcher first prepares the game for your graphics card, once, and again
+after a new graphics driver. That takes a few minutes on a fast PC and longer on
+others. You can play before it is done, but the game may stutter then.
 
 
-Getting started
----------------
-1. Unpack this zip into a folder, for example C:\Games\Regaliant.
-2. Start regaliant-launcher.exe. If Windows says "Windows protected your PC", click
-   "More info", then "Run anyway". The programs are not code-signed.
-3. Choose the game folder on the Game page. The launcher checks it and says what is missing.
-4. Click Play. The first start makes the game's shaders for your PC. This takes a few minutes
-   and happens again after a graphics driver update. Make Now on the Game page can do it before
-   you play.
+THE GAME
+Your own copy of any release of the game with its newest update, with its files
+decrypted. It can be a folder or one .zar archive of that folder. The update can
+be merged into the game's folder or lie beside it in a folder of its own, and
+content you own is found in the same place. The launcher checks the files and
+says what is missing. The port decrypts nothing.
+Only the European release PPSA01341 could be tried so far.
 
 
-Controls
---------
-Xbox and PlayStation controllers work over USB and Bluetooth without other programs. Connect
-them at any time. If you use Steam Input or DS4Windows, turn it off for this game, or buttons
-can press twice.
-
-Keyboard and mouse
-
-  W A S D              move
-  Mouse                camera
-  Left Alt             walk
-  Space                dash while held, roll, back in menus
-  Left button          attack
-  Shift + left button  strong attack
-  Right button         guard
-  Left Ctrl            parry
-  F                    two-hand
-  R                    use item
-  E, Enter             interact, confirm
-  Q, middle button     lock on
-  G                    tool belt
-  Escape               menu
-  Arrow keys, wheel    switch spells, items and weapons
-  I J K L              camera
-  F1                   free the mouse
-  Alt + Enter          fullscreen or window
-
-Every key and button can be changed in the game under Settings, PC, Key Bindings.
-
-The game asks for your character's name in a text box. Type it and press Enter. With a
-controller the box shows a keyboard.
+YOUR PC
+Windows 10 or 11, 64-bit
+A processor with six cores or more, Intel Core from 2013 on or AMD Ryzen
+A graphics card with Vulkan 1.3 and 4 GB, with a current driver
+16 GB of memory
+About 3 GB of disk space besides the game
 
 
-Settings
---------
-The game's own Settings screen has a PC tab. Each setting has a short help text, and most take
-effect at once. The launcher has the same settings, and both speak the game's languages.
-
-DLSS needs one more file from NVIDIA. The Image page of the launcher can download it once you
-accept NVIDIA's license. FSR and XeSS come with Regaliant.
-
-
-The launcher
-------------
-- Game chooses the game folder or archive, makes the shaders ahead and can pack the folder into
-  one .zar archive, about two thirds of its size. It also has a safe mode for the next start and
-  makes shortcuts.
-- Display, Graphics, Image, Effects, Controls and General have every setting of the game's PC tab.
-- Keys and Buttons changes keys, mouse buttons and controller buttons.
-- Saves backs up, restores and imports saves, and chooses their folder.
-- Update appears when a new version is out. Undo Update brings the last one back.
-- Reset Settings brings back the defaults. Open Logs shows the logs of the last session.
-- Mouse, keyboard and controller each work for all of it.
+CONTROLS
+Controllers work by cable or Bluetooth, plugged in at any time. Every key and
+button can be changed. These are the keys at first.
+  W A S D        move                     Space          dash, roll, back
+  Mouse          camera                   Left Alt       walk
+  Left button    attack                   Shift + left   strong attack
+  Right button   guard                    Left Ctrl      parry
+  Q, middle one  lock on                  F              two-hand
+  E, Enter       interact, confirm        R              use item
+  Arrows, wheel  switch spells and gear   G              tool belt
+  I J K L        camera                   Esc            menu
+  Alt+Enter      window or whole screen   F1             free the mouse
 
 
-Settings, saves and logs
-------------------------
-- Settings, key bindings and saves are in %APPDATA%\Regaliant.
-- Logs and shaders are in %LOCALAPPDATA%\Regaliant.
-- With an empty file named portable.txt next to regaliant.exe everything stays in a "user"
-  folder beside it. A new version unpacked beside a portable one takes its settings, saves and
-  shaders over at its first start. The old one stays as it is.
-- Logs leave out your user name, your computer's name and your profile folder.
+GOOD TO KNOW
+- All settings are in the launcher and in the game, on the PC tab of its
+  settings. Most of them take effect at once.
+- DLSS needs a file from NVIDIA. The launcher fetches it on its page Image.
+- FSR and XeSS need Microsoft's Visual C++ Runtime, which most PCs have. Without
+  it the port doesn't offer them.
+- If buttons press twice, turn off Steam Input or DS4Windows for this game.
+- Settings and saves with their backups are in %APPDATA%\Regaliant, what the port
+  prepares and its logs in %LOCALAPPDATA%\Regaliant. With a file named
+  portable.txt beside regaliant.exe all of it is in the folder user there.
+- The launcher fetches new versions itself. To update by hand, unzip the new
+  version over the old one.
+- Uninstall in the launcher takes the port off your PC. Your game stays.
+- The game plays offline. Linux, Proton and the Steam Deck aren't supported yet.
 
 
-When something goes wrong
--------------------------
-The game tells you when it cannot go on, and names its log folder. Please report the problem on
-the issues page and attach that folder. If the game does not start, try safe mode in the
-launcher.
+TESTED
+One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11.
+AMD and Intel graphics cards and PCs with 16 GB of memory have not been tested.
 
 
-Known issues
-------------
-- Only a PC with a Ryzen 9 5900X, 32 GB of memory and an RTX 4090 has been tested. AMD and Intel
-  graphics cards, PCs with 16 GB of memory and HDR screens have not.
-- A full playthrough has not been made.
-- Online features are not available. The game plays offline.
-- Linux, Proton and the Steam Deck are not supported yet.
+LICENSE
+The port is not affiliated with Sony Interactive Entertainment, Bluepoint Games,
+FromSoftware or any other rights holder.
 
-
-License
--------
 Copyright (C) 2026 SulphurS16 and the Regaliant contributors.
 
 The port is free software: you can redistribute it and/or modify it under the terms of the

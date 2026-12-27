@@ -6,6 +6,10 @@
 //! and kept in the renderer's store, from which every later start has them at once. `programs.have` beside the store says which list
 //! has been worked through (another list, a newer port's, only adds what is new in it), and for which card, driver and translator
 //! everything in the store was made last: with another one it is made again.
+//!
+//! Test runs don't come everywhere: two thirds of the game's programs aren't on the list, most of them effects, one for every spell and blow, the largest several seconds of compiling each. The files and
+//! the rules the list brings (`agc::guess`) say how those will be used too. The launcher has them made after the list's, and calls it done with the last of them (`prepare`; until 2026-12-27 with the
+//! list's). Whoever plays before that has them made as the engine reads them with a place, behind its loading screen (`bundle`).
 
 use agc::bundles;
 
@@ -16,16 +20,40 @@ fn have_file() -> std::path::PathBuf {
     crate::render::cache().join("programs.have")
 }
 
+/// A thread that gives way to the game's, which load the place meanwhile.
+fn calm() {
+    // SAFETY: this thread's own priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// The engine has read this file of shader programs, whole (`hle::libs::ampr`): what of it nobody has drawn or run with yet is made now, in case it is wanted. (`DS_RENDER_GUESS=0`: not.)
+pub fn bundle(bytes: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| !std::env::var("DS_RENDER_GUESS").is_ok_and(|v| v.trim() == "0")) {
+        return;
+    }
+    let Some(b) = super::BUILDER.get() else { return };
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        b.programs.rules(agc::outline::passes(LIST));
+        std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 8))
+    });
+    crate::hle::libs::fiber::with_room(|| b.programs.in_case(bytes, threads, calm, crate::loading::busy));
+}
+
 /// This list's name.
 fn name() -> String {
     format!("{:032x}", agc::programs::digest_of(&LIST.chunks(4).map(|c| c.iter().rev().fold(0u32, |a, &b| a << 8 | b as u32)).collect::<Vec<_>>()))
 }
 
-/// `programs.have`: the list worked through into the store, and what all of it was made for last (`made_for`).
-fn have() -> (String, String) {
+/// `programs.have`: the list worked through into the store, what all of it was made for last (`made_for`), and whether every other program of the game's was too.
+fn have() -> (String, String, bool) {
     let s = std::fs::read_to_string(have_file()).unwrap_or_default();
     let mut l = s.lines().map(|l| l.trim().to_string());
-    (l.next().unwrap_or_default(), l.next().unwrap_or_default())
+    (l.next().unwrap_or_default(), l.next().unwrap_or_default(), l.next().is_some_and(|l| l == "all"))
 }
 
 /// The card, its driver and the translator, in one name.
@@ -40,16 +68,22 @@ fn done(programs: &agc::programs::Programs) -> bool {
     programs.known() != 0 && have().0 == name()
 }
 
+/// The game's files of programs.
+fn game_bundles() -> (Vec<bundles::Bundle>, usize) {
+    let src = crate::game::source();
+    let list = |d: &str| src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default();
+    let read = |p: &str| src.read(p).map_err(|e| e.to_string());
+    let (b, bad) = bundles::read_game_with(&list, &read);
+    (b, bad.len())
+}
+
 /// The list's records with the programs out of the game's files; None: said why.
-fn records(code_dir: &str) -> Option<Vec<Vec<u8>>> {
+fn records(code_dir: &str, (bundles, bad): &(Vec<bundles::Bundle>, usize)) -> Option<Vec<Vec<u8>>> {
     let t = std::time::Instant::now();
     let Some(mut o) = agc::outline::Outline::read(LIST) else {
         crate::error!("render: the list of programs to make ahead can't be read");
         return None;
     };
-    let src = crate::game::source();
-    let list = |d: &str| src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default();
-    let read = |p: &str| src.read(p).map_err(|e| e.to_string());
     let mut n = 0;
     let mut offer = |programs: &[bundles::Program]| {
         for p in programs {
@@ -58,23 +92,24 @@ fn records(code_dir: &str) -> Option<Vec<Vec<u8>>> {
             n += 1;
         }
     };
-    let (bundles, bad) = bundles::read_game_with(&list, &read);
     bundles.iter().for_each(|b| offer(&b.programs));
     // (The executable's own programs, a handful: from the plain executable the port runs.)
     let exe = crate::game::join(code_dir, "eboot.bin");
-    let own = read(&exe).and_then(|b| if b.starts_with(b"\x7fELF") { bundles::executable_bundle(&exe, &b) } else { Err("not a plain executable".into()) });
+    let own = crate::game::source().read(&exe).map_err(|e| e.to_string()).and_then(|b| if b.starts_with(b"\x7fELF") { bundles::executable_bundle(&exe, &b) } else { Err("not a plain executable".into()) });
     match &own {
         Ok(b) => offer(&b.programs),
         Err(e) => crate::info!("render: the executable's own programs are made when they are needed: {e}"),
     }
     let (wanted, missing) = o.missing();
-    crate::info!("render: {n} programs in the game's files ({} files not read) looked at in {:.1} s: {wanted} on the list, {missing} not found", bad.len(), t.elapsed().as_secs_f64());
+    crate::info!("render: {n} programs in the game's files ({bad} files not read) looked at in {:.1} s: {wanted} on the list, {missing} not found", t.elapsed().as_secs_f64());
     (n > 0).then(|| o.filled())
 }
 
-/// Everything on the list and in the store is made for `whom`: noted, for the next start and the launcher.
-fn note_done(whom: &str) {
-    let text = format!("{}\n{whom}\n", name());
+/// Everything on the list and in the store is made for `whom` (`all`: and whatever else the game's files hold, by the rules): noted, for the next start and the launcher.
+fn note_done(whom: &str, all: bool) {
+    // (What was once made stays, whoever notes it next.)
+    let all = all || have() == (name(), whom.to_string(), true);
+    let text = format!("{}\n{whom}\n{}", name(), if all { "all\n" } else { "" });
     if std::fs::read_to_string(have_file()).is_ok_and(|s| s == text) {
         return;
     }
@@ -141,11 +176,11 @@ pub fn check() -> Result<Vec<String>, String> {
     super::log_here();
     let g = gpulayer::Gpu::new(&[], false, None)?;
     // (Every card the renderer runs on has the windows, `agc::space`: only a test run is without.)
-    let (list, whom) = have();
+    let (list, whom, all) = have();
     let kept = |f: &str| std::fs::metadata(crate::render::cache().join(f)).is_ok_and(|m| m.len() > 1 << 20);
     // (Where the device hands no compiled pipelines out they are in the driver's own form, `compiled_file`.)
     let made = list == name() && whom == made_for(g, true) && kept("programs.bin") && (kept("pipelines.kept") || kept("pipelines.bin"));
-    Ok(vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made { "yes" } else { "no" })])
+    Ok(vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made && all { "all" } else if made { "yes" } else { "no" })])
 }
 
 /// The preparation as a run of its own, without the game (`--prepare`): everything in the store and on the list compiled for this card
@@ -160,7 +195,9 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let stop = progress.with_extension("stop");
     let _ = std::fs::remove_file(&stop);
     *gpulayer::BINARIES.lock() = Some(cache.join("pipelines.kept"));
-    let made = gpulayer::Gpu::new(&[], false, None).and_then(|g| agc::space::Space::new(g, false).map(|s| (g, s)));
+    // (The very device the game opens, with what the upscalers ask for: the driver gives a pipeline another name on one with other features, and what was made here would be made again at the first
+    // start. Seen on 2026-12-27 as a card without anything beyond the weakest, where XeSS asks for some of it; with everything there the names are the same.)
+    let made = super::device(&[], false).and_then(|g| agc::space::Space::new(g, false).map(|s| (g, s)));
     let (g, space) = match made {
         Ok(x) => x,
         Err(e) => {
@@ -170,17 +207,22 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     };
     let whom = made_for(g, space.windows().is_some());
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
+    // (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
+    let threads = std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2)));
     programs.memory(super::memory_left);
     programs.warm(&cache.join("programs.bin"), threads);
+    let files = game_bundles();
     if !done(&programs) {
-        match records(code_dir) {
+        match records(code_dir, &files) {
             Some(l) => {
                 programs.more(l, threads, || {});
             }
             None => return 2,
         }
     }
+    // (What comes after those counts from the start on: it is one wait for the player.)
+    let rest = rest_of_the_game(&programs, &files.0, threads);
+    drop(files);
     let write = |f: f64| {
         let new = progress.with_extension("tmp");
         let _ = std::fs::write(&new, format!("{} 1000\n", (f * 1000.0) as u32)).and_then(|_| std::fs::rename(&new, progress));
@@ -189,7 +231,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let mut stopping = false;
     loop {
         let (n, of) = programs.warmed();
-        write(programs.progress());
+        write(programs.progress().min(0.999));
         if n >= of {
             break;
         }
@@ -206,27 +248,90 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !stopping {
-        note_done(&whom);
+        note_done(&whom, false);
+        crate::info!("prepare: what play is known to need is there after {:.1} s on {threads} threads: {}", t.elapsed().as_secs_f64(), programs.line());
+        if make_rest(&programs, rest, threads, &|| {
+            if !programs.stopped() && stop.exists() {
+                crate::info!("prepare: asked to stop: nothing more is begun");
+                programs.stop();
+            }
+            write(programs.progress().min(0.999));
+        }) {
+            note_done(&whom, true);
+            write(1.0);
+        } else {
+            stopping = true;
+        }
     }
     let _ = std::fs::remove_file(progress);
     let _ = std::fs::remove_file(&stop);
-    crate::info!("prepare: {} in {:.1} s on {threads} threads: {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
+    crate::info!("prepare: {} after {:.1} s: {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
     if stopping { 4 } else { 0 }
+}
+
+/// What the rules say of everything that isn't on the list and not made yet, the longest first, and counted in the progress from now on.
+fn rest_of_the_game(programs: &agc::programs::Programs, bundles: &[bundles::Bundle], threads: usize) -> Vec<agc::programs::Cases> {
+    let t = std::time::Instant::now();
+    programs.rules(agc::outline::passes(LIST));
+    let (next, all) = (std::sync::atomic::AtomicUsize::new(0), parking_lot::Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(b) = bundles.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let c = programs.cases_of(&b.programs);
+                    all.lock().extend(c);
+                }
+            });
+        }
+    });
+    let mut l = all.into_inner();
+    l.sort_by_key(|c: &agc::programs::Cases| std::cmp::Reverse(c.weight));
+    let weight: u64 = l.iter().map(|c| c.weight).sum();
+    programs.count_cases(weight);
+    crate::info!("prepare: {} files of programs hold what no test run met, about {} s of compiling, found in {:.1} s", l.len(), weight / 1000, t.elapsed().as_secs_f64());
+    l
+}
+
+/// Everything play is known to need is there. The rest is made now, until it is done or `programs` is stopped. Whether it is all done. `tell`: called ten times a second.
+fn make_rest(programs: &agc::programs::Programs, l: Vec<agc::programs::Cases>, threads: usize, tell: &dyn Fn()) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (next, left) = (AtomicUsize::new(0), AtomicUsize::new(threads));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                calm();
+                while let Some(c) = l.get(next.fetch_add(1, Relaxed)).filter(|_| !programs.stopped()) {
+                    programs.make_cases(c, true, &|| false);
+                }
+                left.fetch_sub(1, Relaxed);
+            });
+        }
+        while left.load(Relaxed) > 0 {
+            tell();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    !programs.stopped()
 }
 
 /// The list has been worked through in this session.
 static LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What no test run met is still to be made, and the game waits for it as well: nobody prepared before (`start`).
+static RESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The list is being read: what it asks for isn't counted yet.
 static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Before the game's own code starts, once the window is there: waits while much is still to be made (a first start without the
-/// launcher's preparation, another driver, a newer port), and says so in the window. A start that finds everything made isn't held up:
-/// what little there is to do is done beside it. (`DS_RENDER_WAIT=0`: not.)
+/// The player wants to play at once, though not everything is made (`--at-once`, the launcher's Play Now): the rest is made beside the game, by threads that give way to it.
+pub static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Before the game's own code starts, once the window is there: waits until every program of the game's is made (a first start without the launcher's preparation, another driver, a newer port), and says
+/// so in the window. A start that finds everything made isn't held up.
+/// (`DS_RENDER_WAIT=0`, or the player's own wish, `AT_ONCE`: not. Until 2026-12-26 it went on once nine tenths were there, and the rest was made beside the first minutes of play.)
 pub fn before_the_game() {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(b) = super::BUILDER.get() else { return };
-    if std::env::var("DS_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") {
-        return;
+    if AT_ONCE.load(Relaxed) || std::env::var("DS_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") {
+        return noted(b);
     }
     let t = std::time::Instant::now();
     let p = &b.programs;
@@ -234,8 +339,7 @@ pub fn before_the_game() {
     loop {
         let (made, of) = p.warmed();
         let reading = READING.load(Relaxed);
-        // (The store's own are made in some seconds from what is kept compiled: those need no wait.)
-        if !reading && (made >= of || said.is_none() && t.elapsed().as_secs_f32() > 3.0 && p.progress() > 0.9) {
+        if !reading && made >= of && !RESTING.load(Relaxed) {
             break;
         }
         let k = (p.progress() * 100.0) as u32;
@@ -264,14 +368,18 @@ pub fn before_the_game() {
     if said.is_some() {
         crate::info!("render: the game goes on after {:.1} s of preparation", t.elapsed().as_secs_f64());
     }
+    noted(b);
+}
+/// Once nothing is left to be made it is noted, on a thread of its own.
+fn noted(b: &agc::build::Builder) {
     // (The launcher's answer: noted once nothing is left to be made. What little is left now is made beside the game.)
     let (programs, whom) = (b.programs.clone(), super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default());
     let _ = std::thread::Builder::new().name("render-noted".into()).spawn(move || {
-        while { let (made, of) = programs.warmed(); made < of } || READING.load(Relaxed) {
+        while { let (made, of) = programs.warmed(); made < of } || READING.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        if done(&programs) || LISTED.load(Relaxed) {
-            note_done(&whom);
+        if done(&programs) || LISTED.load(std::sync::atomic::Ordering::Relaxed) {
+            note_done(&whom, false);
         }
     });
 }
@@ -283,23 +391,50 @@ pub fn start(code_dir: String) {
     if off("DS_RENDER_AHEAD") || off("DS_RENDER_LIST") || b.programs.dumping() {
         return;
     }
-    if done(&b.programs) {
+    let ahead = AT_ONCE.load(std::sync::atomic::Ordering::Relaxed);
+    let whom = super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default();
+    // (Test runs leave out what no test run met: `DS_RENDER_REST=0`.)
+    let rest = !ahead && !off("DS_RENDER_REST") && have() != (name(), whom.clone(), true);
+    if done(&b.programs) && !rest {
         return;
     }
     let programs = b.programs.clone();
     READING.store(true, std::sync::atomic::Ordering::Relaxed);
+    RESTING.store(rest, std::sync::atomic::Ordering::Relaxed);
     let run = move || {
-        let l = records(&code_dir);
-        // (The game waits for them, `before_the_game`: all of the processor but what the window needs.)
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
+        let files = game_bundles();
+        let l = if done(&programs) { Some(Vec::new()) } else { records(&code_dir, &files) };
+        // (The game waits for them, `before_the_game`: all of the processor but what the window needs. Beside it, a third, and quietly.)
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = if ahead {
+            programs.calm(calm);
+            (n / 3).max(1)
+        } else {
+            n.saturating_sub(2).max(2)
+        };
         // (Noted only once all are made: a start that ends before goes on from where it was the next time.)
+        let read = l.is_some();
         if l.is_some_and(|l| programs.more(l, threads, || LISTED.store(true, std::sync::atomic::Ordering::Relaxed)) == 0) {
             crate::info!("render: all of them are in the store already");
         }
+        if rest && read {
+            // (As the launcher's preparation, `prepare`.)
+            let l = rest_of_the_game(&programs, &files.0, threads);
+            drop(files);
+            READING.store(false, std::sync::atomic::Ordering::Relaxed);
+            while { let (made, of) = programs.warmed(); made < of } {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if make_rest(&programs, l, threads, &|| {}) {
+                note_done(&whom, true);
+            }
+        }
         READING.store(false, std::sync::atomic::Ordering::Relaxed);
+        RESTING.store(false, std::sync::atomic::Ordering::Relaxed);
     };
     if std::thread::Builder::new().name("render-list".into()).spawn(run).is_err() {
         READING.store(false, std::sync::atomic::Ordering::Relaxed);
+        RESTING.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

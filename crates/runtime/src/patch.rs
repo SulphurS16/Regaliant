@@ -263,8 +263,10 @@ impl<'a> Patcher<'a> {
     /// Inline hook at module-relative `rel`: `handler(regs, arg)` runs before
     /// the instructions there, with `regs` the 16 general registers in
     /// encoding order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15) as they
-    /// were at the hook (rsp as seen by the trampoline). Flags and the SSE
-    /// state (fxsave) are preserved. The displaced instructions must not be
+    /// were at the hook (rsp as seen by the trampoline). Flags and the vector
+    /// registers are preserved, the upper halves of the wide ones too, which any code
+    /// with AVX in the handler (a copy of memory) empties: until 2026-12-26 the game would have
+    /// lost what it kept there. The displaced instructions must not be
     /// RIP-relative or branches, and no branch in the function may target their
     /// interior.
     pub fn hook(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
@@ -284,11 +286,20 @@ impl<'a> Patcher<'a> {
             a.and(rsp, -16)?;
             a.sub(rsp, 512)?;
             a.fxsave64(ptr(rsp))?;
+            let wide = [ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13, ymm14, ymm15];
+            a.sub(rsp, 256)?;
+            for (i, y) in wide.into_iter().enumerate() {
+                a.vextractf128(xmmword_ptr(rsp + 16 * i), y, 1)?;
+            }
+            a.vzeroupper()?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
             a.mov(rax, handler)?;
             a.call(rax)?;
-            a.fxrstor64(ptr(rsp))?;
+            a.fxrstor64(ptr(rsp + 256))?;
+            for (i, y) in wide.into_iter().enumerate() {
+                a.vinsertf128(y, y, xmmword_ptr(rsp + 16 * i), 1)?;
+            }
             a.mov(rsp, rbx)?;
             a.popfq()?;
             for r in [rax, rcx, rdx, rbx] {

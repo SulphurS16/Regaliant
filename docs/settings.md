@@ -4,41 +4,26 @@
 
 ## Settings
 
-- In the game, SETTINGS > PC. The tab has window mode, render scale, anti-aliasing, upscaling, the frame rate limit and mouse sensitivity. Its lists (Graphics & Display, Controls, Sound & Saves, and the key and controller bindings) hold the rest. Most settings take effect at once.
-- The launcher has the same settings on its pages **Display**, **Graphics**, **Image**, **Effects**, **Controls**, **Keys and Buttons** and **General**, for before the game starts. The game and the launcher speak the game's languages.
-- Motion Blur Fix is No Blur by default. The game's motion blur is off, so plants and detail stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur setting, which smears every camera move. Reduced Blur keeps a tenth of it.
-- Shadow Distance (Graphics & Display) shortens how far the sun's shadows reach. A shorter distance raises the frame rate in busy places.
-- Texture Detail (Graphics & Display) sets how much video memory textures may take. Automatic fits it to your graphics card.
-- Performance Overlay (Graphics & Display) shows in the bottom-right corner the frame rate and its 1% and 0.1% lows over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and memory, the game's and all in use. With frame generation on, the overlay shows the frames shown and the game's own. Small shows the first line only. The GPU clock needs an NVIDIA card.
+All settings are in the game under Settings, on the page **PC**, and in the launcher. Each has a short line that says what it does. Nearly all take effect at once. The first start picks what suits your PC.
 
-## Frame rate and refresh rate
+- **Render Scale** sets how large the game is drawn. 100 % is your screen's own size. Below that DLSS, FSR and XeSS bring the picture up to it again. Choose them under **Anti-Aliasing**. Visual Mode leaves the size to the game's own option of that name.
+- **Frames In Between** draws more frames for smoother motion. Automatic adds as many as the card has time for. With 1, 2 or 3 the game itself makes fewer frames under the same limit.
+- **Frame Generation** shows frames that NVIDIA's or AMD's library makes up between the others. It works best from about 60 frames a second on.
+- **V-Sync** on Fast shows the newest frame at each refresh. Off shows each frame at once, which can tear. G-SYNC and FreeSync work best with it on.
+- **Quality Preset** sets filtering, shadows and detail together. PS5 is the console's own quality.
+- **Motion Blur** is off at first. At 100 % it is as strong as the game's own option says.
 
-The game runs at the same speed at every frame rate. With the 60 limit each frame stays on the screen for the same number of refreshes, so motion stays even.
+## DLSS
 
-- At 60, 120 or 240 Hz the game shows 60 frames a second.
-- With G-SYNC or FreeSync it shows 60 in borderless or exclusive fullscreen.
-- In a window on a 165 Hz or 144 Hz screen it shows an even 55 or 48 (G-SYNC is often on only for fullscreen). For 60 there, use borderless or exclusive fullscreen with G-SYNC or FreeSync, or set the screen to 120 Hz.
-- Exclusive fullscreen with Refresh Rate on Automatic picks a rate where 60 fits, unless the screen has G-SYNC or FreeSync.
+NVIDIA's file for DLSS is under a license of its own and not in the download. **Download DLSS** on the launcher's **Image** page fetches it from NVIDIA once you accept that license. You can also put your own `nvngx_dlss.dll` into the folder `upscalers`. Every maker's file is only loaded if its signature is right.
 
-## DLSS, FSR and XeSS
+## Saves
 
-Upscaling (SETTINGS > PC) sets how far below your screen's resolution DLSS, FSR or XeSS render, from Quality over Balanced and Performance to Ultra Performance. The upscaler then fills in to your screen's resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
+- Before a session first changes a save, the port backs it up. The launcher's **Saves** page puts a backup back.
+- **Import Saves** on the same page takes a decrypted PS5 save, or the saves of another program. What it replaces is backed up.
 
-NVIDIA's 'nvngx_dlss.dll' is under NVIDIA's own license and not included. On the launcher's **Image** page, **Download DLSS...** fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it is NVIDIA's file as released. You can also copy your own into the 'upscalers' folder beside 'regaliant.exe' (games with DLSS have it in their installation folder). Then DLSS appears in the Anti-Aliasing list. XeSS and FSR ship in the 'upscalers' folder with their licenses, and each is loaded only after its maker's digital signature checks out. If your 'nvngx_dlss.dll' cannot be loaded, the game starts without DLSS and its log says why.
+## Add-ons
 
-## Frame generation
-
-Frame Generation (SETTINGS > PC) shows a generated frame between each two of the game's, so the picture moves more smoothly. The game itself keeps its own frame rate and speed. On RTX 40 and RTX 50 cards it uses DLSS Frame Generation, which needs NVIDIA's files. **Download DLSS...** on the launcher's **Image** page fetches them with the DLSS file. 3x and 4x need an RTX 50 card and give 2x on others. Other cards use FSR Frame Generation, which ships with Regaliant. Frame generation works best from about 60 fps of the game's own.
+For the pre-order and Digital Deluxe items, put your own add-on packages into a folder named `Add-ons` in `%APPDATA%\Regaliant`. The game finds them at its next start and puts the items into Stockpile Thomas's storage. The Digital Deluxe items only come with a character made after that.
 
 NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices, Inc.
-
-## Saves and files
-
-- Settings and saves are in '%APPDATA%\Regaliant'. Before a session first changes a save, the game copies it to 'save-backups' there. The launcher's **Saves** page restores a backup.
-- For saves made in another program, or a decrypted PS5 save, on the launcher's **Saves** page, **Import Saves...** asks for the folder that holds them, such as that program's own folder. Save folders copied into the save folder by hand are found at the next start too. The saves an import replaces are kept in 'save-backups'.
-- To play on with a decrypted PS5 save, put its folder (for example 'PPSA01341', holding 'SAVEDATA0PlayerProfile0' and 'SAVEDATA0OptionsProfile0', each with a 'USR-DATA' file, or the same folders named 'sdimg_SAVEDATA...') into a folder named 'PS5 Saves' in '%APPDATA%\Regaliant'. Turn on **Import PS5 Saves** in SETTINGS > PC, then quit and start the game again. The saves it replaces are kept in 'save-backups'.
-- For the pre-order and Digital Deluxe add-ons, put your own add-on packages (the .pkg files, such as 'EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg' and '...GIFT2.pkg', or the folders unpacked from them) into a folder named 'Add-ons' in your settings folder, '%APPDATA%\Regaliant\Add-ons' (that is 'AppData\Roaming\Regaliant\Add-ons' in your user folder). Typing '%APPDATA%\Regaliant' into File Explorer's address bar opens that 'Roaming\Regaliant' folder. An 'Add-ons' folder in '%LOCALAPPDATA%\Regaliant' (under 'AppData\Local') or next to 'regaliant.exe' works too. The game finds them when it starts, and its log says what it found. Without them it finds none.
-- The add-ons' items go to Stockpile Thomas's storage in the Nexus when a character loads (Organise storage). The pre-order's weapon is under the weapons tab, not under items. The game gives the Digital Deluxe items only to characters created while the add-ons are in place. A character made before you added them gets the pre-order's weapon but not those.
-- Logs and prepared shaders are in '%LOCALAPPDATA%\Regaliant'. The launcher's **Open Logs** button opens the logs of the last session.
-- An empty file named 'portable.txt' next to 'regaliant.exe' keeps everything in a 'user' folder beside it.
-- When the game cannot go on, it says so and names its log folder. Logs leave out your user name, your computer's name and your profile folder.

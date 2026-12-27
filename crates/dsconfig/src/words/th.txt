@@ -3,31 +3,35 @@
 Window Mode	โหมดหน้าต่าง
 Alt+Enter switches between a window and the whole screen.	กด Alt+Enter เพื่อสลับระหว่างหน้าต่างกับเต็มจอ
 Render Scale	สเกลการเรนเดอร์
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	ยิ่งต่ำยิ่งเร็ว ยิ่งสูงยิ่งคมชัด เมื่อใช้ DLSS, FSR หรือ XeSS จะใช้ค่าการอัปสเกลแทน
+Lower is faster. Higher is smoother.	ค่าต่ำจะเร็วขึ้น ค่าสูงจะเรียบเนียนขึ้น
 Anti-Aliasing	การลดรอยหยัก
-Smooths edges. DLSS, FSR and XeSS also upscale.	ทำให้ขอบเรียบเนียน DLSS, FSR และ XeSS ช่วยอัปสเกลด้วย
-Upscaling	การอัปสเกล
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	ขนาดที่ DLSS, FSR และ XeSS ใช้วาดภาพ ประสิทธิภาพเร็วกว่า คุณภาพคมชัดกว่า
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	ทำให้ขอบภาพเรียบเนียน DLSS, FSR และ XeSS จะอัปสเกลภาพด้วยเมื่อลดสเกลการเรนเดอร์
 Frame Rate Limit	จำกัดเฟรมเรต
 The most frames per second.	จำนวนเฟรมต่อวินาทีสูงสุด
 Custom Frame Rate	เฟรมเรตกำหนดเอง
 The limit when Frame Rate Limit is set to Custom.	ขีดจำกัดเมื่อจำกัดเฟรมเรตตั้งเป็นกำหนดเอง
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	ป้องกันภาพฉีกขาด ปิดไว้จะหน่วงน้อยที่สุด
 Mouse Sensitivity	ความไวของเมาส์
 How fast the mouse turns the camera.	ความเร็วในการหมุนมุมกล้องด้วยเมาส์
 Quality Preset	พรีเซ็ตคุณภาพ
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	ตั้งรายละเอียด เงา การกรอง และสเกลพร้อมกัน สูงเท่ากับบน PS5
+Sets filtering, shadows and detail together.	ตั้งค่าการกรอง เงา และรายละเอียดพร้อมกัน
 Field of View	ขอบเขตการมองเห็น
-How wide the camera sees. The game's own is 70.	กล้องมองเห็นได้กว้างแค่ไหน ค่าเดิมของเกมคือ 70
+How much you see at once.	ความกว้างของภาพที่มองเห็นได้ในคราวเดียว
 Camera Distance	ระยะกล้อง
 How far the camera stays behind you.	กล้องอยู่ห่างจากด้านหลังแค่ไหน
 Geometry Detail	รายละเอียดรูปทรง
 How finely stone and walls are shaped.	ความละเอียดของรูปทรงหินและกำแพง
 Shadow Distance	ระยะแสดงเงา
-How far away the sun's shadows reach.	ระยะไกลสุดที่แสดงเงาจากแสงอาทิตย์
+How far shadows reach.	ระยะไกลสุดที่แสดงเงา
+Detail Distance	ระยะแสดงรายละเอียด
+How far away models keep their detail.	ระยะที่โมเดลยังคงแสดงรายละเอียดครบ
 Texture Filtering	การกรองพื้นผิว
 Keeps textures sharp at an angle.	ทำให้พื้นผิวที่มองจากมุมเอียงยังคงคมชัด
-Texture Detail	รายละเอียดพื้นผิว
-How much video memory textures may use.	ปริมาณหน่วยความจำวิดีโอที่พื้นผิวใช้ได้
+Texture Quality	คุณภาพพื้นผิว
+Low needs less graphics memory.	ต่ำใช้หน่วยความจำกราฟิกน้อยลง
+Shadow Quality	คุณภาพเงา
+How sharp shadows are.	ความคมชัดของเงา
 Sharpening	เพิ่มความคมชัด
 Makes the picture crisper.	ทำให้ภาพคมชัดยิ่งขึ้น
 DLSS Model	โมเดล DLSS
@@ -38,17 +42,17 @@ Frames In Between	แทรกเฟรม
 Draws more frames for smoother motion when the card has time.	สร้างเฟรมเพิ่มเพื่อให้ภาพลื่นไหลขึ้น เมื่อการ์ดจอมีเวลาเหลือ
 Low Latency	ความหน่วงต่ำ
 Starts each frame as late as possible for faster response.	เริ่มแต่ละเฟรมให้ช้าที่สุดเพื่อให้ตอบสนองเร็วขึ้น
-Motion Blur Fix	แก้ไขโมชันเบลอ
-No Blur keeps everything sharp while the camera moves.	ไม่มีเบลอช่วยให้ทุกอย่างคมชัดขณะกล้องเคลื่อนไหว
+Motion Blur	เบลอภาพเคลื่อนไหว
+Blurs fast movement.	เบลอภาพเมื่อเคลื่อนไหวเร็ว
 Bloom	แสงฟุ้ง
 A glow around bright lights.	แสงเรืองรอบบริเวณที่สว่างจ้า
 Depth of Field	ระยะชัดลึก
-Blurs what is out of focus in scenes.	เบลอสิ่งที่อยู่นอกโฟกัสในฉากต่าง ๆ
+Blurs what is out of focus.	เบลอส่วนที่อยู่นอกโฟกัส
 Vignette	วิกเนต
 Darker corners of the picture.	ทำให้มุมภาพมืดลง
 Needs HDR turned on in the system.	ต้องเปิดใช้ HDR ในระบบก่อน
 Aspect Ratio	อัตราส่วนภาพ
-The shape of the picture, from the next start.	รูปทรงของภาพ มีผลเมื่อเปิดครั้งถัดไป
+The shape of the picture.	สัดส่วนของภาพ
 Monitor	จอภาพ
 The screen the game is on.	จอที่ใช้แสดงเกม
 Resolution	ความละเอียด
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	แสดงเฟรมเรต�
 Invert Mouse Y	กลับด้านเมาส์แกน Y
 Moving the mouse forward looks down.	เลื่อนเมาส์ไปข้างหน้าแล้วกล้องจะก้มลง
 Vertical Sensitivity	ความไวแนวตั้ง
-How fast the mouse looks up and down, compared to left and right.	ความเร็วในการมองขึ้นลงด้วยเมาส์เทียบกับซ้ายขวา
+How fast the mouse turns the camera up and down.	ความเร็วในการหมุนมุมกล้องขึ้นลงด้วยเมาส์
 Invert Mouse X	กลับด้านเมาส์แกน X
-Moving the mouse left looks right.	เลื่อนเมาส์ไปทางซ้ายแล้วกล้องจะหันไปทางขวา
+Moving the mouse right looks left.	เลื่อนเมาส์ไปทางขวาแล้วกล้องจะหันไปทางซ้าย
 Menu & HUD Size	ขนาดเมนูและ HUD
 The size of the menus and the HUD.	ขนาดของเมนูและ HUD
 HUD Edge Distance	ระยะห่างของ HUD จากขอบจอ
 How far the HUD stays from the screen's edges.	HUD อยู่ห่างจากขอบจอมากแค่ไหน
 HUD Width	ความกว้างของ HUD
-Where the HUD sits on wide screens, from the next start.	ตำแหน่งของ HUD บนจอกว้าง มีผลเมื่อเปิดครั้งถัดไป
+Where the HUD sits on wide screens.	ตำแหน่งของ HUD บนจอกว้าง
 Button Prompts	สัญลักษณ์ปุ่ม
-The buttons the menus show. Automatic follows the last device used.	ปุ่มที่แสดงในเมนู โหมดอัตโนมัติจะแสดงตามอุปกรณ์ที่ใช้ล่าสุด
-Audio Output	เอาต์พุตเสียง
+The buttons the game shows. Automatic follows the last device used.	ปุ่มที่แสดงในเกม โหมดอัตโนมัติจะแสดงตามอุปกรณ์ที่ใช้ล่าสุด
+Speaker Setup	การตั้งค่าลำโพง
 Automatic follows the audio device.	โหมดอัตโนมัติจะปรับตามอุปกรณ์เสียง
 Audio Device	อุปกรณ์เสียง
 The device that plays the sound.	อุปกรณ์ที่ใช้เล่นเสียง
-Controller Speaker	ลำโพงของคอนโทรลเลอร์
-Plays what the controller's speaker would say with the other sound.	เล่นเสียงจากลำโพงของคอนโทรลเลอร์รวมกับเสียงอื่น
+Controller Sounds	เสียงของคอนโทรลเลอร์
+Plays the sounds of the PS5 controller's speaker.	เล่นเสียงของลำโพงคอนโทรลเลอร์ PS5
 Mute in Background	ปิดเสียงเมื่ออยู่เบื้องหลัง
 Mutes the game while another window is in front.	ปิดเสียงเกมขณะที่หน้าต่างอื่นอยู่ด้านหน้า
 Pause in Background	หยุดชั่วคราวเมื่ออยู่เบื้องหลัง
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	หยุดเกมชั่
 Skip Intro Logos	ข้ามโลโก้เปิดเกม
 Starts at the title screen.	เริ่มที่หน้าจอไตเติลทันที
 Language Region	ภูมิภาคของภาษา
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	ภาษาที่เกมมีให้เลือก มีผลเมื่อเปิดครั้งถัดไป เอเชียมีภาษาไทย เกาหลี และจีน
+The languages the game offers. Asia has Thai, Korean and Chinese.	ภาษาที่เกมมีให้เลือก เอเชียมีภาษาไทย เกาหลี และจีน
 Save Folder	โฟลเดอร์เซฟ
-Where your saves are kept, from the next start.	ที่เก็บไฟล์เซฟ มีผลเมื่อเปิดครั้งถัดไป
+Where saves are kept.	ที่เก็บไฟล์เซฟ
 Import PS5 Saves	นำเข้าเซฟ PS5
-Takes the saves in the PS5 Saves folder at the next start.	นำเข้าไฟล์เซฟจากโฟลเดอร์ PS5 Saves เมื่อเปิดครั้งถัดไป
+Takes the saves in the PS5 Saves folder.	นำเข้าไฟล์เซฟจากโฟลเดอร์ PS5 Saves
+Needs a restart.	ต้องเปิดเกมใหม่
 # What they can be set to
 Off	ปิด
 On	เปิด
+Fast	เร็ว
+Same	เท่ากัน
 Windowed	หน้าต่าง
 Borderless	หน้าต่างไร้ขอบ
 Fullscreen	เต็มจอ
 Visual Mode	โหมดของภาพ
-Quality	คุณภาพ
-Balanced	สมดุล
-Performance	ประสิทธิภาพ
-Ultra Performance	ประสิทธิภาพสูงสุด
-Display Rate	ตามอัตราของจอ
+{} % (Supersampling)	{} % (ซูเปอร์แซมปลิง)
+{} % (Native)	{} % (ความละเอียดดั้งเดิม)
+{} % (Ultra Quality)	{} % (คุณภาพสูงสุด)
+{} % (Quality)	{} % (คุณภาพ)
+{} % (Balanced)	{} % (สมดุล)
+{} % (Performance)	{} % (ประสิทธิภาพ)
+{} % (Ultra Performance)	{} % (ประสิทธิภาพสูงสุด)
+Game's Filter	ฟิลเตอร์ของเกม
+Display ({})	จอภาพ ({})
 Unlimited	ไม่จำกัด
 Custom	กำหนดเอง
 Low	ต่ำ
-Medium	ปานกลาง
-Standard	มาตรฐาน
 High	สูง
-Very High	สูงมาก
-Ultra	สูงสุด
+Max	สูงสุด
 Full	เต็ม
 Automatic	อัตโนมัติ
-Reduced	ลดลง
+Automatic ({})	อัตโนมัติ ({})
 Default	ค่าเริ่มต้น
-Game's Blur	เบลอของเกม
-Reduced Blur	ลดเบลอ
-No Blur	ไม่มีเบลอ
 Small	เล็ก
 Full Width	เต็มความกว้าง
 Keyboard & Mouse	คีย์บอร์ดและเมาส์
@@ -129,19 +134,21 @@ Japan	ญี่ปุ่น
 Asia	เอเชีย
 Documents	เอกสาร
 Saved Games	เกมที่บันทึกไว้
-Desktop	เดสก์ท็อป
 # The other rows of the game's pages
 Settings of the PC version.	การตั้งค่าของเวอร์ชัน PC
-Graphics & Display	กราฟิกและการแสดงผล
-Quality, effects, HDR, aspect ratio and monitor.	คุณภาพ เอฟเฟกต์ HDR อัตราส่วนภาพ และจอภาพ
-Controls, Sound & Saves	การควบคุม เสียง และเซฟ
-Mouse, HUD, prompts, sound and saves.	เมาส์ HUD สัญลักษณ์ปุ่ม เสียง และเซฟ
+Frame rate, resolution, screen and window.	เฟรมเรต ความละเอียด จอภาพ และหน้าต่าง
+Quality, detail, shadows and the camera.	คุณภาพ รายละเอียด เงา และกล้อง
+Anti-aliasing, upscaling, HUD and menus.	การลดรอยหยัก การอัปสเกล HUD และเมนู
+Blur, glow and other effects.	ภาพเบลอ แสงฟุ้ง และเอฟเฟกต์อื่นๆ
+Mouse and button prompts.	เมาส์และสัญลักษณ์ปุ่ม
+Sound, language and more.	เสียง ภาษา และอื่นๆ
+Save folder and PS5 saves.	โฟลเดอร์เซฟและเซฟของ PS5
 Save and Quit to Desktop	บันทึกและออกไปเดสก์ท็อป
 Saves the game and returns to the desktop.	บันทึกเกมและกลับไปที่เดสก์ท็อป
-Key Bindings	การตั้งค่าปุ่ม
-The keys and mouse buttons for each action.	ปุ่มคีย์บอร์ดและเมาส์ของแต่ละการกระทำ
-Controller Bindings	ปุ่มคอนโทรลเลอร์
-The controller buttons for each action.	ปุ่มคอนโทรลเลอร์ของแต่ละการกระทำ
+Rebind Keys	เปลี่ยนปุ่มคีย์บอร์ด
+Choose an action, then press its new key or mouse button.	เลือกการกระทำ แล้วกดปุ่มใหม่หรือปุ่มเมาส์ใหม่
+Rebind Controller	เปลี่ยนปุ่มคอนโทรลเลอร์
+Choose an action, then press its new controller button.	เลือกการกระทำ แล้วกดปุ่มคอนโทรลเลอร์ใหม่
 Press Enter, then the new key or mouse button. Esc cancels.	กด Enter แล้วกดปุ่มใหม่หรือปุ่มเมาส์ใหม่ กด Esc เพื่อยกเลิก
 Press A or Cross, then the new button. Esc cancels.	กด A หรือปุ่มกากบาท แล้วกดปุ่มใหม่ กด Esc เพื่อยกเลิก
 Press a key...	กดคีย์ที่ต้องการ...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	ซีพียูของ PC น�
 The game is already running.	เกมกำลังทำงานอยู่แล้ว
 Another program is in the way of the game. Close overlays and try again.	มีโปรแกรมอื่นรบกวนเกม ปิดโอเวอร์เลย์แล้วลองอีกครั้ง
 The graphics card can't be used. Restart the PC or update its driver.	ใช้การ์ดจอไม่ได้ รีสตาร์ต PC หรืออัปเดตไดรเวอร์
-The game couldn't start. The logs show why.	เปิดเกมไม่ได้ ดูสาเหตุได้ในไฟล์ log
+The game couldn't start. The logs show what happened.	เปิดเกมไม่ได้ บันทึกแสดงสิ่งที่เกิดขึ้น
 The game stopped because of a fault. The logs show what happened.	เกมหยุดเพราะข้อผิดพลาด บันทึกแสดงสิ่งที่เกิดขึ้น
 The port can't write to its folder. The disk may be full.	เวอร์ชัน PC เขียนไฟล์ลงโฟลเดอร์ของตัวเองไม่ได้ ดิสก์อาจเต็ม
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	ไม่พบโฟลเดอร์ {} เชื่อมต่อไดรฟ์ หรือเลือกโฟลเดอร์อื่นในตัวเปิดเกม
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	เลือกเกมในตัว�
 {} is missing. Unzip the whole download again.	ไม่พบ {} แตกไฟล์ที่ดาวน์โหลดทั้งหมดใหม่
 The port wasn't tested with this release, {}.	เวอร์ชัน PC ยังไม่ได้ทดสอบกับรุ่นนี้ {}
 The game's program isn't the tested one. It may not work.	โปรแกรมของเกมไม่ใช่ตัวที่ทดสอบไว้ อาจใช้งานไม่ได้
-Shaders	เชเดอร์
-Make Now	สร้างตอนนี้
 Stop	หยุด
 Checking...	กำลังตรวจสอบ...
-The shaders are ready.	เชเดอร์พร้อมแล้ว
-The game makes them at its start, or do it now.	เกมจะสร้างเมื่อเปิด หรือสร้างตอนนี้ก็ได้
+Preparing for your graphics card, {} %	กำลังเตรียมสำหรับการ์ดจอของคุณ {} %
+Play now? The game may stutter until your graphics card is prepared.	เล่นเลยหรือไม่ เกมอาจกระตุกจนกว่าการ์ดจอของคุณจะพร้อม
+Wait	รอ
+Play Now	เล่นเลย
+The game starts when your graphics card is prepared, {} %	เกมจะเริ่มเมื่อการ์ดจอของคุณพร้อม {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	โปรแกรมของเกมเป็นเวอร์ชัน {} ตัวเปิดเกมเป็น {} แตกไฟล์เวอร์ชันใหม่อีกครั้ง
-Making the shaders, {} %	กำลังสร้างเชเดอร์ {} %
-Making the shaders, {} %, {} min left	กำลังสร้างเชเดอร์ {} % เหลือ {} นาที
 Stopping...	กำลังหยุด...
-Stopped. The next time it goes on from there.	หยุดแล้ว ครั้งหน้าจะทำต่อจากตรงนี้
-Not all shaders could be made. The game makes the rest at its start.	สร้างเชเดอร์บางส่วนไม่ได้ เกมจะสร้างส่วนที่เหลือเมื่อเปิด
-Press Play. The first start takes a few minutes.	กดเล่น การเปิดครั้งแรกใช้เวลาสองสามนาที
 Archive	ไฟล์บีบอัด
 Compress...	บีบอัด...
 A .zar file of the game takes a third less room.	ไฟล์ .zar ของเกมใช้พื้นที่น้อยลงหนึ่งในสาม
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	หยุดแล้ว ไม่ได้เก�
 The archive can't be made. The disk may be full.	สร้างไฟล์บีบอัดไม่ได้ ดิสก์อาจเต็ม
 There isn't enough room there.	ที่นั่นมีพื้นที่ไม่พอ
 Safe Mode	โหมดปลอดภัย
-Starts once with default settings, in a window.	เปิดหนึ่งครั้งด้วยค่าเริ่มต้นในหน้าต่าง
+Starts once in a window with default settings.	เปิดหนึ่งครั้งในหน้าต่างด้วยค่าเริ่มต้น
 Check for Updates	ตรวจหาการอัปเดต
 Looks for a new version at every start.	ค้นหาเวอร์ชันใหม่ทุกครั้งที่เปิด
 Desktop Shortcut	ทางลัดบนเดสก์ท็อป
@@ -375,7 +378,6 @@ Reset	รีเซ็ต
 Press the new key for {}. Escape keeps {}.	กดปุ่มใหม่สำหรับ {} กด Esc เพื่อคง {} ไว้
 Press the new button for {}. Escape keeps {}.	กดปุ่มคอนโทรลเลอร์ใหม่สำหรับ {} กด Esc เพื่อคง {} ไว้
 All keys and buttons are back to default.	รีเซ็ตคีย์และปุ่มทั้งหมดเป็นค่าเริ่มต้นแล้ว
-Where your saves are kept.	ที่เก็บไฟล์เซฟ
 Backup	ข้อมูลสำรอง
 Made	สร้างเมื่อ
 Why	เหตุผล
@@ -403,7 +405,7 @@ There is no save in that folder.	ไม่มีไฟล์เซฟในโ�
 Not all saves could be imported.	นำเข้าไฟล์เซฟได้ไม่ครบ
 The saves are imported.	นำเข้าไฟล์เซฟแล้ว
 The saves are imported. The ones they replaced are backed up.	นำเข้าไฟล์เซฟแล้ว ไฟล์ที่ถูกแทนที่สำรองไว้แล้ว
-Put all settings and keys back to default?	ต้องการรีเซ็ตการตั้งค่าและคีย์ทั้งหมดเป็นค่าเริ่มต้นหรือไม่
+Put all settings back to default?	ต้องการรีเซ็ตการตั้งค่าทั้งหมดเป็นค่าเริ่มต้นหรือไม่
 All settings are back to default.	รีเซ็ตการตั้งค่าทั้งหมดเป็นค่าเริ่มต้นแล้ว
 The settings can't be read now.	ตอนนี้อ่านการตั้งค่าไม่ได้
 The settings can't be written. The disk may be full.	เขียนการตั้งค่าไม่ได้ ดิสก์อาจเต็ม

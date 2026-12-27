@@ -154,6 +154,37 @@ foreach ($f in @($programs.Keys) + 'SDL3.dll') {
     if ($skipped) { Write-Host "${f}: $skipped matches of the machine's name are addresses into its code (tables), not text" }
   }
 }
+# What each program needs from others when it starts: Windows' own libraries, or one that is in the package. (A library that is only on
+# the PC that builds it would have it fail on a player's: 'the code execution cannot proceed because ... was not found'. AMD's and
+# Intel's own need Microsoft's Visual C++ runtime too, which the port looks for before it offers them, and Vulkan's loader, which
+# comes with the graphics driver.)
+function Get-Imports([string]$path) {
+  $b = [IO.File]::ReadAllBytes($path)
+  $pe = [BitConverter]::ToInt32($b, 0x3c); $opt = $pe + 24
+  $nsec = [BitConverter]::ToUInt16($b, $pe + 6); $optSize = [BitConverter]::ToUInt16($b, $pe + 20)
+  $at = { param([uint32]$rva) for ($i = 0; $i -lt $nsec; $i++) { $s = $opt + $optSize + 40 * $i; $va = [BitConverter]::ToUInt32($b, $s + 12); $n = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16)); if ($rva -ge $va -and $rva -lt $va + $n) { return [int]($rva - $va + [BitConverter]::ToUInt32($b, $s + 20)) } }; return -1 }
+  # (The imports, then those only fetched when they are first used: each entry's length, and where in it the name's place is.)
+  foreach ($t in @(@(1, 20, 12), @(13, 32, 4))) {
+    $rva = [BitConverter]::ToUInt32($b, $opt + 112 + 8 * $t[0])
+    if ($rva -eq 0) { continue }
+    for ($e = & $at $rva; $e -ge 0; $e += $t[1]) {
+      $name = [BitConverter]::ToUInt32($b, $e + $t[2])
+      if ($name -eq 0) { break }
+      $o = & $at $name; $end = [Array]::IndexOf($b, [byte]0, $o)
+      [Text.Encoding]::ASCII.GetString($b, $o, $end - $o).ToLowerInvariant()
+    }
+  }
+}
+$windows = '^(api-ms-win-.*|ext-ms-.*|advapi32|bcrypt|bcryptprimitives|cfgmgr32|combase|comctl32|comdlg32|crypt32|d3d12|dbghelp|dwmapi|dxgi|gdi32|hid|imm32|kernel32|ntdll|ole32|oleaut32|pdh|propsys|psapi|rpcrt4|setupapi|shell32|shlwapi|user32|version|winhttp|winmm|wintrust|ws2_32|xinput1_4)\.dll$'
+$makers = '^(msvcp140|vcruntime140|vcruntime140_1|vulkan-1)\.dll$'
+foreach ($f in @(Get-ChildItem -Recurse -File $out | Where-Object { $_.Extension -in '.exe', '.dll' })) {
+  $own = $f.DirectoryName -eq $out
+  $needs = @(Get-Imports $f.FullName | Sort-Object -Unique)
+  if ($needs.Count -eq 0) { Write-Host "$($f.Name): what it needs can't be read; not packaged"; exit 1 }
+  # (The C runtime Windows 10 has is fine for the makers' libraries. The port's own programs carry theirs.)
+  $lacks = @($needs | Where-Object { -not ($_ -match $windows -and -not ($own -and $_ -like 'api-ms-win-crt-*')) -and -not (Test-Path (Join-Path $f.DirectoryName $_)) -and -not (-not $own -and $_ -match $makers) })
+  if ($lacks.Count) { Write-Host "$($f.Name) needs $($lacks -join ', '), which neither Windows nor the package has; not packaged"; exit 1 }
+}
 # README.txt: the player README, the notices, the license (CRLF, UTF-8).
 $read = { param($p) ([IO.File]::ReadAllText($p)).Replace("`r`n", "`n").TrimEnd() }
 $rule = '=' * 78

@@ -3,31 +3,35 @@
 Window Mode	창 모드
 Alt+Enter switches between a window and the whole screen.	Alt+Enter로 창과 전체 화면을 전환합니다.
 Render Scale	렌더 배율
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	낮을수록 빠르고, 높을수록 선명합니다. DLSS, FSR, XeSS에서는 업스케일링 설정을 따릅니다.
+Lower is faster. Higher is smoother.	낮으면 빠르고 높으면 매끄럽습니다.
 Anti-Aliasing	안티에일리어싱
-Smooths edges. DLSS, FSR and XeSS also upscale.	가장자리를 부드럽게 합니다. DLSS, FSR, XeSS는 해상도도 높입니다.
-Upscaling	업스케일링
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	DLSS, FSR, XeSS가 그리는 크기. 성능은 더 빠르고, 품질은 더 선명합니다.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	가장자리를 매끄럽게 합니다. DLSS, FSR, XeSS는 낮은 렌더 배율에서 업스케일링도 합니다.
 Frame Rate Limit	프레임 제한
 The most frames per second.	초당 최대 프레임 수.
 Custom Frame Rate	사용자 지정 프레임
 The limit when Frame Rate Limit is set to Custom.	프레임 제한이 사용자 지정일 때의 제한입니다.
+V-Sync	수직 동기화
+Stops tearing. Off has the least delay.	화면 찢김을 막습니다. OFF는 지연이 가장 적습니다.
 Mouse Sensitivity	마우스 감도
 How fast the mouse turns the camera.	마우스로 카메라가 도는 속도.
 Quality Preset	품질 프리셋
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	디테일, 그림자, 필터링, 배율을 함께 설정합니다. 높음은 PS5와 같습니다.
+Sets filtering, shadows and detail together.	필터링, 그림자, 세부 묘사를 함께 설정합니다.
 Field of View	시야각
-How wide the camera sees. The game's own is 70.	카메라가 보는 너비. 게임 기본값은 70입니다.
+How much you see at once.	한 번에 보이는 범위.
 Camera Distance	카메라 거리
 How far the camera stays behind you.	카메라가 뒤에서 떨어진 거리.
 Geometry Detail	지형 디테일
 How finely stone and walls are shaped.	돌과 벽이 얼마나 섬세한지 정합니다.
 Shadow Distance	그림자 거리
-How far away the sun's shadows reach.	태양 그림자가 닿는 거리.
+How far shadows reach.	그림자가 닿는 거리.
+Detail Distance	디테일 거리
+How far away models keep their detail.	모델이 디테일을 유지하는 거리.
 Texture Filtering	텍스처 필터링
 Keeps textures sharp at an angle.	비스듬한 텍스처도 선명하게 유지.
-Texture Detail	텍스처 디테일
-How much video memory textures may use.	텍스처에 쓸 수 있는 비디오 메모리의 양.
+Texture Quality	텍스처 품질
+Low needs less graphics memory.	낮음은 그래픽 메모리를 덜 사용합니다.
+Shadow Quality	그림자 품질
+How sharp shadows are.	그림자의 선명도.
 Sharpening	선명도
 Makes the picture crisper.	화면을 더 또렷하게 합니다.
 DLSS Model	DLSS 모델
@@ -38,17 +42,17 @@ Frames In Between	중간 프레임
 Draws more frames for smoother motion when the card has time.	그래픽 카드에 여유가 있으면 프레임을 더 그려 움직임이 부드러워집니다.
 Low Latency	저지연
 Starts each frame as late as possible for faster response.	각 프레임을 가능한 한 늦게 시작해 반응을 빠르게 합니다.
-Motion Blur Fix	모션 블러 조정
-No Blur keeps everything sharp while the camera moves.	블러 없음은 카메라가 움직여도 모든 것을 선명하게 유지합니다.
+Motion Blur	모션 블러
+Blurs fast movement.	빠른 움직임을 흐리게 합니다.
 Bloom	블룸
 A glow around bright lights.	밝은 빛 주위의 번짐.
 Depth of Field	피사계 심도
-Blurs what is out of focus in scenes.	장면에서 초점이 맞지 않는 곳을 흐리게 합니다.
+Blurs what is out of focus.	초점 밖을 흐리게 합니다.
 Vignette	비네팅
 Darker corners of the picture.	화면 모서리를 어둡게 합니다.
 Needs HDR turned on in the system.	시스템에서 HDR을 켜야 합니다.
 Aspect Ratio	화면 비율
-The shape of the picture, from the next start.	화면의 모양. 다음 시작부터 적용됩니다.
+The shape of the picture.	화면의 가로세로 비율.
 Monitor	모니터
 The screen the game is on.	게임을 표시할 화면.
 Resolution	해상도
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	구석에 프레임 등을 표시�
 Invert Mouse Y	마우스 상하 반전
 Moving the mouse forward looks down.	마우스를 앞으로 움직이면 시점이 내려갑니다.
 Vertical Sensitivity	상하 감도
-How fast the mouse looks up and down, compared to left and right.	좌우에 비해 마우스로 위아래를 보는 속도.
+How fast the mouse turns the camera up and down.	마우스로 카메라를 위아래로 돌리는 속도.
 Invert Mouse X	마우스 좌우 반전
-Moving the mouse left looks right.	마우스를 왼쪽으로 움직이면 시점이 오른쪽으로 돕니다.
+Moving the mouse right looks left.	마우스를 오른쪽으로 움직이면 왼쪽을 향합니다.
 Menu & HUD Size	메뉴와 HUD 크기
 The size of the menus and the HUD.	메뉴와 HUD의 크기.
 HUD Edge Distance	HUD 가장자리 간격
 How far the HUD stays from the screen's edges.	HUD와 화면 가장자리의 간격.
 HUD Width	HUD 너비
-Where the HUD sits on wide screens, from the next start.	넓은 화면에서 HUD의 위치. 다음 시작부터 적용됩니다.
+Where the HUD sits on wide screens.	넓은 화면에서의 HUD 위치.
 Button Prompts	버튼 안내
-The buttons the menus show. Automatic follows the last device used.	메뉴에 표시할 버튼. 자동은 마지막으로 사용한 장치를 따릅니다.
-Audio Output	음향 출력
+The buttons the game shows. Automatic follows the last device used.	게임에 표시되는 버튼입니다. 자동은 마지막으로 쓴 기기를 따릅니다.
+Speaker Setup	스피커 구성
 Automatic follows the audio device.	자동은 오디오 장치를 따릅니다.
 Audio Device	오디오 장치
 The device that plays the sound.	소리를 출력할 장치.
-Controller Speaker	컨트롤러 스피커
-Plays what the controller's speaker would say with the other sound.	컨트롤러 스피커의 소리를 다른 소리와 함께 재생합니다.
+Controller Sounds	컨트롤러 소리
+Plays the sounds of the PS5 controller's speaker.	PS5 컨트롤러 스피커의 소리를 재생합니다.
 Mute in Background	비활성 시 음소거
 Mutes the game while another window is in front.	다른 창이 앞에 있는 동안 게임을 음소거합니다.
 Pause in Background	비활성 시 일시정지
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	다른 창이 앞에 있는 �
 Skip Intro Logos	시작 로고 건너뛰기
 Starts at the title screen.	타이틀 화면에서 시작합니다.
 Language Region	언어 지역
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	게임에서 고를 수 있는 언어. 다음 시작부터 적용됩니다. 아시아에는 태국어, 한국어, 중국어가 있습니다.
+The languages the game offers. Asia has Thai, Korean and Chinese.	게임에서 고를 수 있는 언어. 아시아에는 태국어, 한국어, 중국어가 있습니다.
 Save Folder	저장 폴더
-Where your saves are kept, from the next start.	저장 데이터의 위치. 다음 시작부터 적용됩니다.
+Where saves are kept.	저장 데이터를 두는 곳.
 Import PS5 Saves	PS5 저장 가져오기
-Takes the saves in the PS5 Saves folder at the next start.	다음 시작 때 PS5 Saves 폴더의 저장 데이터를 가져옵니다.
+Takes the saves in the PS5 Saves folder.	PS5 Saves 폴더의 저장 데이터를 가져옵니다.
+Needs a restart.	다시 시작해야 합니다.
 # What they can be set to
 Off	끄기
 On	켜기
+Fast	빠름
+Same	좌우와 동일
 Windowed	창 화면
 Borderless	테두리 없음
 Fullscreen	전체 화면
 Visual Mode	비주얼 모드
-Quality	품질
-Balanced	균형
-Performance	성능
-Ultra Performance	최고 성능
-Display Rate	화면 속도
+{} % (Supersampling)	{} % (고해상도 렌더링)
+{} % (Native)	{} % (네이티브)
+{} % (Ultra Quality)	{} % (최고 품질)
+{} % (Quality)	{} % (품질)
+{} % (Balanced)	{} % (균형)
+{} % (Performance)	{} % (성능)
+{} % (Ultra Performance)	{} % (최고 성능)
+Game's Filter	게임 기본 필터
+Display ({})	화면 주사율 ({})
 Unlimited	무제한
 Custom	사용자 지정
 Low	낮음
-Medium	중간
-Standard	표준
 High	높음
-Very High	매우 높음
-Ultra	최고
+Max	최고
 Full	전체
 Automatic	자동
-Reduced	감소
+Automatic ({})	자동({})
 Default	기본
-Game's Blur	게임의 블러
-Reduced Blur	블러 감소
-No Blur	블러 없음
 Small	작게
 Full Width	전체 너비
 Keyboard & Mouse	키보드와 마우스
@@ -129,19 +134,21 @@ Japan	일본
 Asia	아시아
 Documents	문서
 Saved Games	저장된 게임
-Desktop	바탕 화면
 # The other rows of the game's pages
 Settings of the PC version.	PC 버전 설정.
-Graphics & Display	그래픽과 화면
-Quality, effects, HDR, aspect ratio and monitor.	품질, 효과, HDR, 화면 비율, 모니터.
-Controls, Sound & Saves	조작, 음향, 저장
-Mouse, HUD, prompts, sound and saves.	마우스, HUD, 버튼 안내, 음향, 저장.
+Frame rate, resolution, screen and window.	프레임, 해상도, 화면과 창.
+Quality, detail, shadows and the camera.	품질, 디테일, 그림자, 카메라.
+Anti-aliasing, upscaling, HUD and menus.	안티 에일리어싱, 업스케일링, HUD와 메뉴.
+Blur, glow and other effects.	블러, 빛 번짐 등의 효과.
+Mouse and button prompts.	마우스와 버튼 안내.
+Sound, language and more.	사운드, 언어 등.
+Save folder and PS5 saves.	저장 폴더와 PS5 저장 데이터.
 Save and Quit to Desktop	저장하고 바탕 화면으로
 Saves the game and returns to the desktop.	게임을 저장하고 바탕 화면으로 돌아갑니다.
-Key Bindings	키 설정
-The keys and mouse buttons for each action.	각 동작의 키와 마우스 버튼.
-Controller Bindings	컨트롤러 설정
-The controller buttons for each action.	각 동작의 컨트롤러 버튼.
+Rebind Keys	키 설정 변경
+Choose an action, then press its new key or mouse button.	조작을 고르고 새 키나 마우스 버튼을 누르십시오.
+Rebind Controller	컨트롤러 설정 변경
+Choose an action, then press its new controller button.	동작을 고른 뒤 새 컨트롤러 버튼을 누르세요.
 Press Enter, then the new key or mouse button. Esc cancels.	Enter를 누른 다음 새 키나 마우스 버튼을 누르십시오. Esc는 취소입니다.
 Press A or Cross, then the new button. Esc cancels.	A나 ×를 누른 다음 새 버튼을 누르십시오. Esc는 취소입니다.
 Press a key...	키를 누르십시오...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	이 PC의 프로세서는 너무 �
 The game is already running.	게임이 이미 실행 중입니다.
 Another program is in the way of the game. Close overlays and try again.	다른 프로그램이 게임을 방해합니다. 오버레이를 끄고 다시 시도하십시오.
 The graphics card can't be used. Restart the PC or update its driver.	그래픽 카드를 사용할 수 없습니다. PC를 다시 시작하거나 드라이버를 업데이트하십시오.
-The game couldn't start. The logs show why.	게임을 시작하지 못했습니다. 로그에서 원인을 확인할 수 있습니다.
+The game couldn't start. The logs show what happened.	게임을 시작하지 못했습니다. 로그에 원인이 있습니다.
 The game stopped because of a fault. The logs show what happened.	오류로 게임이 중단되었습니다. 로그에서 원인을 확인할 수 있습니다.
 The port can't write to its folder. The disk may be full.	이식판 폴더에 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	{} 폴더가 없습니다. 드라이브를 연결하거나 런처에서 다른 폴더를 고르십시오.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	먼저 런처에서 게임을 고르십�
 {} is missing. Unzip the whole download again.	{} 파일이 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
 The port wasn't tested with this release, {}.	이식판은 이 판에서 확인되지 않았습니다, {}.
 The game's program isn't the tested one. It may not work.	게임 프로그램이 확인된 것과 다릅니다. 작동하지 않을 수 있습니다.
-Shaders	셰이더
-Make Now	지금 만들기
 Stop	중지
 Checking...	확인 중...
-The shaders are ready.	셰이더가 준비되었습니다.
-The game makes them at its start, or do it now.	게임이 시작할 때 만들며, 지금 만들 수도 있습니다.
+Preparing for your graphics card, {} %	그래픽 카드에 맞게 준비 중, {} %
+Play now? The game may stutter until your graphics card is prepared.	지금 플레이하시겠습니까? 준비가 끝날 때까지 끊길 수 있습니다.
+Wait	대기
+Play Now	지금 플레이
+The game starts when your graphics card is prepared, {} %	그래픽 카드 준비가 끝나면 시작합니다, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	게임 프로그램은 버전 {}, 런처는 {}입니다. 새 버전의 압축을 다시 푸십시오.
-Making the shaders, {} %	셰이더 만드는 중, {} %
-Making the shaders, {} %, {} min left	셰이더 만드는 중, {} %, {}분 남음
 Stopping...	중지하는 중...
-Stopped. The next time it goes on from there.	중지했습니다. 다음에는 이어서 진행합니다.
-Not all shaders could be made. The game makes the rest at its start.	일부 셰이더를 만들 수 없었습니다. 나머지는 게임이 시작할 때 만듭니다.
-Press Play. The first start takes a few minutes.	플레이를 누르십시오. 첫 시작은 몇 분 걸립니다.
 Archive	압축 파일
 Compress...	압축...
 A .zar file of the game takes a third less room.	게임의 .zar 파일은 공간을 3분의 1 적게 차지합니다.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	중지했습니다. 압축 파일은 남기지 않
 The archive can't be made. The disk may be full.	압축 파일을 만들 수 없습니다. 디스크가 가득 찼을 수 있습니다.
 There isn't enough room there.	그곳에는 공간이 부족합니다.
 Safe Mode	안전 모드
-Starts once with default settings, in a window.	기본 설정과 창 화면으로 한 번 시작합니다.
+Starts once in a window with default settings.	기본 설정의 창 모드로 한 번 시작합니다.
 Check for Updates	업데이트 확인
 Looks for a new version at every start.	시작할 때마다 새 버전을 확인합니다.
 Desktop Shortcut	바탕 화면 바로 가기
@@ -375,7 +378,6 @@ Reset	초기화
 Press the new key for {}. Escape keeps {}.	{}의 새 키를 누르십시오. Esc를 누르면 {} 그대로 둡니다.
 Press the new button for {}. Escape keeps {}.	{}의 새 버튼을 누르십시오. Esc를 누르면 {} 그대로 둡니다.
 All keys and buttons are back to default.	모든 키와 버튼을 기본값으로 되돌렸습니다.
-Where your saves are kept.	저장 데이터의 위치.
 Backup	백업
 Made	만든 날짜
 Why	이유
@@ -403,7 +405,7 @@ There is no save in that folder.	그 폴더에 저장 데이터가 없습니다.
 Not all saves could be imported.	일부 저장 데이터를 가져올 수 없었습니다.
 The saves are imported.	저장 데이터를 가져왔습니다.
 The saves are imported. The ones they replaced are backed up.	저장 데이터를 가져왔습니다. 바뀐 데이터는 백업했습니다.
-Put all settings and keys back to default?	모든 설정과 키를 기본값으로 되돌리시겠습니까?
+Put all settings back to default?	모든 설정을 기본값으로 되돌릴까요?
 All settings are back to default.	모든 설정을 기본값으로 되돌렸습니다.
 The settings can't be read now.	지금은 설정을 읽을 수 없습니다.
 The settings can't be written. The disk may be full.	설정을 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.

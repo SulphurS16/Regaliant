@@ -378,6 +378,7 @@ fn parse_args() -> Config {
             "--app" => app = Some(PathBuf::from(args.next().expect("--app needs a path"))),
             "--progress" => progress = Some(PathBuf::from(args.next().expect("--progress needs a file"))),
             "--safe-mode" => safe_mode = true,
+            "--at-once" => render::ahead::AT_ONCE.store(true, std::sync::atomic::Ordering::Relaxed),
             // (The second names are those older launchers call them by: an update may be tried with one still open.)
             "--check" | "--translation-fingerprint" => check = true,
             "--prepare" | "--native-prepare" => prepare = true,
@@ -421,7 +422,8 @@ fn parse_args() -> Config {
         debug,
         // (Neither shows a window or a message box: the launcher speaks for them.)
         headless: headless || check || prepare,
-        control,
+        // (`DS_CONTROL=<file>`: the same for a game the launcher starts, in tests of a package.)
+        control: control.or_else(|| std::env::var_os("DS_CONTROL").filter(|v| !v.is_empty()).map(PathBuf::from)),
         prepare,
         check,
         progress,
@@ -962,6 +964,11 @@ pub fn stopping() -> bool {
 
 pub fn shutdown(code: i32) -> ! {
     STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Whatever of this hangs, in the graphics driver most likely: the game is gone all the same.)
+    let _ = std::thread::Builder::new().name("end watchdog".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(12));
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+    });
     // (A PlayStation controller keeps its last vibration after the game ends otherwise.)
     pspad::motors_off();
     display::restore_on_exit();

@@ -3,31 +3,35 @@
 Window Mode	Vindusmodus
 Alt+Enter switches between a window and the whole screen.	Alt+Enter bytter mellom vindu og hele skjermen.
 Render Scale	Renderingsskala
-Lower is faster, higher is sharper. With DLSS, FSR or XeSS, Upscaling sets it instead.	Lavere er raskere, høyere er skarpere. Med DLSS, FSR eller XeSS styrer Oppskalering dette.
+Lower is faster. Higher is smoother.	Lavere er raskere. Høyere er jevnere.
 Anti-Aliasing	Kantutjevning
-Smooths edges. DLSS, FSR and XeSS also upscale.	Jevner ut kanter. DLSS, FSR og XeSS skalerer også opp.
-Upscaling	Oppskalering
-How large DLSS, FSR and XeSS draw. Performance is faster, Quality is sharper.	Hvor stort DLSS, FSR og XeSS tegner. Ytelse er raskere, Kvalitet er skarpere.
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Jevner ut kanter. DLSS, FSR og XeSS oppskalerer også ved lavere renderingsskala.
 Frame Rate Limit	Grense for bildefrekvens
 The most frames per second.	Høyeste antall bilder per sekund.
 Custom Frame Rate	Egen bildefrekvens
 The limit when Frame Rate Limit is set to Custom.	Grensen når Grense for bildefrekvens er satt til Egendefinert.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stopper riving. Av gir minst forsinkelse.
 Mouse Sensitivity	Musefølsomhet
 How fast the mouse turns the camera.	Hvor raskt musen dreier kameraet.
 Quality Preset	Kvalitetsoppsett
-Sets detail, shadows, filtering and scale together. High is as on the PS5.	Stiller inn detaljer, skygger, filtrering og skala samlet. Høy er som på PS5.
+Sets filtering, shadows and detail together.	Stiller filtrering, skygger og detaljer samlet.
 Field of View	Synsfelt
-How wide the camera sees. The game's own is 70.	Hvor bredt kameraet ser. Spillets eget er 70.
+How much you see at once.	Hvor mye du ser samtidig.
 Camera Distance	Kameraavstand
 How far the camera stays behind you.	Hvor langt bak deg kameraet holder seg.
 Geometry Detail	Geometridetaljer
 How finely stone and walls are shaped.	Hvor fint stein og murer er formet.
 Shadow Distance	Skyggeavstand
-How far away the sun's shadows reach.	Hvor langt solens skygger rekker.
+How far shadows reach.	Hvor langt skyggene rekker.
+Detail Distance	Detaljavstand
+How far away models keep their detail.	Hvor langt unna modeller beholder detaljene.
 Texture Filtering	Teksturfiltrering
 Keeps textures sharp at an angle.	Holder teksturer skarpe på skrå.
-Texture Detail	Teksturdetaljer
-How much video memory textures may use.	Hvor mye videominne teksturer kan bruke.
+Texture Quality	Teksturkvalitet
+Low needs less graphics memory.	Lav krever mindre grafikkminne.
+Shadow Quality	Skyggekvalitet
+How sharp shadows are.	Hvor skarpe skyggene er.
 Sharpening	Oppskarping
 Makes the picture crisper.	Gjør bildet skarpere.
 DLSS Model	DLSS-modell
@@ -38,17 +42,17 @@ Frames In Between	Mellombilder
 Draws more frames for smoother motion when the card has time.	Tegner flere bilder for jevnere bevegelse når kortet har tid.
 Low Latency	Lav forsinkelse
 Starts each frame as late as possible for faster response.	Starter hvert bilde så sent som mulig for raskere respons.
-Motion Blur Fix	Bevegelsesuskarphet
-No Blur keeps everything sharp while the camera moves.	Uten uskarphet er alt skarpt mens kameraet beveger seg.
+Motion Blur	Bevegelsesuskarphet
+Blurs fast movement.	Gjør rask bevegelse uskarp.
 Bloom	Bloom
 A glow around bright lights.	En glød rundt sterke lys.
 Depth of Field	Dybdeskarphet
-Blurs what is out of focus in scenes.	Gjør det som er ute av fokus uskarpt i scener.
+Blurs what is out of focus.	Gjør det uskarpt som er ute av fokus.
 Vignette	Vignettering
 Darker corners of the picture.	Mørkere hjørner i bildet.
 Needs HDR turned on in the system.	Krever at HDR er slått på i systemet.
 Aspect Ratio	Sideforhold
-The shape of the picture, from the next start.	Formen på bildet, fra neste start.
+The shape of the picture.	Bildets bredde i forhold til høyden.
 Monitor	Skjerm
 The screen the game is on.	Skjermen spillet vises på.
 Resolution	Oppløsning
@@ -60,23 +64,23 @@ Shows the frame rate and more in the corner.	Viser bildefrekvens og mer i hjørn
 Invert Mouse Y	Inverter mus Y
 Moving the mouse forward looks down.	Mus fremover ser ned.
 Vertical Sensitivity	Loddrett følsomhet
-How fast the mouse looks up and down, compared to left and right.	Hvor raskt musen ser opp og ned sammenlignet med til sidene.
+How fast the mouse turns the camera up and down.	Hvor raskt musen dreier kameraet opp og ned.
 Invert Mouse X	Inverter mus X
-Moving the mouse left looks right.	Mus til venstre ser til høyre.
+Moving the mouse right looks left.	Mus mot høyre ser til venstre.
 Menu & HUD Size	Meny- og HUD-størrelse
 The size of the menus and the HUD.	Størrelsen på menyene og HUD-en.
 HUD Edge Distance	HUD-avstand fra kanten
 How far the HUD stays from the screen's edges.	Hvor langt HUD holdes fra skjermkantene.
 HUD Width	HUD-bredde
-Where the HUD sits on wide screens, from the next start.	Hvor HUD-en sitter på brede skjermer, fra neste start.
+Where the HUD sits on wide screens.	Hvor HUD ligger på brede skjermer.
 Button Prompts	Knappesymboler
-The buttons the menus show. Automatic follows the last device used.	Knappene i menyene. Automatisk følger sist brukte enhet.
-Audio Output	Lydutgang
+The buttons the game shows. Automatic follows the last device used.	Knappene spillet viser. Automatisk følger enheten som ble brukt sist.
+Speaker Setup	Høyttaleroppsett
 Automatic follows the audio device.	Automatisk følger lydenheten.
 Audio Device	Lydenhet
 The device that plays the sound.	Enheten som spiller lyden.
-Controller Speaker	Kontrollerens høyttaler
-Plays what the controller's speaker would say with the other sound.	Spiller det kontrollerens høyttaler ville sagt, sammen med den andre lyden.
+Controller Sounds	Kontrollerlyder
+Plays the sounds of the PS5 controller's speaker.	Spiller lydene fra høyttaleren i PS5-kontrolleren.
 Mute in Background	Demp i bakgrunnen
 Mutes the game while another window is in front.	Demper spillet når et annet vindu er forrest.
 Pause in Background	Pause i bakgrunnen
@@ -84,38 +88,39 @@ Pauses the game while another window is in front.	Pauser spillet når et annet v
 Skip Intro Logos	Hopp over intrologoer
 Starts at the title screen.	Starter på tittelskjermen.
 Language Region	Språkregion
-The languages the game offers, from the next start. Asia has Thai, Korean and Chinese.	Språkene spillet tilbyr, fra neste start. Asia har thai, koreansk og kinesisk.
+The languages the game offers. Asia has Thai, Korean and Chinese.	Språkene spillet tilbyr. Asia har thai, koreansk og kinesisk.
 Save Folder	Lagringsmappe
-Where your saves are kept, from the next start.	Hvor lagringene dine ligger, fra neste start.
+Where saves are kept.	Hvor lagringene ligger.
 Import PS5 Saves	Hent PS5-lagringer
-Takes the saves in the PS5 Saves folder at the next start.	Henter lagringene i mappen PS5 Saves ved neste start.
+Takes the saves in the PS5 Saves folder.	Henter lagringene i mappen PS5 Saves.
+Needs a restart.	Krever omstart.
 # What they can be set to
 Off	Av
 On	På
+Fast	Rask
+Same	Samme
 Windowed	I vindu
 Borderless	Uten ramme
 Fullscreen	Fullskjerm
 Visual Mode	Visuell modus
-Quality	Kvalitet
-Balanced	Balansert
-Performance	Ytelse
-Ultra Performance	Høyeste ytelse
-Display Rate	Skjermens frekvens
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (opprinnelig)
+{} % (Ultra Quality)	{} % (ultrakvalitet)
+{} % (Quality)	{} % (kvalitet)
+{} % (Balanced)	{} % (balansert)
+{} % (Performance)	{} % (ytelse)
+{} % (Ultra Performance)	{} % (ultraytelse)
+Game's Filter	Spillets filter
+Display ({})	Skjermens ({})
 Unlimited	Ubegrenset
 Custom	Egendefinert
 Low	Lav
-Medium	Middels
-Standard	Normal
 High	Høy
-Very High	Svært høy
-Ultra	Ultra
+Max	Maks
 Full	Full
 Automatic	Automatisk
-Reduced	Redusert
+Automatic ({})	Automatisk ({})
 Default	Standard
-Game's Blur	Spillets uskarphet
-Reduced Blur	Mindre uskarphet
-No Blur	Ingen uskarphet
 Small	Liten
 Full Width	Full bredde
 Keyboard & Mouse	Tastatur og mus
@@ -129,19 +134,21 @@ Japan	Japan
 Asia	Asia
 Documents	Dokumenter
 Saved Games	Lagrede spill
-Desktop	Skrivebord
 # The other rows of the game's pages
 Settings of the PC version.	Innstillinger for PC-versjonen.
-Graphics & Display	Grafikk og skjerm
-Quality, effects, HDR, aspect ratio and monitor.	Kvalitet, effekter, HDR, sideforhold og skjerm.
-Controls, Sound & Saves	Styring, lyd og lagringer
-Mouse, HUD, prompts, sound and saves.	Mus, HUD, knappesymboler, lyd og lagringer.
+Frame rate, resolution, screen and window.	Bildefrekvens, oppløsning, skjerm og vindu.
+Quality, detail, shadows and the camera.	Kvalitet, detaljer, skygger og kamera.
+Anti-aliasing, upscaling, HUD and menus.	Kantutjevning, oppskalering, HUD og menyer.
+Blur, glow and other effects.	Uskarphet, glød og andre effekter.
+Mouse and button prompts.	Mus og knappesymboler.
+Sound, language and more.	Lyd, språk og mer.
+Save folder and PS5 saves.	Lagringsmappe og PS5-lagringer.
 Save and Quit to Desktop	Lagre og gå til skrivebordet
 Saves the game and returns to the desktop.	Lagrer spillet og går tilbake til skrivebordet.
-Key Bindings	Tastebindinger
-The keys and mouse buttons for each action.	Tastene og museknappene for hver handling.
-Controller Bindings	Kontrollerknapper
-The controller buttons for each action.	Kontrollerens knapper for hver handling.
+Rebind Keys	Endre taster
+Choose an action, then press its new key or mouse button.	Velg en handling, og trykk ny tast eller museknapp.
+Rebind Controller	Endre kontrollerknapper
+Choose an action, then press its new controller button.	Velg en handling, og trykk ny kontrollerknapp.
 Press Enter, then the new key or mouse button. Esc cancels.	Trykk Enter og så den nye tasten eller museknappen. Esc avbryter.
 Press A or Cross, then the new button. Esc cancels.	Trykk A eller kryss og så den nye knappen. Esc avbryter.
 Press a key...	Trykk på en tast...
@@ -276,7 +283,7 @@ This PC's processor is too old for the game.	Prosessoren i denne PC-en er for ga
 The game is already running.	Spillet kjører allerede.
 Another program is in the way of the game. Close overlays and try again.	Et annet program er i veien for spillet. Lukk overlegg og prøv igjen.
 The graphics card can't be used. Restart the PC or update its driver.	Skjermkortet kan ikke brukes. Start PC-en på nytt eller oppdater driveren.
-The game couldn't start. The logs show why.	Spillet kunne ikke starte. Loggene viser hvorfor.
+The game couldn't start. The logs show what happened.	Spillet kunne ikke starte. Loggene viser hva som skjedde.
 The game stopped because of a fault. The logs show what happened.	Spillet stoppet på grunn av en feil. Loggene viser hva som skjedde.
 The port can't write to its folder. The disk may be full.	Porten kan ikke skrive til mappen sin. Disken kan være full.
 The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Mappen {} finnes ikke. Koble til disken, eller velg en annen i launcheren.
@@ -307,19 +314,15 @@ Choose the game in the launcher first.	Velg spillet i launcheren først.
 {} is missing. Unzip the whole download again.	{} mangler. Pakk ut hele nedlastingen på nytt.
 The port wasn't tested with this release, {}.	Porten er ikke testet med denne utgaven, {}.
 The game's program isn't the tested one. It may not work.	Spillets program er ikke det testede. Det virker kanskje ikke.
-Shaders	Shadere
-Make Now	Lag dem nå
 Stop	Stopp
 Checking...	Sjekker...
-The shaders are ready.	Shaderne er klare.
-The game makes them at its start, or do it now.	Spillet lager dem ved oppstart, eller gjør det nå.
+Preparing for your graphics card, {} %	Forbereder skjermkortet ditt, {} %
+Play now? The game may stutter until your graphics card is prepared.	Spille nå? Spillet kan hakke til skjermkortet er forberedt.
+Wait	Vent
+Play Now	Spill nå
+The game starts when your graphics card is prepared, {} %	Spillet starter når skjermkortet er forberedt, {} %
 The game's program is version {}, the launcher {}. Unzip the new version again.	Spillets program er versjon {}, launcheren {}. Pakk ut den nye versjonen på nytt.
-Making the shaders, {} %	Lager shadere, {} %
-Making the shaders, {} %, {} min left	Lager shadere, {} %, {} min igjen
 Stopping...	Stopper...
-Stopped. The next time it goes on from there.	Stoppet. Neste gang fortsetter det derfra.
-Not all shaders could be made. The game makes the rest at its start.	Ikke alle shadere kunne lages. Spillet lager resten ved oppstart.
-Press Play. The first start takes a few minutes.	Trykk på Spill. Første oppstart tar noen minutter.
 Archive	Arkiv
 Compress...	Komprimer...
 A .zar file of the game takes a third less room.	En .zar-fil av spillet tar en tredjedel mindre plass.
@@ -331,7 +334,7 @@ Stopped. No archive was kept.	Stoppet. Ingen arkiv ble beholdt.
 The archive can't be made. The disk may be full.	Arkivet kan ikke lages. Disken kan være full.
 There isn't enough room there.	Det er ikke nok plass der.
 Safe Mode	Sikker modus
-Starts once with default settings, in a window.	Starter én gang med standardinnstillinger, i et vindu.
+Starts once in a window with default settings.	Starter én gang i et vindu med standardinnstillinger.
 Check for Updates	Se etter oppdateringer
 Looks for a new version at every start.	Ser etter ny versjon ved hver oppstart.
 Desktop Shortcut	Skrivebordssnarvei
@@ -375,7 +378,6 @@ Reset	Tilbakestill
 Press the new key for {}. Escape keeps {}.	Trykk den nye tasten for {}. Escape beholder {}.
 Press the new button for {}. Escape keeps {}.	Trykk den nye knappen for {}. Escape beholder {}.
 All keys and buttons are back to default.	Alle taster og knapper er satt tilbake til standard.
-Where your saves are kept.	Hvor lagringene dine ligger.
 Backup	Sikkerhetskopi
 Made	Laget
 Why	Årsak
@@ -403,7 +405,7 @@ There is no save in that folder.	Det finnes ingen lagring i den mappen.
 Not all saves could be imported.	Ikke alle lagringer kunne importeres.
 The saves are imported.	Lagringene er importert.
 The saves are imported. The ones they replaced are backed up.	Lagringene er importert. De som ble erstattet, er sikkerhetskopiert.
-Put all settings and keys back to default?	Sette alle innstillinger og taster tilbake til standard?
+Put all settings back to default?	Sette alle innstillinger tilbake til standard?
 All settings are back to default.	Alle innstillinger er satt tilbake til standard.
 The settings can't be read now.	Innstillingene kan ikke leses nå.
 The settings can't be written. The disk may be full.	Innstillingene kan ikke skrives. Disken kan være full.

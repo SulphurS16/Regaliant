@@ -32,11 +32,14 @@ pub fn frame() {
 
 /// Code that needs rax for the address of a number of ours, with everything else as it was. (The console's rules let a function keep values below its stack.)
 fn with_number(which: usize, f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    with(&OF[which], f)
+}
+pub(crate) fn with(number: &'static std::sync::atomic::AtomicU32, f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
     let mut a = CodeAssembler::new(64).unwrap();
     let all = || -> Result<Vec<u8>, IcedError> {
         a.lea(rsp, ptr(rsp - 0x80))?;
         a.push(rax)?;
-        a.mov(rax, OF[which].as_ptr() as u64)?;
+        a.mov(rax, number.as_ptr() as u64)?;
         f(&mut a)?;
         a.pop(rax)?;
         a.lea(rsp, ptr(rsp + 0x80))?;

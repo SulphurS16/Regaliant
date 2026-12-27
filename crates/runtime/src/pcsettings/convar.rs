@@ -50,8 +50,15 @@ pub const VARS: &[Var] = &[
     v("r_virtualGeometryScaleMultiplier", 0x2470e6c, 0x2f2deb8, Kind::Float),
     v("r_virtualGeometryNumShadowCascades", 0x23c6f14, 0x2f2dfb8, Kind::Int),
     v("r_aaHistorySharpeningStrength", 0x2424018, 0x2f0e0b8, Kind::Float),
-    v("r_motionBlurAmount", 0x2451804, 0x2f0d0d8, Kind::Float),
+    // Motion blur: whether there is any, and the exposure in seconds, from the least (the title's own Motion Blur at 0) to the most (at 1).
+    v("r_motionBlurEnable", 0x2407bb6, 0x2f0cfe8, Kind::Bool),
+    v("r_motionBlurExposureMin", 0x241132a, 0x2f0d1d8, Kind::Float),
+    v("r_motionBlurExposureMax", 0x24c5c9d, 0x2f0d2d8, Kind::Float),
+    // Fractured Mode's mirrored world (an enum: off 0, on 1, the controls alone 2): the pad's reader (0xb933a0) turns both sticks round by it, the last step the picture.
+    v("MirrorWorld", 0x249fbe7, 0x2ee5528, Kind::Int),
     v("r_forceLod", 0x23ebbb8, 0x2f2fb30, Kind::Int),
+    // The picture's height the engine picks a model's level of detail for, and where it lets small things go (built at eboot+0x97454d, its default -1, the height it draws at; the title sets 1080).
+    v("r_forceViewportHeightForPixelSizeCalc", 0x242dd9f, 0x2f2fa30, Kind::Int),
     // The tessellation the title's render configs set per Visual Mode (misc/renderconfig_ps5_*.txt:
     // density 8 Performance, 13 PS5 Pro, 18 Cinematic; fade-out start 12, 13, 15; smallest edge
     // 0.04, 0.04, 0.02): float ConVars built at eboot+0x961bd0, +0x961da7, +0x961d0a.
@@ -245,6 +252,24 @@ fn fmt(kind: Kind, bits: u32) -> String {
         Kind::Bool => ((bits & 0xff) != 0).to_string(),
         Kind::Int => (bits as i32).to_string(),
         Kind::Float => f32::from_bits(bits).to_string(),
+    }
+}
+
+/// Whether the pad's sticks count the other way from side to side: the mirrored world. (Read where the title reads it.)
+pub fn mirrored() -> bool {
+    static AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let Some(i) = *AT.get_or_init(|| index("MirrorWorld")) else { return false };
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !OK[i].load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: the title's object, looked at by its name at the start; built before anybody plays.
+    unsafe {
+        let obj = base + VARS[i].obj;
+        (obj as *const u64).read_volatile() != 0 && {
+            let (own, storage) = fields(base, obj);
+            read(Kind::Int, storage.unwrap_or(own)) != 0
+        }
     }
 }
 

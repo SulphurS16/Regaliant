@@ -137,7 +137,7 @@ fn key_label(vk: u8) -> String {
         0x23 => "END".into(),
         0x21 => "PG UP".into(),
         0x22 => "PG DN".into(),
-        _ => format!("{vk:02X}"),
+        _ => dsconfig::bindings::sign(vk).unwrap_or_else(|| dsconfig::bindings::label(Some((dsconfig::bindings::Input::Key(vk), 0)), "en").to_uppercase()),
     }
 }
 

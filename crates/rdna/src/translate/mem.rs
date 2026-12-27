@@ -3526,6 +3526,11 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler):
         return Ok(());
     }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
+    // (An effect's program looks at one image up to 532 times in a row, at one level. Telling of the first look is enough; telling of each took NVIDIA's compiler minutes, 2026-12-26. Both halves of
+    // a wave tell of theirs.)
+    if tr.spec.stage == Stage::Compute && matches!(how, LodHow::Explicit(_) | LodHow::Base) && !tr.lod_told.1.insert(2 * r + tr.half as usize) {
+        return Ok(());
+    }
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     // (`Spec::numbers`: the T# in the instruction's SGPRs says it itself, a table's entry too.)
@@ -3628,6 +3633,16 @@ fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, h
         let scope = tr.u(spirv::Scope::Device as u32);
         let sem = tr.u(0);
         let k256 = tr.u(256);
+        if tr.spec.stage == Stage::Compute {
+            // (Each lane for itself: there are few of them, and an effect's program with some fifty looks took NVIDIA's compiler half as long again for the way below, 2026-12-26.)
+            let one = tr.u(1);
+            let count_at = e(tr.b.i_add(u, None, bank, k256))?;
+            let p = lod_stats_ptr(tr, stats, bank)?;
+            e(tr.b.atomic_u_min(u, None, p, scope, sem, mip))?;
+            let p = lod_stats_ptr(tr, stats, count_at)?;
+            e(tr.b.atomic_i_add(u, None, p, scope, sem, one))?;
+            return Ok(());
+        }
         let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
         let same = e(tr.b.i_equal(bt, None, bank, first))?;
         let count_at = e(tr.b.i_add(u, None, bank, k256))?;
