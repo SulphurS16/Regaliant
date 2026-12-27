@@ -47,6 +47,25 @@ pub fn bundle(bytes: &[u8]) {
     crate::hle::libs::fiber::with_room(|| b.programs.in_case(bytes, threads, calm, crate::loading::busy, !all));
 }
 
+/// The port's own programs, compiled before anything needs them, like the game's. Each is made where it is first needed, and some of that is only in play: the first picture in between with a figure, sparks or
+/// fog in it. On a device that never made them the driver took 8 to 170 ms for each, once for every new player. (The release's own first start showed it, 2026-12-27: the stores of test runs had them from before.)
+fn ours(g: &'static gpulayer::Gpu) {
+    let t = std::time::Instant::now();
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let made = || -> Result<(), String> {
+        for p in between::PROGRAMS {
+            g.compute(&g.module(&words(p))?, 0)?;
+        }
+        resolve::Resolve::new(g)?;
+        agc::depths::own_programs(g)?;
+        screen::own_programs(g)
+    };
+    match made() {
+        Ok(()) => crate::info!("render: the port's own programs are there after {:.2} s", t.elapsed().as_secs_f64()),
+        Err(e) => crate::warn!("render: not all of the port's own programs could be made ahead: {e}"),
+    }
+}
+
 /// This list's name.
 fn name() -> String {
     format!("{:032x}", agc::programs::digest_of(&LIST.chunks(4).map(|c| c.iter().rev().fold(0u32, |a, &b| a << 8 | b as u32)).collect::<Vec<_>>()))
@@ -209,6 +228,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
         }
     };
     let whom = made_for(g, space.windows().is_some());
+    let own = std::thread::Builder::new().name("render-ours".into()).spawn(move || ours(g));
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
     // (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
     let threads = std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2)));
@@ -265,6 +285,9 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
         } else {
             stopping = true;
         }
+    }
+    if let Ok(own) = own {
+        let _ = own.join();
     }
     let _ = std::fs::remove_file(progress);
     let _ = std::fs::remove_file(&stop);
@@ -397,6 +420,10 @@ pub fn start(code_dir: String) {
     let off = |v: &str| std::env::var(v).is_ok_and(|v| v.trim() == "0");
     if off("DS_RENDER_AHEAD") || off("DS_RENDER_LIST") || b.programs.dumping() {
         return;
+    }
+    // (From what is kept some ten milliseconds, beside everything else.)
+    if let Some(g) = super::gpu() {
+        let _ = std::thread::Builder::new().name("render-ours".into()).spawn(move || ours(g));
     }
     let ahead = AT_ONCE.load(std::sync::atomic::Ordering::Relaxed);
     let whom = super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default();

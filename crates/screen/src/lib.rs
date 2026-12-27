@@ -57,25 +57,44 @@ pub fn place(size: (u32, u32), window: (u32, u32)) -> Rect {
     Rect { x: (window.0.saturating_sub(w) / 2) as i32, y: (window.1.saturating_sub(h) / 2) as i32, width: w, height: h }
 }
 
+/// What draws a picture into a window's image of format `f`, and what lays one over it.
+fn both(gpu: &'static Gpu, vertex: &gpu::Module, pixel: &gpu::Module, f: Format) -> Result<(gpu::Pipeline, gpu::Pipeline), String> {
+    let mut d = PipelineDesc { vertex: Some(vertex), pixel: Some(pixel), samples: 1, ..Default::default() };
+    d.colors[0] = f;
+    d.blend[0].mask = 15;
+    let whole = gpu.graphics(&d)?;
+    // (Over: the colour by its alpha, what is there by the rest; alpha stays.)
+    d.blend[0] = gpu::Blend { enable: true, color: [5, 6, 1], alpha: [1, 2, 1], mask: 15 };
+    Ok((whole, gpu.graphics(&d)?))
+}
+
+/// These made once and let go again, for every format a window can have (`gpu::Swapchain`: the usual two, and HDR's): the driver compiles them, and what it made is kept for when they are needed.
+pub fn own_programs(gpu: &'static Gpu) -> Result<(), String> {
+    let (vertex, pixel) = programs(gpu)?;
+    for f in [Format::BGRA8, Format::RGBA8, Format(24), Format::RGBA16F] {
+        both(gpu, &vertex, &pixel, f)?;
+    }
+    Ok(())
+}
+
+fn programs(gpu: &'static Gpu) -> Result<(gpu::Module, gpu::Module), String> {
+    Ok((gpu.module(&words(include_bytes!("../shaders/screen.vert.spv")))?, gpu.module(&words(include_bytes!("../shaders/screen.frag.spv")))?))
+}
+
 impl Screen {
     /// `sampler`: a place in the device's table of samplers for the one it needs, nobody else's.
     pub fn new(gpu: &'static Gpu, sampler: u32) -> Result<Screen, String> {
         let d = SamplerDesc { min: Filter::Linear, mag: Filter::Linear, mip: Filter::Nearest, wrap: [Wrap::Clamp; 3], anisotropy: 1, compare: None, bias: 0, min_lod: 0, max_lod: 0f32.to_bits(), border: [0; 4] };
         gpu.sampler_at(sampler, &d)?;
-        Ok(Screen { gpu, vertex: gpu.module(&words(include_bytes!("../shaders/screen.vert.spv")))?, pixel: gpu.module(&words(include_bytes!("../shaders/screen.frag.spv")))?, made: Vec::new(), smoothed: sampler })
+        let (vertex, pixel) = programs(gpu)?;
+        Ok(Screen { gpu, vertex, pixel, made: Vec::new(), smoothed: sampler })
     }
 
     fn pipelines(&mut self, f: Format) -> Result<usize, String> {
         if let Some(i) = self.made.iter().position(|m| m.0 == f) {
             return Ok(i);
         }
-        let mut d = PipelineDesc { vertex: Some(&self.vertex), pixel: Some(&self.pixel), samples: 1, ..Default::default() };
-        d.colors[0] = f;
-        d.blend[0].mask = 15;
-        let whole = self.gpu.graphics(&d)?;
-        // (Over: the colour by its alpha, what is there by the rest; alpha stays.)
-        d.blend[0] = gpu::Blend { enable: true, color: [5, 6, 1], alpha: [1, 2, 1], mask: 15 };
-        let over = self.gpu.graphics(&d)?;
+        let (whole, over) = both(self.gpu, &self.vertex, &self.pixel, f)?;
         self.made.push((f, whole, over));
         Ok(self.made.len() - 1)
     }

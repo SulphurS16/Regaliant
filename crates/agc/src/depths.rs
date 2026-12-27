@@ -69,6 +69,18 @@ impl Drawn {
     }
 }
 
+/// This crate's own programs, made once and let go again: the driver compiles them, and what it made is kept for when they are needed. (The passes that draw a twin: the two formats the engine's depths have.)
+pub fn own_programs(gpu: &'static Gpu) -> Result<(), String> {
+    for words in [rdna::kernels::copies(), rdna::kernels::lod_report()] {
+        gpu.compute(&gpu.module(&words)?, 0)?;
+    }
+    let mut d = Drawn::new(gpu)?;
+    for f in [Format(20), Format::D32F] {
+        d.pipeline(gpu, f)?;
+    }
+    Ok(())
+}
+
 /// What programs write, by where they lie.
 #[derive(Default)]
 pub struct Written {

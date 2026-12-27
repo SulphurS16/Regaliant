@@ -348,6 +348,9 @@ pub fn ahead(eye: &Rows) -> [f32; 4] {
 /// The program that carries stones and splinters on, particles drawn as solid meshes (`shaders/thrown.comp`, made as `ONWARD`): its constants are two addresses (their entries, `THROWN_KEPT`
 /// bytes for each aside), how many, how far on, what to do, how far one goes at most from one frame to the next.
 pub const THROWN: &[u8] = include_bytes!("../shaders/thrown.comp.spv");
+
+/// All of these, for whoever has them compiled before they are needed.
+pub const PROGRAMS: [&[u8]; 6] = [ONWARD, LEAP, CARDS, FOG_SEEN, WAYS, THROWN];
 pub const THROWN_KEPT: u64 = 96;
 /// Where the table of a particles' pass names their records (a buffer's descriptor), and the bytes of one.
 pub const PARTICLE_RECORDS: (u64, u32) = (0xf8, 120);
