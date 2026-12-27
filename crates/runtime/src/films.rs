@@ -31,6 +31,13 @@ struct Film {
     seen: Instant,
 }
 static OPEN: Mutex<Vec<Film>> = Mutex::new(Vec::new());
+/// When one was last played (`log::elapsed_ms`, whole).
+static PLAYED: AtomicU64 = AtomicU64::new(0);
+/// A film plays now: the logos, the title's background, the opening, the credits, a loading screen's.
+pub fn playing() -> bool {
+    let t = PLAYED.load(Relaxed);
+    t != 0 && crate::log::elapsed_ms() as u64 <= t + 100
+}
 /// Pictures shown, frames that kept the last one.
 static DID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -49,6 +56,7 @@ extern "sysv64" fn step(film: u64, context: u64) {
         if bink != 0 && display != 0 && rd::<i32>(film + 0x1C) == 1 {
             let (at, rate, by) = (rd::<u32>(bink + 0x0C), rd::<u32>(bink + 0x14), rd::<u32>(bink + 0x18));
             let now = Instant::now();
+            PLAYED.store(crate::log::elapsed_ms() as u64, Relaxed);
             let mut g = OPEN.lock();
             g.retain(|x| now - x.seen < std::time::Duration::from_secs(2) || x.film == film);
             if rate > 0 && by > 0 && rate < 1000 * by {

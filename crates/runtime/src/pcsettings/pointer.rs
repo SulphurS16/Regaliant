@@ -630,6 +630,10 @@ pub fn tick() {
 /// When the last screen with items to point at was seen (`tick`'s condition for the pointer).
 static POINTABLE: Mutex<Option<Instant>> = Mutex::new(None);
 const POINTABLE_HOLD: Duration = Duration::from_millis(400);
+/// A menu with something to choose is open, whatever it is steered by. (A cutscene's skip prompt and a place's name are menus to the title too.)
+pub fn menu_open() -> bool {
+    POINTABLE.lock().is_some_and(|t| t.elapsed() < POINTABLE_HOLD)
+}
 /// Items at least this wide and this tall (canvas units) are panels, not the pointer's targets
 /// (the storage screen's are 505x700 and 625x700; a wide list's rows are ~1200x132).
 const PANEL_SIDE: f32 = 400.0;

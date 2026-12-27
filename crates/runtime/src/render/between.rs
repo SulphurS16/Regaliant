@@ -1164,7 +1164,11 @@ pub fn pictures(tag: u64) -> usize {
     s.sets.bring(seen.brought.iter().map(|(at, n)| (*at, *n)));
     s.wait = false;
     let room = s.room.frame();
+    // (None while a film plays. The engine draws an empty world behind it, so pictures between can come, but they only show the film's last picture again, and the film itself went by the engine's frames, 41 to 55 a
+    // second at 165 Hz: its thirty pictures stood for one of those or two by turns. The logos, the opening and the title's menu looked choppy, 2026-12-27. In a menu it is the interface that moves, which is the
+    // engine's own in every picture: it gets all the frames there are.)
     let n = match MODE.load(Relaxed) {
+        _ if crate::films::playing() || crate::pcsettings::pointer::menu_open() => 0,
         AUTO => room,
         n => fixed(n as usize, limit()),
     };
