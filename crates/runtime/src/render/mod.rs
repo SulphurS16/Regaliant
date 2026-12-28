@@ -570,8 +570,7 @@ pub fn init() {
     }
     // (And what each of its addresses and recordings went through, should it be lost: lost.txt in the run's folder.)
     *gpulayer::LOST_FILE.lock() = crate::RUN_DIR.get().map(|d| d.join("lost.txt"));
-    let compiled = std::fs::read(compiled_file()).unwrap_or_default();
-    let made = device(&compiled, validate).and_then(|gpu| {
+    let made = device(validate).and_then(|gpu| {
         gpu.stock(stocked());
         upscale::opened(gpu);
         gpu.leave_marks()?;
@@ -630,12 +629,8 @@ pub fn init() {
                     if let Some(g) = gpu() {
                         watch_the_driver(g);
                     }
-                    if gpu().is_some_and(|g| g.binaries().is_none()) {
-                        let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keeps_compiled);
-                    } else {
-                        // (Not needed beside the store: several hundred MiB, read at every start.)
-                        let _ = std::fs::remove_file(compiled_file());
-                    }
+                    // (Of versions in development: the driver's own form, several hundred MiB that nothing reads any more.)
+                    let _ = std::fs::remove_file(crate::render::cache().join("pipelines.bin"));
                 }
                 Err(e) => {
                     crate::error!("render: the submissions' builder could not start: {e}");
@@ -652,9 +647,9 @@ pub fn init() {
 
 /// The device, with what the upscalers' libraries ask of it where the player has them; without where it can't be made so (a laptop's
 /// driver refused such a device, and the game ended at its start: GitHub issue 63).
-fn device(compiled: &[u8], validate: bool) -> Result<&'static gpulayer::Gpu, String> {
+fn device(validate: bool) -> Result<&'static gpulayer::Gpu, String> {
     if let Some(w) = upscale::wishes() {
-        match upscale::opening(|| gpulayer::Gpu::new(compiled, validate, Some(w))) {
+        match upscale::opening(|| gpulayer::Gpu::new(&[], validate, Some(w))) {
             Ok(g) => return Ok(g),
             Err(e) => {
                 crate::warn!("render: no device with what the upscalers ask for ({e}): made without, and they stay out this session");
@@ -662,7 +657,7 @@ fn device(compiled: &[u8], validate: bool) -> Result<&'static gpulayer::Gpu, Str
             }
         }
     }
-    gpulayer::Gpu::new(compiled, validate, None)
+    gpulayer::Gpu::new(&[], validate, None)
 }
 
 /// How many blocks of 32 MiB of the PC's memory stay ready for what goes over to the card, by how much the PC has: 1-1 has up to 272 MiB of it in use at once while its parts come in.
@@ -676,44 +671,6 @@ fn stocked() -> usize {
         0..11 => 3,
         11..15 => 6,
         _ => 12,
-    }
-}
-
-/// What the driver compiled for the renderer's programs, in its own form for this driver and card.
-fn compiled_file() -> std::path::PathBuf {
-    crate::render::cache().join("pipelines.bin")
-}
-
-/// Writes `compiled_file` anew. Only where the device hands no compiled pipelines out (`Gpu::binaries`): older drivers, older cards.
-fn keep_compiled(g: &gpulayer::Gpu) {
-    let (file, t) = (compiled_file(), std::time::Instant::now());
-    let next = file.with_extension("new");
-    let write = || -> std::io::Result<u64> {
-        std::fs::create_dir_all(crate::render::cache())?;
-        let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&next)?);
-        let n = g.write_caches(&mut f)?;
-        f.into_inner().map_err(|e| e.into_error())?.sync_data()?;
-        ::files::again(|| std::fs::rename(&next, &file))?;
-        Ok(n)
-    };
-    match write() {
-        Ok(n) => crate::info!("render: {} MiB of compiled programs kept in the driver's own form in {:.1} s", n >> 20, t.elapsed().as_secs_f64()),
-        Err(e) => crate::warn!("render: the compiled programs could not be kept: {e}"),
-    }
-}
-
-/// The same while the game runs, once something was compiled that never was before and nothing more came for a while (a stop of the game at any moment loses little).
-fn keeps_compiled() {
-    let (mut kept, mut before) = (0, 0);
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(20));
-        let (Some(b), Some(g)) = (BUILDER.get(), gpu()) else { continue };
-        let now = b.programs.compiled();
-        if now == before && now != kept {
-            keep_compiled(g);
-            kept = now;
-        }
-        before = now;
     }
 }
 

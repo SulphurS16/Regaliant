@@ -60,7 +60,8 @@ fn look(at_once: bool) {
         1 => FULL,
         _ => {
             let most = if option == 2 { REDUCED } else { FULL };
-            let seen = super::gpu().and_then(|g| g.memory_share()).zip(held());
+            // (What rests goes to the next textures: it is none that others have.)
+            let seen = super::gpu().and_then(|g| g.memory_share().map(|(used, may)| (used.saturating_sub(g.memory_resting()), may))).zip(held());
             match seen {
                 Some(((used, budget), held)) => {
                     let v = [held, used, budget].map(|b| b / MIB);

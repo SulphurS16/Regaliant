@@ -91,9 +91,9 @@ impl Book {
     }
 
     /// Pieces that hold something and could hold a quarter more at least, the emptiest first: where each lies, its size, how much of it is in use. Only those whose contents the others have room for, with
-    /// half as much to spare (the holes are of all sizes).
+    /// half as much to spare (the holes are of all sizes). Pieces nothing lies in don't count: they are there for what comes (`buffers::spares`), and what moved into one would only have changed its place.
     pub fn loose(&self) -> Vec<(u64, u64, u64)> {
-        let all: u64 = self.room.values().sum();
+        let all: u64 = self.pieces.iter().map(|(a, &n)| self.room[a] % n).sum();
         let mut l: Vec<(u64, u64, u64)> = self.pieces.iter().map(|(&a, &n)| (a, n, n - self.room[&a])).filter(|&(a, n, used)| used > 0 && used <= n / 4 * 3 && all - self.room[&a] >= used / 2 * 3).collect();
         l.sort_unstable_by_key(|x| (x.2, x.0));
         l
@@ -185,6 +185,15 @@ mod tests {
         b.give(0x20_0000, 0x1_0000);
         assert_eq!((b.empties(0x10_0000), b.empties(0x10_0001)), (1, 0));
         assert_eq!(b.take_in(0x10_0000, |_, empty| empty), Some((0x20_0000, true)), "whole again, and no longer as new");
+    }
+
+    /// A spare piece is no reason to empty another into it.
+    #[test]
+    fn what_lies_in_one_piece_stays_beside_an_empty_one() {
+        let mut b = Book::new();
+        (0..2).for_each(|k| b.add(k * 0x10_0000, 0x10_0000, false));
+        b.take(0x4_0000).unwrap();
+        assert_eq!((b.loose(), b.empties(0x10_0000)), (vec![], 1));
     }
 
     /// The emptiest piece whose contents fit elsewhere is named, its contents get places in the others, and it can go.

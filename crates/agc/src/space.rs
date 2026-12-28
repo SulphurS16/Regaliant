@@ -856,15 +856,11 @@ impl Space {
         Ok(())
     }
 
-    /// Memory for what only the card uses, in one piece, zeros, shown nowhere yet (`lay`): the card's own, or `far` from it, the PC's, which the card reads over the bus.
+    /// Memory for what only the card uses, in one piece, shown nowhere yet (`lay`): the card's own, zeros, or `far` from it, the PC's, which the card reads over the bus, with whatever is there.
     pub fn piece(&self, size: u64, far: bool) -> Result<Arc<Import>, Said> {
         let buffer = if far { self.gpu.staging_buffer(size)? } else { self.gpu.buffer(size)? };
-        let ptr = buffer.ptr();
         let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far });
-        if far {
-            // SAFETY: ours, mapped, as large, nobody else's yet.
-            unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
-        } else {
+        if !far {
             self.pending.lock().zeros.push((new.clone(), 0, size));
         }
         Ok(new)

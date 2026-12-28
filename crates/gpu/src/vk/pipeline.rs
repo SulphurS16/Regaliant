@@ -183,10 +183,9 @@ impl Gpu {
         }
         let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
         let at: *mut vk::ComputePipelineCreateInfo = &mut info;
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
-        let mut run = move |extra: u64| {
+        let mut run = move |extra: u64, cache: vk::PipelineCache| {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
             if self.stats.is_some() {
@@ -201,7 +200,7 @@ impl Gpu {
             self.compiled(key, || unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1))
         };
         // SAFETY: as above.
-        let (raw, name, _shared) = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) }.map_err(|e| format!("compute pipeline: {}", why(e)))?;
+        let (raw, name, _shared) = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, (key, shard), &mut run) }.map_err(|e| format!("compute pipeline: {}", why(e)))?;
         Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], name, _shared })
     }
 
@@ -220,18 +219,21 @@ impl Gpu {
         self.guard.ended();
     }
 
-    /// A pipeline by its name (and whether a refused one is forgotten), or made and kept: with its name.
+    /// A pipeline by its name (and whether a refused one is forgotten), or made and kept: with its name. `of`: what it is made of in one number, and which of the caches it goes into where nothing is kept.
     ///
     /// # Safety
     /// As `Binaries::made`.
-    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<(&[u8], bool)>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<super::binary::Kept, vk::Result> {
-        match (&self.binaries, known) {
+    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<(&[u8], bool)>, of: (u64, usize), run: &mut dyn FnMut(u64, vk::PipelineCache) -> Result<vk::Pipeline, vk::Result>) -> Result<super::binary::Kept, vk::Result> {
+        let none = vk::PipelineCache::null();
+        match (&self.binaries, &self.apart, known) {
             // SAFETY: the caller's promise.
-            (Some(b), Some((k, last))) => unsafe { b.known(k, next, run, last) }.map(|(p, held)| (p, Some(k.to_vec()), held)).map_err(|_| vk::Result::PIPELINE_COMPILE_REQUIRED),
+            (Some(b), _, Some((k, last))) => unsafe { b.known(k, next, &mut |x| run(x, none), last) }.map(|(p, held)| (p, Some(k.to_vec()), held)).map_err(|_| vk::Result::PIPELINE_COMPILE_REQUIRED),
             // SAFETY: the caller's promise.
-            (Some(b), None) => unsafe { b.made(info, next, run) },
-            // (It lies in the caches now, and in their file with the next `write_caches`.)
-            (None, _) => run(0).map(|p| (p, Some(self.cached.clone()).filter(|_| self.stats.is_none()), Vec::new())),
+            (Some(b), _, None) => unsafe { b.made(info, next, &mut |x| run(x, none)) },
+            // (By its name alone none can be made there.)
+            (None, _, Some(_)) => Err(vk::Result::PIPELINE_COMPILE_REQUIRED),
+            (None, Some(a), None) => a.made(of.0, &mut |c| run(0, c)).map(|(p, name)| (p, name, Vec::new())),
+            (None, None, None) => run(0, self.caches[of.1]).map(|p| (p, None, Vec::new())),
         }
     }
 
@@ -251,9 +253,9 @@ impl Gpu {
         let (raw, name, _shared) = self.make(d, None, Some((name, stages, last))).map_err(|_| Unkept::Refused)?;
         Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], name, _shared })
     }
-    /// Whether a pipeline of that name is kept: by the port, or in the driver's caches, where making it again is no compiling.
+    /// Whether a pipeline of that name is kept.
     pub fn keeps(&self, name: &[u8]) -> bool {
-        self.stats.is_none() && self.binaries.as_ref().map_or(!name.is_empty() && name == self.cached, |b| b.keeps(name))
+        self.stats.is_none() && (self.binaries.as_ref().is_some_and(|b| b.keeps(name)) || self.apart.as_ref().is_some_and(|b| b.keeps(name)))
     }
     /// How many compiled programs that pipelines share the driver has now.
     pub fn shared_programs(&self) -> usize {
@@ -374,10 +376,9 @@ impl Gpu {
             (d.samples, d.wireframe, d.clamp_depth, d.alpha_to_coverage, d.undrawn, part.map_or(0, |p| p.as_raw())).hash(&mut h);
             h.finish().max(1)
         };
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
-        let mut run = move |extra: u64| {
+        let mut run = move |extra: u64, cache: vk::PipelineCache| {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
             if self.stats.is_some() {
@@ -393,7 +394,7 @@ impl Gpu {
         };
         let t = std::time::Instant::now();
         // SAFETY: as above.
-        let p = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known.map(|n| (n.0, n.2)), &mut run) };
+        let p = unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known.map(|n| (n.0, n.2)), (key, shard), &mut run) };
         // (Under 5 ms the driver found it in a cache; over, it compiled.)
         let us = t.elapsed().as_micros() as u64;
         let k = if us < 5000 { 0 } else { 1 };

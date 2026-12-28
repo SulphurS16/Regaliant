@@ -459,8 +459,8 @@ impl Allocator {
     }
 
     /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays, and more of what is copied from (`stock`).
-    /// `tight`: with the card nearly full none of its own rests at all.
-    pub fn tidy(&self, dev: &ash::Device, tight: bool) {
+    /// `tight`: with most of the card in use none of its own rests longer than that asks for. `full`: with nearly all of it none rests at all.
+    pub fn tidy(&self, dev: &ash::Device, tight: bool, full: bool) {
         let copied_from = self.copied_from();
         let gone = {
             let mut blocks = self.blocks.lock();
@@ -473,9 +473,9 @@ impl Allocator {
             let resting: u64 = blocks.iter().flatten().filter(|y| y.whole && !y.linear && y.empty.is_some()).map(|y| y.size).sum();
             let spare = |x: &Block| {
                 if x.whole {
-                    return !tight && !x.linear && resting <= self.images.load(std::sync::atomic::Ordering::Relaxed);
+                    return !full && !x.linear && resting <= self.images.load(std::sync::atomic::Ordering::Relaxed);
                 }
-                let stay = if tight && self.on_card(x.ty) { 0 } else if Some(x.ty) == copied_from && x.linear { self.kept.load(std::sync::atomic::Ordering::Relaxed) } else { 1 };
+                let stay = if full && self.on_card(x.ty) { 0 } else if Some(x.ty) == copied_from && x.linear { self.kept.load(std::sync::atomic::Ordering::Relaxed) } else { 1 };
                 blocks.iter().flatten().filter(|y| y.ty == x.ty && y.class == x.class && !y.whole && y.empty.is_some()).count() <= stay
             };
             // (What has rested longest.)
@@ -485,6 +485,11 @@ impl Allocator {
         if let Some(b) = gone {
             self.drop_block(dev, b);
         }
+    }
+
+    /// Bytes of the card's memory that rest: whoever needs some takes these first.
+    pub fn resting(&self) -> u64 {
+        self.blocks.lock().iter().flatten().filter(|b| b.empty.is_some() && self.on_card(b.ty)).map(|b| b.size).sum()
     }
 
     /// Whether something rests that `tidy` may give back soon.

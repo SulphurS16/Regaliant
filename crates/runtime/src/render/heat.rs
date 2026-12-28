@@ -90,7 +90,7 @@ fn share() -> Option<(u64, u64)> {
     match *g {
         Some((t, m)) if t.elapsed() < Duration::from_millis(50) => m,
         _ => {
-            let m = super::gpu().and_then(|g| g.memory_share());
+            let m = super::gpu().and_then(|g| g.memory_share().map(|(used, may)| (used.saturating_sub(g.memory_resting()), may)));
             *g = Some((Instant::now(), m));
             m
         }
