@@ -572,6 +572,7 @@ pub fn init() {
     *gpulayer::LOST_FILE.lock() = crate::RUN_DIR.get().map(|d| d.join("lost.txt"));
     let compiled = std::fs::read(compiled_file()).unwrap_or_default();
     let made = device(&compiled, validate).and_then(|gpu| {
+        gpu.stock(stocked());
         upscale::opened(gpu);
         gpu.leave_marks()?;
         default_samplers(gpu)?;
@@ -596,7 +597,7 @@ pub fn init() {
             if small(p.gpu) {
                 p.images.most.store(96 << 20, std::sync::atomic::Ordering::Relaxed);
             }
-            p.images.packs.store(p.gpu.memory_share().is_some_and(|m| m.1 < buffers::LITTLE), std::sync::atomic::Ordering::Relaxed);
+            p.images.packs.store(little(p.gpu), std::sync::atomic::Ordering::Relaxed);
             let c = &p.gpu.caps;
             if let Some(l) = c.luid {
                 crate::hostload::set_adapter_luid(l);
@@ -616,7 +617,7 @@ pub fn init() {
             }
             // (Where the card has little memory for us its large arrays have memory for the slices that hold something, whatever small pages cost there: most of the lamps' shadows, the effects' pictures and
             // the light probes, 1.2 GiB in all, are never filled. A card with more has them whole: read in small pages 8-1's scenery took longer, AGC.md 34.)
-            if std::env::var_os("GPU_PAGES_MOST").is_none() && p.gpu.memory_share().is_some_and(|m| m.1 < buffers::LITTLE) {
+            if std::env::var_os("GPU_PAGES_MOST").is_none() && little(p.gpu) {
                 gpulayer::PAGES_MOST.store(2 << 30, std::sync::atomic::Ordering::Relaxed);
             }
             p.space.watch(Box::new(crate::sections::written));
@@ -662,6 +663,20 @@ fn device(compiled: &[u8], validate: bool) -> Result<&'static gpulayer::Gpu, Str
         }
     }
     gpulayer::Gpu::new(compiled, validate, None)
+}
+
+/// How many blocks of 32 MiB of the PC's memory stay ready for what goes over to the card, by how much the PC has: 1-1 has up to 272 MiB of it in use at once while its parts come in.
+fn stocked() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain numbers, zero in all of them is one of its values.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: as large as it says.
+    match if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys >> 30 } {
+        0..11 => 3,
+        11..15 => 6,
+        _ => 12,
+    }
 }
 
 /// What the driver compiled for the renderer's programs, in its own form for this driver and card.
@@ -712,13 +727,18 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     b.submit(queue, snap);
 }
 
-/// Whether the card has less than 6.5 GiB for us, as those with 4 and 6 GB: what a larger one hardly notices is worth saving there.
+/// Whether the card is one of those with less than 12 GB, by its size. (By what the system lets this program have at the moment until 2026-12-28. That moves with whatever else runs, and on a card near the
+/// limit so did the programs' form, `heat`: what was prepared for the one is worth nothing for the other.)
+pub fn little(g: &gpulayer::Gpu) -> bool {
+    g.memory_whole() < 11520 << 20
+}
+
+/// Whether it has less than 6.5 GiB, as those with 4 and 6 GB: what a larger one hardly notices is worth saving there.
 pub fn small_card() -> bool {
     gpu().is_some_and(small)
 }
 fn small(g: &gpulayer::Gpu) -> bool {
-    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS.get_or_init(|| g.memory_share().is_some_and(|m| m.1 < 13 << 29))
+    g.memory_whole() < 13 << 29
 }
 
 /// How large the finished frame and the interface are drawn: as the largest screen there is, or as the scene where that is larger. The engine makes both at 3840x2160 whatever the screen has: the scene was

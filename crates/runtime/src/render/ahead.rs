@@ -197,6 +197,7 @@ fn let_go(dir: &std::path::Path, names: &[&str]) -> usize {
 pub fn check() -> Result<Vec<String>, String> {
     super::log_here();
     let g = gpulayer::Gpu::new(&[], false, None)?;
+    super::heat::tell(g);
     // (Every card the renderer runs on has the windows, `agc::space`: only a test run is without.)
     let (list, whom, all) = have();
     let kept = |f: &str| std::fs::metadata(crate::render::cache().join(f)).is_ok_and(|m| m.len() > 1 << 20);
@@ -219,7 +220,10 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     *gpulayer::BINARIES.lock() = Some(cache.join("pipelines.kept"));
     // (The very device the game opens, with what the upscalers ask for: the driver gives a pipeline another name on one with other features, and what was made here would be made again at the first
     // start. Seen on 2026-12-27 as a card without anything beyond the weakest, where XeSS asks for some of it; with everything there the names are the same.)
-    let made = super::device(&[], false).and_then(|g| agc::space::Space::new(g, false).map(|s| (g, s)));
+    let made = super::device(&[], false).and_then(|g| {
+        super::heat::tell(g);
+        agc::space::Space::new(g, false).map(|s| (g, s))
+    });
     let (g, space) = match made {
         Ok(x) => x,
         Err(e) => {

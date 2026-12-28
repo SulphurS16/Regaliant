@@ -49,14 +49,21 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Frames so far, for `last`.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// Before the first program is made: whether this card needs it.
-pub fn start(gpu: &gpulayer::Gpu) {
+/// Whether this card needs it, told to whoever makes programs: they have another form then, and so has the mark of the store they go into (`agc::made::mark`). **Before the first program is made or looked for,
+/// and by everybody who does**: the game, the preparation, what the launcher asks. (Only the game did until 2026-12-28. On a card with less than 10 GB everything prepared was of the other form: the game threw it
+/// away at its start and compiled all of it again while somebody played.)
+pub fn tell(gpu: &gpulayer::Gpu) -> bool {
     let on = match std::env::var("DS_RENDER_FAR").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         Some(n) => n != 0,
-        None => gpu.memory_share().is_some_and(|m| m.1 < super::buffers::LITTLE),
+        None => super::little(gpu),
     };
     HEAT.store(on, Relaxed);
-    if on {
+    on
+}
+
+/// As the game's renderer starts.
+pub fn start(gpu: &gpulayer::Gpu) {
+    if tell(gpu) {
         *STATE.lock() = Some(State { last: vec![0; HEAT_WINDOWS as usize], look: None, looked: Instant::now(), hot: Vec::new(), under_way: None, counts: [0; 6] });
         crate::info!("render: far: buffers the card doesn't come to lie in the PC's memory");
     }

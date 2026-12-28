@@ -744,8 +744,12 @@ impl Gpu {
             let ty = self.memory.shared_type(req.memory_type_bits & p.memory_type_bits).ok_or("no kind of memory fits the process's own")?;
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(kind).host_pointer(ptr as *mut _);
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let t = std::time::Instant::now();
             let m = match self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp).push_next(&mut flags), None) {
-                Ok(m) => m,
+                Ok(m) => {
+                    self.memory.called('+', t, size, 99);
+                    m
+                }
                 Err(e) => {
                     self.dev.destroy_buffer(raw, None);
                     return Err(format!("the process's memory ({} MiB) refused: {e}", size >> 20));

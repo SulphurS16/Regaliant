@@ -1128,8 +1128,8 @@ impl Gpu {
             }
             timed(16, &mut || self.memory.tidy(&self.dev, tight));
             // (Where the driver has none, asked again a second later.)
-            if !tight && short.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
-                short = (!self.memory.ahead(&self.dev)).then(std::time::Instant::now);
+            if short.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+                short = (!self.memory.ahead(&self.dev, tight)).then(std::time::Instant::now);
             }
             if let Some(m) = self.pool.rested(tight) {
                 // SAFETY: no page of it is in use, and nobody finds it any more.
@@ -1205,6 +1205,11 @@ impl Gpu {
     pub fn closing(&self) -> Option<(u32, u64)> {
         self.memory.closing()
     }
+    /// So many blocks of the PC's memory for copying to the card stay ready from now on, whatever else goes, and are made at once: for the time before anything is drawn. On a card of 11 GiB
+    /// and more half a GiB of what large images leave stays for the next ones (`memory::Allocator::stock`).
+    pub fn stock(&self, blocks: usize) {
+        self.memory.stock(&self.dev, blocks, if self.memory_whole() >= 11 << 30 { 512 << 20 } else { 0 });
+    }
     /// It isn't to go after all.
     pub fn keep_block(&self, block: u32) {
         self.memory.keep(block)
@@ -1247,6 +1252,13 @@ impl Gpu {
         static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let most = *MOST.get_or_init(|| std::env::var("GPU_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |n| n << 20));
         Some((b.heap_usage[i], b.heap_budget[i].min(most)))
+    }
+
+    /// How large the card's own memory is, whoever uses it at the moment. `GPU_BUDGET_MIB`: as on a card of that size.
+    pub fn memory_whole(&self) -> u64 {
+        static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let most = *MOST.get_or_init(|| std::env::var("GPU_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |n| n << 20));
+        self.caps.video_memory.min(most)
     }
 
     pub fn validating(&self) -> bool {

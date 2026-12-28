@@ -314,7 +314,9 @@ impl Gpu {
             info = info.push_next(&mut rank);
         }
         // SAFETY: a plain allocation.
+        let t = std::time::Instant::now();
         let raw = err("memory for pages", unsafe { self.dev.allocate_memory(&info, None) })?;
+        self.memory.called('+', t, BLOCK as u64 * PAGE, ty);
         self.pool.add(raw, ty, BLOCK);
         Ok(())
     }

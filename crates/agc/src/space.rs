@@ -183,15 +183,50 @@ struct Change {
 struct Pending {
     /// Zeros: which memory, from where, how many bytes.
     zeros: Vec<(Arc<Import>, u64, u64)>,
-    /// Bytes: which memory, where in it, where in `from`, how many.
-    bytes: Vec<(Arc<Import>, u64, u64, u64)>,
-    from: Option<Buffer>,
-    /// Bytes of `from` taken.
+    /// Bytes: which memory, where in it, in which of `from`, where in that, how many.
+    bytes: Vec<(Arc<Import>, u64, usize, u64, u64)>,
+    from: Vec<Buffer>,
+    /// Bytes of the last of `from` taken, and of all of them.
     at: u64,
+    all: u64,
+    /// How many of them are still being copied there (`Filling`).
+    filling: Arc<std::sync::atomic::AtomicU32>,
 }
 
-/// `Pending`'s bytes are gathered in buffers of this size.
+/// Room for bytes that go into the card's own memory next (`Space::room`), in the order it was asked for: whoever has it copies them there without holding anybody up, and nothing of them goes over before.
+pub struct Filling {
+    /// Where, and how many bytes: the first part, those after it.
+    to: (*mut u8, u64),
+    more: Vec<(*mut u8, u64)>,
+    under_way: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Filling {
+    /// # Safety
+    /// [from, from + the size asked for) is readable, and reading it asks nothing of this space.
+    pub unsafe fn fill(self, from: *const u8) {
+        let mut from = from;
+        for &(to, n) in std::iter::once(&self.to).chain(&self.more) {
+            // SAFETY: the caller's bytes; room of ours in mapped buffers, which stay until this is gone (`Space::flushed`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(from, to, n as usize);
+                from = from.add(n as usize);
+            }
+        }
+    }
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        self.under_way.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `Pending`'s bytes are gathered in buffers of this size, larger ones for more, but none larger than `PART`: what doesn't fit into the blocks the PC's memory comes in (`gpu`) is asked of the driver by itself, in
+/// the middle of play. From so many on they go over without waiting for the next submission.
 const GATHERED: u64 = 4 << 20;
+const PART: u64 = 16 << 20;
+const MOST: u64 = 64 << 20;
 
 /// Memory of the process the card has a copy of, which its programs use (`Space::twin`): what the processor writes there goes
 /// over before the next submission.
@@ -921,6 +956,12 @@ impl Space {
         if p.zeros.is_empty() && p.bytes.is_empty() {
             return Ok(());
         }
+        // (All of it is there: who still copies has its room already and needs nothing of this.)
+        let mut n = 0u32;
+        while p.filling.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            n += 1;
+            if n < 200 { std::hint::spin_loop() } else { std::thread::yield_now() }
+        }
         // (It has to go through, `Gpu::surely`: nobody asks for it a second time.)
         let s = self.gpu.surely(Queue::Copies, &|c| {
             // (Copies have an order only across a barrier: those of the last time come before these, zeros before what goes in their
@@ -930,13 +971,13 @@ impl Space {
             for (own, at, n) in &p.zeros {
                 c.fill_buffer(&own.buffer, *at, *n, 0);
             }
-            if let Some(from) = &p.from {
+            if !p.bytes.is_empty() {
                 if !p.zeros.is_empty() {
                     c.buffers(Access::CopyTo, Access::CopyTo);
                     c.barriers();
                 }
                 let mut taken: BTreeMap<(usize, u64), u64> = BTreeMap::new();
-                for &(ref own, at, o, n) in &p.bytes {
+                for &(ref own, at, from, o, n) in &p.bytes {
                     let who = Arc::as_ptr(own) as usize;
                     if taken.range(..(who, at + n)).next_back().is_some_and(|(k, m)| k.0 == who && k.1 + m > at) {
                         c.buffers(Access::CopyTo, Access::CopyTo);
@@ -944,7 +985,7 @@ impl Space {
                         taken.clear();
                     }
                     taken.insert((who, at), n);
-                    c.copy_buffer(from, o, &own.buffer, at, n);
+                    c.copy_buffer(&p.from[from], o, &own.buffer, at, n);
                 }
             }
             if c.queue() == Queue::Main {
@@ -954,10 +995,10 @@ impl Space {
         })?;
         // (Submitted under the lock: in the order it was asked for. Nothing under way uses that memory.)
         let r = self.gpu.submit_for_all(Queue::Copies, vec![s], 0).map(|_| ());
-        p.at = 0;
+        (p.at, p.all) = (0, 0);
         p.zeros.clear();
         p.bytes.clear();
-        p.from = None;
+        p.from.clear();
         r
     }
 
@@ -966,24 +1007,39 @@ impl Space {
     /// # Safety
     /// [from, from + size) is readable.
     pub unsafe fn put(&self, guest: u64, from: *const u8, size: u64) -> Result<(), Said> {
+        // SAFETY: the caller's promise.
+        self.room(guest, size).map(|r| unsafe { r.fill(from) })
+    }
+
+    /// The same in two steps: the room for the bytes, whose place among all that goes over is taken with this. (The copy itself under a lock held up every other thread that made a buffer, 2026-12-28.)
+    pub fn room(&self, guest: u64, size: u64) -> Result<Filling, Said> {
         let (own, at) = self.owned(guest, size)?;
         let mut p = self.pending.lock();
-        // (Copies in multiples of 4 bytes, from places that are.)
-        let whole = size.next_multiple_of(4);
-        if p.from.as_ref().is_some_and(|b| p.at + whole > b.size) {
+        // (Before any of this has its place: what goes over waits until all that has one is there.)
+        if p.all > 0 && p.all + size > MOST {
             self.flushed(&mut p)?;
         }
-        if p.from.is_none() {
-            p.from = Some(self.gpu.staging_buffer(whole.max(GATHERED))?);
+        // (Copies in multiples of 4 bytes, from places that are.)
+        let parts: Vec<(u64, u64)> = (0..size.div_ceil(PART).max(1)).map(|k| (k * PART, (size - k * PART).min(PART))).collect();
+        let fits = p.from.last().is_some_and(|b| p.at + parts[0].1.next_multiple_of(4) <= b.size);
+        let new = parts[fits as usize..].iter().map(|x| self.gpu.staging_buffer(x.1.next_multiple_of(4).max(GATHERED))).collect::<Result<Vec<_>, _>>()?;
+        let mut new = new.into_iter();
+        let mut to = Vec::with_capacity(parts.len());
+        for (k, &(o, n)) in parts.iter().enumerate() {
+            if k > 0 || !fits {
+                p.from.extend(new.next());
+                p.at = 0;
+            }
+            let (which, from) = (p.from.len() - 1, p.at);
+            // SAFETY: a mapped buffer of ours with room for them (above), which nothing reads yet.
+            to.push((unsafe { p.from[which].ptr().add(from as usize) }, n));
+            let whole = n.next_multiple_of(4);
+            p.at += whole;
+            p.all += whole;
+            p.bytes.push((own.clone(), at + o, which, from, whole.min(own.size - at - o)));
         }
-        let o = p.at;
-        let to = p.from.as_ref().unwrap().ptr();
-        // SAFETY: the caller's bytes; a mapped buffer of ours with room for them (above), which nothing reads yet.
-        unsafe { std::ptr::copy_nonoverlapping(from, to.add(o as usize), size as usize) };
-        p.at = o + whole;
-        let whole = whole.min(own.size - at);
-        p.bytes.push((own, at, o, whole));
-        Ok(())
+        p.filling.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Filling { to: to.remove(0), more: to, under_way: p.filling.clone() })
     }
 
     /// The card's own memory holding all of [guest, guest + size), and where in it that begins.
@@ -1007,6 +1063,9 @@ impl Space {
     /// The card copies it in the same step that changes the table: what programs write goes to one place or the other, and nothing in between is lost. What is on its way and writes at the card's own address
     /// (`Writes`) is waited for, a few milliseconds at most. (Until 2026-12-25 it was read back first and the table changed with the next submission; what was written meanwhile was lost.)
     ///
+    /// Without `contents` nothing of anybody's lies there and nothing under way uses it: the table says so from the next submission on, and nobody waits for anything. (Until 2026-12-28 every new buffer the
+    /// processor fills waited for the card twice, under its maker's lock: 1-1 stood still for up to a quarter of a second whenever a part of it came in.)
+    ///
     /// # Safety
     /// [host, host + size) belongs to the caller from `ready` on, and stays until `imported` says no more.
     pub unsafe fn share(&self, guest: u64, host: u64, size: u64, contents: bool, ready: &dyn Fn() -> bool) -> Result<Home, Said> {
@@ -1021,6 +1080,13 @@ impl Space {
         // SAFETY: the caller's promise.
         unsafe { self.import(host, size) }?;
         let imp = self.imports.lock().get(&host).cloned().ok_or("the import went at once")?;
+        if !contents {
+            let mut g = self.change();
+            self.cut(&mut g, guest, size)?;
+            self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((imp.clone(), 0)), from: None, _was: None });
+            g.insert(guest, Place { guest, size, import: imp, offset: 0 });
+            return Ok(Home(own, at));
+        }
         // (What waits to go into it comes first: `put`, `clear`.)
         self.flush()?;
         own.closing.fetch_add(1, SeqCst);
@@ -1031,7 +1097,7 @@ impl Space {
         let changed = || -> Result<(), Said> {
             let mut g = self.change();
             self.cut(&mut g, guest, size)?;
-            self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((imp.clone(), 0)), from: contents.then(|| (own.clone(), at)), _was: None });
+            self.changes.lock().push(Change { at: guest - PT_BASE, size, to: Some((imp.clone(), 0)), from: Some((own.clone(), at)), _was: None });
             g.insert(guest, Place { guest, size, import: imp.clone(), offset: 0 });
             Ok(())
         };
@@ -1039,7 +1105,7 @@ impl Space {
         own.closing.fetch_sub(1, SeqCst);
         r?;
         let n = self.now()?;
-        if contents && !self.gpu.wait(n) {
+        if !self.gpu.wait(n) {
             return Err("the card stopped answering".into());
         }
         Ok(Home(own, at))

@@ -61,7 +61,7 @@ pub fn asked_for(size: u64) -> For {
 /// Whether the frame allocators' blocks have copies enough on the card: four hold what its frames take, more of them come of moments when many pile up and stay from then on. Where the card's
 /// memory is short its programs read those later ones out of the PC's.
 fn enough() -> bool {
-    let small = super::gpu().and_then(|g| g.memory_share()).is_some_and(|m| m.1 < 10 << 30);
+    let small = super::gpu().is_some_and(super::little);
     small && super::space().is_some_and(|s| s.twins().len() >= 4)
 }
 

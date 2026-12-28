@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 fn shares(linear: bool, card: bool, written: bool) -> (u64, u64) {
     match (linear, card, written) {
         (true, true, _) => (32 << 20, 8 << 20),
-        (true, false, _) => (32 << 20, 16 << 20),
+        // (What the processor fills for the card to copy: whole blocks for the largest only. Those of 16 MiB and more had one each until 2026-12-28, asked of the driver in the middle of play.)
+        (true, false, _) => (32 << 20, 32 << 20),
         (false, _, false) => (8 << 20, 1 << 20),
         (false, _, true) => (16 << 20, 2 << 20),
     }
@@ -114,12 +115,17 @@ pub(crate) struct Allocator {
     props: vk::PhysicalDeviceMemoryProperties,
     blocks: Mutex<Vec<Option<Block>>>,
     direct: u64,
+    /// How many blocks with nothing in them stay, of what the processor fills for the card to copy from (`stock`).
+    kept: std::sync::atomic::AtomicUsize,
+    /// So many bytes of images that had a block each rest for as long as nobody needs them (`stock`).
+    images: std::sync::atomic::AtomicU64,
     /// Buffers may be asked for their addresses; the system is told what matters most (`priority`).
     addresses: bool,
     ranked: bool,
     used: std::sync::atomic::AtomicU64,
     direct_used: std::sync::atomic::AtomicU64,
-    /// `GPU_MEMORY_LOG=<file>`: every piece taken and given back, a line each, to try other ways of placing them on.
+    /// `GPU_MEMORY_LOG=<file>`: every piece taken and given back, a line each, to try other ways of placing them on; and every call into the driver for a block (`+`) or to give one back (`-`): when it was
+    /// over, how many microseconds it took, the bytes, the kind of memory, who asked.
     log: Option<Mutex<(Instant, std::io::BufWriter<std::fs::File>)>>,
 }
 
@@ -129,7 +135,7 @@ unsafe impl Sync for Allocator {}
 impl Allocator {
     pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, ranked: bool, direct: u64) -> Allocator {
         let log = std::env::var_os("GPU_MEMORY_LOG").and_then(|p| std::fs::File::create(p).ok()).map(|f| Mutex::new((Instant::now(), std::io::BufWriter::new(f))));
-        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, ranked, used: Default::default(), direct_used: Default::default(), log }
+        Allocator { props, blocks: Mutex::new(Vec::new()), direct, kept: 1.into(), images: 0.into(), addresses, ranked, used: Default::default(), direct_used: Default::default(), log }
     }
 
     fn note(&self, what: char, m: &Memory, ty: u32, linear: bool, align: u64) {
@@ -138,6 +144,15 @@ impl Allocator {
             let mut g = l.lock();
             let t = g.0.elapsed().as_millis();
             let _ = writeln!(g.1, "{what} {t} {} {} {} {ty} {} {align}", m.block, m.offset, m.size, linear as u8);
+        }
+    }
+
+    pub fn called(&self, what: char, began: Instant, bytes: u64, ty: u32) {
+        use std::io::Write;
+        if let Some(l) = &self.log {
+            let mut g = l.lock();
+            let t = g.0.elapsed().as_millis();
+            let _ = writeln!(g.1, "{what} {t} {} {bytes} {ty} {}", began.elapsed().as_micros(), std::thread::current().name().unwrap_or("?").replace(' ', "_"));
         }
     }
 
@@ -314,6 +329,7 @@ impl Allocator {
                 }
             };
             let ptr = if mappable { err("map", dev.map_memory(raw, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))? as *mut u8 } else { std::ptr::null_mut() };
+            self.called('+', t0, bytes, ty);
             if t0.elapsed().as_micros() > 2000 {
                 gpu_log!(0, "a block of {} MiB (type {ty}) took {:.1} ms", bytes >> 20, t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -338,19 +354,45 @@ impl Allocator {
     /// An empty block in advance of what the processor writes, for the card to read (where its memory can be written directly and is large) and to copy from: whoever needs more memory of the kind finds
     /// it there. A call into the driver for one takes 2 ms as a rule and 10 to 50 now and then, and at a change of the picture's size the frame waited for that. (After another port of the owner's,
     /// 2026-12-27. Called again and again by the cleaner's thread, which nobody waits for.) False: the driver has none.
-    pub fn ahead(&self, dev: &ash::Device) -> bool {
+    /// `tight`: none of the card's, which is nearly full.
+    pub fn ahead(&self, dev: &ash::Device, tight: bool) -> bool {
         const DIRECT: u64 = 4 << 30;
-        let on_card = |ty: u32| self.props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        let kinds = [(Kind::Staging, false), (Kind::Upload, true)].map(|(k, card)| self.types(k, u32::MAX).first().copied().filter(|t| on_card(*t) == card && (!card || self.direct >= DIRECT)));
-        for ty in kinds.into_iter().flatten() {
-            let there = |b: &Block| b.ty == ty && b.linear && !b.whole && b.empty.is_some();
-            if self.blocks.lock().iter().flatten().any(there) {
-                continue;
-            }
-            let bytes = shares(true, on_card(ty), false).0;
-            let Ok(Some((raw, ptr))) = self.block(dev, ty, true, 0, bytes) else { return false };
-            self.put(Block { raw, size: bytes, ptr, ty, linear: true, holes: vec![(0, bytes)], whole: false, class: 0, left: bytes, closing: false, empty: Some(Instant::now()) });
+        let written = self.types(Kind::Upload, u32::MAX).first().copied().filter(|&t| self.on_card(t) && self.direct >= DIRECT && !tight);
+        [self.copied_from(), written].into_iter().flatten().all(|ty| self.empty(ty) > 0 || self.one_more(dev, ty))
+    }
+
+    /// **`n` empty blocks of what the processor fills for the card to copy from stay from now on**, made at once: before anything is drawn nobody waits for them. A part of a level that comes in takes
+    /// several within moments, and gives them back as soon. With one of them kept 1-1 asked the driver 80 times in two and a half minutes for what it had let go of seconds before; one call in ten took 10
+    /// to 44 ms, and whoever else needs the driver stands meanwhile, the frame first of all (2026-12-28, `GPU_MEMORY_LOG`, local-data/scripts/newr/memcalls.py. After another port of the owner's.)
+    ///
+    /// **And `images` bytes of what large images leave stay**, the oldest going first beyond that. Textures come in a few sizes, so the next one fits where one has gone: with 512 MiB, about what five seconds of
+    /// rest left there at the most, a fifth of the calls remain (`restsim2.py` on the same run). One of those, for 5 MiB, had taken 49 ms.
+    pub fn stock(&self, dev: &ash::Device, n: usize, images: u64) {
+        self.kept.store(n, std::sync::atomic::Ordering::Relaxed);
+        self.images.store(images, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ty) = self.copied_from() {
+            while self.empty(ty) < n && self.one_more(dev, ty) {}
         }
+    }
+
+    fn on_card(&self, ty: u32) -> bool {
+        self.props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    /// The kind of the PC's memory for copying to the card. None: the card has none of its own.
+    fn copied_from(&self) -> Option<u32> {
+        self.types(Kind::Staging, u32::MAX).first().copied().filter(|&t| !self.on_card(t))
+    }
+
+    /// How many shared blocks of data of that kind have nothing in them.
+    fn empty(&self, ty: u32) -> usize {
+        self.blocks.lock().iter().flatten().filter(|b| b.ty == ty && b.linear && !b.whole && b.empty.is_some()).count()
+    }
+
+    fn one_more(&self, dev: &ash::Device, ty: u32) -> bool {
+        let bytes = shares(true, self.on_card(ty), false).0;
+        let Ok(Some((raw, ptr))) = self.block(dev, ty, true, 0, bytes) else { return false };
+        self.put(Block { raw, size: bytes, ptr, ty, linear: true, holes: vec![(0, bytes)], whole: false, class: 0, left: bytes, closing: false, empty: Some(Instant::now()) });
         true
     }
 
@@ -359,8 +401,10 @@ impl Allocator {
             return;
         }
         if m.block == u32::MAX - 1 {
+            let t0 = Instant::now();
             // SAFETY: its one buffer is gone.
             unsafe { dev.free_memory(m.raw, None) };
+            self.called('-', t0, m.size, 99);
             return;
         }
         self.note('f', &m, 0, false, 0);
@@ -414,9 +458,10 @@ impl Allocator {
         }
     }
 
-    /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays, unless `tight`: with the
-    /// card nearly full none rests at all.
+    /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays, and more of what is copied from (`stock`).
+    /// `tight`: with the card nearly full none of its own rests at all.
     pub fn tidy(&self, dev: &ash::Device, tight: bool) {
+        let copied_from = self.copied_from();
         let gone = {
             let mut blocks = self.blocks.lock();
             let long = |x: &Block| {
@@ -425,9 +470,17 @@ impl Allocator {
                 let rest = if card && tight { Duration::ZERO } else { REST[if !card { 0 } else if f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) { 2 } else { 1 }] };
                 x.empty.is_some_and(|t| t.elapsed() >= rest)
             };
-            let spare = |x: &Block| !tight && !x.whole && blocks.iter().flatten().filter(|y| y.ty == x.ty && y.class == x.class && !y.whole && y.empty.is_some()).count() < 2;
-            let found = blocks.iter().position(|b| b.as_ref().is_some_and(|x| long(x) && !spare(x)));
-            found.and_then(|i| blocks[i].take())
+            let resting: u64 = blocks.iter().flatten().filter(|y| y.whole && !y.linear && y.empty.is_some()).map(|y| y.size).sum();
+            let spare = |x: &Block| {
+                if x.whole {
+                    return !tight && !x.linear && resting <= self.images.load(std::sync::atomic::Ordering::Relaxed);
+                }
+                let stay = if tight && self.on_card(x.ty) { 0 } else if Some(x.ty) == copied_from && x.linear { self.kept.load(std::sync::atomic::Ordering::Relaxed) } else { 1 };
+                blocks.iter().flatten().filter(|y| y.ty == x.ty && y.class == x.class && !y.whole && y.empty.is_some()).count() <= stay
+            };
+            // (What has rested longest.)
+            let found = blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|x| long(x) && !spare(x)).map(|x| (x.empty, i))).min();
+            found.and_then(|(_, i)| blocks[i].take())
         };
         if let Some(b) = gone {
             self.drop_block(dev, b);
@@ -456,7 +509,9 @@ impl Allocator {
         if t.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE) {
             self.direct_used.fetch_sub(b.size, std::sync::atomic::Ordering::Relaxed);
         }
+        let t0 = Instant::now();
         // SAFETY: nothing lies in it, and nobody finds it any more.
         unsafe { dev.free_memory(b.raw, None) };
+        self.called('-', t0, b.size, b.ty);
     }
 }

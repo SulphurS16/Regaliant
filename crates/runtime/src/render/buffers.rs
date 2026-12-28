@@ -126,8 +126,6 @@ const SHARED: &[u64] = &[0xa2df52, 0x9f67dc];
 /// Makers of lists that are as long as the longest there can ever be, filled from their beginning anew in every frame: the indices the static world's culling leaves, the tessellation's indices, corners and
 /// work, the decals'.
 const PARTLY: [u64; 5] = [0x902e72, 0xa2a464, 0xa2a432, 0xa2a4be, 0xa5449a];
-/// `DS_RENDER_PART=<n>`: 0 they have all of their memory, 1 a part whatever the card has. Else where the system lets us have less than this.
-pub const LITTLE: u64 = 10 << 30;
 
 struct Buf {
     /// What it takes (rounded up).
@@ -476,24 +474,31 @@ impl All {
         }
     }
 
-    /// A place for `size` bytes (rounded up already), holding zeros as new memory of the console's would.
-    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, kind: usize) -> Result<u64, String> {
+    /// A place for `size` bytes (rounded up already), holding zeros as new memory of the console's would; `filled`: once it is lent (`take`).
+    ///
+    /// **What the processor fills first goes into a window it has already, or one with nothing in it.** To lend one that others lie in the card is asked for what it holds, and that takes as long as the frames
+    /// it is at: up to 30 ms, under the lock here, while every other thread that makes a buffer stands behind it. Until 2026-12-28 a small one went into any window with room, and no worker of the engine's was
+    /// left for the frame whenever a part of a level came in.
+    fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, kind: usize, filled: bool) -> Result<u64, String> {
         let far = super::heat::begins_far(maker);
         let (at, used) = if small {
-            match self.small.entry((maker, kind)).or_insert_with(Book::new).take(size) {
+            let lent = &self.lent;
+            let own = self.small.entry((maker, kind)).or_insert_with(Book::new);
+            match if filled { own.take_in(size, |w, empty| empty || lent.contains_key(&w)) } else { own.take(size) } {
                 Some(x) => x,
                 None => {
                     let (at, used) = self.whole(space, maker, GRAIN, kind, far)?;
                     let own = self.small.entry((maker, kind)).or_insert_with(Book::new);
-                    own.add(at, GRAIN, used);
-                    own.take(size).ok_or("a new window without room")?
+                    // (What it is lent with may be from another time.)
+                    own.add(at, GRAIN, used || filled);
+                    own.take_in(size, |w, _| w == at).ok_or("a new window without room")?
                 }
             }
         } else {
             self.whole(space, maker, size, kind, far)?
         };
         self.changed(at);
-        if used {
+        if used && !(filled && !self.lent.contains_key(&(at & !(GRAIN - 1)))) {
             let lo = at & !(GRAIN - 1);
             match (self.lent.get(&lo).filter(|_| small), self.within_reach(at)) {
                 // SAFETY: the loan's view of its whole window, nothing but `at`'s new owner to use that part of it.
@@ -815,19 +820,53 @@ impl All {
 /// How often pieces nothing lies in are given back to the card (an area's, once the next one is there).
 const SWEEP: Duration = Duration::from_secs(2);
 
+/// How many pieces nothing lies in are there for what stays and for what the card writes, while a place loads: an eighth of what the card has left before it counts as nearly full. The parts of a level that come
+/// in while somebody plays take those, 20 pieces and more in the first minutes of 1-1. (`tight`: none.)
+fn spares() -> [u64; 2] {
+    let Some(gpu) = super::gpu() else { return [1, 1] };
+    let left = gpu.memory_share().map_or(0, |(used, may)| (may / 100 * 70).saturating_sub(used));
+    if gpu.tight() {
+        return [0, 0];
+    }
+    let n = (left / 8 / PIECE).clamp(1, 16);
+    [n, n.min(2)]
+}
+
+/// Pieces are asked of the driver here, where nobody waits for them: that takes 2 to 35 ms, and whoever makes a buffer meanwhile would wait with the one that needed it. All `spares` while a place loads; while
+/// somebody plays one, once none is left: whoever else needs the driver stands as long as that takes, the frame too. (None before the first.)
+fn ahead(space: &agc::space::Space, spares: [u64; 2]) {
+    for (k, n) in [(STAYS, spares[0]), (WRITTEN, spares[1])] {
+        let n = if crate::loading::busy() { n } else { n.min(1) };
+        let wanted = |g: &All| g.full.is_none() && g.books[k].pieces() > 0 && g.books[k].empties(PIECE) < n;
+        if !wanted(&ALL.lock()) {
+            continue;
+        }
+        let Ok(piece) = space.piece(PIECE, false) else { return };
+        let mut g = ALL.lock();
+        let first = g.next;
+        g.next += PIECE.next_multiple_of(1 << 30);
+        g.pieces.insert(first, (piece, PIECE));
+        g.books[k].add(first, PIECE, false);
+    }
+}
+
 /// Looks after what is lent, and after what isn't needed any more, for as long as the game runs.
 fn tend() {
-    let (mut swept, mut ticks) = (Instant::now(), 0u32);
+    let (mut swept, mut ticks, mut spare) = (Instant::now(), 0u32, [1, 1]);
     loop {
         std::thread::sleep(TEND);
         let Some(space) = super::space() else { continue };
+        // (How full the card is is a question to the driver: now and then.)
+        if ticks % 25 == 0 {
+            spare = spares();
+        }
+        ahead(space, spare);
         let mut g = ALL.lock();
         if swept.elapsed() >= SWEEP {
             swept = Instant::now();
             g.wake();
-            // (One of each kind stays, unless the card is nearly full.)
-            let spare = if super::gpu().is_some_and(|g| g.tight()) { 0 } else { PIECE };
-            for (first, n) in [(STAYS, spare), (WRITTEN, spare), (FAR, 0)].into_iter().flat_map(|(k, spare)| g.books[k].empty(spare)).collect::<Vec<_>>() {
+            // (Those stay that would be asked for again, `spares`.)
+            for (first, n) in [(STAYS, spare[0] * PIECE), (WRITTEN, spare[1] * PIECE), (FAR, 0)].into_iter().flat_map(|(k, spare)| g.books[k].empty(spare)).collect::<Vec<_>>() {
                 g.pieces.remove(&first);
                 g.gone = (g.gone.0 + 1, g.gone.1 + n);
             }
@@ -876,11 +915,12 @@ fn tend() {
     }
 }
 
+/// `DS_RENDER_PART=<n>`: 0 the longest lists have all of their memory, 1 a part whatever the card has. Else where it has little (`render::little`).
 fn part_on() -> bool {
     static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     match *SET.get_or_init(|| std::env::var("DS_RENDER_PART").ok().and_then(|v| v.trim().parse().ok())) {
         Some(n) => n != 0,
-        None => super::gpu().and_then(|g| g.memory_share()).is_some_and(|m| m.1 < LITTLE),
+        None => super::gpu().is_some_and(super::little),
     }
 }
 
@@ -936,7 +976,7 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     if let Some(at) = own.filter(|_| probes) {
         super::probes::table_made(at);
     }
-    let at = match own.map_or_else(|| g.place(space, maker, size, small, kind), Ok) {
+    let at = match own.map_or_else(|| g.place(space, maker, size, small, kind, filled), Ok) {
         Ok(at) => at,
         Err(e) => {
             crate::warn!("render: buffers: no more of the card's own memory for the game's buffers, the next ones are made in shared memory: {e}");
@@ -947,9 +987,18 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     g.full = None;
     if filled {
         let (lo, hi) = (at & !(GRAIN - 1), (at + size).next_multiple_of(GRAIN));
-        // (Not lent, it is as soon as it is written: only slower.)
-        if let Err(e) = g.lend(space, lo, hi, small) {
-            crate::warn!("render: buffers: {lo:#x} could not be lent for its first contents: {e}");
+        let had = g.lent.contains_key(&lo);
+        // (Nothing of anybody's lies there: `place`. Not lent, it is as soon as it is written: only slower.)
+        match g.lend(space, lo, hi, false) {
+            // SAFETY: the loan's view of its whole window, this part of it nobody else's.
+            Ok(()) if small && !had => unsafe { std::ptr::write_bytes((g.lent[&lo].loan.host() + (at - lo)) as *mut u8, 0, size as usize) },
+            Ok(()) => {}
+            Err(e) => {
+                crate::warn!("render: buffers: {lo:#x} could not be lent for its first contents: {e}");
+                if !had && let Err(e) = space.clear(at, size) {
+                    crate::error!("render: buffers: {size} bytes at {at:#x} could not be cleared: {e}");
+                }
+            }
         }
     }
     BYTES.fetch_add(size, Relaxed);
@@ -1081,6 +1130,8 @@ fn part_gone(at: u64) {
 /// Fixed data into the card's memory at `at`; of a `mesh`: the processor keeps it too.
 fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
     let Some(space) = super::space() else { return };
+    // (Whether it comes out of another buffer of ours: then under the lock, so that it stays lent meanwhile.)
+    let out_of_ours = data.saturating_add(bytes) > FROM && ours(data.max(FROM));
     let r = loop {
         // (Out of another buffer of ours: lent first, not by a fault in the middle of the copy, under the locks here.)
         system(data, bytes);
@@ -1090,6 +1141,13 @@ fn put(at: u64, data: u64, bytes: u64, mesh: bool) {
         }
         g.changed(at);
         let lo = at & !(GRAIN - 1);
+        if !out_of_ours && !g.lent.contains_key(&lo) && g.within_reach(at).is_none() {
+            // (Its room among what goes over next is taken under the lock: whatever is asked of this window from now on comes behind it. The copy holds nobody up.)
+            let room = space.room(at, bytes);
+            drop(g);
+            // SAFETY: what the engine's maker was given to copy, none of ours.
+            break room.map(|r| unsafe { r.fill(data as *const u8) });
+        }
         // SAFETY: what the engine's maker was given to copy, or to lay its buffer over; the loan's view of its whole
         // window, of which this part is `at`'s alone.
         break unsafe {

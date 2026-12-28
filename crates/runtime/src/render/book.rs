@@ -41,7 +41,12 @@ impl Book {
 
     /// The same, but not in the piece `not`.
     pub fn take_beside(&mut self, size: u64, not: u64) -> Option<(u64, bool)> {
-        let (_, _, at) = self.free.iter().filter(|x| x.1 .0 >= size).map(|(&at, x)| (self.piece(at), x.0, at)).filter(|x| x.0 != not).map(|(p, n, at)| (self.room[&p], n, at)).min()?;
+        self.take_in(size, |p, _| p != not)
+    }
+
+    /// The same, in one of the pieces `may` says: it is told where each lies and whether nothing lies in it.
+    pub fn take_in(&mut self, size: u64, may: impl Fn(u64, bool) -> bool) -> Option<(u64, bool)> {
+        let (_, _, at) = self.free.iter().filter(|x| x.1 .0 >= size).map(|(&at, x)| (self.piece(at), x.0, at)).filter(|x| may(x.0, self.room[&x.0] == self.pieces[&x.0])).map(|(p, n, at)| (self.room[&p], n, at)).min()?;
         let (n, used) = self.free.remove(&at)?;
         *self.room.get_mut(&self.piece(at))? -= size;
         if n > size {
@@ -98,6 +103,11 @@ impl Book {
     pub fn any(&self, turn: usize) -> Option<(u64, u64, u64)> {
         let l: Vec<_> = self.pieces.iter().map(|(&a, &n)| (a, n, n - self.room[&a])).filter(|x| x.2 > 0 && x.1 <= 32 << 20).collect();
         l.get(turn % l.len().max(1)).copied()
+    }
+
+    /// How many pieces of `size` bytes or more have nothing in them.
+    pub fn empties(&self, size: u64) -> u64 {
+        self.pieces.iter().filter(|(a, n)| **n >= size && self.room[*a] == **n).count() as u64
     }
 
     /// Where the pieces in [a, a + n) lie, and their sizes.
@@ -161,6 +171,20 @@ mod tests {
         b.give(l[2], 0x4_0000);
         assert_eq!(b.free, BTreeMap::from([(0x10_0000, (0x10_0000, true))]));
         assert_eq!((b.pieces(), b.bytes()), (2, 0x14_0000));
+    }
+
+    /// Only pieces that are asked for: an empty one is told from one something lies in, whatever is free there.
+    #[test]
+    fn only_what_may_be_taken_is() {
+        let mut b = Book::new();
+        (1..4).for_each(|k| b.add(k * 0x10_0000, 0x10_0000, false));
+        assert_eq!((b.take(0x1_0000).unwrap().0, b.take_in(0x1_0000, |p, _| p == 0x20_0000).unwrap().0), (0x10_0000, 0x20_0000));
+        assert_eq!(b.take_in(0x1_0000, |_, empty| empty), Some((0x30_0000, false)), "the first two have something in them");
+        assert_eq!(b.take_in(0x1_0000, |_, empty| empty), None);
+        assert_eq!(b.empties(0x10_0000), 0);
+        b.give(0x20_0000, 0x1_0000);
+        assert_eq!((b.empties(0x10_0000), b.empties(0x10_0001)), (1, 0));
+        assert_eq!(b.take_in(0x10_0000, |_, empty| empty), Some((0x20_0000, true)), "whole again, and no longer as new");
     }
 
     /// The emptiest piece whose contents fit elsewhere is named, its contents get places in the others, and it can go.

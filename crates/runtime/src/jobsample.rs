@@ -19,6 +19,8 @@ fn block(h: *mut std::ffi::c_void) -> u64 {
 }
 
 const DEEP: usize = 14;
+/// Of our own callers, the newest.
+const OURS: usize = 10;
 
 /// A library's name and how far into it.
 fn place(a: u64) -> String {
@@ -78,7 +80,7 @@ fn run(seconds: u64, name: &str, of: &str) {
         })
         .collect();
     // (What changed, and when: when the round began, whose, where it stood, who had called it.)
-    let mut steps: Vec<(u32, u16, u64, [u64; DEEP])> = Vec::with_capacity(if times { 400_000 } else { 0 });
+    let mut steps: Vec<(u32, u16, u64, [u64; DEEP], [u64; OURS])> = Vec::with_capacity(if times { 300_000 } else { 0 });
     let mut last = vec![(0u64, [0u64; DEEP]); threads.len()];
     let began = crate::log::elapsed_ms();
     // (Whose return addresses are kept: the game's, or for our threads this program's.)
@@ -142,7 +144,24 @@ fn run(seconds: u64, name: &str, of: &str) {
             if times {
                 if last[k] != (rip, l) && steps.len() < steps.capacity() {
                     last[k] = (rip, l);
-                    steps.push((at, k as u16, rip, l));
+                    // (Our own callers too, where it isn't the game's code that stands there.)
+                    let (mut mine, mut n) = ([0u64; OURS], 0);
+                    if !(rip >= base && rip < base + code) {
+                        for &a in &stack[..held] {
+                            if a > own + 0x1000 && a < own + 0x90_0000 {
+                                // SAFETY: this program's own code.
+                                let b = unsafe { std::slice::from_raw_parts((a - 7) as *const u8, 7) };
+                                if b[2] == 0xE8 || (b[1] == 0xFF && b[2] == 0x15) || (b[5] == 0xFF && b[6] & 0x38 == 0x10) || (b[4] == 0xFF && b[5] & 0xF8 == 0x50) {
+                                    mine[n] = a - own;
+                                    n += 1;
+                                    if n == OURS {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    steps.push((at, k as u16, rip, l, mine));
                 }
                 continue;
             }
@@ -161,9 +180,10 @@ fn run(seconds: u64, name: &str, of: &str) {
         let _ = writeln!(s, "# began {began:.3}");
         whom.iter().enumerate().for_each(|(k, n)| drop(writeln!(s, "# {k} {n}")));
         let mut known: HashMap<u64, String> = HashMap::new();
-        for (t, k, rip, c) in &steps {
+        for (t, k, rip, c, mine) in &steps {
             let _ = write!(s, "{t} {k} {}", known.entry(*rip).or_insert_with(|| stands(*rip)));
             c.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " {x:x}")));
+            mine.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " p{x:x}")));
             s.push('\n');
         }
     }

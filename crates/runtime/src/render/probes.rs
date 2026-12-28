@@ -70,7 +70,7 @@ pub fn table_gone(at: u64) {
 }
 
 fn wanted() -> bool {
-    WANTED.get_or_init(|| std::env::var("DS_RENDER_PROBES").ok().map(|v| v.trim() != "0")).unwrap_or_else(|| super::gpu().and_then(|g| g.memory_share()).is_some_and(|m| m.1 < super::buffers::LITTLE))
+    WANTED.get_or_init(|| std::env::var("DS_RENDER_PROBES").ok().map(|v| v.trim() != "0")).unwrap_or_else(|| super::gpu().is_some_and(super::little))
 }
 
 /// One of the arrays was made at the engine's object `t`: the slices the trees that are in need, at once. (The storage it begins with has room for two probes and all of its memory.)
