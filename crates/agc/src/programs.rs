@@ -735,13 +735,24 @@ pub fn drawing_module(p: &Drawing, windows: bool, corners: Corners, quads: bool)
     Ok((out, insts, plan))
 }
 
+/// From so many words on a compute program is a large one, translated with more care for what the driver makes of it (`rdna::reroll`, `Spec::exact_loads`): 602 of the
+/// game's 8,932, which took it half the time of them all. The others' modules stayed as they were (2026-12-28).
+const LARGE: usize = 3000;
+
 /// A compute program in the renderer's form: its module, its decoded words, what they reach. (`windows`: `Spec::pt_linear`; `wave`: a
 /// wave as one subgroup; `forms`: in `known`'s forms.)
 pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool, wave: bool, forms: bool, probe: Option<(u32, u32)>) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
-    let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    let mut insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
     let user = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
     let plan = rdna::analysis::analyze(&insts, user, 0);
+    let mends = crate::known::mends(code);
+    let large = code.len() >= LARGE;
+    // Loops the game's compiler wrote out are loops again. (`mends` names instructions by where they stand.)
+    if large && mends.is_empty() && !rdna::translate::x(rdna::translate::REROLL_OFF) && let Some((l, _)) = rdna::reroll::reroll(&insts, &plan) {
+        insts = l;
+    }
     let mut spec = plain_spec(Stage::Compute);
+    spec.exact_loads = large;
     spec.probe = probe;
     spec.pt_linear = windows;
     spec.user_sgprs = user;
@@ -754,7 +765,7 @@ pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool
     if forms {
         crate::known::apply(code, &insts, &mut spec);
     }
-    spec.mends = crate::known::mends(code);
+    spec.mends = mends;
     spec.many = crate::known::many(code);
     // (The large ones light, gather and sort: none of what may leave the card is read there, and the driver took 40 to 80 s for the largest with a branch at each of their many looks.)
     spec.tells = spec.heat && code.len() <= 3000;
@@ -2095,6 +2106,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         wave_sg: false,
         sg_appends: false,
         known_active: true,
+        exact_loads: false,
         lean_loads: true,
         smem_groups: true,
         base_instance_sgpr: None,

@@ -65,6 +65,7 @@
 
 mod active;
 mod alu;
+pub mod aside;
 pub mod gs;
 pub mod mem;
 pub mod native;
@@ -212,6 +213,12 @@ thread_local! {
 pub fn x(k: u32) -> bool {
     X.with(|x| x.get() & k != 0)
 }
+/// `X`: registers put aside in group memory are memory the lanes share, as until 2026-12-28 (to compare).
+pub const ASIDE_OFF: u32 = 1 << 13;
+/// `X`: loops the game's compiler wrote out stay so (`reroll`), as until then.
+pub const REROLL_OFF: u32 = 1 << 14;
+/// `X`: `Spec::exact_loads` is not heeded, as until then.
+pub const WIDE_LOADS: u32 = 1 << 16;
 
 /// An entry of [`format_table`]: bits 0-6 where the component's bits begin in the element, 8-13 how many
 /// they are, then what they are:
@@ -427,6 +434,9 @@ pub struct Spec {
     /// ([`active::known_active`]), register writes are plain (no select, no
     /// lane guard) and stores unguarded.
     pub known_active: bool,
+    /// With `known_active`: a scalar load writes as many SGPRs as it says. Without, each is taken for one of sixteen, and what is known of the lane is often lost at one:
+    /// it may stand beside the saved EXEC. (A choice since 2026-12-28, for the large compute programs: all others' modules stayed as they were.)
+    pub exact_loads: bool,
     /// The lean loads (NATIVE-DESIGN.md 10, step 6): in a program the translation runs as one
     /// subgroup (`wave_sg`, `Output::wave_sg`) or per lane (`per_lane`, the tiled lighting passes
     /// of main's list), scalar buffer loads of two or more dwords read whole, as `smem_wide`
@@ -905,6 +915,9 @@ pub(crate) struct T<'a> {
     pub lds: Option<Word>,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
+    /// Registers a compute program puts aside in group memory (`aside`): the row of each instruction that does or fetches one, and each row's variable.
+    pub aside: Option<HashMap<u32, u32>>,
+    pub aside_vars: HashMap<u32, Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
     pub gds: Option<Word>,
     /// Hardware lane index within the wave (compute: from the local index).
@@ -2983,7 +2996,12 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
             Err(why) => (Appends::default(), Some(why)),
         },
     };
-    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // Registers put aside in group memory stay registers (`aside`), where nothing else asks for the lanes to go in step.
+    let mut own_rows = if x(ASIDE_OFF) { None } else { aside::aside(code, spec) };
+    let (mut lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots, own_rows.is_some());
+    if lockstep && own_rows.take().is_some() {
+        lockstep = lockstep_mode(spec, code, &sg.ballots, false).0;
+    }
     // The wave as one subgroup (`Spec::wave_sg`) for the programs lockstep mode takes: each wave
     // one subgroup in wave-mask mode, the appends exact, no subgroup waves. With several waves
     // the LDS is ordered within each wave, and across waves by their s_barriers only, as on the
@@ -3061,6 +3079,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         frag_coord: None,
         lds: None,
         spill: None,
+        aside: own_rows,
+        aside_vars: HashMap::default(),
         gds: None,
         lane_id: None,
         local_index: None,
@@ -3388,7 +3408,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, &|i| spec.quads && spec.stage == Stage::Fragment && held_together(code, i));
+        tr.known_active = active::known_active(code, spec.wave64, spec.exact_loads && !x(WIDE_LOADS), &tr.sg, &|i| spec.quads && spec.stage == Stage::Fragment && held_together(code, i));
     }
     if tr.lockstep {
         // (Subgroup waves and the wave as one subgroup vote nowhere: no workgroup memory.)
@@ -3427,6 +3447,12 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if !tr.sg.leaders.is_empty() {
         let z = tr.u(0);
         tr.leader = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+    }
+    let rows: BTreeSet<u32> = tr.aside.iter().flat_map(|m| m.values().copied()).collect();
+    for row in rows {
+        let z = tr.u(0);
+        let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z));
+        tr.aside_vars.insert(row, v);
     }
     tr.sync_starts = sync_starts(&tr, code);
     if !tr.sync_starts.is_empty() {
@@ -3663,9 +3689,10 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
-fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
+/// `aside`: what it has in group memory are registers put aside ([`aside::aside`]), nothing lanes share.
+fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>, aside: bool) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
+    let uses_lds = !aside && code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
     let wave_scalars = spec.cs_rsrc2 & (1 << 10) != 0 || code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")));
     // A single wave that reads lane masks as values (ballots it stores or
@@ -3972,7 +3999,7 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
 /// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane). The wave as one
 /// subgroup with several waves: its s_barrier blocks (each wave's path there its own).
 fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
-    let w2_waves = tr.w2 && tr.w2_waves > 1;
+    let (w2_waves, aside) = (tr.w2 && tr.w2_waves > 1, tr.aside.is_some());
     if tr.spec.stage != Stage::Compute || (tr.lockstep && !w2_waves) {
         return Vec::new();
     }
@@ -3984,7 +4011,7 @@ fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
         Some("s_barrier") => true,
         _ if w2_waves => false,
         Some("v_readlane_b32" | "v_readfirstlane_b32") => tr.spec.wave64,
-        _ => i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")),
+        _ => i.enc == Enc::Ds && !i.ds_gds() && !aside && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")),
     };
     let mut out = Vec::new();
     for (bi, &s) in starts.iter().enumerate() {
@@ -4839,7 +4866,7 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4866,7 +4893,7 @@ mod tests {
         }
     }
 
-    fn cs_spec(local: [u32; 3]) -> Spec {
+    pub(super) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
             user_sgprs: 2,
@@ -4899,6 +4926,7 @@ mod tests {
             sg_waves: false,
             sg_appends: false,
             known_active: false,
+            exact_loads: false,
             base_instance_sgpr: None,
             addresses: false,
             pt_linear: false,

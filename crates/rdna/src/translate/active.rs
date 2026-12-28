@@ -154,9 +154,16 @@ fn clobber(st: &mut State, ins: &Inst) {
     }
 }
 
+/// How many SGPRs a scalar load writes (None: another instruction).
+fn loaded(ins: &Inst) -> Option<usize> {
+    let name = ins.name()?;
+    let kind = name.strip_prefix("s_load_dword").or_else(|| name.strip_prefix("s_buffer_load_dword"))?;
+    [("", 1), ("x2", 2), ("x4", 4), ("x8", 8), ("x16", 16)].iter().find(|x| x.0 == kind).map(|x| x.1)
+}
+
 /// One instruction's effect; false where the analysis cannot follow the
 /// program (relative SGPR addressing, calls and computed jumps).
-fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends, mc: &crate::HashMap<u32, [Option<(u32, u32)>; 2]>) -> bool {
+fn step(st: &mut State, ins: &Inst, wide_waves: bool, exact: bool, sg: &Appends, mc: &crate::HashMap<u32, [Option<(u32, u32)>; 2]>) -> bool {
     let name = ins.base_name().unwrap_or("");
     if name.starts_with("s_movrel") || name.starts_with("s_subvector_loop") || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_cbranch_join" | "s_cbranch_g_fork" | "s_cbranch_i_fork") {
         return false;
@@ -286,6 +293,8 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends, mc: &crate::
                 set(st, d + 1, hi);
             }
         }
+        // (`writes_sgpr` takes every load for one of sixteen.)
+        Enc::Smem if exact && let Some(n) = loaded(ins) => st.iter_mut().skip(ins.sdst() as usize).take(n).for_each(|v| *v = UNKNOWN),
         _ => clobber(st, ins),
     }
     true
@@ -308,8 +317,8 @@ fn exec_zero(st: &mut State) {
 /// Pcs of the instructions at whose start this invocation's EXEC bit is
 /// known set (per-invocation translations only: not lockstep, not
 /// wave-mask mode, not lane votes). Empty where the program uses relative
-/// SGPR addressing or computed jumps.
-pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends, quads: &dyn Fn(&Inst) -> bool) -> crate::HashSet<u32> {
+/// SGPR addressing or computed jumps. `exact`: `Spec::exact_loads`.
+pub(crate) fn known_active(code: &[Inst], wave64: bool, exact: bool, sg: &Appends, quads: &dyn Fn(&Inst) -> bool) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -373,7 +382,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends, quads: &dy
                 st = not;
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg, &mc) {
+            if !step(&mut st, ins, wave64, exact, sg, &mc) {
                 return crate::HashSet::default();
             }
         }
@@ -423,7 +432,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends, quads: &dy
                 }
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg, &mc) {
+            if !step(&mut st, ins, wave64, exact, sg, &mc) {
                 return crate::HashSet::default();
             }
         }
@@ -437,7 +446,7 @@ mod tests {
 
     fn known(words: &[u32]) -> Vec<u32> {
         let code = crate::decode_program(words).unwrap();
-        let mut v: Vec<u32> = known_active(&code, true, &Appends::default(), &|_| false).into_iter().collect();
+        let mut v: Vec<u32> = known_active(&code, true, false, &Appends::default(), &|_| false).into_iter().collect();
         v.sort();
         v
     }
@@ -472,6 +481,30 @@ mod tests {
             0xBF810000, // 0x18 s_endpgm
         ];
         assert_eq!(known(&words), vec![0x00, 0x04, 0x14, 0x18]);
+    }
+
+    /// A scalar load beside the saved EXEC (`Spec::exact_loads`): it writes two registers, not sixteen.
+    #[test]
+    fn loads_as_long_as_they_say() {
+        let words = [
+            0xBE88047E, // 0x00 s_mov_b64 s[8:9], exec
+            0xF4040100, 0xFA000000, // 0x04 s_load_dwordx2 s[4:5], s[0:1], 0
+            0x7C220280, // 0x0c v_cmpx_lt_f32 0, v1
+            0xBEFE0408, // 0x10 s_mov_b64 exec, s[8:9]
+            0x7E060280, // 0x14 v_mov_b32 v3, 0
+            0xBF810000, // 0x18 s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let at = |exact| known_active(&code, true, exact, &Appends::default(), &|_| false);
+        assert!(!at(false).contains(&0x14));
+        assert!(at(true).contains(&0x14) && !at(true).contains(&0x10));
+        // (Four from s[4] on: not beside it either. Eight: over it.)
+        for (op, kept) in [(0xF4080100, true), (0xF40C0100, false)] {
+            let mut w = words;
+            w[1] = op;
+            let code = crate::decode_program(&w).unwrap();
+            assert_eq!(known_active(&code, true, true, &Appends::default(), &|_| false).contains(&0x14), kept);
+        }
     }
 
     /// A loop whose body narrows EXEC: the header's state is the join of

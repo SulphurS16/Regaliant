@@ -26,6 +26,11 @@ pub trait Env {
     /// of mip `level`; None outside the image or when unavailable.
     fn texel(&mut self, t: &[u32; 8], x: u32, y: u32, z: u32, level: u32) -> Option<[u32; 4]>;
     fn store_texel(&mut self, t: &[u32; 8], x: u32, y: u32, z: u32, level: u32, raw: [u32; 4]);
+    /// What a sample of image `t` gives at these coordinates (the first words of its address), where the environment answers itself: a check of
+    /// something else than sampling. None: as the sampler filters the texels, for the kinds known here.
+    fn sampled(&mut self, _t: &[u32; 8], _at: &[u32]) -> Option<[u32; 4]> {
+        None
+    }
 }
 
 /// Dispatch parameters of a workgroup.
@@ -1805,6 +1810,17 @@ impl<'a, E: Env> Group<'a, E> {
         for &l in &active {
             let a = self.waves[w].v[addr][l];
             match name {
+                // (A dword of the wave's row for each lane, the row chosen by M0.)
+                "ds_write_addtid_b32" | "ds_read_addtid_b32" => {
+                    let at = (self.waves[w].s[M0] & 0xFFFF).wrapping_add(off16) + 4 * l as u32;
+                    if name == "ds_write_addtid_b32" {
+                        let x = self.waves[w].v[d0][l];
+                        self.lds_wr(at, 4, x as u64);
+                    } else {
+                        let x = self.lds_rd(at, 4);
+                        self.waves[w].v[vd][l] = x as u32;
+                    }
+                }
                 "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" => {
                     let n = nb(name) / 4;
                     for k in 0..n {
@@ -2150,6 +2166,16 @@ impl<'a, E: Env> Group<'a, E> {
                 continue;
             }
             let ar = |k: usize| self.waves[w].v[addr_reg(k)][l];
+            if name.starts_with("image_sample") || name.starts_with("image_gather4") {
+                let at: Vec<u32> = (0..coords).map(ar).collect();
+                if let Some(v) = self.env.sampled(&tw, &at) {
+                    let some = (0..4).filter(|c| dmask >> c & 1 != 0 || name.starts_with("image_gather4"));
+                    for (k, c) in some.enumerate() {
+                        self.waves[w].v[vd + k][l] = v[c];
+                    }
+                    continue;
+                }
+            }
             match name {
                 "image_load" | "image_load_mip" => {
                     let x = ar(0);

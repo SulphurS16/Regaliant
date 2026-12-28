@@ -216,7 +216,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
             let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
-            if lds_dwords > 0 {
+            if lds_dwords > 0 && tr.aside.is_none() {
                 let n = lds_dwords.min(12288);
                 if n < lds_dwords {
                     tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
@@ -4489,6 +4489,20 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         }
         let (r, _) = tr.lane_fetch_active(v, l)?;
         return tr.set_vreg(vd, r);
+    }
+    if let Some(row) = tr.aside.as_ref().and_then(|m| m.get(&ins.pc)).copied() {
+        // (A register put aside in this lane's place of the wave's row: `aside`.)
+        let var = *tr.aside_vars.get(&row).ok_or("a register put aside without its place")?;
+        if name.starts_with("ds_read") {
+            let v = e(tr.b.load(u, None, var, None, []))?;
+            return tr.set_vreg(vd, v);
+        }
+        let (act, mut v) = (tr.active()?, tr.vreg(d0)?);
+        if act != tr.bool_c(true) {
+            let old = e(tr.b.load(u, None, var, None, []))?;
+            v = e(tr.b.select(u, None, act, v, old))?;
+        }
+        return ok(tr.b.store(var, v, None, []));
     }
     if name.ends_with("_addtid_b32") && tr.lds.is_none() {
         // A stage without LDS (vertex, pixel): the lane-addressed forms are
