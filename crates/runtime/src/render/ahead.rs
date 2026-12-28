@@ -201,8 +201,70 @@ fn let_go(dir: &std::path::Path, names: &[&str]) -> usize {
     names.iter().filter(|n| gone(n)).count()
 }
 
-/// What the launcher asks (`--check`): the card, its driver, and whether the game's programs are made for them. It opens a device and
-/// reads a note, nothing more, and changes nothing.
+/// How long everything took where it was timed last, in seconds, and how many programs a second that PC compiled there (`pace`), on 22 threads: the owner's, 2026-12-28. (Timed anew whenever the list, the
+/// rules or the translator change: `--prepare` says both at its end, docs/native/TESTING.md.)
+const TIMED: (f64, f64) = (498.0, 200.0);
+
+/// How many threads the preparation takes: all but two. (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
+fn threads() -> usize {
+    std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| gpulayer::processors().saturating_sub(2).max(2))
+}
+
+/// How many programs a second this PC compiles on so many threads, tried for a moment with one of the port's own. Each time its third word is another (which tool made it, nothing else, as with `GPU_COLD`),
+/// or the driver would take it from what it kept.
+fn pace(g: &'static gpulayer::Gpu, threads: usize) -> Option<f64> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let words: Vec<u32> = between::ONWARD.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u32) | 1;
+    let (next, made) = (AtomicU32::new(0), AtomicU32::new(0));
+    // (Two rounds, the first unmeasured: the driver's own start and the processor waking up.)
+    let round = |n: u32| {
+        let t = std::time::Instant::now();
+        let (end, before) = (next.load(Relaxed) + n, made.load(Relaxed));
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let k = next.fetch_add(1, Relaxed);
+                    if k >= end {
+                        return;
+                    }
+                    let mut w = words.clone();
+                    w[2] = salt.wrapping_mul(2 * k + 1);
+                    if g.module(&w).and_then(|m| g.compute(&m, 0)).is_ok() {
+                        made.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        next.store(end, Relaxed);
+        (made.load(Relaxed) - before) as f64 / t.elapsed().as_secs_f64().max(1e-3)
+    };
+    round(threads as u32);
+    let p = round(4 * threads as u32);
+    (p > 0.0).then_some(p)
+}
+
+/// About how many minutes the preparation still takes on this PC.
+fn minutes(g: &'static gpulayer::Gpu, whom: &str) -> Option<u32> {
+    let left = 1.0 - part(whom);
+    Some((TIMED.0 * left * TIMED.1 / pace(g, threads())? / 60.0).round().max(1.0) as u32)
+}
+
+fn part_file() -> std::path::PathBuf {
+    crate::render::cache().join("programs.part")
+}
+/// How much of everything a preparation made before it was stopped, for this list and `whom`.
+fn part(whom: &str) -> f64 {
+    let s = std::fs::read_to_string(part_file()).unwrap_or_default();
+    let mut l = s.lines();
+    if l.next() == Some(&*name()) && l.next() == Some(whom) { l.next().and_then(|v| v.parse::<f64>().ok()).map_or(0.0, |v| (v / 1000.0).clamp(0.0, 1.0)) } else { 0.0 }
+}
+fn note_part(whom: &str, f: f64) {
+    let _ = std::fs::write(part_file(), format!("{}\n{whom}\n{}\n", name(), (f * 1000.0) as u32));
+}
+
+/// What the launcher asks (`--check`): the card, its driver, whether the game's programs are made for them, and if not, about how long that takes here. It opens a device, reads a note and compiles for a
+/// moment, nothing more, and changes nothing.
 pub fn check() -> Result<Vec<String>, String> {
     super::log_here();
     let g = gpulayer::Gpu::new(&[], false, None)?;
@@ -210,8 +272,13 @@ pub fn check() -> Result<Vec<String>, String> {
     // (Every card the renderer runs on has the windows, `agc::space`: only a test run is without.)
     let (list, whom, all) = have();
     let kept = |f: &str| std::fs::metadata(crate::render::cache().join(f)).is_ok_and(|m| m.len() > 1 << 20);
-    let made = list == name() && whom == made_for(g, true) && kept("programs.bin") && kept("pipelines.kept");
-    Ok(vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made && all { "all" } else if made { "yes" } else { "no" })])
+    let here = made_for(g, true);
+    let made = list == name() && whom == here && kept("programs.bin") && kept("pipelines.kept");
+    let mut l = vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made && all { "all" } else if made { "yes" } else { "no" })];
+    if !(made && all) {
+        l.extend(minutes(g, &here).map(|m| format!("minutes = {m}")));
+    }
+    Ok(l)
 }
 
 /// The preparation as a run of its own, without the game (`--prepare`): everything in the store and on the list compiled for this card
@@ -242,8 +309,9 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let whom = made_for(g, space.windows().is_some());
     let own = std::thread::Builder::new().name("render-ours".into()).spawn(move || ours(g));
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
-    // (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
-    let threads = std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| gpulayer::processors().saturating_sub(2).max(2));
+    let threads = threads();
+    let pace = pace(g, threads).unwrap_or(0.0);
+    crate::info!("prepare: this PC compiles {pace:.0} programs a second on {threads} threads");
     programs.memory(super::memory_left);
     programs.warm(&cache.join("programs.bin"), threads);
     let files = game_bundles();
@@ -264,7 +332,16 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     };
     let mut said = 0;
     let mut stopping = false;
+    let noted = std::cell::Cell::new(0);
+    // (Every ten seconds, for whoever ends it without a word.)
+    let note = |f: f64| {
+        let s = t.elapsed().as_secs() / 10;
+        if noted.replace(s) != s {
+            note_part(&whom, f);
+        }
+    };
     loop {
+        note(programs.progress());
         let (n, of) = programs.warmed();
         write(programs.progress().min(0.999));
         if n >= of {
@@ -291,19 +368,24 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
                 programs.stop();
             }
             write(programs.progress().min(0.999));
+            note(programs.progress());
         }) {
             note_done(&whom, true);
             write(1.0);
+            let _ = std::fs::remove_file(part_file());
         } else {
             stopping = true;
         }
+    }
+    if stopping {
+        note_part(&whom, programs.progress());
     }
     if let Ok(own) = own {
         let _ = own.join();
     }
     let _ = std::fs::remove_file(progress);
     let _ = std::fs::remove_file(&stop);
-    crate::info!("prepare: {} after {:.1} s: {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
+    crate::info!("prepare: {} after {:.1} s (`TIMED`: with {pace:.0} programs a second): {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
     if stopping { 4 } else { 0 }
 }
 

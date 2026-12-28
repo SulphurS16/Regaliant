@@ -12,9 +12,9 @@
 - The DualSense's haptics and adaptive triggers are not used yet, only its vibration.
 - Frame generation's 3x and 4x have not been tested.
 - The port's own texts in 22 languages have not been read by native speakers.
-- Aspect Ratio, HUD Width, Language Region and Save Folder need a restart.
+- Language, Subtitles, Voices, Aspect Ratio, HUD Width and Save Folder need a game restart when you change them in the launcher or on the PC pages.
 - Online features (messages, bloodstains, co-op and invasions) are not available. The game plays offline.
-- The game can stutter while its shaders are not prepared yet.
+- The game can stutter if you play without preparing the shaders.
 - Linux, Proton and the Steam Deck are not supported yet.
 
 Found something else? Here is [how to report a bug](report-a-bug.md).

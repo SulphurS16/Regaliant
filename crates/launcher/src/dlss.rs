@@ -7,7 +7,7 @@
 
 use crate::log::Failed;
 use dsconfig::paths::Paths;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// DLSS's file's name in the upscalers folder.
 pub const FILE: &str = "nvngx_dlss.dll";
@@ -76,7 +76,15 @@ pub fn fetch(p: &Paths, far: &dyn Fn(f32)) -> Result<(), Failed> {
     let mut before = 0u64;
     for f in list {
         let part: PathBuf = dir.join(format!("{}.part", f.name));
-        crate::update::download(f.url, &part, f.size, &|k| far((before as f32 + k * f.size as f32) / all as f32))?;
+        let far = |k: f32| far((before as f32 + k * f.size as f32) / all as f32);
+        // (`DS_NVIDIA_FROM=<folder>`, for tests without the network: the same file from there, checked the same way.)
+        match std::env::var_os("DS_NVIDIA_FROM") {
+            Some(from) => {
+                std::fs::copy(Path::new(&from).join(f.name), &part).map_err(|e| Failed(CANT, e.to_string()))?;
+                far(1.0);
+            }
+            None => crate::update::download(f.url, &part, f.size, &far)?,
+        }
         let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let sha = dsconfig::sha::file_sha256(&part).unwrap_or_default();
         if got != f.size || !sha.eq_ignore_ascii_case(f.sha256) {

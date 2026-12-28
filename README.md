@@ -25,7 +25,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - 16:9, 16:10, 21:9 and 32:9 without stretching. You choose where the HUD sits, how large it is and how far it stays from the edges.
 - NVIDIA DLSS, AMD FSR and Intel XeSS for upscaling or as anti-aliasing at full size.
 - Frame generation by NVIDIA DLSS on RTX 40 and 50 cards, and by AMD FSR on others.
-- Sharper shadows and textures, farther shadows and detail, finer stone, field of view and camera distance. Motion blur, depth of field, bloom and vignette can be turned off.
+- Sharper shadows and textures, farther shadows and detail, finer stone, field of view and camera distance. Depth of field, bloom and vignette can be turned off.
 - HDR through the game's own HDR mode.
 - Keyboard and mouse with raw mouse look and a pointer in every menu. Every key can be changed, and the game shows your own keys.
 - Xbox and PlayStation controllers by cable or Bluetooth, with vibration and their own button prompts.
@@ -33,7 +33,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - 5.1 and 7.1 sound, and the game's 3D sound on headphones.
 - Trophies as achievements with a pop-up and a list.
 - Automatic backups of your saves, and import of decrypted PS5 saves.
-- Every language of your copy. The port's own menus and launcher speak 22.
+- All of the game's languages for texts, subtitles and voices, whatever region your copy is from. The port's own menus and launcher speak 22.
 - The game can also be one .zar archive that takes a third less room. The launcher makes one from your game folder.
 - A launcher that checks your game, prepares it for your graphics card and updates the port when you choose.
 

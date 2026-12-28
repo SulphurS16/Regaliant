@@ -26,9 +26,8 @@ The update can be merged into the game's folder or lie beside it in a folder of 
 2. Unzip it into a folder of its own, for example `C:\Games\Regaliant`.
 3. Start `regaliant-launcher.exe`. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. The programs are not signed.
 4. Choose your game folder. The launcher checks it and says what is missing.
-5. Click **Play**. The launcher first prepares the game's shaders for your graphics card. You can start before it is done.
-
-DLSS needs a file from NVIDIA. The launcher downloads it for you on the **Image** page.
+5. Click **Prepare Shaders** and wait until they are ready. The launcher says about how long that takes on your PC. It is needed once, and again after a new graphics driver. Without it the game may stutter.
+6. Click **Play**.
 
 ## Update
 

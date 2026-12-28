@@ -4,16 +4,20 @@
 
 - The port is native now. A renderer of its own draws the whole game, made for PC graphics cards,
   and takes over from everything that still followed the PS5's.
-- The launcher prepares the whole game for your graphics card by itself, every effect in it, and
-  asks when you press Play before that is done. It takes about nine minutes on a fast PC, where it
-  took about 20, and longer on others.
+- **Prepare Shaders** in the launcher makes the whole game ready for your graphics card, every
+  effect in it, and says how long that takes on your PC. PREPTIME
 - A first play no longer stutters while shaders are made, on the first visit to a place either.
 - Frames In Between draws real pictures between the game's own for smoother motion. It starts on
   Automatic, which shows the most it can while the game still makes about 60 of its own. DLSS and
   FSR Frame Generation work beside it.
 - New frame rate limits of 90, 120, 144, 165 and 240, the display's own rate and a number of your
   own.
-- V-Sync is a setting now, with On, Fast and Off.
+- V-Sync is a setting now, with On, Fast and Off. It is off at first.
+- A frame rate limit is the number of frames you see, those in between included. Unlimited holds
+  nothing back.
+- The Performance Overlay shows one FPS number with all frames in it.
+- With V-Sync off a frame that is a little late shows as soon as it is done. Before, it waited for
+  the screen's next refresh.
 - What you do shows on the screen sooner. Low Latency is on from the start and works with every
   graphics card. NVIDIA Reflex and AMD Anti-Lag 2 are choices where the card has them.
 - At the same frame rate the game takes about 40 percent less of the processor, less than half as
@@ -24,10 +28,17 @@
 - Shadow Quality, Shadow Distance, Detail Distance and Geometry Detail go beyond the PS5, or below
   it for more frames.
 - Field of View, Camera Distance and Depth of Field are new settings.
-- Render Scale is one setting now, for the upscalers too. Your settings are taken over.
+- Upscaling and Upscaling Quality are settings of their own now, from Native AA to Ultra
+  Performance. Your settings are taken over.
+- DLSS stands in the list on every RTX card and offers to download NVIDIA's file when it is
+  missing, in the launcher and in the game. Later versions find that file again.
 - A new launcher. It has every setting of the game's PC tab and all keys and buttons, and mouse,
   keyboard or controller each do for all of it.
-- The game's PC tab has a page for each kind of setting, in the same order as the launcher.
+- The launcher's first page offers all of the game's languages for its texts, subtitles and voices,
+  whatever region your copy is from (issue #82).
+- The game's PC tab has a page for each kind of setting, in the same order as the launcher, with
+  short names and a line of help for each. What does nothing right now is grey and says why.
+- HUD Size and Menu Size are settings of their own now.
 - The launcher and the port's own pages and messages in the game are in all the game's languages.
 - The first start picks the settings that suit your graphics card and screen.
 - A new version unpacked beside a portable one takes over its settings, saves and shaders.
@@ -63,7 +74,9 @@
   those of the number block too.
 - A key the port has no name for no longer resets all key bindings at the next start.
 - The game can be muted or paused while another window is in front.
-- When a slow PC can't keep up with the sound, it no longer clicks.
+- The sound no longer crackles where many sounds play at once on processors with few threads. The
+  port has it ready with much less work.
+- In the inventory the mouse no longer jumps back to another category.
 - When the graphics driver stops answering the game says so and ends. Before, it stood still for
   good.
 - On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66).
@@ -73,7 +86,8 @@
 - Every region's release of the game works, with its newest update, whether the update is in the
   game's folder or in a folder of its own. Releases from Japan and Asia are not yet tested.
 - Two rare crashes around loading an area are fixed.
-- Settings, controls and saves are safe when Windows can't open their file for a moment.
+- Settings, controls and saves are safe when another program holds their file for a moment.
+- Backups to Keep sets how many backups of your saves stay.
 
 ## 0.2.3
 
