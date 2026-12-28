@@ -1088,6 +1088,11 @@ impl Programs {
         self.stored.lock().len()
     }
 
+    /// How many programs and pipelines were compiled since the start that never were before.
+    pub fn compiled(&self) -> u64 {
+        self.made.new.load(Relaxed)
+    }
+
     fn ahead(self: &Arc<Self>, records: Vec<Vec<u8>>, threads: usize, whose: &'static str, done: impl FnOnce() + Send + 'static) {
         let n = records.len();
         {

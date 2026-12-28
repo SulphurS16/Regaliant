@@ -631,7 +631,7 @@ pub fn init() {
                         watch_the_driver(g);
                     }
                     if gpu().is_some_and(|g| g.binaries().is_none()) {
-                        let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keep_compiled);
+                        let _ = std::thread::Builder::new().name("render-keep".into()).spawn(keeps_compiled);
                     } else {
                         // (Not needed beside the store: several hundred MiB, read at every start.)
                         let _ = std::fs::remove_file(compiled_file());
@@ -684,22 +684,33 @@ fn compiled_file() -> std::path::PathBuf {
     crate::render::cache().join("pipelines.bin")
 }
 
-/// Writes `compiled_file` while the game runs, once new programs were made and none came for a while (a
-/// stop of the game at any moment loses little). (Until the plan's own store of pipelines.)
-fn keep_compiled() {
+/// Writes `compiled_file` anew. Only where the device hands no compiled pipelines out (`Gpu::binaries`): older drivers, older cards.
+fn keep_compiled(g: &gpulayer::Gpu) {
+    let (file, t) = (compiled_file(), std::time::Instant::now());
+    let next = file.with_extension("new");
+    let write = || -> std::io::Result<u64> {
+        std::fs::create_dir_all(crate::render::cache())?;
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&next)?);
+        let n = g.write_caches(&mut f)?;
+        f.into_inner().map_err(|e| e.into_error())?.sync_data()?;
+        ::files::again(|| std::fs::rename(&next, &file))?;
+        Ok(n)
+    };
+    match write() {
+        Ok(n) => crate::info!("render: {} MiB of compiled programs kept in the driver's own form in {:.1} s", n >> 20, t.elapsed().as_secs_f64()),
+        Err(e) => crate::warn!("render: the compiled programs could not be kept: {e}"),
+    }
+}
+
+/// The same while the game runs, once something was compiled that never was before and nothing more came for a while (a stop of the game at any moment loses little).
+fn keeps_compiled() {
     let (mut kept, mut before) = (0, 0);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(20));
         let (Some(b), Some(g)) = (BUILDER.get(), gpu()) else { continue };
-        let now = b.making();
+        let now = b.programs.compiled();
         if now == before && now != kept {
-            let (file, t) = (compiled_file(), std::time::Instant::now());
-            let data = g.cache_data();
-            let next = file.with_extension("new");
-            match std::fs::create_dir_all(crate::render::cache()).and_then(|_| std::fs::write(&next, &data)).and_then(|_| std::fs::rename(&next, &file)) {
-                Ok(()) => crate::info!("render: {} MiB of compiled programs kept in {:.0} ms", data.len() >> 20, t.elapsed().as_secs_f64() * 1e3),
-                Err(e) => crate::warn!("render: the compiled programs could not be kept: {e}"),
-            }
+            keep_compiled(g);
             kept = now;
         }
         before = now;

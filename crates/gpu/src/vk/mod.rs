@@ -119,6 +119,10 @@ pub struct Gpu {
     binds: Option<Mutex<vk::Queue>>,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
+    /// Where it can't: the name of whatever was compiled into the pipeline caches (`keeps`), this file's of them (`write_caches`) and no other's: a pipeline that says so is found there. Empty where the port keeps
+    /// them itself. And the file's head.
+    pub(crate) cached: Vec<u8>,
+    caches_head: Vec<u8>,
     pub(crate) guard: crate::guard::Guard,
     /// The system says how much of the card's memory this program may have (`memory_share`).
     says_budget: bool,
@@ -146,23 +150,25 @@ pub const REST: u64 = 48;
 pub(crate) const PATIENT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
 pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
-const CACHES_MAGIC: &[u8; 8] = b"SOTCPC32";
+const CACHES_MAGIC: &[u8; 8] = b"PIPECAC2";
 
-/// Several caches' data in one file: the magic, then each one's length (u64) and data. Anything else is no cache (one of an older
-/// build, kept in one piece, is let go: it was full).
-fn caches_split(b: &[u8]) -> Vec<&[u8]> {
+/// What the file of the caches begins with: the magic, which driver and card made it (its size, the bytes, `identity`).
+fn caches_head(identity: &[u8]) -> Vec<u8> {
+    [&CACHES_MAGIC[..], &(identity.len() as u32).to_le_bytes(), identity].concat()
+}
+
+/// Several caches' data in one file: its head, a number of its own (`Gpu::cached`), then each one's length (u64) and data. Anything else is no cache, and another driver's or card's is none for this one.
+fn caches_split<'a>(b: &'a [u8], identity: &[u8]) -> (Option<[u8; 8]>, Vec<&'a [u8]>) {
     let mut out = vec![&b[0..0]; CACHES];
-    if !b.starts_with(CACHES_MAGIC) {
-        return out;
-    }
-    let mut at = 8;
+    let Some((own, b)) = b.strip_prefix(&caches_head(identity)[..]).and_then(|b| b.split_first_chunk::<8>()) else { return (None, out) };
+    let mut at = 0;
     for o in out.iter_mut() {
         let Some(n) = b.get(at..at + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()) as usize) else { break };
         let Some(d) = b.get(at + 8..at + 8 + n) else { break };
         *o = d;
         at += 8 + n;
     }
-    out
+    (Some(*own), out)
 }
 
 /// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
@@ -807,7 +813,8 @@ impl Gpu {
             let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
             let mut caches = Vec::new();
             let mut read = 0;
-            for d in caches_split(cache) {
+            let (mut whose, pieces) = caches_split(cache, &identity);
+            for d in pieces {
                 caches.push(match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) {
                     Ok(c) => {
                         read += d.len();
@@ -815,6 +822,7 @@ impl Gpu {
                     }
                     Err(e) => {
                         gpu_log!(1, "pipeline cache: {} MiB refused ({e}), starting empty", d.len() >> 20);
+                        whose = None;
                         err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?
                     }
                 });
@@ -880,6 +888,8 @@ impl Gpu {
                 graves: Default::default(),
                 gone: Default::default(),
                 binds,
+                cached: if binaries.is_some() { Vec::new() } else { [b"cache of ", &whose.unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64)).to_le_bytes())[..]].concat() },
+                caches_head: caches_head(&identity),
                 binaries,
                 guard,
                 says_budget,
@@ -925,15 +935,24 @@ impl Gpu {
         Raw { instance: &self.instance, physical: self.pdev, device: &self.dev }
     }
 
-    /// The pipeline cache, to keep for the next run.
-    pub fn cache_data(&self) -> Vec<u8> {
-        let mut out = CACHES_MAGIC.to_vec();
+    /// The pipeline caches, to keep for the next run, and how many bytes that is. (One after the other: together they are a gigabyte.)
+    pub fn write_caches(&self, to: &mut dyn std::io::Write) -> std::io::Result<u64> {
+        to.write_all(&self.caches_head)?;
+        to.write_all(self.cached.last_chunk::<8>().unwrap_or(&[0; 8]))?;
+        let mut n = 0;
         for &c in &self.caches {
             // SAFETY: the device's own cache.
             let d = unsafe { self.dev.get_pipeline_cache_data(c) }.unwrap_or_default();
-            out.extend_from_slice(&(d.len() as u64).to_le_bytes());
-            out.extend_from_slice(&d);
+            to.write_all(&(d.len() as u64).to_le_bytes())?;
+            to.write_all(&d)?;
+            n += d.len() as u64;
         }
+        Ok(n)
+    }
+    /// The same in one piece.
+    pub fn cache_data(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = self.write_caches(&mut out);
         out
     }
 
@@ -1267,5 +1286,31 @@ impl Gpu {
     /// Whether commands can be named (`Commands::label`).
     pub fn labels(&self) -> bool {
         self.debug_dev.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caches come back as they were written, with their number; another card's or driver's file, and one cut short, count for nothing from there on.
+    #[test]
+    fn caches_in_one_file() {
+        let (one, two) = ([1u8, 2, 3], [9u8]);
+        let mut f = caches_head(b"this card");
+        f.extend(7u64.to_le_bytes());
+        for k in 0..CACHES {
+            let d: &[u8] = if k == 0 { &one } else if k == 5 { &two } else { &[] };
+            f.extend((d.len() as u64).to_le_bytes());
+            f.extend(d);
+        }
+        let (own, l) = caches_split(&f, b"this card");
+        assert_eq!((own, l[0], l[5], l.len()), (Some(7u64.to_le_bytes()), &one[..], &two[..], CACHES));
+        for (b, who) in [(&f[..], &b"that card"[..]), (&f[..10], b"this card"), (&[], b"this card"), (b"SOTCPC32", b"this card")] {
+            let (own, l) = caches_split(b, who);
+            assert!(own.is_none() && l.len() == CACHES && l.iter().all(|d| d.is_empty()));
+        }
+        let (own, l) = caches_split(&f[..f.len() - 8 * 27 - 1], b"this card");
+        assert!(own.is_some() && l[0] == one && l[5].is_empty(), "what is there counts");
     }
 }

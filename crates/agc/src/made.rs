@@ -53,6 +53,8 @@ pub fn mark(c: &gpu::Caps, windows: bool) -> [u8; 16] {
 
 #[derive(Default)]
 pub struct Made {
+    /// How many came to it since the start.
+    pub new: std::sync::atomic::AtomicU64,
     known: Mutex<HashMap<u128, Arc<Entry>>>,
     file: Mutex<Option<std::fs::File>>,
 }
@@ -104,6 +106,7 @@ impl Made {
             return;
         }
         let _ = f.write_all(&write(digest, &e));
+        self.new.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.known.lock().insert(digest, Arc::new(e));
     }
 

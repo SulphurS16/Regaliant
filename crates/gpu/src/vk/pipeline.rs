@@ -230,7 +230,8 @@ impl Gpu {
             (Some(b), Some((k, last))) => unsafe { b.known(k, next, run, last) }.map(|(p, held)| (p, Some(k.to_vec()), held)).map_err(|_| vk::Result::PIPELINE_COMPILE_REQUIRED),
             // SAFETY: the caller's promise.
             (Some(b), None) => unsafe { b.made(info, next, run) },
-            (None, _) => run(0).map(|p| (p, None, Vec::new())),
+            // (It lies in the caches now, and in their file with the next `write_caches`.)
+            (None, _) => run(0).map(|p| (p, Some(self.cached.clone()).filter(|_| self.stats.is_none()), Vec::new())),
         }
     }
 
@@ -250,9 +251,9 @@ impl Gpu {
         let (raw, name, _shared) = self.make(d, None, Some((name, stages, last))).map_err(|_| Unkept::Refused)?;
         Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], name, _shared })
     }
-    /// Whether a pipeline of that name is kept.
+    /// Whether a pipeline of that name is kept: by the port, or in the driver's caches, where making it again is no compiling.
     pub fn keeps(&self, name: &[u8]) -> bool {
-        self.binaries.as_ref().filter(|_| self.stats.is_none()).is_some_and(|b| b.keeps(name))
+        self.stats.is_none() && self.binaries.as_ref().map_or(!name.is_empty() && name == self.cached, |b| b.keeps(name))
     }
     /// How many compiled programs that pipelines share the driver has now.
     pub fn shared_programs(&self) -> usize {

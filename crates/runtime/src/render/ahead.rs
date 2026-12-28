@@ -220,7 +220,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     *gpulayer::BINARIES.lock() = Some(cache.join("pipelines.kept"));
     // (The very device the game opens, with what the upscalers ask for: the driver gives a pipeline another name on one with other features, and what was made here would be made again at the first
     // start. Seen on 2026-12-27 as a card without anything beyond the weakest, where XeSS asks for some of it; with everything there the names are the same.)
-    let made = super::device(&[], false).and_then(|g| {
+    let made = super::device(&std::fs::read(super::compiled_file()).unwrap_or_default(), false).and_then(|g| {
         super::heat::tell(g);
         agc::space::Space::new(g, false).map(|s| (g, s))
     });
@@ -256,6 +256,15 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     };
     let mut said = 0;
     let mut stopping = false;
+    // (Where the device hands no compiled pipelines out they go to the disk in the driver's own form, all at once: now and then, so that whoever turns the PC off doesn't begin at nothing. Until 2026-12-28 that was
+    // forgotten here: on such a driver nothing came of the whole preparation, and the launcher asked for it before every start.)
+    let kept = std::cell::Cell::new(std::time::Instant::now());
+    let keep = |now: bool| {
+        if g.binaries().is_none() && (now || kept.get().elapsed() > std::time::Duration::from_secs(180)) {
+            super::keep_compiled(g);
+            kept.set(std::time::Instant::now());
+        }
+    };
     loop {
         let (n, of) = programs.warmed();
         write(programs.progress().min(0.999));
@@ -272,8 +281,10 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
             said = s;
             crate::info!("prepare: {:.0}% after {} s: {}", programs.progress() * 100.0, s * 10, programs.line());
         }
+        keep(false);
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    keep(true);
     if !stopping {
         note_done(&whom, false);
         crate::info!("prepare: what play is known to need is there after {:.1} s on {threads} threads: {}", t.elapsed().as_secs_f64(), programs.line());
@@ -283,11 +294,14 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
                 programs.stop();
             }
             write(programs.progress().min(0.999));
+            keep(false);
         }) {
+            keep(true);
             note_done(&whom, true);
             write(1.0);
         } else {
             stopping = true;
+            keep(true);
         }
     }
     if let Ok(own) = own {
