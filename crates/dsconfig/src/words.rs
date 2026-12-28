@@ -354,6 +354,8 @@ mod tests {
                 if to.trim() != to || to.is_empty() { bad.push(format!("{language}: blanks around it, or nothing: {from}")); }
                 if to.contains([':', ';', '\u{FF1A}', '\u{FF1B}', '\u{61B}']) || from.contains([':', ';']) { bad.push(format!("{language}: a colon or a semicolon: {to}")); }
                 if from.matches("{}").count() != to.matches("{}").count() { bad.push(format!("{language}: other {{}}: {to}")); }
+                // (Words taken over from another port of the owner's: five lists said PS4 for this game's own look, 2026-12-28.)
+                if to.contains("PS4") || from.contains("PS4") { bad.push(format!("{language}: another console: {to}")); }
                 // (A sentence stays one, in the language's own signs; Thai has none.)
                 let ends = |t: &str, l: [char; 3]| t.ends_with(l) && !t.ends_with("...");
                 let (stop, asks) = (['.', '\u{3002}', '.'], ['?', '\u{FF1F}', '\u{61F}']);

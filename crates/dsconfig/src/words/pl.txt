@@ -1,5 +1,5 @@
 # The port's own texts, a line each, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, and tools/words.py looks for texts that aren't in it).
-# Short, without colons and semicolons, and like any PC game's, in every language. {} stands for what changes: a number, a name, a time, a folder. (Whatever another port of the owner's says too is worded as there.)
+# Short, without colons and semicolons, and like any PC game's, in every language. {} stands for what changes: a number, a name, a time, a folder.
 
 # Pages, in the game and in the launcher
 Settings of the PC version.	Ustawienia wersji PC.
@@ -262,8 +262,8 @@ Borderless	Okno bez ramki
 Fullscreen	Pełny ekran
 Full Width	Pełna szerokość
 Original (PS5)	Jak na PS5
-{} (Original)	{} (PS4)
-{} % (Original)	{} % (PS4)
+{} (Original)	{} (PS5)
+{} % (Original)	{} % (PS5)
 {} % (Supersampling)	{} % (supersampling)
 {} % (Native)	{} % (natywna)
 Visual Mode	Tryb grafiki
