@@ -1,5 +1,5 @@
-//! What the launcher knows and does, and its pages: tabs, the page's controls, a line that says what there is to say, and the buttons every page has. Pages, names, texts and what each of them does are those of
-//! another port of the owner's launcher, which their other ports take over (2026-12-28, docs/PROVENANCE.md); what this port does besides, such as archives of the game, stands among them. Everything it changes is
+//! What the launcher knows and does, and its pages: tabs, the page's controls, a line that says what there is to say, and the buttons every page has. Pages, names, texts and what each of them does are those
+//! the launchers of all the owner's ports have (2026-12-28, docs/PROVENANCE.md); what this port does besides, such as archives of the game, stands among them. Everything it changes is
 //! in the files the game reads itself, in the game's own form (`dsconfig`); what the game changes while it runs is read again.
 
 use crate::carry::{self, Carried};

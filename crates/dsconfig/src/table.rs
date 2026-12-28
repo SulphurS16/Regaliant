@@ -1,7 +1,7 @@
 //! Every PC setting once, for the pages in the game's menus (the runtime's `pcsettings`) and for the launcher: its name in pcsettings.txt (`Setting_PC_<id>`), what the
 //! player reads of it, what it can be set to and what it is at first; and the pages they stand on, the same in both.
 //!
-//! Pages, their order, names, help and what the settings can be are those of another port of the owner's, which their other ports take over (2026-12-28); what this port alone has stands among them. All of it is
+//! Pages, their order, names, help and what the settings can be are those all of the owner's ports have (2026-12-28); what this port alone has stands among them. All of it is
 //! short, without colons and semicolons, in every language, and reads like any PC game's settings (a test holds them to what can be counted). What the game has a setting for on a page of its own (HDR, Motion Blur,
 //! Film Grain, the volumes, the controller's sounds, the languages) has none here.
 
