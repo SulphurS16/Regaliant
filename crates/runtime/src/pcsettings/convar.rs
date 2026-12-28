@@ -52,6 +52,7 @@ pub const VARS: &[Var] = &[
     v("r_aaHistorySharpeningStrength", 0x2424018, 0x2f0e0b8, Kind::Float),
     // Motion blur: whether there is any, and the exposure in seconds, from the least (the title's own Motion Blur at 0) to the most (at 1).
     v("r_motionBlurEnable", 0x2407bb6, 0x2f0cfe8, Kind::Bool),
+    v("r_motionBlurAmount", 0x2451804, 0x2f0d0d8, Kind::Float),
     v("r_motionBlurExposureMin", 0x241132a, 0x2f0d1d8, Kind::Float),
     v("r_motionBlurExposureMax", 0x24c5c9d, 0x2f0d2d8, Kind::Float),
     // Fractured Mode's mirrored world (an enum: off 0, on 1, the controls alone 2): the pad's reader (0xb933a0) turns both sticks round by it, the last step the picture.
@@ -106,6 +107,8 @@ pub const VARS: &[Var] = &[
     // eboot+0x95ec9a and +0x95ed37).
     v("particleRibbonTessDensity", 0x242dc91, 0x2f26fa8, Kind::Float),
     v("particleRibbonTessLimit", 0x23ebafa, 0x2f270a8, Kind::Int),
+    // Where the sounds of the controller's speaker go, an enum of a byte: EPadSpeakerDest::Main 0, Controller 1, Both 2 (the title's Controller Audio Output).
+    v("sound_screamPadSpeakerDest", 0x23e0d24, 0x2f07648, Kind::Bool),
 ];
 
 const VALUE: u64 = 0x68;
@@ -193,6 +196,31 @@ fn index(name: &str) -> Option<usize> {
 
 pub fn float(v: f32) -> u32 {
     v.to_bits()
+}
+
+/// A variable's value as it is. None: the title hasn't built it yet, or it isn't there.
+pub fn now(name: &str) -> Option<u32> {
+    let i = index(name)?;
+    let base = BASE.load(Ordering::Relaxed);
+    let obj = base + VARS[i].obj;
+    // SAFETY: the title's object, looked at by its name at the start.
+    (base != 0 && OK[i].load(Ordering::Relaxed) && unsafe { (obj as *const u64).read_volatile() } != 0).then(|| unsafe {
+        let (own, storage) = fields(base, obj);
+        read(VARS[i].kind, storage.unwrap_or(own))
+    })
+}
+/// Writes one once, as the title's own setting would: it stays the title's to change and to keep.
+pub fn put(name: &str, bits: u32) {
+    let (Some(i), Some(_)) = (index(name), now(name)) else { return };
+    let obj = BASE.load(Ordering::Relaxed) + VARS[i].obj;
+    // SAFETY: as above.
+    unsafe {
+        let (own, storage) = fields(BASE.load(Ordering::Relaxed), obj);
+        write(VARS[i].kind, own, bits);
+        if let Some(s) = storage {
+            write(VARS[i].kind, s, bits);
+        }
+    }
 }
 
 /// Sets the wanted value of a variable (`None`: the title's own); applied at the next `tick`.

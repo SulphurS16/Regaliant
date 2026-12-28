@@ -37,6 +37,8 @@ fn is_demons_souls(card: &Card) -> bool {
 }
 /// The one version the port supports.
 pub const VERSION: &str = "01.007.000";
+/// How a player knows it.
+pub const CALLED: &str = "1.07";
 /// The application folder's usual name (Europe's release).
 pub const APP_DIR: &str = "PPSA01341-app0";
 /// The decrypted executable this port was made and tested with (SHA-256).
@@ -91,18 +93,18 @@ pub enum Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Problem::NotFound => write!(f, "The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys."),
+            Problem::NotFound => write!(f, "The game isn't in this folder."),
             Problem::NotFoundInArchive => write!(f, "The game isn't in this archive. It must hold eboot.bin and sce_sys."),
             Problem::Archive(_) => write!(f, "The archive can't be read. It may be damaged."),
-            Problem::OtherGame(id) => write!(f, "This is another game, {id}. The port needs Demon's Souls for PS5."),
-            Problem::Version(v) => write!(f, "This is version {v}. Put the update {VERSION} into this folder or into one beside it."),
+            Problem::OtherGame(id) => write!(f, "This is {id}. The port needs Demon's Souls."),
+            Problem::Version(_) => write!(f, "Update {CALLED} is missing. Put it in the game's folder or beside it."),
             Problem::Param(_) => write!(f, "{} can't be read. Copy it again.", "sce_sys\\param.json"),
             Problem::NoExecutable => write!(f, "{} is missing.", "eboot.bin"),
             Problem::Encrypted => write!(f, "{} is still encrypted. The port needs decrypted files.", "eboot.bin"),
             Problem::NoModule(m) => write!(f, "{m} is missing."),
             Problem::EncryptedModule(m) => write!(f, "{m} is still encrypted. The port needs decrypted files."),
             Problem::Unusable(file, _) => write!(f, "{file} can't be read. Copy it again."),
-            Problem::MissingData(d) => write!(f, "The folder {d} is missing. The game's files aren't complete."),
+            Problem::MissingData(d) => write!(f, "{d} is missing."),
         }
     }
 }
@@ -242,10 +244,12 @@ fn card(src: &Source) -> Result<Card, Problem> {
     Ok(Card { id: get("titleId").ok_or_else(|| Problem::Param("no titleId".into()))?, version: get("contentVersion").ok_or_else(|| Problem::Param("no contentVersion".into()))?, name })
 }
 
-/// The game's own number for the list of languages it offers (`userDefinedParam1`; `words::offered`). 0: none said.
-pub fn region(src: &Source) -> u32 {
-    let v = src.read("sce_sys/param.json").ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok());
-    v.and_then(|v| v.get("userDefinedParam1")?.as_u64()).map_or(0, |n| n as u32)
+/// The languages a copy has the texts and the voices of, by the game's numbers for them (`table::LANGUAGES`).
+pub fn languages(src: &Source) -> (Vec<u32>, Vec<u32>) {
+    use crate::table::LANGUAGES;
+    let texts = LANGUAGES.iter().filter(|l| src.is_file(&format!("text/common/_cmn/ui.{}.ctxt", l.code)));
+    let voices = LANGUAGES.iter().filter(|l| l.voices.is_some_and(|v| src.is_dir(&format!("sound/streams/02_dialogue/{v}"))));
+    (texts.map(|l| l.number).collect(), voices.map(|l| l.number).collect())
 }
 
 /// Checks the game folder at or under `dir`, or the archive `dir` (`.zar`).

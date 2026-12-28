@@ -3,6 +3,8 @@
 //! keyboard or controller each do for all of it. (Laid out, and in large parts made, as the launcher of the owner's other ports: docs/PROVENANCE.md.)
 //!
 //!   regaliant-launcher                     the window
+//!   regaliant-launcher --play              the same, as if Play had been pressed (the game's program opens it so when it was started by itself and isn't prepared yet)
+//!   regaliant-launcher --fetch-dlss        without a window: fetches NVIDIA's files for DLSS, for the game's own page (`dlss::for_the_game`)
 //!   regaliant-launcher --after-update PID  the same, started by an update: the launcher of that process waits until the window is there
 //!   regaliant-launcher --script FILE       for tests, without a window: see `script`
 //!
@@ -59,6 +61,9 @@ fn main() {
     if let Some(file) = after("--script") {
         return script(own, Path::new(file));
     }
+    if args.iter().any(|a| a == "--fetch-dlss") {
+        return dlss::for_the_game(&Paths::current());
+    }
     let quiet = std::env::var("DS_WINDOW_BEHIND").is_ok_and(|v| v.trim() == "1");
     let update = after("--after-update").and_then(|p| p.parse().ok());
     // (One launcher at a time: a second start brings the first one to the front. One that an update started comes up beside the one that started it.)
@@ -68,7 +73,7 @@ fn main() {
     // (What a version unzipped into a new folder takes over from the one before it, before anything of its own is written.)
     let (paths, carried) = carry::here(Paths::current(), update.is_some());
     dsconfig::words::speak(dsconfig::words::reader(&paths));
-    match window(&own, &paths, carried, quiet, update) {
+    match window(&own, &paths, carried, quiet, update, args.iter().any(|a| a == "--play")) {
         Ok(true) => update::start_again(&paths),
         Ok(false) => {}
         Err(e) => {
@@ -205,7 +210,7 @@ impl Catch {
 }
 
 /// The launcher's window, until it is closed. Whether the launcher that is in place now is to be started again.
-fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, update: Option<u32>) -> Result<bool, String> {
+fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, update: Option<u32>, play: bool) -> Result<bool, String> {
     let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut folders = vec![beside.clone()];
     folders.extend(paths.root.iter().map(|d| d.join("local-data").join("sdl3").join("out")));
@@ -232,8 +237,12 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
     let waker = w.waker();
     bindings::know_keyboard();
     let mut app = App::new(paths.clone(), carried, own.to_path_buf(), Work::new(Arc::new(move || waker.wake())));
+    if play {
+        app.to_play();
+    }
     let mut pads = if quiet { None } else { Pads::start(s, true, None).ok() };
-    let fonts = font::best(dsconfig::words::spoken());
+    let mut spoken = dsconfig::words::spoken();
+    let mut fonts = font::best(spoken);
     let mut paper = Paper::new(1, 1);
     let mut stay = Stay::default();
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
@@ -382,6 +391,11 @@ fn window(own: &Path, paths: &Paths, carried: carry::Carried, quiet: bool, updat
             dirty = true;
         }
         dirty |= app.busy();
+        // (Another language may need other letters.)
+        if dsconfig::words::spoken() != spoken {
+            spoken = dsconfig::words::spoken();
+            fonts = font::best(spoken);
+        }
         if leaves.is_some_and(|l| l.elapsed() > Duration::from_secs(10)) {
             (leaves, hidden) = (None, true);
             w.hide();

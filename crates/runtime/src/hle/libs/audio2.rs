@@ -101,12 +101,10 @@ const PORT_HAPTICS: u16 = 6;
 /// speaker, personal, aux and vibration (an interface fact, PROVENANCE.md); measured, a mono
 /// layer of its own at 0.5-16 kHz with hits, attacks and rolls (FINDINGS.md 2026-11-06 night,
 /// 2026-11-13). On the console it plays from the controller, never in the TV's or a headset's
-/// sound, so it is left out of the output unless `PAD_SPEAKER` (the PC setting Controller
-/// Speaker Sounds; it was mixed in, centred, until 2026-11-13).
+/// sound, so it is left out of the output. (Who wants it there has the game's own Controller
+/// Audio Output, which sends it to the main sound itself. It was mixed in, centred, until
+/// 2026-11-13, and by a setting of the port's until 2026-12-28.)
 const PORT_PAD_SPEAKER: u16 = 3;
-
-/// Whether the pad speaker's sound is mixed into the output (`PORT_PAD_SPEAKER`).
-pub static PAD_SPEAKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One grain of the haptics port: its RMS per side to the controller's motors.
 unsafe fn haptics(p: &Port, n: usize) {
@@ -841,7 +839,7 @@ sysv! {
                     haptics(p, n);
                     continue;
                 }
-                if p.port_type == PORT_PAD_SPEAKER && !PAD_SPEAKER.load(Ordering::Relaxed) {
+                if p.port_type == PORT_PAD_SPEAKER {
                     continue;
                 }
                 if !(ambi_decode() && ambi_channel(p).is_some()) {

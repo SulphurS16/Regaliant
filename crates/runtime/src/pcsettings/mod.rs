@@ -68,6 +68,8 @@ pub enum ItemKind {
     /// The Quality Preset (`presets`): Custom and the presets as options (live: the preset the
     /// settings match; a change sets its settings).
     Preset(Vec<String>),
+    /// Kept in the file and no row of the port's pages: the languages, which the game has a page for (`languages`).
+    Kept,
 }
 
 /// What a setting offers in this session: the numbers it is kept as (a share as a float's bits), and what the player reads of each. Made when the game's menu asks for it
@@ -86,7 +88,7 @@ pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
         }
         Kind::Choice(l, at) => table::offered(l, now.unwrap_or(at)),
         Kind::Share(l, at) => table::shares(l, now.map_or(at as f32 / 100.0, f32::from_bits)).into_iter().map(|(v, n)| (v.to_bits(), n)).collect(),
-        Kind::AntiAliasing => aa_list().iter().map(|(c, n)| (*c, n.to_string())).collect(),
+        Kind::Upscaling => upscalers().iter().map(|(c, n)| (*c, n.to_string())).collect(),
         _ => Vec::new(),
     };
     if d.id == "FrameLimit"
@@ -96,7 +98,7 @@ pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
     }
     let l: List = l.leak();
     // (While the menus are only looked at by the port itself, before there is a graphics card, nothing is kept.)
-    if d.id == "LowLatency" || d.kind == Kind::AntiAliasing {
+    if d.id == "LowLatency" || d.kind == Kind::Upscaling {
         if crate::render::gpu().is_none() {
             return l;
         }
@@ -122,7 +124,7 @@ impl Item {
             ItemKind::Number { min, max, .. } => (*min..=*max).map(|n| (self.text_key(&format!("_{n}")), Some(n.to_string()))).collect(),
             ItemKind::Status(_) => vec![("PC_TROPHY_LOCKED".into(), t("Locked")), ("PC_TROPHY_UNLOCKED".into(), t("Unlocked"))],
             ItemKind::Count(g, all) => (0..=*all).map(|k| (format!("PC_TROPHY_COUNT_{g}_{k}"), Some(format!("{k} / {all}")))).collect(),
-            ItemKind::Binding(_) => bindings::inputs().iter().enumerate().map(|(n, i)| (format!("PC_INPUT_{n}"), Some(bindings::label(*i, language)))).chain(std::iter::once(("PC_INPUT_PRESS".to_string(), t("Press a key...")))).collect(),
+            ItemKind::Binding(_) => bindings::inputs().iter().enumerate().map(|(n, i)| (format!("PC_INPUT_{n}"), Some(bindings::label(*i, language)))).chain(std::iter::once(("PC_INPUT_PRESS".to_string(), t("Press a key")))).collect(),
             ItemKind::PadBinding(_) => bindings::pad_options(language).into_iter().enumerate().map(|(n, label)| (format!("PC_PAD_{n}"), Some(label))).collect(),
             ItemKind::AudioDevice => std::iter::once(("PC_AUDIODEVICE_0".to_string(), t("Automatic")))
                 .chain(crate::audio::output_devices().iter().enumerate().map(|(k, (_, name))| {
@@ -140,6 +142,7 @@ impl Item {
                 };
                 opts.iter().enumerate().map(|(n, o)| (self.text_key(&format!("_{n}")), t(o))).collect()
             }
+            ItemKind::Kept => Vec::new(),
         }
     }
     fn def(&self) -> store::Def {
@@ -161,6 +164,7 @@ impl Item {
             ItemKind::AudioDevice => (store::Kind::Int, 0, Some(store::Live::AudioDevice)),
             ItemKind::Display(k) => (store::Kind::Int, 0, Some(store::Live::Display(*k))),
             ItemKind::Preset(_) => (store::Kind::Int, presets::DEFAULT, Some(store::Live::Preset)),
+            ItemKind::Kept => (store::Kind::Int, 0, None),
         };
         store::Def { name: self.key(), kind, default, live }
     }
@@ -184,13 +188,14 @@ impl Item {
                 _ => crate::display::refresh_options().len(),
             } as u32, 0),
             ItemKind::Preset(opts) => (opts.len() as u32, presets::DEFAULT),
+            ItemKind::Kept => (0, 0),
         }
     }
 }
 
 pub use dsconfig::settings::SHARPNESS;
-/// Menu & HUD Size's percentages, by its numbers.
-pub const UI_SIZES: [u32; 4] = [100, 90, 80, 70];
+/// Menu Size's and HUD Size's percentages, by their numbers.
+pub const UI_SIZES: [u32; 6] = [100, 90, 80, 70, 60, 50];
 
 /// The rows the PC tab's page shows. More are reached but never drawn: the four list openers were on 2026-11-13, Save and Quit to
 /// Desktop on 2026-12-24.
@@ -202,7 +207,8 @@ fn item(id: &str) -> Item {
     let d = table::def(id).unwrap_or_else(|| panic!("no PC setting {id}"));
     let kind = match d.kind {
         Kind::Toggle(on) => ItemKind::Toggle(on),
-        Kind::Choice(..) | Kind::Share(..) | Kind::AntiAliasing => ItemKind::Offered(d),
+        Kind::Choice(..) | Kind::Share(..) | Kind::Upscaling => ItemKind::Offered(d),
+        Kind::Language(_) => ItemKind::Kept,
         Kind::Number(min, max, default) => ItemKind::Number { min, max, default },
         Kind::Preset => ItemKind::Preset(table::PRESET_NAMES.map(String::from).to_vec()),
         Kind::Monitor => ItemKind::Display(0),
@@ -235,8 +241,6 @@ pub const GEOMETRY_DETAIL: [Option<(f32, f32, f32)>; 6] =
     [None, Some((5.0, 9.0, 0.05)), Some((8.0, 12.0, 0.04)), Some((13.0, 13.0, 0.04)), Some((18.0, 15.0, 0.02)), Some((24.0, 18.0, 0.015))];
 /// Shadow Quality's points a side of each of the sun's shadow maps, by its numbers (the title's own 1024).
 pub const SHADOW_SIZES: [u32; 4] = [1024, 512, 2048, 4096];
-/// The share of the game's own Motion Blur that is left, by the setting's numbers (None: all of it).
-pub const BLUR_LEFT: [Option<f32>; 5] = [None, Some(0.25), Some(0.0), Some(0.5), Some(0.75)];
 
 /// So many frames a second at most: 60 the title's own way, 0 as the display shows them, `u32::MAX` none. `aside`: it doesn't hold now.
 fn set_limit(fps: u32, aside: bool) {
@@ -282,7 +286,6 @@ pub fn apply() {
     let chosen = |id: &str| get(id).and_then(|v| table::stands_for(id, v));
     crate::camhook::choose(chosen("FieldOfView"), chosen("CameraDistance"));
     prompts::MODE.store(get("ButtonPrompts").unwrap_or(0).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
-    MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(BLUR_LEFT.len() as u32 - 1) as u8, std::sync::atomic::Ordering::Relaxed);
     crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);
     let geo = GEOMETRY_DETAIL.get(get("GeometryDetail").unwrap_or(0) as usize).copied().flatten();
     convar::want("r_tessellationDensity", geo.map(|g| convar::float(g.0)));
@@ -297,21 +300,22 @@ pub fn apply() {
     crate::dispmode::SHADOWS.store(SHADOW_SIZES.get(get("ShadowQuality").unwrap_or(0) as usize).copied().unwrap_or(1024), std::sync::atomic::Ordering::Relaxed);
     // Detail Distance: the picture's height by which the title picks how detailed a model is and how small a thing may be to be drawn at all: 1080 lines on the PS5, however large it draws.
     convar::want("r_forceViewportHeightForPixelSizeCalc", get("DetailDistance").filter(|p| *p != 100).map(|p| 1080 * p / 100));
-    // Anti-Aliasing by its code: the title's TAA, Off (r_aaMethod: EAAMethods::Off 0, TAA 1), or
-    // an upscaler in the TAA's place (the TAA stays on: its dispatch is what they replace, its
-    // jitter what they need). The upscaler stays chosen while it is not ready yet: these settings
-    // are first applied at the start, before the device that readies XeSS and FSR, and DLSS on a
-    // thread of its own a second or so after it; the title's TAA runs until then, and for good if
-    // it never is (`upscale::active`). Until 0.1.6 a code whose upscaler was not ready fell back to
-    // the TAA here, which at the start it always was: a saved DLSS, FSR or XeSS never took effect
-    // after a restart, while the menu still showed it (players' "DLSS not working", 2026-11-25).
-    let aa = get("AntiAliasing").unwrap_or(AA_TAA);
-    convar::want("r_aaMethod", (aa == AA_OFF).then_some(0));
+    // Upscaling by its code: an upscaler in the title's TAA's place (the TAA stays on: its dispatch is what they replace, its jitter what they need). It stays chosen while it is not ready yet: these settings
+    // are first applied at the start, before the device that readies XeSS and FSR, and DLSS on a thread of its own a second or so after it; the title's TAA runs until then, and for good if it never is
+    // (`upscale::active`). Until 0.1.6 a code whose upscaler was not ready fell back to the TAA here, which at the start it always was: a saved DLSS, FSR or XeSS never took effect after a restart, while the
+    // menu still showed it (players' "DLSS not working", 2026-11-25).
+    // (One that isn't here, as DLSS without NVIDIA's file: AMD's, which every card can do, stands in for it.)
+    let maker = match get("Upscaling").unwrap_or(0) {
+        m if m >= DLSS && !runs(m) => if runs(FSR) { FSR } else { 0 },
+        m => m,
+    };
+    // Without one Anti-Aliasing says whether there is any (r_aaMethod: EAAMethods::Off 0, TAA 1).
+    convar::want("r_aaMethod", (maker < DLSS && get("Smoothing") == Some(0)).then_some(0));
     // (`DS_UPSCALER` decides in development runs.)
-    if std::env::var_os("DS_UPSCALER").is_none() { crate::render::chosen::choose(match aa {
-        AA_DLSS => "dlss",
-        AA_FSR => "fsr",
-        AA_XESS => "xess",
+    if std::env::var_os("DS_UPSCALER").is_none() { crate::render::chosen::choose(match maker {
+        DLSS => "dlss",
+        FSR => "fsr",
+        XESS => "xess",
         _ => "off",
     }); }
     // (Not waited for: an emptied draw draws nothing, and the title's jobs stopped for the counts
@@ -329,7 +333,6 @@ pub fn apply() {
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
     convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));
     crate::hle::libs::audio2::OUTPUT_CHOICE.store(get("AudioOutput").unwrap_or(0).min(5), std::sync::atomic::Ordering::Relaxed);
-    crate::hle::libs::audio2::PAD_SPEAKER.store(get("PadSpeaker") == Some(1), std::sync::atomic::Ordering::Relaxed);
     crate::background::MUTE.store(get("MuteBackground") == Some(1), std::sync::atomic::Ordering::Relaxed);
     crate::background::PAUSE.store(get("PauseBackground") == Some(1), std::sync::atomic::Ordering::Relaxed);
     // Frame Rate Limit: 30 FPS (`tune frame_cap` 30), 60 FPS (the original's: the title flips at
@@ -358,11 +361,14 @@ pub fn apply() {
             crate::host::window::reapply_mode();
         }
     }
-    UI_SIZE.store(UI_SIZES.get(get("UiSize").unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
-    // Render Scale: percent of the screen's size, or (`table::OWN_SIZE`) the title's own for its Visual Mode. While DLSS, FSR or XeSS replaces the TAA they bring that up to the screen's
-    // (`dispmode::tick`).
-    crate::dispmode::SCALE_PCT.store(get("Scale").unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
-    crate::render::present::V_SYNC.store(get("VSync").unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    for (at, id) in UI_SIZE.iter().zip(["HudSize", "UiSize"]) {
+        at.store(UI_SIZES.get(get(id).unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
+    }
+    // The picture's size in percent of the screen's: of an upscaler its quality's, which it brings up to the screen's, else Render Scale (`table::OWN_SIZE`: the title's own for its Visual Mode;
+    // `dispmode::tick`).
+    let percent = if maker >= DLSS { table::QUALITIES[(get("UpscalingQuality").unwrap_or(1) as usize).min(4)] } else { get("Scale").unwrap_or(100) };
+    crate::dispmode::SCALE_PCT.store(percent, std::sync::atomic::Ordering::Relaxed);
+    crate::render::present::V_SYNC.store(get("VSync").unwrap_or(2), std::sync::atomic::Ordering::Relaxed);
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     crate::render::between::choose(get("InBetweenFrames").unwrap_or(1));
     crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
@@ -380,69 +386,101 @@ pub fn apply() {
     }
 }
 
-/// Motion Blur (`MouseMotionBlur`), by its numbers: how much of the game's own is left (`BLUR_LEFT`); none at first. (At the game's own a mouse
-/// turn of 1,500 counts a second kept 10% of a still frame's detail, a tenth of the blur 49%,
-/// none 54%; at 4,000 a second 9%, 16% and 63%: FINDINGS.md 2026-11-07.) With every device since
-/// 2026-11-13 night (the user: on by default with a controller too; mouse and keyboard only before).
-pub static MOUSE_BLUR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-/// Each flip (the vblank thread, before `convar::tick`): the game's motion blur scaled by the
-/// port's Motion Blur, whatever the device in use.
-pub fn mouse_blur_tick() {
+/// Each flip (the vblank thread, before `convar::tick`): at 0 the game's own Motion Blur is none at all. (Its own amount at 0 is no picture without blur: its exposure is a hundredth of a second at the least, and a
+/// quick turn of the mouse smeared the picture by 150 pixels. Until 2026-12-28 the port had a setting of its own for that beside the game's.)
+pub fn motion_blur_tick() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
-    let state = MOUSE_BLUR.load(Relaxed);
-    if LAST.swap(state, Relaxed) == state {
+    let Some(amount) = convar::now("r_motionBlurAmount").map(f32::from_bits) else { return };
+    let none = amount < 0.005;
+    if LAST.swap(none as u8, Relaxed) != none as u8 {
+        convar::want("r_motionBlurEnable", none.then_some(0));
+        crate::info!("pc settings: the game's Motion Blur at {amount:.2}{}", if none { ", none at all" } else { "" });
+    }
+}
+
+/// What earlier versions of the port had settings for beside the game's own (`dsconfig::settings::Before`), until those have taken it over.
+static BEFORE: Mutex<Option<dsconfig::settings::Before>> = Mutex::new(None);
+/// What of the game's own was set from it, as it is now.
+static HANDED: Mutex<Option<f32>> = Mutex::new(None);
+
+/// At the entry of the title's function that hands its options to its menus (0xb4ec0): they have been read from what it kept, or are as they come. What the port had settings for until 2026-12-28 goes into them once,
+/// so that nobody's game looks or sounds otherwise after an update; a new player starts without motion blur, as before.
+pub extern "sysv64" fn published_hook(_regs: *const u64, _arg: u32) {
+    let Some(b) = *BEFORE.lock() else { return };
+    let mut handed = HANDED.lock();
+    if let Some(now) = convar::now("r_motionBlurAmount").map(f32::from_bits).filter(|v| *handed != Some(*v)) {
+        convar::put("r_motionBlurAmount", convar::float(now * b.blur));
+        *handed = Some(now * b.blur);
+    }
+    if !crate::languages::options_read() {
         return;
     }
-    let left = BLUR_LEFT.get(state as usize).copied().flatten();
-    // (The title's own amount at 0 is no picture without blur: its exposure is a hundredth of a second at the least, and a quick turn of the mouse smeared the picture by 150 pixels. Until 2026-12-27 that was
-    // what Off came to.)
-    convar::want("r_motionBlurEnable", (left == Some(0.0)).then_some(0));
-    for name in ["r_motionBlurExposureMin", "r_motionBlurExposureMax"] {
-        convar::want_scaled(name, left.filter(|k| *k > 0.0));
+    if b.sounds {
+        // (To the main speakers: the game's own Controller Audio Output.)
+        convar::put("sound_screamPadSpeakerDest", 0);
     }
-    crate::info!("pc settings: Motion Blur {}", left.map_or("as the game's setting".into(), |k| format!("{} % of the game's", k * 100.0)));
+    if b.no_hdr
+        && let Some(base) = crate::loader::main_module().map(|m| m.base)
+    {
+        // SAFETY: the title's own functions, on its own thread: its options, and the setter of its HDR switch.
+        unsafe {
+            let options: extern "sysv64" fn() -> u64 = std::mem::transmute(base + 0x445c70);
+            let hdr: extern "sysv64" fn(u64, u32) = std::mem::transmute(base + 0x450d40);
+            hdr(options(), 0);
+        }
+    }
+    crate::info!("pc settings: the game's own settings have what the port's were: motion blur times {}, HDR {}, the controller's sounds {}", b.blur, if b.no_hdr { "off" } else { "as it is" }, if b.sounds { "from the speakers" } else { "as they are" });
+    drop(handed);
+    handed_over();
+}
+fn handed_over() {
+    if BEFORE.lock().take().is_some() {
+        store::set_value(dsconfig::settings::TAKEN, 1);
+    }
 }
 
-/// The window mode the window opens with (the PC tab's; `None`: the window's own default).
-/// Anti-Aliasing codes (what pcsettings.txt keeps).
-pub const AA_TAA: u32 = 0;
-pub const AA_OFF: u32 = 1;
-pub const AA_DLSS: u32 = 2;
-pub const AA_FSR: u32 = 3;
-pub const AA_XESS: u32 = 4;
+/// Upscaling's codes (what pcsettings.txt keeps).
+pub const DLSS: u32 = 2;
+pub const FSR: u32 = 3;
+pub const XESS: u32 = 4;
 
-/// The Anti-Aliasing list of this session: the game's own, each upscaler ready when the menu is
-/// first made, and none (codes and names).
-pub fn aa_list() -> &'static [(u32, &'static str)] {
-    static L: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
-    L.get_or_init(|| {
-        let maker = |code: u32| match code {
-            AA_DLSS => Some("dlss"),
-            AA_FSR => Some("fsr"),
-            AA_XESS => Some("xess"),
-            _ => None,
-        };
-        let v: Vec<(u32, &'static str)> = table::AA.into_iter().filter(|(code, _)| maker(*code).is_none_or(|m| crate::render::upscale::offers(crate::render::chosen::Kind::parse(m)))).collect();
-        crate::info!("pc settings: Anti-Aliasing offers {}", v.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", "));
-        v
-    })
+/// Whether an upscaler can run here, by its code (0: none is asked for).
+fn runs(code: u32) -> bool {
+    let offers = |m: &str| crate::render::upscale::offers(crate::render::chosen::Kind::parse(m));
+    match code {
+        DLSS => offers("dlss"),
+        FSR => offers("fsr"),
+        XESS => offers("xess"),
+        _ => true,
+    }
+}
+/// Upscaling's list: none, and each maker's that can run here (codes and names). DLSS stands there on every card that can do it, with NVIDIA's file for it or without: whoever chooses it then is asked whether to
+/// fetch that (`crate::fetch`).
+pub fn upscalers() -> Vec<(u32, &'static str)> {
+    let l: Vec<(u32, &'static str)> = table::UPSCALERS.into_iter().filter(|(c, _)| runs(*c) || *c == DLSS && crate::render::upscale::lacks_the_file()).collect();
+    if crate::render::gpu().is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::info!("pc settings: Upscaling offers {}", l.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", ")));
+    }
+    l
 }
 
-/// HDR output allowed (the PC tab's HDR: Automatic): the title is told the output is HDR while
-/// Windows' HDR is on for the window's monitor.
+/// Whether the title is told that the screen shows HDR while Windows' HDR is on there: always but in safe mode (an HDR swapchain is the display path most likely to differ between drivers). Whether it uses that is
+/// its own switch's, on its Display Adjustment page.
 pub fn hdr_allowed() -> bool {
-    store::value("Setting_PC_HdrOutput").unwrap_or(0) == 0
+    !SAFE.load(std::sync::atomic::Ordering::Relaxed)
 }
+static SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The menu and HUD size factor (the PC tab's Menu & HUD Size; 1.0: the original's).
+/// How large the interface is drawn (1.0: the original's): Menu Size while a menu is open or on its way, else HUD Size.
 pub fn ui_size() -> f32 {
-    UI_SIZE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+    let [hud, menu] = [0, 1].map(|k: usize| UI_SIZE[k].load(std::sync::atomic::Ordering::Relaxed));
+    (if hud == menu || !crate::uistate::menus() { hud } else { menu }) as f32 / 100.0
 }
 
-/// The size now, in percent (`apply`; read for each picture of the interface, `render::upscale`).
-static UI_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// The sizes now, in percent, the HUD's and the menus' (`apply`; read for each picture of the interface, `render::upscale`).
+static UI_SIZE: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(100) }; 2];
 
 /// The display safe area for the PC tab's HUD Margin (None: the whole screen).
 pub fn safe_area() -> Option<f32> {
@@ -465,21 +503,10 @@ fn hud_area_fraction() -> Option<f32> {
     (a > 0.0 && k < 0.99).then_some(k)
 }
 
-/// The region value the game reads as `userDefinedParam1` once at boot (its release's own from
-/// param.json, `own`: 2 in the European release), which picks the language list of its Language
-/// settings (issue #29, each value's list read in its menu on 2026-12-01): 1 English, French,
-/// Portuguese (Brazil), Spanish (Latin America); 2 English (UK) and 14 European languages and
-/// Arabic; 3 English (UK), Japanese; 4 English (UK), Thai, Korean, Simplified and Traditional
-/// Chinese. The PC tab's Language Region chooses one (Game's Own: the release's).
-/// `DS_APP_PARAM1=<n>` (a test) answers n.
+/// The region value the game reads as `userDefinedParam1` once at boot (its release's own from param.json, `own`: 2 in the European release), which picks what it offers and where it goes online. (The languages
+/// of all of them are offered whatever it is, `languages`; until 2026-12-28 a setting of the port's answered another region's.) `DS_APP_PARAM1=<n>` (a test) answers n.
 pub fn region_param(own: i32) -> i32 {
-    if let Some(v) = std::env::var("DS_APP_PARAM1").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        return v;
-    }
-    match store::value("Setting_PC_LanguageRegion") {
-        Some(v @ 1..=4) => v as i32,
-        _ => own,
-    }
+    std::env::var("DS_APP_PARAM1").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(own)
 }
 
 /// The PC tab's Window Mode (0 windowed, 1 borderless, 2 exclusive fullscreen).
@@ -496,7 +523,7 @@ pub fn state_report() {
     let up = crate::render::chosen::choice();
     let lines = [
         format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::host::window::window_mode()),
-        format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
+        format!("HDR allowed {}, output range {}", hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("Scale {} (upscaler in use {}, output {:?}, render {:?})", v("Scale"), crate::render::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
         format!("VSync {}, InBetweenFrames {}, FrameGeneration {}", v("VSync"), v("InBetweenFrames"), v("FrameGeneration")),
@@ -509,15 +536,14 @@ pub fn state_report() {
         format!("ShadowQuality {} ({} points), ShadowDistance {}, DetailDistance {}", v("ShadowQuality"), crate::dispmode::SHADOWS.load(Relaxed), v("ShadowDistance"), v("DetailDistance")),
         format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::render::ANISO.load(Relaxed)),
         format!("TextureDetail {}", v("TextureDetail")),
-        format!("AntiAliasing {} (upscaler {up:?})", v("AntiAliasing")),
+        format!("Upscaling {}, UpscalingQuality {}, Smoothing {} (upscaler {up:?})", v("Upscaling"), v("UpscalingQuality"), v("Smoothing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameLimit {} (frame cap {}, uncapped {})", v("FrameLimit"), crate::host::tune::frame_cap(), crate::host::tune::uncapped()),
-        format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
         format!("PerfOverlay {} ({})", v("PerfOverlay"), crate::perfhud::status()),
-        format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
+        format!("UiSize {}, HudSize {} (scale {:.2})", v("UiSize"), v("HudSize"), ui_size()),
         format!("HudMargin {} (safe area {:?}), HudArea {} (fraction {:?})", v("HudMargin"), safe_area(), v("HudArea"), hud_area_fraction()),
         format!("ButtonPrompts {} (in effect {})", v("ButtonPrompts"), prompts::MODE.load(Relaxed)),
-        format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {} / LanguageRegion {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves"), v("LanguageRegion")),
+        format!("SkipIntro {} / SaveFolder {} / ImportSaves {} / Language {}, Subtitles {}, Voices {}", v("SkipIntro"), v("SaveFolder"), v("ImportSaves"), v("Language"), v("Subtitles"), v("Voices")),
     ];
     crate::info!("pc settings: state: {}", lines.join("; "));
     convar::report();
@@ -611,6 +637,9 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     defs.extend(all_items().iter().map(Item::def));
     defs.extend(binding_items().iter().map(Item::def));
     defs.extend(pad_binding_items().iter().map(Item::def));
+    // Whether a setting does anything as the others are: greyed out otherwise (`table::idle`).
+    defs.extend(table::IDLE.map(|id| store::Def { name: works(id), kind: store::Kind::Int, default: 0, live: Some(store::Live::Works(id)) }));
+    defs.push(store::Def { name: dsconfig::settings::TAKEN.into(), kind: store::Kind::Int, default: 0, live: None });
     // The achievement pop-up's (`popup`, `hud`).
     defs.push(store::Def { name: popup::SETTING.into(), kind: store::Kind::Int, default: 0, live: Some(store::Live::Popup) });
     defs.push(store::Def { name: popup::NAME_SETTING.into(), kind: store::Kind::Int, default: 0, live: Some(store::Live::PopupName) });
@@ -618,14 +647,24 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     for (w, name) in [prompts::SHOWN_PS, prompts::SHOWN_NOT_KB, prompts::SHOWN_NOT_XB, prompts::SHOWN_KB, prompts::SHOWN_XB].into_iter().enumerate() {
         defs.push(store::Def { name: name.into(), kind: store::Kind::Int, default: 0, live: Some(store::Live::Prompts(w as u8)) });
     }
+    SAFE.store(safe, Ordering::Relaxed);
     if safe {
-        // (HDR off besides the defaults: an HDR swapchain is the display path most likely to
-        // differ between drivers.)
-        store::init_session(defs, &[("Setting_PC_HdrOutput", 1), ("Setting_PC_WindowMode", 0)]);
+        store::init_session(defs, &[("Setting_PC_WindowMode", 0)]);
     } else {
+        *BEFORE.lock() = dsconfig::settings::before(&files::read_text(&path).ok().flatten().unwrap_or_default());
         store::init(path, defs);
     }
     apply();
+}
+
+/// The name of the menu's question whether a setting does anything now.
+fn works(id: &str) -> String {
+    format!("Setting_PC_Works_{id}")
+}
+/// The answer (`store::Live::Works`).
+pub fn does(id: &str) -> bool {
+    let (w, h) = crate::dispmode::output_size();
+    table::idle(id, |id| store::value(&format!("Setting_PC_{id}")).unwrap_or(0), crate::display::monitor_options().len().saturating_sub(1), w as f32 / h.max(1) as f32 > 1.8).is_none()
 }
 
 /// The settings the title reported changed (hash -> the value's 32 bits), latest first seen.
@@ -664,6 +703,10 @@ pub extern "sysv64" fn changed_hook(regs: *const u64, _arg: u32) {
     }
     let hash = unsafe { ((rec + 8) as *const u32).read_volatile() };
     let value = unsafe { ((rec + 0x10) as *const u32).read_volatile() };
+    if hash == setting_hash("Setting_MotionBlur") {
+        // (The player's own hand: nothing goes over that any more.)
+        handed_over();
+    }
     let n = CHANGES.fetch_add(1, Ordering::Relaxed);
     let prev = CHANGED.lock().get_or_insert_with(Default::default).insert(hash, value);
     if n < 400 && prev != Some(value) {
@@ -904,6 +947,20 @@ fn build_item_with(f: &mut cgpr::File, template: &cgpr::Entity, t: &Template, it
     if !edited {
         return Err(format!("{}: no data source in the copy", item.id));
     }
+    // One that can do nothing is grey then, as the title's own are.
+    if table::IDLE.contains(&item.id.as_str()) {
+        let made = greying(f).and_then(|(cat, mut p)| match p.value.replace_str(b"Setting_ShowSubtitles", works(&item.id).as_bytes()) {
+            1 => Ok(cgpr::Component { cat, payload: p.ser() }),
+            n => Err(format!("a condition with {n} settings")),
+        });
+        match made {
+            Ok(c) => {
+                f.comps.push(c);
+                e.comps.push((cgpr::salted(&e.guid, &cgpr::salt("PCWorks")), (f.comps.len() - 1) as u32));
+            }
+            Err(e) => crate::warn!("pc settings: {} is never grey ({e})", item.id),
+        }
+    }
     // Nothing of the template's own key or text may remain in the copy.
     for &i in &used {
         let pl = &f.comps[i as usize].payload;
@@ -914,6 +971,17 @@ fn build_item_with(f: &mut cgpr::File, template: &cgpr::Entity, t: &Template, it
         }
     }
     Ok(e)
+}
+
+/// What greys out a row while a setting is off: the condition the LANGUAGE page has on the subtitles' backing, by the switch for the subtitles.
+fn greying(f: &cgpr::File) -> Result<(u32, Payload), String> {
+    let page = f.roots.iter().find_map(|r| r.find("SubtitlesBacking")).ok_or("no subtitles' backing")?;
+    let i = page.comps.iter().map(|(_, i)| *i as usize).find(|i| Payload::parse(&f.comps[*i].payload).is_some_and(|p| p.value.hash == h("EnabledCondition"))).ok_or("no condition on it")?;
+    let p = Payload::parse(&f.comps[i].payload).ok_or("condition unreadable")?;
+    if p.links.iter().any(|l| !l.is_empty()) {
+        return Err("the condition has links".into());
+    }
+    Ok((f.comps[i].cat, p))
 }
 
 /// The full trophy list: the title's HELP screen (`HelpMenu`, a scrolling list with a heading
@@ -1083,10 +1151,10 @@ fn lists() -> Vec<List> {
     };
     let mut l: Vec<List> = Vec::new();
     for p in &table::PAGES {
-        l.push(list(p.name, bindings::ROW_WIDTH, p.name, p.help, page_items(p)));
+        l.push(list(p.name, bindings::ROW_WIDTH, table::in_game(p.name), p.help, page_items(p)));
         if p.name == "Controls" {
-            l.push(list("KeyBindings", bindings::KEYS_WIDTH, "Rebind Keys", "Choose an action, then press its new key or mouse button.", binding_items()));
-            l.push(list("PadBindings", bindings::PAD_WIDTH, "Rebind Controller", "Choose an action, then press its new controller button.", pad_binding_items()));
+            l.push(list("KeyBindings", bindings::KEYS_WIDTH, "Key Bindings", "Choose an action, then press its new key or mouse button.", binding_items()));
+            l.push(list("PadBindings", bindings::PAD_WIDTH, "Controller Buttons", "Choose an action, then press its new controller button.", pad_binding_items()));
         }
     }
     l
@@ -1469,7 +1537,7 @@ fn lines(language: &str) -> Vec<(String, String)> {
         lines.push((l.names.heading_key, heading(l.name)));
         l.items.iter().for_each(|i| row(&mut lines, i));
     }
-    lines.push(("PC_QUIT_GAME_LINE".into(), t("Save and Quit to Desktop")));
+    lines.push(("PC_QUIT_GAME_LINE".into(), t("Quit to Desktop")));
     lines.push(("PC_QUIT_GAME_TIP".into(), t("Saves the game and returns to the desktop.")));
     lines.push(("PC_TROPHIES_OPEN".into(), t("All Trophies")));
     lines.push(("PC_TROPHIES_OPEN_TIP".into(), t("Every trophy and what it asks for.")));
@@ -1503,7 +1571,7 @@ mod tests {
         assert_eq!((language_of("/app0/text/common/_cmn/ui.pt-br.ctxt"), language_of("/app0/text/common/_cmn/ui.global.ctxt")), ("pt-br", "global"));
         let line = |l: &str, k: &str| lines(l).into_iter().find(|x| x.0 == k).unwrap().1;
         assert_eq!((line("en-gb", "PC_WINDOWMODE"), line("de", "PC_WINDOWMODE"), line("global", "PC_BLOOM")), ("Window Mode".to_string(), say("de", "Window Mode"), "Bloom".to_string()));
-        assert_eq!(line("de", "PC_KEYBINDINGS_HEADING"), say("de", "Rebind Keys").to_uppercase());
+        assert_eq!(line("de", "PC_KEYBINDINGS_HEADING"), say("de", "Key Bindings").to_uppercase());
         // The same keys in each, a line each, and no colon or semicolon in what the port says itself.
         let keys: Vec<String> = lines("en").into_iter().map(|l| l.0).collect();
         for l in dsconfig::words::languages() {

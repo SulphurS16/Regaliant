@@ -359,7 +359,7 @@ static RESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// The list is being read: what it asks for isn't counted yet.
 static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player wants to play at once, though not everything is made (`--at-once`, the launcher's Play Now): the rest is made beside the game, by threads that give way to it.
+/// The player wants to play at once, though not everything is made (`--at-once`, the launcher's Play Anyway): the rest is made beside the game, by threads that give way to it.
 pub static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Before the game's own code starts, once the window is there: waits until every program of the game's is made (a first start without the launcher's preparation, another driver, a newer port), and says
@@ -424,6 +424,19 @@ fn noted(b: &agc::build::Builder) {
             note_done(&whom, false);
         }
     });
+}
+
+/// Started past the launcher, and not prepared for this card and driver yet: the launcher is opened as if Play had been pressed there, and asks whether to do that first. (Only the player has it begun: the owner,
+/// 2026-12-28. Without a launcher beside it, and in tests, the game prepares itself, `before_the_game`.) True: it is open, and this program has nothing more to do.
+pub fn over_to_the_launcher() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let test = ["DS_WINDOW_BEHIND", "DS_RENDER_AHEAD", "DS_RENDER_LIST", "DS_RENDER_REST", "DS_RENDER_WAIT"].iter().any(|v| std::env::var_os(v).is_some());
+    let launcher = crate::paths().exe_dir.join(dsconfig::paths::LAUNCHER_EXE);
+    if AT_ONCE.load(Relaxed) || test || super::BUILDER.get().is_none() || !launcher.is_file() {
+        return false;
+    }
+    let whom = super::gpu().map(|g| made_for(g, super::space().is_some_and(|s| s.windows().is_some()))).unwrap_or_default();
+    have() != (name(), whom, true) && std::process::Command::new(launcher).current_dir(&crate::paths().exe_dir).arg("--play").spawn().is_ok()
 }
 
 /// Starts it on a thread of its own, once the game's files are known (`crate::game`). (`DS_RENDER_AHEAD=0` or `DS_RENDER_LIST=0`: not.)

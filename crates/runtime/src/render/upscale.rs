@@ -74,8 +74,7 @@ fn ended(m: Method, now: &str) -> (u32, String) {
 
 /// What decides whether a library behaves: its files and the driver.
 fn identity(files: &[&str]) -> String {
-    let dir = crate::paths().upscalers();
-    let mut l: Vec<String> = files.iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok().map(|m| format!("{f} {}", m.len()))).collect();
+    let mut l: Vec<String> = files.iter().filter_map(|f| std::fs::metadata(crate::render::chosen::library(f)?).ok().map(|m| format!("{f} {}", m.len()))).collect();
     if let Some(s) = std::env::var_os("SystemRoot") {
         l.extend(crate::render::chosen::file_version(&PathBuf::from(s).join("System32").join("nvapi64.dll")));
     }
@@ -85,19 +84,16 @@ fn identity(files: &[&str]) -> String {
 /// Looks at the libraries before the device is made: those that may be asked what they need of it. None: none is there.
 pub fn wishes() -> Option<&'static upscale::Wishes> {
     static WISHES: upscale::Wishes = upscale::Wishes;
-    let dir = crate::render::chosen::folder();
     let mut any = false;
     for (_, m, maker, files) in ALL {
-        if !files.iter().all(|f| dir.join(f).is_file()) {
-            continue;
-        }
+        let Some(paths) = files.iter().map(|f| crate::render::chosen::library(f)).collect::<Option<Vec<_>>>() else { continue };
         if std::env::var(format!("DS_NATIVE_{}", format!("{m:?}").to_uppercase())).is_ok_and(|v| v.trim() == "0") {
             upscale::refuse(m, "turned off for this run");
             continue;
         }
         let (times, step) = ended(m, &identity(files));
         let why = match times {
-            0 | 1 => files.iter().find_map(|f| crate::render::chosen::check_signature(&dir.join(f), maker).err()),
+            0 | 1 => paths.iter().find_map(|p| crate::render::chosen::check_signature(p, maker).err()),
             _ => Some(format!("{times} starts in a row ended inside it ({step})")),
         };
         if times == 1 {
@@ -111,7 +107,7 @@ pub fn wishes() -> Option<&'static upscale::Wishes> {
             None => any = true,
         }
     }
-    upscale::set_folders(vec![dir], notes().join("ngx"));
+    upscale::set_folders(crate::render::chosen::folders(), notes().join("ngx"));
     any.then_some(&WISHES)
 }
 
@@ -144,6 +140,8 @@ pub fn opened(g: &'static gpulayer::Gpu) {
     KNOWN.store(true, Relaxed);
     crate::info!("render: upscalers here: {}", l.join("; "));
     super::generate::opened();
+    // (What the player chose may be one that isn't here: another takes its place.)
+    crate::pcsettings::apply();
 }
 
 /// No device could be made with what they ask for.
@@ -157,8 +155,24 @@ pub fn none_here(why: &str) {
 
 /// Whether the menu offers it here. (The menu is made before the device: by its files until then.)
 pub fn offers(k: Kind) -> bool {
-    let files = || ALL.iter().find(|x| x.0 == k).is_some_and(|x| x.3.iter().all(|f| crate::render::chosen::folder().join(f).is_file()));
+    let files = || ALL.iter().find(|x| x.0 == k).is_some_and(|x| x.3.iter().all(|f| crate::render::chosen::library(f).is_some()));
     k != Kind::Off && !OFF[k as usize].load(Relaxed) && (KNOWN.load(Relaxed) || files())
+}
+
+/// A card that can do DLSS, without NVIDIA's own file for it.
+pub fn lacks_the_file() -> bool {
+    KNOWN.load(Relaxed) && upscale::lacks_only_the_file()
+}
+/// NVIDIA's files have come while the game runs: DLSS can be had from now on. (The device was made with what it asks for already.)
+pub fn came() -> Result<(), String> {
+    let (_, m, maker, files) = ALL[0];
+    for f in files {
+        crate::render::chosen::check_signature(&crate::render::chosen::library(f).ok_or_else(|| format!("no {f}"))?, maker)?;
+    }
+    upscale::available(m)?;
+    OFF[Kind::Dlss as usize].store(false, Relaxed);
+    super::generate::opened();
+    Ok(())
 }
 
 /// Whether one makes the picture now.

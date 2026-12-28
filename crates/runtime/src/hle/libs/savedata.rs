@@ -267,15 +267,17 @@ fn recover(dir: &Path) {
     }
 }
 
-/// Backups kept per save directory (`backup_once`).
-const BACKUPS: usize = 8;
+/// Backups kept per save directory (`backup_once`): the player's Backups to Keep. (8 until 2026-12-28.)
+fn backups() -> usize {
+    crate::pcsettings::store::value("Setting_PC_SaveBackups").unwrap_or(20).clamp(1, 1000) as usize
+}
 /// The save directories backed up this session.
 static BACKED_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Copies `dir` as it is before this session's first change to it (a
 /// writable mount, a transaction, a deletion, a save-data memory write) to
 /// local-data/save-backups/<user>/<title>/<dir>/<UTC time>/, the newest
-/// BACKUPS kept: a session that damages or deletes a save leaves the state
+/// of them kept (`backups`): a session that damages or deletes a save leaves the state
 /// before it, restored by copying that folder back over the save's.
 fn backup_once(dir: &Path) {
     let Some(root) = ROOT.get() else { return };
@@ -304,7 +306,7 @@ fn backup_once(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(&base) {
         let mut old: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         old.sort();
-        let n = old.len().saturating_sub(BACKUPS);
+        let n = old.len().saturating_sub(backups());
         for p in &old[..n] {
             let _ = std::fs::remove_dir_all(p);
         }
@@ -740,7 +742,15 @@ struct ListItem {
     mtime: i64,
 }
 
+/// A question of the port's own in the list's box: what is asked under the title, and who hears the answer (its place among the rows; None: the player went back).
+struct Question {
+    title: &'static str,
+    text: String,
+    then: fn(Option<usize>),
+}
+
 struct SaveList {
+    question: Option<Question>,
     items: Vec<ListItem>,
     sel: usize,
     /// The first row in view.
@@ -838,6 +848,14 @@ fn list_move(l: &mut SaveList, by: i32) {
 /// Ends the list with the save at `chosen` loaded, or with none (the player went back).
 fn list_finish(g: &mut Option<SaveList>, chosen: Option<usize>) {
     let Some(l) = g.take() else { return };
+    if let Some(q) = l.question {
+        LIST_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WHEEL_REST.store(0, std::sync::atomic::Ordering::Relaxed);
+        crate::host::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("asked: {}: the player's answer {chosen:?}", q.title);
+        (q.then)(chosen);
+        return;
+    }
     let mut d = DIALOG.lock();
     match chosen.and_then(|i| l.items.get(i).map(|it| (i, it))) {
         Some((i, it)) => {
@@ -964,9 +982,21 @@ pub fn list_wheel(delta: i32) {
 }
 
 /// The list's buttons and keys, named as the prompts show them.
-fn list_hint() -> String {
+fn list_hint(question: bool) -> String {
     let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Cross Load    Circle Back" } else { "Up/Down Choose    (A) Load    (B) Back" };
-    format!("{pad}\nUp/Down or wheel Choose    Enter or left click Load    Esc or right click Back")
+    let all = format!("{pad}\nUp/Down or wheel Choose    Enter or left click Load    Esc or right click Back");
+    if question { all.replace(" Load", " Select") } else { all }
+}
+
+/// Asks something in the list's box: over whatever is shown, by keys, mouse or controller. (Not while a list is open already, and not from within an answer.)
+pub fn ask(title: &'static str, text: String, answers: Vec<String>, then: fn(Option<usize>)) {
+    let mut g = LIST.lock();
+    if g.is_some() {
+        return;
+    }
+    let items = answers.into_iter().map(|title| ListItem { dir: String::new(), title, sub: String::new(), detail: String::new(), mtime: 0 }).collect();
+    *g = Some(SaveList { question: Some(Question { title, text, then }), items, sel: 0, top: 0, repeat: None, opened: std::time::Instant::now() });
+    LIST_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the list's box shows now and a generation that changes with it (None: no list).
@@ -990,19 +1020,19 @@ pub fn overlay() -> Option<(u64, crate::textbox::Content)> {
         })
         .collect();
     let content = crate::textbox::Content {
-        title: "Load Game".into(),
-        text: String::new(),
+        title: l.question.as_ref().map_or("Load Game", |q| q.title).into(),
+        text: l.question.as_ref().map_or(String::new(), |q| q.text.clone()),
         placeholder: String::new(),
         max_len: 0,
         caret: false,
-        hint: list_hint(),
+        hint: list_hint(l.question.is_some()),
         keys: None,
         list: Some(crate::textbox::List {
             rows,
             selected: l.sel - l.top,
             above: l.top > 0,
             below: l.top + LIST_ROWS < l.items.len(),
-            position: format!("{} / {}", l.sel + 1, l.items.len()),
+            position: if l.question.is_some() { String::new() } else { format!("{} / {}", l.sel + 1, l.items.len()) },
         }),
     };
     // (Apart from the text entry's generations; the prompts' set is in it: the hint names its
@@ -1089,7 +1119,7 @@ sysv! {
                 let named = if focus != FOCUS_DIRNAME || named_p.is_null() || !crate::mem::readable(named_p as u64, 32) { String::new() } else { cstr(named_p).to_string() };
                 let sel = list_focus(&entries, focus, &named);
                 desc.push_str(&format!(" list of {} (focus {focus})", entries.len()));
-                list = Some(SaveList { items: entries, sel, top: (sel + 1).saturating_sub(LIST_ROWS), repeat: None, opened: std::time::Instant::now() });
+                list = Some(SaveList { question: None, items: entries, sel, top: (sel + 1).saturating_sub(LIST_ROWS), repeat: None, opened: std::time::Instant::now() });
                 root = Some(r);
             }
         }
@@ -1264,7 +1294,7 @@ mod tests {
     }
 
     /// A save directory is copied once a session, before its first change,
-    /// and only the newest BACKUPS copies stay.
+    /// and only the newest copies stay.
     #[test]
     fn backups_once_a_session() {
         let base = std::env::temp_dir().join(format!("dsport-savebackup-{}", std::process::id()));
@@ -1275,7 +1305,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
         std::fs::write(dir.join("USR-DATA"), "before").unwrap();
         let backups = root.parent().unwrap().join("save-backups").join("1").join("PPSA01341").join("SAVEDATA0PlayerProfile0");
-        for k in 0..BACKUPS + 2 {
+        for k in 0..super::backups() + 2 {
             std::fs::create_dir_all(backups.join(format!("20000101-0000{k:02}"))).unwrap();
         }
         backup_once(&dir);
@@ -1283,7 +1313,7 @@ mod tests {
         backup_once(&dir);
         let mut kept: Vec<String> = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         kept.sort();
-        assert_eq!(kept.len(), BACKUPS);
+        assert_eq!(kept.len(), super::backups());
         assert_eq!(std::fs::read_to_string(backups.join(kept.last().unwrap()).join("USR-DATA")).unwrap(), "before");
         assert!(backups.join(kept.last().unwrap()).join("sce_sys").is_dir());
         let _ = std::fs::remove_dir_all(&base);
@@ -1300,7 +1330,7 @@ mod tests {
         assert_eq!(list_focus(&items, FOCUS_OLDEST, ""), 4);
         assert_eq!(list_focus(&items, FOCUS_DIRNAME, "SAVEDATA0PlayerProfile3"), 3);
         assert_eq!(list_focus(&items, FOCUS_DIRNAME, "missing"), 0);
-        let mut l = SaveList { items, sel: 0, top: 0, repeat: None, opened: std::time::Instant::now() };
+        let mut l = SaveList { question: None, items, sel: 0, top: 0, repeat: None, opened: std::time::Instant::now() };
         list_move(&mut l, -1);
         assert_eq!((l.sel, l.top), (7, 2));
         list_move(&mut l, 1);

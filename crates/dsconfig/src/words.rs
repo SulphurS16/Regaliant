@@ -197,44 +197,27 @@ pub fn wanted() -> Vec<(String, String)> {
     names.iter().map(|n| one(n)).filter(|l| !l.0.is_empty()).collect()
 }
 
-/// The language for the port's messages and the launcher: the one the game's texts are in (`game`, from its options: `saves::language`) where the player could
-/// choose theirs in it (`region`: the game's list of languages, `offered`), else the system's.
-pub fn for_player(game: Option<&str>, region: u32, wanted: &[(String, String)]) -> &'static str {
+/// The language for the port's messages and the launcher: the one the game's texts are in (`game`, by the name of their file), else the system's.
+pub fn for_player(game: Option<&str>, wanted: &[(String, String)]) -> &'static str {
     let system = wanted.iter().find_map(|(l, c)| of_system(l, c));
     let game = game.map(known).and_then(|g| languages().find(|l| *l == g.trim_end_matches("-gb")));
-    match (game, system) {
-        // (English for want of the player's own: a Korean's European copy.)
-        (Some("en"), Some(s)) if !offered(region).contains(&s) => s,
-        (Some(g), _) => g,
-        (None, s) => s.unwrap_or("en"),
-    }
+    game.or(system).unwrap_or("en")
 }
 
-/// The language for whoever uses this copy of the port, from what is on the disk: the game's options, its region, the system. `DS_LANGUAGE=<name of the game's text file>`, a test.
+/// The language for whoever uses this copy of the port, from what is on the disk: the one the player set (the launcher's first page), else the game's options, else the system's.
+/// `DS_LANGUAGE=<name of the game's text file>`, a test.
 pub fn reader(p: &crate::paths::Paths) -> &'static str {
     if let Some(l) = std::env::var("DS_LANGUAGE").ok().and_then(|v| languages().find(|l| *l == v)) {
         return l;
     }
-    let region = match crate::settings::Settings::read(&p.settings_file()).unwrap_or_default().get("LanguageRegion") {
-        0 => {
-            let game = p.chosen_game().filter(|g| g.exists());
-            game.and_then(|g| if crate::zar::is_archive_path(&g) { crate::zar::Source::open(&g).ok() } else { Some(crate::zar::Source::Dir(g)) }).map_or(0, |s| crate::game::region(&s))
-        }
-        n => n,
-    };
+    let settings = crate::settings::Settings::read(&p.settings_file()).unwrap_or_default();
+    let set = crate::table::language(settings.get("Language")).map(|l| l.code);
+    if set.is_some() || settings.has("Language") {
+        return for_player(set, &wanted());
+    }
     // (The folder of saves the game used last. Without one there are no options either.)
     let saves = files::read_text(&p.save_folder_record()).ok().flatten().map(|s| std::path::PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| p.saves());
-    for_player(crate::saves::language(&saves).as_deref(), region, &wanted())
-}
-
-/// The languages the game lists for a region (its `userDefinedParam1`; 0 or another number: Europe's).
-pub fn offered(region: u32) -> &'static [&'static str] {
-    match region {
-        1 => &["en", "fr", "pt-br", "es-419"],
-        3 => &["en", "ja"],
-        4 => &["en", "th", "ko", "zh-mo", "zh"],
-        _ => &["en", "fr", "it", "pl", "ru", "sv", "ar", "nl", "fi", "de", "no", "pt", "es", "tr", "da"],
-    }
+    for_player(crate::saves::language(&saves).as_deref(), &wanted())
 }
 
 /// The text is one that is read from the right.
@@ -336,17 +319,15 @@ mod tests {
     #[test]
     fn the_player_reads_their_own_language() {
         let w = |l: &str, c: &str| vec![(l.to_string(), c.to_string())];
-        // The game's where it was chosen or could have been, else the system's.
-        assert_eq!(for_player(Some("en-gb"), 2, &w("de", "DE")), "en");
-        assert_eq!(for_player(Some("en-gb"), 2, &w("ko", "KR")), "ko");
-        assert_eq!(for_player(Some("fr-ca"), 1, &w("en", "CA")), "fr");
-        assert_eq!(for_player(None, 0, &w("pt", "BR")), "pt-br");
-        assert_eq!(for_player(None, 0, &[("cs".into(), "CZ".into()), ("de".into(), "DE".into())]), "de");
-        assert_eq!(for_player(Some("xx-00"), 0, &w("cs", "CZ")), "en");
+        // The game's, else the system's.
+        assert_eq!(for_player(Some("en-gb"), &w("de", "DE")), "en");
+        assert_eq!(for_player(Some("fr-ca"), &w("en", "CA")), "fr");
+        assert_eq!(for_player(None, &w("pt", "BR")), "pt-br");
+        assert_eq!(for_player(None, &[("cs".into(), "CZ".into()), ("de".into(), "DE".into())]), "de");
+        assert_eq!(for_player(Some("xx-00"), &w("cs", "CZ")), "en");
+        // Every language of the game's has its words.
+        assert!(crate::table::LANGUAGES.iter().all(|l| languages().any(|x| x == l.code.trim_end_matches("-gb"))));
         assert_eq!((of_system("zh", "Hant"), of_system("zh", "CN"), of_system("nb", "NO"), of_system("es", "MX")), (Some("zh"), Some("zh-mo"), Some("no"), Some("es-419")));
-        for r in 0..=4 {
-            assert!(offered(r).iter().all(|l| languages().any(|x| x == *l)));
-        }
     }
 
     #[test]
@@ -376,11 +357,14 @@ mod tests {
                 // (A sentence stays one, in the language's own signs; Thai has none.)
                 let ends = |t: &str, l: [char; 3]| t.ends_with(l) && !t.ends_with("...");
                 let (stop, asks) = (['.', '\u{3002}', '.'], ['?', '\u{FF1F}', '\u{61F}']);
-                if language != "th" && (ends(from, stop) && !ends(to, stop) || ends(from, asks) != ends(to, asks)) { bad.push(format!("{language}: ends otherwise: {to}")); }
+                // (One with a question in it may end with that.)
+                let asked = from.contains('?') && ends(to, asks);
+                if language != "th" && !asked && (ends(from, stop) && !ends(to, stop) || ends(from, asks) != ends(to, asks)) { bad.push(format!("{language}: ends otherwise: {to}")); }
                 // (Letters of Chinese, Japanese and Korean are as wide as two; Thai's marks take no room.)
                 let wide = |s: &str| s.chars().map(|c| match c as u32 { 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E => 0, 0xE00..=0xE7F | 0x2010..=0x205F | 0xFE70..=0xFEFF => 1, 0x1100.. => 2, _ => 1 }).sum::<usize>();
-                // (What says how far something is has a row to itself, or a box's first line.)
-                let most = if from.ends_with(['.', '?']) || from.contains(". ") || from.contains("    ") { 126 } else if from.starts_with("The game starts when ") { 100 } else if from.contains("{} %") || from.starts_with("Preparing ") { 52 } else { 34 };
+                // (A label has 40 signs, a sentence 100, one that carries something 126. What says how something stands has a row to itself, or a box's first line: the launcher's own test measures it.)
+                let how = ["Not prepared yet", "Ready", "Game found"].iter().any(|s| from.starts_with(s)) || from.contains("{} %") && !from.ends_with(')') || from.starts_with("Preparing ");
+                let most = if from.contains("{}") && from.contains('.') { 126 } else if from.ends_with(['.', '?']) || from.contains(". ") || from.contains("    ") { 110 } else if how { 60 } else { 40 };
                 if wide(to) > most { bad.push(format!("{language}: {} wide, {most} fit: {to}", wide(to))); }
             }
             bad.extend(known.iter().filter(|k| !seen.contains(**k)).map(|k| format!("{language}: missing: {k}")));

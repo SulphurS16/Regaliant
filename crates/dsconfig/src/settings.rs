@@ -11,7 +11,7 @@ pub const SHARPNESS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 /// The file's lines as this version has them: names and values. What earlier versions kept under other names or in other numbers comes over, unless the new name is there too.
 ///
-/// A file without `Scale` is one of an earlier version: what the player never touched in it is what it was then, where that is something else today.
+/// A file without `Scale` is one of an earlier version, and one without `Upscaling` from before 2026-12-28: what the player never touched in it is what it was then, where that is something else today.
 pub fn renewed(text: &str) -> BTreeMap<String, String> {
     let mut l: BTreeMap<String, String> = text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
     let earlier = !l.is_empty() && !l.contains_key("Setting_PC_Scale");
@@ -32,6 +32,7 @@ pub fn renewed(text: &str) -> BTreeMap<String, String> {
         let percent = if upscaler { [100, 67, 58, 50, 33].get(upscaling.unwrap_or(1.0) as usize).copied() } else { [table::OWN_SIZE, 50, 60, 67, 75, 85, 100, 125, 150, 200].get(scale.unwrap_or(0.0) as usize).copied() };
         new.push(("Scale", percent.unwrap_or(table::OWN_SIZE).to_string()));
         new.push(("FrameLimit", limit.unwrap_or(1).to_string()));
+        new.push(("VSync", "0".into()));
         new.push(("WindowMode", "0".into()));
         new.push(("AspectRatio", "1".into()));
         // (Two shapes of stone and walls less: the nearest.)
@@ -46,7 +47,59 @@ pub fn renewed(text: &str) -> BTreeMap<String, String> {
     for (id, v) in new {
         l.entry(format!("Setting_PC_{id}")).or_insert(v);
     }
+    if !l.is_empty() && !l.contains_key("Setting_PC_Upscaling") {
+        apart(&mut l);
+    }
     l
+}
+
+/// What was one setting until 2026-12-28 and is two or three since: the makers' upscalers stood in Anti-Aliasing's list, their quality was Render Scale, and Menu & HUD Size was both sizes.
+fn apart(l: &mut BTreeMap<String, String>) {
+    let number = |l: &BTreeMap<String, String>, id: &str| l.get(&format!("Setting_PC_{id}")).and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32);
+    let (smoothing, scale, size) = (number(l, "AntiAliasing"), number(l, "Scale"), number(l, "UiSize"));
+    l.remove("Setting_PC_AntiAliasing");
+    let mut put = |id: &str, v: u32| drop(l.insert(format!("Setting_PC_{id}"), v.to_string()));
+    match smoothing.filter(|a| *a >= 2) {
+        Some(maker) => {
+            put("Upscaling", maker);
+            put("UpscalingQuality", match scale.unwrap_or(100) {
+                1..=41 => 4,
+                42..=53 => 3,
+                54..=62 => 2,
+                63..=85 => 1,
+                _ => 0,
+            });
+            put("Scale", 100);
+        }
+        None => {
+            put("Upscaling", 0);
+            // (1 was none at all.)
+            if smoothing == Some(1) {
+                put("Smoothing", 0);
+            }
+        }
+    }
+    size.into_iter().for_each(|v| put("HudSize", v));
+}
+
+/// What earlier versions had settings for that stand on the game's own pages alone since 2026-12-28, as they were at last: how much of the game's Motion Blur was left, whether HDR was off, whether the controller's
+/// sounds played. The game's own settings take them over once, and `TAKEN` is written then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Before {
+    pub blur: f32,
+    pub no_hdr: bool,
+    pub sounds: bool,
+}
+pub const TAKEN: &str = "Setting_PC_OwnPages";
+/// None: that is done. (Without a file, and where they were never touched: no blur, as it was at first.)
+pub fn before(text: &str) -> Option<Before> {
+    let l: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
+    let at = |id: &str| l.get(id).and_then(|v| v.parse::<u32>().ok());
+    if at(TAKEN) == Some(1) {
+        return None;
+    }
+    let blur = [1.0, 0.25, 0.0, 0.5, 0.75].get(at("Setting_PC_MouseMotionBlur").unwrap_or(2) as usize).copied().unwrap_or(0.0);
+    Some(Before { blur, no_hdr: at("Setting_PC_HdrOutput") == Some(1), sounds: at("Setting_PC_PadSpeaker") == Some(1) })
 }
 
 /// A value as the file has it.
@@ -95,13 +148,18 @@ impl Settings {
             Kind::Choice(l, at) => kept.filter(|v| table::known(l, *v as u32)).map_or(at as f32, f32::trunc),
             Kind::Share(_, at) => kept.filter(|v| *v > 0.0).unwrap_or(at as f32 / 100.0).clamp(0.01, 9.0),
             Kind::Number(from, to, at) => kept.unwrap_or(at as f32).clamp(from as f32, to as f32).trunc(),
-            Kind::AntiAliasing => kept.unwrap_or(0.0),
+            Kind::Upscaling => kept.filter(|v| table::UPSCALERS.iter().any(|u| u.0 == *v as u32)).unwrap_or(0.0).trunc(),
+            Kind::Language(_) => kept.filter(|v| table::language(*v as u32).is_some()).unwrap_or(0.0).trunc(),
             Kind::Preset => table::preset(|id| self.get(id)) as f32,
             Kind::Monitor | Kind::Resolution | Kind::RefreshRate | Kind::AudioDevice => 0.0,
         }
     }
     pub fn get(&self, id: &str) -> u32 {
         self.number(id) as u32
+    }
+    /// Whether the file says anything of it.
+    pub fn has(&self, id: &str) -> bool {
+        table::def(id).is_some_and(|d| self.0.contains_key(&d.key()))
     }
     /// Sets one (a preset: all that it stands for).
     pub fn set(&mut self, id: &str, v: f32) {
@@ -137,7 +195,7 @@ mod tests {
         assert_eq!((s.get("Bloom"), s.number("MouseSensitivity"), s.get("Vignette"), s.get("QualityPreset"), s.get("Scale")), (0, 1.25, 1, PRESET_DEFAULT, 67));
         s.set("MouseSensitivity", 0.7);
         s.set("Vignette", 0.0);
-        assert_eq!(s.text(), format!("{HEAD}Setting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 0.7\nSetting_PC_Scale = 67\nSetting_PC_Vignette = 0\n"));
+        assert_eq!(s.text(), format!("{HEAD}Setting_PC_Bloom = 0\nSetting_PC_Later = 7\nSetting_PC_MouseSensitivity = 0.7\nSetting_PC_Scale = 67\nSetting_PC_Upscaling = 0\nSetting_PC_Vignette = 0\n"));
         assert_eq!(Settings::of(&s.text()), s);
         assert!(s.changed() && !Settings::default().changed());
         // A preset sets what it stands for, and is what they make. The picture's size isn't its.
@@ -160,8 +218,19 @@ mod tests {
         assert_eq!(of("Setting_PC_Bloom = 0\n").get("FrameLimit"), 1);
         // The picture's size: by Render Scale, or by Upscaling where a maker's upscaler ran.
         assert_eq!(of("Setting_PC_RenderScale = 5\nSetting_PC_UpscaleMode = 3\n").get("Scale"), 85);
-        assert_eq!(of("Setting_PC_RenderScale = 5\nSetting_PC_AntiAliasing = 2\n").get("Scale"), 67);
-        assert_eq!(of("Setting_PC_UpscaleMode = 4\nSetting_PC_AntiAliasing = 3\n").get("Scale"), 33);
+        let up = |t: &str| ["Upscaling", "UpscalingQuality", "Scale", "Smoothing"].map(|id| of(t).get(id));
+        assert_eq!(up("Setting_PC_RenderScale = 5\nSetting_PC_AntiAliasing = 2\n"), [2, 1, 100, 1]);
+        assert_eq!(up("Setting_PC_UpscaleMode = 4\nSetting_PC_AntiAliasing = 3\n"), [3, 4, 100, 1]);
+        // (One of 2026-12-26 to 28.)
+        assert_eq!(up("Setting_PC_Scale = 58\nSetting_PC_AntiAliasing = 4\n"), [4, 2, 100, 1]);
+        assert_eq!(up("Setting_PC_Scale = 125\nSetting_PC_AntiAliasing = 1\n"), [0, 1, 125, 0]);
+        assert_eq!(up("Setting_PC_Scale = 80\nSetting_PC_Upscaling = 3\nSetting_PC_UpscalingQuality = 0\n"), [3, 0, 80, 1]);
+        assert_eq!(["HudSize", "UiSize", "VSync"].map(|id| of("Setting_PC_Scale = 100\nSetting_PC_UiSize = 2\n").get(id)), [2, 2, 2]);
+        assert_eq!(of("Setting_PC_Bloom = 0\n").get("VSync"), 0);
+        // What the game has a page for itself.
+        assert_eq!(before(""), Some(Before { blur: 0.0, no_hdr: false, sounds: false }));
+        assert_eq!(before("Setting_PC_MouseMotionBlur = 3\nSetting_PC_HdrOutput = 1\nSetting_PC_PadSpeaker = 1\n"), Some(Before { blur: 0.5, no_hdr: true, sounds: true }));
+        assert_eq!(before("Setting_PC_OwnPages = 1\nSetting_PC_HdrOutput = 1\n"), None);
         assert_eq!(of("Setting_PC_UpscaleMode = 3\nSetting_PC_AntiAliasing = 1\n").get("Scale"), table::OWN_SIZE);
         assert_eq!(of("Setting_PC_MouseSensitivity = 1.5\nSetting_PC_MouseSensitivityY = 0.8\n").get("MouseSensitivityUpDown"), 120);
         assert_eq!(of("Setting_PC_MouseSensitivityY = 1\n").get("MouseSensitivityUpDown"), 0);

@@ -24,6 +24,7 @@ mod ehframe;
 mod exception;
 mod game;
 mod fence;
+mod fetch;
 mod films;
 mod gamestep;
 mod guestprof;
@@ -40,6 +41,7 @@ mod jitter;
 mod jobidle;
 mod jobsample;
 mod jobtrace;
+mod languages;
 mod latency;
 mod loader;
 mod loading;
@@ -664,7 +666,7 @@ fn fatal_text(code: u32) -> String {
     let said = dsconfig::exit::said(code).unwrap_or_default();
     match hle::kernel::fs::missing_game_files() {
         // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
-        (n, first) if n > 0 && said == dsconfig::exit::FAULT => format!("The game's files are incomplete. {} is missing.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
+        (n, first) if n > 0 && said == dsconfig::exit::FAULT => format!("{}\n\n{} is missing.{log}", dsconfig::exit::said(dsconfig::exit::FILES).unwrap_or_default(), first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
         _ => format!("{said}{log}"),
     }
 }
@@ -1262,6 +1264,12 @@ fn main() {
         });
         std::process::exit(code);
     }
+    if !cfg.headless && render::ahead::over_to_the_launcher() {
+        info!("the game isn't prepared for this graphics card yet: the launcher asks whether to do that first");
+        let _ = std::fs::remove_file(cfg.paths.running_marker());
+        log::flush();
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), dsconfig::exit::FINE) };
+    }
     render::ahead::start(cfg.code_dir.clone());
     guestprof::start();
     hostload::start();
@@ -1528,7 +1536,7 @@ mod end_tests {
 
     #[test]
     fn crash_message_names_missing_game_files() {
-        assert!(fatal_text(0xD501).contains("because of a fault"));
+        assert!(fatal_text(0xD501).contains("The game crashed."));
         hle::kernel::fs::note_missing_game_file("/savedata0/not-a-game-file");
         assert_eq!(hle::kernel::fs::missing_game_files().0, 0);
         hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
@@ -1537,7 +1545,7 @@ mod end_tests {
         hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
         assert_eq!(hle::kernel::fs::missing_game_files().0, 2);
         let t = fatal_text(0xD501);
-        assert!(t.contains("files are incomplete. app0/levels/a.cmsh is missing."), "{t}");
+        assert!(t.contains("files are incomplete or damaged.\n\napp0/levels/a.cmsh is missing."), "{t}");
         // (The other ends keep their own messages.)
         assert!(fatal_text(EXIT_MEMORY).contains("ran out of memory"));
         // The numbers are the launcher's too.

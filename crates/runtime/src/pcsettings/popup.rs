@@ -37,7 +37,8 @@ pub fn note_texts(language: &str) -> Vec<(&'static str, String)> {
         ("PC_NOTE_FSR", not("FSR")),
         ("PC_NOTE_XESS", not("XeSS")),
         ("PC_NOTE_FG", not("Frame Generation")),
-        ("PC_NOTE_TAA", end(say(language, "The game's own filter takes its place."))),
+        ("PC_NOTE_DLSS_READY", end(capitals(language, "DLSS is ready."))),
+        ("PC_NOTE_DLSS_NAME", "NVIDIA DLSS".to_string()),
         ("PC_NOTE_FG_OFF", end(say(language, "It stays off for now."))),
     ]
 }

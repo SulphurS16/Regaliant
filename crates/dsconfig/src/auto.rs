@@ -3,7 +3,6 @@
 //! launcher. (After another port of the owner's, `config/src/auto.rs`.)
 
 use crate::paths::Paths;
-use std::path::Path;
 
 /// What is known of the PC.
 #[derive(Clone, Debug, Default)]
@@ -35,14 +34,14 @@ impl Hardware {
             step_ms,
             threads: std::thread::available_parallelism().map_or(0, |n| n.get()),
             screen: main.map(|m| (m.w, m.h, m.hz)),
-            upscalers: upscalers(&paths.upscalers(), vendor),
+            upscalers: upscalers(paths, vendor),
         }
     }
 }
 
-/// Whether what DLSS, FSR and XeSS need is in this folder (and the card one DLSS works with).
-pub fn upscalers(folder: &Path, vendor: u32) -> [bool; 3] {
-    let there = |l: &[&str]| l.iter().all(|n| folder.join(n).is_file());
+/// Whether what DLSS, FSR and XeSS need is there (and the card one DLSS works with).
+pub fn upscalers(paths: &Paths, vendor: u32) -> [bool; 3] {
+    let there = |l: &[&str]| l.iter().all(|n| paths.library(n).is_some());
     [vendor == 0x10de && there(&["nvngx_dlss.dll"]), there(&["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]), there(&["libxess.dll"])]
 }
 
@@ -114,11 +113,13 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, u32)>, String) {
     };
     // As large as the screen where the card can: else smaller, and brought up to it.
     let upscaler = [(2u32, h.upscalers[0]), (4, h.upscalers[2] && h.vendor == 0x8086), (3, h.upscalers[1]), (4, h.upscalers[2])].into_iter().find(|x| x.1).map(|x| x.0);
-    let scales: &[u32] = if upscaler.is_some() { &[100, 77, 67, 58, 50] } else { &[100, 77, 67, 58, 50, 33] };
+    let scales: &[u32] = if upscaler.is_some() { &[100, 67, 58, 50] } else { &[100, 90, 80, 70, 60, 50] };
     let scale = scales.iter().copied().find(|&s| takes(s) <= GOAL).unwrap_or(if takes(50) > 25.0 { 33 } else { 50 });
     let frame = takes(scale);
-    let mut v: Vec<(&'static str, u32)> = vec![("Scale", scale)];
-    v.extend(upscaler.filter(|_| scale < 100).map(|code| ("AntiAliasing", code)));
+    let mut v: Vec<(&'static str, u32)> = match upscaler.filter(|_| scale < 100) {
+        Some(maker) => vec![("Upscaling", maker), ("UpscalingQuality", crate::table::QUALITIES.iter().position(|q| *q == scale).unwrap_or(1) as u32)],
+        None => vec![("Upscaling", 0), ("Scale", scale)],
+    };
     // Finer than on the PS5 where there is room for it, coarser where the picture is brought up from half its size or less.
     let preset = if frame <= FAST && scale >= 100 { 3 } else if frame <= GOAL { crate::table::PRESET_DEFAULT } else { 1 };
     v.extend(crate::table::PRESETS[preset as usize - 1].iter().filter(|x| x.1 as f32 != crate::settings::first(x.0)));
@@ -157,22 +158,22 @@ mod tests {
     fn as_large_as_the_card_can() {
         // The fastest: as large as the screen, finer than the PS5.
         let (v, _) = choose(&pc(1.0, 0x10de, (2560, 1440, 165), [true; 3]));
-        assert_eq!((of(&v, "AntiAliasing"), of(&v, "Scale"), of(&v, "GeometryDetail"), of(&v, "ShadowQuality")), (None, Some(100), Some(4), Some(2)));
+        assert_eq!((of(&v, "Upscaling"), of(&v, "Scale"), of(&v, "GeometryDetail"), of(&v, "ShadowQuality")), (Some(0), Some(100), Some(4), Some(2)));
         // An RTX 3070 or a PS5's own card at 1440 and 1080 lines: whole, or little less.
         let (v, _) = choose(&pc(4.0, 0x10de, (2560, 1440, 144), [true; 3]));
-        assert!(of(&v, "Scale").is_some_and(|s| s >= 67) && of(&v, "AntiAliasing").is_none_or(|a| a == 2), "{v:?}");
+        assert!(of(&v, "Upscaling") == Some(0) || of(&v, "Upscaling") == Some(2) && of(&v, "UpscalingQuality") == Some(1), "{v:?}");
         let (v, _) = choose(&pc(4.0, 0x10de, (1920, 1080, 144), [false, true, true]));
-        assert_eq!((of(&v, "AntiAliasing"), of(&v, "Scale"), of(&v, "ShadowDistance")), (None, Some(100), None));
+        assert_eq!((of(&v, "Upscaling"), of(&v, "Scale"), of(&v, "ShadowDistance")), (Some(0), Some(100), None));
         // Slower ones draw smaller, each with what it has to bring the picture up.
         let (v, _) = choose(&pc(8.0, 0x10de, (2560, 1440, 60), [true; 3]));
-        assert!(of(&v, "AntiAliasing") == Some(2) && of(&v, "Scale").is_some_and(|s| (50..100).contains(&s)), "{v:?}");
-        assert_eq!(of(&choose(&pc(8.0, 0x1002, (2560, 1440, 60), [false, true, true])).0, "AntiAliasing"), Some(3));
-        assert_eq!(of(&choose(&pc(9.0, 0x8086, (1920, 1080, 60), [false, true, true])).0, "AntiAliasing"), Some(4));
+        assert!(of(&v, "Upscaling") == Some(2) && of(&v, "UpscalingQuality").is_some_and(|q| (1..=3).contains(&q)) && of(&v, "Scale").is_none(), "{v:?}");
+        assert_eq!(of(&choose(&pc(8.0, 0x1002, (2560, 1440, 60), [false, true, true])).0, "Upscaling"), Some(3));
+        assert_eq!(of(&choose(&pc(9.0, 0x8086, (1920, 1080, 60), [false, true, true])).0, "Upscaling"), Some(4));
         // Without any, the game's own way; the slowest from as few lines as there are.
         let (v, _) = choose(&pc(8.0, 0x1002, (1920, 1080, 60), [false; 3]));
-        assert!(of(&v, "AntiAliasing").is_none() && of(&v, "Scale").is_some_and(|s| s < 100));
+        assert!(of(&v, "Upscaling") == Some(0) && of(&v, "Scale").is_some_and(|s| s < 100));
         let (v, s) = choose(&pc(40.0, 0x1002, (1920, 1080, 60), [false, true, true]));
-        assert!(of(&v, "Scale") == Some(33) && of(&v, "GeometryDetail") == Some(1) && s.contains("in the processor"), "{v:?}");
+        assert!(of(&v, "UpscalingQuality") == Some(4) && of(&v, "GeometryDetail") == Some(1) && s.contains("in the processor"), "{v:?}");
     }
 
     /// Whatever the PC, only what the settings know: each option is one of the setting's own.
@@ -185,7 +186,7 @@ mod tests {
                         let d = crate::table::def(id).unwrap_or_else(|| panic!("{id}"));
                         let l = match d.kind {
                             crate::table::Kind::Choice(l, _) => l,
-                            crate::table::Kind::AntiAliasing => &crate::table::AA[..],
+                            crate::table::Kind::Upscaling => &crate::table::UPSCALERS[..],
                             _ => &[],
                         };
                         assert!(l.iter().any(|x| x.0 == o), "{id} {o}");

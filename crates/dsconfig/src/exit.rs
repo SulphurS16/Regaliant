@@ -22,22 +22,22 @@ pub const NO_CARD: u32 = 11;
 /// The game's own programs couldn't be loaded.
 pub const START: u32 = 0xD502;
 /// What is said of every end that has no words of its own.
-pub const FAULT: &str = "The game stopped because of a fault. The logs show what happened.";
+pub const FAULT: &str = "The game crashed. The logs show what happened.";
 
 /// What a player is told about an end. None: a good one.
 pub fn said(code: u32) -> Option<&'static str> {
     Some(match code {
         FINE => return None,
         // (Closed with the console, and at the end of the session.)
-        OUTSIDE | 0xC000_013A | 0x4001_0004 => "The game was ended from outside.",
-        ARGUMENT => "The game was started in a way it doesn't know.",
-        FILES => "The game's files aren't right.",
-        CARD => "The graphics card stopped answering. A current driver may help.",
-        MEMORY => "The PC ran out of memory. Close other programs and try again.",
-        PROCESSOR => "This PC's processor is too old for the game.",
+        OUTSIDE | 0xC000_013A | 0x4001_0004 => "The game was closed by another program.",
+        ARGUMENT => "The game was started the wrong way. Use the launcher.",
+        FILES => "The game's files are incomplete or damaged.",
+        CARD => "The graphics driver stopped responding. Updating it may help.",
+        MEMORY => "Your PC ran out of memory. Close other programs and try again.",
+        PROCESSOR => "Your processor is too old for the game.",
         RUNNING => "The game is already running.",
-        EARLY => "Another program is in the way of the game. Close overlays and try again.",
-        NO_CARD => "The graphics card can't be used. Restart the PC or update its driver.",
+        EARLY => "Another program is blocking the game. Close overlays and try again.",
+        NO_CARD => "The game needs Vulkan 1.3. Updating your graphics driver may help.",
         START => "The game couldn't start. The logs show what happened.",
         _ => FAULT,
     })

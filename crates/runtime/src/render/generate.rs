@@ -107,8 +107,7 @@ pub fn share() -> u32 {
 
 /// Whether the menu offers it: a maker's file is there, and its maker doesn't refuse this device where that is known.
 pub fn offers() -> bool {
-    let dir = crate::render::chosen::folder();
-    FILES.iter().any(|f| dir.join(f.2).is_file()) && !NEITHER.load(Relaxed)
+    FILES.iter().any(|f| crate::render::chosen::library(f.2).is_some()) && !NEITHER.load(Relaxed)
 }
 /// Known of the device: neither runs.
 static NEITHER: AtomicBool = AtomicBool::new(false);
@@ -119,14 +118,10 @@ pub fn opened() {
 }
 
 fn look() {
-    let dir = crate::render::chosen::folder();
     let l: Vec<Result<Maker, String>> = FILES
         .iter()
         .map(|&(m, maker, file)| {
-            if !dir.join(file).is_file() {
-                return Err(format!("no {file}"));
-            }
-            crate::render::chosen::check_signature(&dir.join(file), maker)?;
+            crate::render::chosen::check_signature(&crate::render::chosen::library(file).ok_or_else(|| format!("no {file}"))?, maker)?;
             if note(m, "ended").is_file() {
                 return Err("a start ended inside it: chosen anew it is tried once more".into());
             }

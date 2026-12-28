@@ -116,10 +116,21 @@ const LIST_PITCH: f32 = 74.0;
 const LIST_ROW_H: f32 = 66.0;
 const LIST_POS: f32 = 30.0;
 
+/// A question's text over its answers: so many lines of this height, and the answers' rows, which are one line each.
+const ASK_LINES: f32 = 3.0;
+const ASK_LINE: f32 = 32.0;
+const ASK_PITCH: f32 = 54.0;
+const ASK_ROW_H: f32 = 46.0;
+/// Where a list's rows begin, how far apart they lie and how high they are; `ask`: the box asks something.
+fn list_rows(ask: bool) -> (f32, f32, f32) {
+    if ask { (LIST_TOP + ASK_LINES * ASK_LINE + 10.0, ASK_PITCH, ASK_ROW_H) } else { (LIST_TOP, LIST_PITCH, LIST_ROW_H) }
+}
+
 /// The box's height in design units with a list of `rows` rows in view: the title, the rows,
 /// the position line and two hint lines.
-fn list_height(rows: usize) -> f32 {
-    LIST_TOP + rows.max(1) as f32 * LIST_PITCH + LIST_POS + 2.0 * HINT_LINE + 14.0
+fn list_height(rows: usize, ask: bool) -> f32 {
+    let (top, pitch, _) = list_rows(ask);
+    top + rows.max(1) as f32 * pitch + if ask { 12.0 } else { LIST_POS } + 2.0 * HINT_LINE + 14.0
 }
 
 /// The box's size at a frame `frame_h` pixels high (designed at 1080 lines) with `keys` rows of
@@ -134,7 +145,7 @@ pub fn size_for(frame_h: u32, c: &Content) -> (u32, u32) {
     match &c.list {
         Some(l) => {
             let s = (frame_h as f32 / 1080.0).max(0.5);
-            ((820.0 * s).round() as u32, (list_height(l.rows.len()) * s).round() as u32)
+            ((820.0 * s).round() as u32, (list_height(l.rows.len(), !c.text.is_empty()) * s).round() as u32)
         }
         None => size(frame_h, c.keys.as_ref().map_or(0, |k| k.rows.len())),
     }
@@ -211,9 +222,16 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             // The rows: the selected one bronze with dark ink, the others dark with a thin edge;
             // a heading and a line under it each.
             let line_font = font(21.0, "Segoe UI");
+            let ask = !c.text.is_empty();
+            let (first, pitch, high) = list_rows(ask);
+            if ask {
+                let ask_font = font(24.0, "Segoe UI");
+                draw(&c.text, ask_font, rgb(226, 216, 194), RECT { left: px(40.0), top: px(LIST_TOP), right: wi - px(40.0), bottom: px(LIST_TOP + ASK_LINES * ASK_LINE) }, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                DeleteObject(ask_font as _);
+            }
             for (i, (head, note, line)) in l.rows.iter().enumerate() {
-                let top = px(LIST_TOP + i as f32 * LIST_PITCH);
-                let rect = RECT { left: px(40.0), top, right: wi - px(40.0), bottom: top + px(LIST_ROW_H) };
+                let top = px(first + i as f32 * pitch);
+                let rect = RECT { left: px(40.0), top, right: wi - px(40.0), bottom: top + px(high) };
                 let selected = i == l.selected;
                 let (back, edge, ink, sub) = if selected {
                     (rgb(150, 134, 104), rgb(236, 226, 200), rgb(12, 11, 10), rgb(40, 36, 30))
@@ -223,6 +241,10 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 fill(rect, back);
                 frame(rect, edge, if selected { px(2.0) } else { 1 });
                 let inner = |t: f32, b: f32| RECT { left: rect.left + px(16.0), top: top + px(t), right: rect.right - px(16.0), bottom: top + px(b) };
+                if ask {
+                    draw(head, key_font, ink, rect, single | DT_CENTER | DT_END_ELLIPSIS);
+                    continue;
+                }
                 // (The note at the right of the heading, the heading cut short before it.)
                 let mut head_r = inner(4.0, 36.0);
                 if !note.is_empty() {
@@ -233,12 +255,12 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 draw(line, line_font, sub, inner(36.0, 62.0), single | DT_LEFT | DT_END_ELLIPSIS);
             }
             // More rows above or below, and where the selection stands.
-            let pos_top = px(LIST_TOP + l.rows.len().max(1) as f32 * LIST_PITCH);
+            let pos_top = px(first + l.rows.len().max(1) as f32 * pitch);
             let pos_r = RECT { left: px(40.0), top: pos_top, right: wi - px(40.0), bottom: pos_top + px(LIST_POS) };
             let marks = format!("{}{}", if l.above { "\u{25B2} " } else { "" }, if l.below { "\u{25BC}" } else { "" });
             draw(&marks, hint_font, rgb(168, 160, 146), pos_r, single | DT_LEFT);
             draw(&l.position, hint_font, rgb(168, 160, 146), pos_r, single | DT_RIGHT);
-            let hint_top = pos_top + px(LIST_POS);
+            let hint_top = pos_top + px(if ask { 12.0 } else { LIST_POS });
             for (i, line) in c.hint.lines().take(2).enumerate() {
                 let top = hint_top + px(i as f32 * HINT_LINE);
                 draw(&hint(line), hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);

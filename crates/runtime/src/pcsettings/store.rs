@@ -47,6 +47,8 @@ pub enum Live {
     PopupTitle,
     /// Whether a set of button prompts is shown (`prompts::shown_setting`).
     Prompts(u8),
+    /// Whether a setting does anything as the others are (bool, `super::does`): its row is grey otherwise.
+    Works(&'static str),
     /// A key binding's row: the option of an action's input (`bindings`); a change rebinds.
     Binding(u16),
     /// A controller binding's row: the option of the pad button on an action (`bindings`).
@@ -145,6 +147,10 @@ pub fn get(hash: u32) -> Option<u32> {
         drop(g);
         return Some(super::presets::current());
     }
+    if let Some(Live::Works(id)) = d.live {
+        drop(g);
+        return Some(super::does(id) as u32);
+    }
     match d.live {
         Some(Live::Trophy(id)) => return Some(crate::achievements::unlocked(id) as u32),
         Some(Live::Count(g)) => return Some(crate::achievements::count(g).0),
@@ -154,7 +160,7 @@ pub fn get(hash: u32) -> Option<u32> {
         Some(Live::Prompts(w)) => return Some(super::prompts::shown_setting(w)),
         Some(Live::Binding(a)) => return Some(super::bindings::index_of(a as usize)),
         Some(Live::PadBinding(a)) => return Some(super::bindings::pad_index_of(a as usize)),
-        Some(Live::Preset) => unreachable!(),
+        Some(Live::Preset | Live::Works(_)) => unreachable!(),
         Some(Live::AudioDevice) => {
             let id = crate::audio::output_device();
             return Some(id.and_then(|id| crate::audio::output_devices().iter().position(|d| d.0 == id)).map(|k| k as u32 + 1).unwrap_or(0));
@@ -194,6 +200,11 @@ pub fn value(name: &str) -> Option<u32> {
     let s = g.as_ref()?;
     let d = s.defs.get(&hash)?;
     Some(s.values.get(&hash).copied().unwrap_or(d.default))
+}
+
+/// The same where the player, or the port for them, set one: None as long as it is as it came.
+pub fn kept(name: &str) -> Option<u32> {
+    STORE.lock().as_ref()?.values.get(&super::setting_hash(name)).copied()
 }
 
 /// The settings that aren't as they come, by their names without what all begin with: `AntiAliasing=2 Bloom=0`.
@@ -262,6 +273,11 @@ fn set(hash: u32, bits: u32, menu: bool) -> bool {
     if let (Some(Live::Offered(of)), true) = (d.live, menu) {
         drop(g);
         let bits = super::offered(of).get(bits as usize).map_or(d.default, |o| o.0);
+        if of.id == "Upscaling" && bits == super::DLSS && crate::render::upscale::lacks_the_file() {
+            // (Chosen once it can be: the list goes back to what it was at.)
+            crate::fetch::offer();
+            return true;
+        }
         return set(hash, bits, false);
     }
     if let Some(Live::Display(k)) = d.live {

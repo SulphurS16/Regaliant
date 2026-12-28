@@ -83,9 +83,13 @@ pub fn main_view(w: u32, h: u32, frame: u64) -> bool {
     false
 }
 
-/// The folder of the makers' libraries: `DS_UPSCALER_DIR`, else `upscalers` beside the program.
-pub fn folder() -> PathBuf {
-    std::env::var_os("DS_UPSCALER_DIR").map_or_else(|| crate::paths().upscalers(), PathBuf::from)
+/// The folders of the makers' libraries: `DS_UPSCALER_DIR`, else `upscalers` beside the program and among the player's things, where the launcher puts NVIDIA's.
+pub fn folders() -> Vec<PathBuf> {
+    std::env::var_os("DS_UPSCALER_DIR").map_or_else(|| crate::paths().upscaler_folders().to_vec(), |d| vec![PathBuf::from(d)])
+}
+/// One of the libraries, in the first of them that has it.
+pub fn library(name: &str) -> Option<PathBuf> {
+    folders().into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 fn wide(p: &Path) -> Vec<u16> {

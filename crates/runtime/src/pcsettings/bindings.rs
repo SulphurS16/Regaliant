@@ -73,14 +73,14 @@ pub fn capture_option() -> u32 {
 }
 
 /// The controller rows' options in a language: the pad buttons (`input::PAD_BUTTONS`), then "-" (a target no
-/// button has: a file edited so) and "Press a button...".
+/// button has: a file edited so) and "Press a button".
 pub fn pad_options(language: &str) -> Vec<String> {
     use dsconfig::words::say;
     // (A PlayStation controller in use: its buttons' names, `input::pad_label`.)
-    (0..input::PAD_BUTTONS.len()).map(|i| say(language, input::pad_label(i))).chain(["-".to_string(), say(language, "Press a button...")]).collect()
+    (0..input::PAD_BUTTONS.len()).map(|i| say(language, input::pad_label(i))).chain(["-".to_string(), say(language, "Press a button")]).collect()
 }
 
-/// The controller rows' "-" and "Press a button..." options.
+/// The controller rows' "-" and "Press a button" options.
 pub fn pad_none_option() -> u32 {
     input::PAD_BUTTONS.len() as u32
 }

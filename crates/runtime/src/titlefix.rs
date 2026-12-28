@@ -553,6 +553,43 @@ const FIXES: &[Fix] = &[
         why: "the mouse pointer selects the grid cell under it at once instead of stepping toward it",
         only_with: None,
     },
+    // The languages (`languages`): the releases' lists, one being set, the kept options being read; and those options handed to the menus (`pcsettings::published_hook`). Each at its entry: `push rbp; mov rbp,rsp; push r15`.
+    Fix {
+        name: "every language of the copy offered",
+        offset: 0x883f00,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::languages::titles_hook },
+        kind: "languages",
+        why: "every release offers those of its region alone, and every copy holds all of them",
+        only_with: None,
+    },
+    Fix {
+        name: "the languages the player chose",
+        offset: 0x865210,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::languages::set_hook },
+        kind: "languages",
+        why: "the launcher's first page and the game's own page are one choice",
+        only_with: None,
+    },
+    Fix {
+        name: "kept options read",
+        offset: 0x22410,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::languages::read_hook },
+        kind: "languages",
+        why: "what the game kept is known from there on",
+        only_with: None,
+    },
+    Fix {
+        name: "the game's options as its menus get them",
+        offset: 0xb4ec0,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::pcsettings::published_hook },
+        kind: "PC settings",
+        why: "what earlier versions of the port had settings for goes into the game's own once",
+        only_with: None,
+    },
     // The interface's nodes, noted as the game makes and destroys them (their constructor and destructor, the only places that name their table of functions): `push rbp; mov rbp,rsp; push r14` / `r15`.
     Fix {
         name: "menu nodes noted (made)",

@@ -299,6 +299,18 @@ impl Paths {
             None => self.exe_dir.join("upscalers"),
         }
     }
+    /// Where the launcher puts NVIDIA's files for DLSS, which are no part of the download: among the player's things, so that every later version finds them there.
+    pub fn own_upscalers(&self) -> PathBuf {
+        self.user.join("upscalers")
+    }
+    /// All folders these libraries are looked for in, in their order.
+    pub fn upscaler_folders(&self) -> [PathBuf; 2] {
+        [self.upscalers(), self.own_upscalers()]
+    }
+    /// One of the libraries, wherever it lies.
+    pub fn library(&self, name: &str) -> Option<PathBuf> {
+        self.upscaler_folders().into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+    }
 
     /// How far the preparation of the game's shaders is, while it runs (`regaliant.exe --prepare`); the same name ending in `.stop`
     /// asks it to stop.

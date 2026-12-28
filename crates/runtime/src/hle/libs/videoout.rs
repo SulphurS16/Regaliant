@@ -43,7 +43,6 @@ pub fn dynamic_range() -> u32 {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     if let Some(v) = *FORCED.get_or_init(|| std::env::var("DS_HDR_STATUS").ok().and_then(|v| v.trim().parse().ok())) {
-        // (Tests: the PC tab's HDR Off still reports SDR.)
         return if crate::pcsettings::hdr_allowed() { v } else { RANGE_SDR };
     }
     static LAST: AtomicU32 = AtomicU32::new(RANGE_SDR);
@@ -236,7 +235,8 @@ fn vblank_thread() {
         // builds later) and the other per-vblank work.
         if std::mem::take(&mut ticked) {
             crate::input::motion_tick();
-            crate::pcsettings::mouse_blur_tick();
+            crate::pcsettings::motion_blur_tick();
+            crate::languages::tick();
             crate::render::pool::tick();
             crate::pcsettings::convar::tick();
             crate::pcsettings::popup::tick();

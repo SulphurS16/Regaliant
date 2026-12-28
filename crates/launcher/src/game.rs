@@ -62,7 +62,7 @@ pub fn doubts() -> Vec<&'static str> {
     match sys::gpu() {
         Ok(g) => {
             if g.api < ash::vk::API_VERSION_1_3 {
-                l.push("The graphics driver is too old for the game. Please update it.");
+                l.push("The game needs Vulkan 1.3. Updating your graphics driver may help.");
             }
             if !g.barycentric && !g.geometry {
                 l.push("This graphics card lacks something the game needs. Surfaces will look faceted.");
@@ -77,7 +77,7 @@ pub fn doubts() -> Vec<&'static str> {
                 l.push("The port wasn't tested on AMD and Intel cards yet. Please report how it runs.");
             }
         }
-        Err(_) => l.push("The graphics card can't be used. Restart the PC or update its driver."),
+        Err(_) => l.push("The game needs Vulkan 1.3. Updating your graphics driver may help."),
     }
     let mem = sys::memory();
     if mem > 0 && mem < 15 << 30 {

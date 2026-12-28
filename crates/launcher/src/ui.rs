@@ -115,8 +115,8 @@ pub struct Ui<'a> {
     pub hint: Option<String>,
     /// Nothing on the page answers (something lies over it).
     pub deaf: bool,
-    /// The settings only show what they are: they can't be changed now.
-    pub asleep: bool,
+    /// What is drawn from here on does nothing now, and why: greyed out.
+    pub off: Option<String>,
 }
 
 fn at((x, y, w, h): Place) -> Rect {
@@ -137,7 +137,7 @@ impl<'a> Ui<'a> {
             stay.keys = false;
         }
         let clip = [0.0, 0.0, paper.width as f32 / k, paper.height as f32 / k];
-        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, deaf: false, asleep: false };
+        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, deaf: false, off: None };
         u.fill(clip, BACK);
         u
     }
@@ -296,25 +296,38 @@ impl<'a> Ui<'a> {
     }
     /// A box with a tick in it or not, and what it is for beside it. What it is now, when it was pressed.
     pub fn check(&mut self, id: Id, r: Place, t: &str, on: bool, help: &str) -> Option<bool> {
-        if self.asleep {
-            let r = at(r);
-            self.tick(r[0], (r[1] + r[3]) / 2.0, on, false);
+        // (As wide as its words: what lies beside them isn't it.)
+        let r = at((r.0, r.1, (17.0 + self.width(t) + 4.0).min(r.2), r.3));
+        if self.dead(r) {
+            self.tick(r[0], (r[1] + r[3]) / 2.0, on, false, true);
             self.text([r[0] + 17.0, r[1], r[2] + 2.0, r[3]], t, Side::Left, OFF, false);
             return None;
         }
-        // (As wide as its words: what lies beside them isn't it.)
-        let r = at((r.0, r.1, (17.0 + self.width(t) + 4.0).min(r.2), r.3));
         let (lit, pressed) = self.place(id, r, help);
         let turned = pressed || self.focused(id) && matches!(self.input.key, Some(Key::Left | Key::Right));
-        self.tick(r[0], (r[1] + r[3]) / 2.0, on, lit);
+        self.tick(r[0], (r[1] + r[3]) / 2.0, on, lit, false);
         self.text([r[0] + 17.0, r[1], r[2] + 2.0, r[3]], t, Side::Left, TEXT, false);
         self.mark(id, r);
         turned.then_some(!on)
     }
-    fn tick(&mut self, x: f32, mid: f32, on: bool, lit: bool) {
+    /// Whether what lies there does nothing now (`off`); why is said while the pointer is over it.
+    fn dead(&mut self, r: Rect) -> bool {
+        let Some(why) = self.off.clone() else { return false };
+        if !self.deaf && !self.stay.keys && self.over(r) {
+            self.hint = Some(why);
+        }
+        true
+    }
+    fn tick(&mut self, x: f32, mid: f32, on: bool, lit: bool, dead: bool) {
         let y = (mid - 6.5).round();
         let b = [x, y, x + 13.0, y + 13.0];
-        if on {
+        if dead {
+            self.round(b, 3.0, hex(0xF6F6F6), hex(0xC4C4C4), hex(0xC4C4C4));
+            if on {
+                self.line((x + 3.2, y + 6.6), (x + 5.4, y + 8.8), 1.1, hex(0xA8A8A8));
+                self.line((x + 5.4, y + 8.8), (x + 9.8, y + 4.4), 1.1, hex(0xA8A8A8));
+            }
+        } else if on {
             let c = if lit { hex(0x196EBF) } else { BLUE };
             self.round(b, 3.0, c, c, c);
             self.line((x + 3.2, y + 6.6), (x + 5.4, y + 8.8), 1.1, WHITE);
@@ -336,9 +349,10 @@ impl<'a> Ui<'a> {
     pub fn combo(&mut self, id: Id, r: Place, values: &[String], now: usize, help: &str) -> Option<usize> {
         // (As high as its words want, whatever its place.)
         let r = at((r.0, r.1, r.2, 23.0));
-        let works = values.len() > 1 && !self.asleep;
+        let dead = self.dead(r);
+        let works = values.len() > 1 && !dead;
         let (lit, pressed) = if works { self.place(id, r, help) } else { (self.over(r), false) };
-        if !works && lit && !help.is_empty() {
+        if !works && !dead && lit && !help.is_empty() {
             self.hint = Some(help.to_string());
         }
         let (inside, edge, low) = if !works { (0xFAFAFA, 0xEAEAEA, 0xEAEAEA) } else if lit { (0xE0EEF9, 0x0078D4, 0x0078D4) } else { (0xFDFDFD, 0xD2D2D2, 0xBCBCBC) };
@@ -405,10 +419,6 @@ impl<'a> Ui<'a> {
             l.splice(..0, ['.', '.', '.']);
         }
         self.text([r[0] + 6.0, r[1], r[2] - 2.0, r[3]], &l.iter().collect::<String>(), Side::Left, TEXT, false);
-    }
-    /// The player writes in this line from now on.
-    pub fn write_in(&mut self, id: Id, now: &str) {
-        (self.stay.edit, self.stay.focus) = (Some((id, now.to_string())), id);
     }
     /// A line to write in. What it says, once it is done.
     pub fn edit(&mut self, id: Id, r: Place, now: &str, most: usize, help: &str) -> Option<String> {
@@ -573,7 +583,7 @@ impl<'a> Ui<'a> {
                 x += w;
             }
             if let Some(t) = ticks {
-                self.tick(body[0] + 5.0, y + ROW / 2.0, t[i], over);
+                self.tick(body[0] + 5.0, y + ROW / 2.0, t[i], over, false);
             }
         }
         self.clip = clip;

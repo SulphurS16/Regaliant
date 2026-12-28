@@ -1,159 +1,219 @@
-# Danish words for the port's own texts, line by line: the English text, a tab, ours. {} stands for what changes. (words.rs; en.txt lists them all, tools/words.py checks this.)
-# Settings, in the game's pages and in the launcher, and what they are for
-Window Mode	Vinduestilstand
+# The port's own texts, a line each, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, and tools/words.py looks for texts that aren't in it).
+# Short, without colons and semicolons, and like any PC game's, in every language. {} stands for what changes: a number, a name, a time, a folder. (Whatever another port of the owner's says too is worded as there.)
+
+# Pages, in the game and in the launcher
+Settings of the PC version.	Indstillinger for pc-versionen.
+Game	Spil
+Display	Skærm
+Video	Video
+Graphics	Grafik
+Effects	Effekter
+Audio	Lyd
+Speakers	Højttalere
+Interface	Brugerflade
+Controls	Styring
+Key Bindings	Taster og knapper
+Controller Buttons	Controllerknapper
+Saves	Gemte spil
+Trophies	Trofæer
+Window, resolution and frame rate.	Vindue, opløsning og FPS.
+Upscaling, quality and the camera.	Upscaling, kvalitet og kamera.
+Sharpening, blur, glow and other effects.	Skarphed, sløring, bloom og andre effekter.
+Audio device and speakers.	Lydenhed og højttalere.
+HUD, menus and overlay.	HUD, menuer og overlay.
+Mouse and button prompts.	Mus og knapikoner.
+Save folder, backups and PS5 saves.	Mappe til gemte spil, backups og import fra PS5.
+
+# Display
+Window Mode	Skærmtilstand
 Alt+Enter switches between a window and the whole screen.	Alt+Enter skifter mellem vindue og fuld skærm.
-Render Scale	Renderingsskala
-Lower is faster. Higher is smoother.	Lavere er hurtigere. Højere er blødere.
-Anti-Aliasing	Kantudjævning
-Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Glatter kanter. DLSS, FSR og XeSS opskalerer også ved lavere renderingsskala.
-Frame Rate Limit	Grænse for billedhastighed
-The most frames per second.	Højeste antal billeder i sekundet.
-Custom Frame Rate	Egen billedhastighed
-The limit when Frame Rate Limit is set to Custom.	Grænsen, når grænsen for billedhastighed er sat til Brugerdefineret.
+Monitor	Skærm
+The screen the game is on.	Den skærm, spillet vises på.
+You have only one screen.	Du har kun én skærm.
+Resolution	Opløsning
+Automatic matches your screen.	Automatisk følger din skærm.
+Refresh Rate	Opdateringshastighed
+How often your screen shows a new picture.	Hvor mange gange i sekundet skærmen opdateres.
+Only used in Fullscreen.	Virker kun i fuld skærm.
+Aspect Ratio	Billedformat
+The shape of the picture.	Billedets form.
+Frame Rate Limit	FPS-grænse
+The highest FPS the game may reach, frames in between included.	Højeste FPS i spillet, inklusive Frames In Between.
+Custom Frame Rate	Egen FPS-grænse
+The limit when Frame Rate Limit is set to Custom.	Grænsen, når FPS-grænse er sat til Tilpasset.
 V-Sync	V-Sync
-Stops tearing. Off has the least delay.	Stopper tearing. Fra giver mindst forsinkelse.
-Mouse Sensitivity	Musefølsomhed
-How fast the mouse turns the camera.	Hvor hurtigt musen drejer kameraet.
-Quality Preset	Kvalitetsforvalg
-Sets filtering, shadows and detail together.	Indstiller filtrering, skygger og detaljer samlet.
+Stops screen tearing. Off reacts fastest.	Forhindrer screen tearing. Uden V-Sync reagerer spillet hurtigst.
+Frames In Between	Frames In Between
+Extra real frames drawn by the graphics card. Automatic adds them when it has power to spare.	Ekstra, ægte frames. Automatisk tilføjer dem, når grafikkortet har overskud til det.
+Frame Generation	Frame Generation
+Adds generated frames for a higher FPS. 3x and 4x need an RTX 50 card.	Tilføjer genererede billeder for højere FPS. 3x og 4x kræver et RTX 50-kort.
+Low Latency	Low Latency
+Makes the game react faster to what you press.	Spillet reagerer hurtigere på dine tryk.
+
+# Graphics
+Upscaling	Upscaling
+Raises the FPS by rendering fewer pixels and filling in the rest. Also smooths edges.	Giver højere FPS ved at rendere færre pixels og udfylde resten. Udjævner også kanter.
+Upscaling Quality	Upscaling-kvalitet
+Native AA renders at full resolution and looks best. Ultra Performance is fastest.	Native AA renderer i fuld opløsning og er flottest. Ultra Performance er hurtigst.
+Only used with Upscaling.	Virker kun med Upscaling.
+Render Scale	Render Scale
+Higher is sharper, lower is faster.	Højere er skarpere, lavere er hurtigere.
+Only used without Upscaling.	Virker kun uden Upscaling.
+DLSS Model	DLSS-model
+The AI model DLSS uses. Default leaves the choice to NVIDIA.	Den AI-model, DLSS bruger. Standard overlader valget til NVIDIA.
+Only used with DLSS.	Virker kun med DLSS.
+Anti-Aliasing	Kantudjævning
+Smooths jagged edges.	Udjævner takkede kanter.
+Quality Preset	Grafikkvalitet
+Sets textures, shadows and detail together.	Indstiller teksturer, skygger og detaljer på én gang.
+Texture Quality	Teksturkvalitet
+Low uses less VRAM.	Lav bruger mindre grafikhukommelse.
+Texture Filtering	Teksturfiltrering
+Keeps textures sharp at an angle.	Holder teksturer skarpe set skråt.
+Shadow Quality	Skyggekvalitet
+How sharp shadows are.	Hvor skarpe skyggerne er.
+Shadow Distance	Skyggeafstand
+How far away shadows are drawn.	Hvor langt væk du kan se skygger.
+Detail Distance	Detaljeafstand
+How far away objects keep their detail.	Hvor langt væk ting bevarer deres detaljer.
+Geometry Detail	Geometridetaljer
+How finely stone and walls are shaped.	Hvor fint sten og mure er formet.
 Field of View	Synsfelt
 How much you see at once.	Hvor meget du kan se på én gang.
 Camera Distance	Kameraafstand
-How far the camera stays behind you.	Hvor langt bag dig kameraet holder sig.
-Geometry Detail	Geometridetaljer
-How finely stone and walls are shaped.	Hvor fint sten og mure er formet.
-Shadow Distance	Skyggeafstand
-How far shadows reach.	Hvor langt skygger rækker.
-Detail Distance	Detaljeafstand
-How far away models keep their detail.	Hvor langt væk modeller beholder detaljer.
-Texture Filtering	Teksturfiltrering
-Keeps textures sharp at an angle.	Holder teksturer skarpe set skråt.
-Texture Quality	Teksturkvalitet
-Low needs less graphics memory.	Lav kræver mindre grafikhukommelse.
-Shadow Quality	Skyggekvalitet
-How sharp shadows are.	Hvor skarpe skygger er.
+How far the camera stays behind you.	Hvor langt bag dig kameraet er.
+
+# Effects
 Sharpening	Skarphed
 Makes the picture crisper.	Gør billedet skarpere.
-DLSS Model	DLSS-model
-The model DLSS works with. Default leaves the choice to NVIDIA.	Den model, DLSS arbejder med. Standard overlader valget til NVIDIA.
-Frame Generation	Billedgenerering
-Shows generated frames between the game's. 3x and 4x need an RTX 50 card.	Viser genererede billeder mellem spillets. 3x og 4x kræver et RTX 50-kort.
-Frames In Between	Mellembilleder
-Draws more frames for smoother motion when the card has time.	Tegner flere billeder for blødere bevægelser, når kortet har tid.
-Low Latency	Lav latenstid
-Starts each frame as late as possible for faster response.	Starter hvert billede så sent som muligt for hurtigere respons.
-Motion Blur	Bevægelsessløring
-Blurs fast movement.	Slører hurtige bevægelser.
-Bloom	Bloom
-A glow around bright lights.	En glød omkring stærke lys.
 Depth of Field	Dybdeskarphed
-Blurs what is out of focus.	Slører det, der er uden for fokus.
-Vignette	Vignettering
-Darker corners of the picture.	Mørkere hjørner i billedet.
-Needs HDR turned on in the system.	Kræver, at HDR er slået til i systemet.
-Aspect Ratio	Billedformat
-The shape of the picture.	Billedets form.
-Monitor	Skærm
-The screen the game is on.	Skærmen, spillet vises på.
-Resolution	Opløsning
-The screen's resolution in fullscreen.	Skærmens opløsning i fuld skærm.
-Refresh Rate	Opdateringshastighed
-The screen's rate in fullscreen.	Skærmens frekvens i fuld skærm.
-Performance Overlay	Ydelsesoverlay
-Shows the frame rate and more in the corner.	Viser billedhastighed med mere i hjørnet.
-Invert Mouse Y	Omvendt mus Y
-Moving the mouse forward looks down.	Mus fremad kigger nedad.
-Vertical Sensitivity	Lodret følsomhed
-How fast the mouse turns the camera up and down.	Hvor hurtigt musen drejer kameraet op og ned.
-Invert Mouse X	Omvendt mus X
-Moving the mouse right looks left.	Mus mod højre kigger til venstre.
-Menu & HUD Size	Menu- og HUD-størrelse
-The size of the menus and the HUD.	Størrelsen på menuerne og HUD'et.
-HUD Edge Distance	HUD-kantafstand
-How far the HUD stays from the screen's edges.	Hvor langt HUD'en holdes fra skærmens kanter.
-HUD Width	HUD-bredde
-Where the HUD sits on wide screens.	Hvor HUD'en sidder på brede skærme.
-Button Prompts	Knapsymboler
-The buttons the game shows. Automatic follows the last device used.	Knapperne spillet viser. Automatisk følger den sidst brugte enhed.
-Speaker Setup	Højttaleropsætning
-Automatic follows the audio device.	Automatisk følger lydenheden.
+Blurs what is out of focus.	Slører alt, der er ude af fokus.
+Bloom	Bloom
+A glow around bright lights.	En glød omkring kraftigt lys.
+Vignette	Vignette
+Darker corners of the picture.	Gør billedets hjørner mørkere.
+
+# Audio
 Audio Device	Lydenhed
-The device that plays the sound.	Enheden, der afspiller lyden.
-Controller Sounds	Controllerlyde
-Plays the sounds of the PS5 controller's speaker.	Afspiller lydene fra PS5-controllerens højttaler.
+Where the sound comes out.	Hvor lyden kommer ud.
+Speaker Setup	Højttalere
+Automatic matches your audio device.	Automatisk følger din lydenhed.
 Mute in Background	Lydløs i baggrunden
-Mutes the game while another window is in front.	Lydløs, når et andet vindue er forrest.
-Pause in Background	Pause i baggrunden
-Pauses the game while another window is in front.	Holder pause, når et andet vindue er forrest.
+Mutes the game while another window is in front.	Ingen lyd, når et andet vindue er forrest.
+The game already pauses in the background.	Spillet er alligevel på pause i baggrunden.
+
+# Interface
+HUD Size	HUD-størrelse
+The size of the HUD.	Størrelsen på spillets HUD.
+HUD Width	HUD-bredde
+How far the HUD spreads out on an ultrawide screen.	Hvor bredt spillets HUD fylder på en ultrawide-skærm.
+Only used on an ultrawide screen.	Virker kun på en ultrawide-skærm.
+HUD Edge Distance	HUD-margen
+How far the HUD stays from the edges of the screen.	Afstanden mellem HUD og skærmens kanter.
+Menu Size	Menustørrelse
+The size of the menus.	Hvor store menuerne er.
+Performance Overlay	Performance-overlay
+Shows the FPS and more in the corner.	Viser FPS og mere i hjørnet.
+Language	Sprog
+The language of the menus and texts.	Sproget i menuer og tekster.
+Subtitles	Undertekster
+The language of the subtitles.	Sproget i undertekster.
+Voices	Tale
+The language the characters speak.	Det sprog, figurerne taler.
 Skip Intro Logos	Spring intrologoer over
-Starts at the title screen.	Starter ved titelskærmen.
-Language Region	Sprogregion
-The languages the game offers. Asia has Thai, Korean and Chinese.	De sprog, spillet tilbyder. Asien har thai, koreansk og kinesisk.
-Save Folder	Mappe til gemte data
-Where saves are kept.	Hvor gemte spil ligger.
-Import PS5 Saves	Hent PS5-data
-Takes the saves in the PS5 Saves folder.	Henter de gemte data i mappen PS5 Saves.
-Needs a restart.	Kræver en genstart.
-# What they can be set to
-Off	Fra
-On	Til
-Fast	Hurtig
-Same	Samme
-Windowed	I vindue
-Borderless	Uden ramme
-Fullscreen	Fuld skærm
-Visual Mode	Visuel tilstand
-{} % (Supersampling)	{} % (supersampling)
-{} % (Native)	{} % (indbygget)
-{} % (Ultra Quality)	{} % (ultrakvalitet)
-{} % (Quality)	{} % (kvalitet)
-{} % (Balanced)	{} % (balanceret)
-{} % (Performance)	{} % (ydeevne)
-{} % (Ultra Performance)	{} % (ultraydeevne)
-Game's Filter	Spillets filter
-Display ({})	Skærmens ({})
-Unlimited	Ubegrænset
-Custom	Brugerdefineret
-Low	Lav
-High	Høj
-Max	Maks.
-Full	Fuld
-Automatic	Automatisk
-Automatic ({})	Automatisk ({})
-Default	Standard
-Small	Lille
-Full Width	Fuld bredde
-Keyboard & Mouse	Tastatur og mus
-Headphones	Hovedtelefoner
-Stereo	Stereo
-{} Surround	{} surround
-Game's Own	Spillets egen
-Americas	Amerika
-Europe	Europa
-Japan	Japan
-Asia	Asien
-Documents	Dokumenter
-Saved Games	Gemte spil
-# The other rows of the game's pages
-Settings of the PC version.	Indstillinger for pc-versionen.
-Frame rate, resolution, screen and window.	Billedhastighed, opløsning, skærm og vindue.
-Quality, detail, shadows and the camera.	Kvalitet, detaljer, skygger og kamera.
-Anti-aliasing, upscaling, HUD and menus.	Kantudjævning, opskalering, HUD og menuer.
-Blur, glow and other effects.	Sløring, glød og andre effekter.
-Mouse and button prompts.	Mus og knapsymboler.
-Sound, language and more.	Lyd, sprog og mere.
-Save folder and PS5 saves.	Gemmemappe og PS5-gemmer.
-Save and Quit to Desktop	Gem og afslut til skrivebord
-Saves the game and returns to the desktop.	Gemmer spillet og vender tilbage til skrivebordet.
-Rebind Keys	Skift taster
-Choose an action, then press its new key or mouse button.	Vælg en handling, og tryk på ny tast eller museknap.
-Rebind Controller	Skift controllerknapper
-Choose an action, then press its new controller button.	Vælg en handling, og tryk på ny controllerknap.
+Starts at the title screen.	Starter direkte på titelskærmen.
+Pause in Background	Pause i baggrunden
+Pauses the game while another window is in front.	Sætter spillet på pause, når et andet vindue er forrest.
+Needs a game restart.	Kræver genstart.
+
+# Controls
+Mouse Sensitivity	Musefølsomhed
+How fast the mouse turns the camera.	Hvor hurtigt musen drejer kameraet.
+Vertical Sensitivity	Lodret følsomhed
+How fast the mouse looks up and down.	Hvor hurtigt du kigger op og ned med musen.
+Invert Mouse X	Inverter musens X-akse
+Moving the mouse right looks left.	Når du flytter musen til højre, kigger du til venstre.
+Invert Mouse Y	Inverter musens Y-akse
+Moving the mouse forward looks down.	Når du flytter musen frem, kigger du ned.
+Button Prompts	Knapikoner
+The buttons the game shows. Automatic follows what you play with.	De knapper, spillet viser. Automatisk følger det, du spiller med.
+Keyboard & Mouse	Tastatur & mus
+Controller	Controller
+Choose an action, then press its new key or mouse button.	Vælg en handling, og tryk på den nye tast eller museknap.
+Choose an action, then press its new controller button.	Vælg en handling, og tryk på den nye controllerknap.
 Press Enter, then the new key or mouse button. Esc cancels.	Tryk på Enter og så den nye tast eller museknap. Esc annullerer.
 Press A or Cross, then the new button. Esc cancels.	Tryk på A eller kryds og så den nye knap. Esc annullerer.
-Press a key...	Tryk på en tast...
-Press a button...	Tryk på en knap...
-Trophies	Trofæer
+Change Key...	Skift tast...
+Change Button...	Skift knap...
+No Key	Ingen tast
+Reset Bindings	Nulstil til standard
+Press a key	Tryk på en tast
+Press a button	Tryk på en knap
+
+# What the player does
+Move Forward	Gå fremad
+Move Back	Gå baglæns
+Move Left	Gå til venstre
+Move Right	Gå til højre
+Walk	Gå
+Roll, Dash	Rul, spurt
+Attack	Angrib
+Strong Attack	Stærkt angreb
+Guard	Dækstilling
+Parry	Parér
+Two-Handed	Tohåndstilstand
+Use Item	Brug genstand
+Interact	Interager
+Lock On	Lås fast
+Tool Belt	Værktøjsbælte
+Touch Pad Right	Touchpad højre
+Menu	Menu
+Next Spell	Næste magi
+Next Item	Næste genstand
+Right Weapon	Højre våben
+Left Weapon	Venstre våben
+Camera Up	Kamera op
+Camera Down	Kamera ned
+Camera Left	Kamera til venstre
+Camera Right	Kamera til højre
+Left Stick Press	Tryk på venstre stick
+
+# Saves
+Save Folder	Mappe til gemte spil
+Where your saves are kept.	Her ligger dine gemte spil.
+Backups to Keep	Backups af gemte spil
+How many backups to keep.	Hvor mange backups der gemmes.
+Import PS5 Saves	Hent PS5-data
+Takes the saves in the PS5 Saves folder.	Henter de gemte data i mappen PS5 Saves.
+Import PS5 Save	Importer gemt PS5-spil
+There is no PS5 save in that folder.	Der er ingen gemte PS5-spil i den mappe.
+{} saves are imported.	{} gemte spil er importeret.
+The save can't be imported. {}	Det gemte spil kan ikke importeres. {}
+Backups	Backups af gemte spil
+No Backup	Ingen backup
+Made	Lavet
+Why	Årsag
+Characters	Figurer
+Options	Options
+While Playing	Under spillet
+By Hand	Manuelt
+Before an Import	Før import
+Before a Restore	Før gendannelse
+Restore	Gendan
+Back Up Now	Sikkerhedskopiér nu
+All saves are backed up.	Alle gemte data er sikkerhedskopieret.
+The saves can't be backed up. The disk may be full.	De gemte data kan ikke sikkerhedskopieres. Disken er måske fuld.
+There are no saves.	Der er ingen gemte spil.
+Restore this backup?	Gendan denne backup?
+Your current saves are backed up first.	Der tages først en backup af dine nuværende gemte spil.
+Restored the backup of {}.	Backuppen fra {} er gendannet.
+The backup can't be restored. Nothing was changed. {}	Backuppen kan ikke gendannes. Intet er ændret. {}
+The saves are there already.	De gemte data ligger der allerede.
+The saves were copied there.	De gemte data blev kopieret dertil.
+The saves in that folder are used from now on.	De gemte data i den mappe bruges fra nu af.
+The saves can't be copied there.	De gemte data kan ikke kopieres dertil.
+
+# Trophies, leaving the game
 The trophies you have and those to come.	De trofæer, du har opnået, og dem, du mangler.
 All Trophies	Alle trofæer
 Every trophy and what it asks for.	Hvert trofæ, og hvad det kræver.
@@ -170,49 +230,229 @@ Locked	Låst
 Unlocked	Låst op
 Hidden Trophy	Skjult trofæ
 Its name shows once you earn it.	Navnet vises, når du opnår det.
-Trophy Earned	Trofæ opnået
+Trophy Earned	Trofæ optjent
 {} can't be used here.	{} kan ikke bruges her.
-Frame Generation can't be used here.	Billedgenerering kan ikke bruges her.
-The game's own filter takes its place.	Spillets eget filter bruges i stedet.
+Frame Generation can't be used here.	Frame Generation kan ikke bruges her.
 It stays off for now.	Den er slået fra indtil videre.
-# Keys, buttons and what they do
-Move Forward	Gå frem
-Move Back	Gå tilbage
-Move Left	Gå til venstre
-Move Right	Gå til højre
-Walk	Gå
-Roll, Dash	Rul, spurt
-Attack	Angrib
-Strong Attack	Stærkt angreb
-Guard	Dækstilling
-Parry	Parér
-Two-Handed	Tohåndstilstand
-Use Item	Brug genstand
-Interact	Interagér
-Lock On	Lås fast
-Tool Belt	Værktøjsbælte
-Touch Pad Right	Touchpad højre
-Menu	Menu
-Next Spell	Næste magi
-Next Item	Næste genstand
-Right Weapon	Højre våben
-Left Weapon	Venstre våben
-Camera Up	Kamera op
-Camera Down	Kamera ned
-Camera Left	Kamera til venstre
-Camera Right	Kamera til højre
-Left Stick Press	Tryk på venstre stick
+Quit to Desktop	Afslut til skrivebordet
+Saves the game and returns to the desktop.	Gemmer spillet og vender tilbage til skrivebordet.
+
+# What a setting is at
+On	Til
+Off	Fra
+Fast	Hurtig
+Low	Lav
+High	Høj
+Max	Maks.
+FPS Only	Kun FPS
+Detailed	Detaljeret
+Custom	Tilpasset
+Custom...	Tilpasset...
+Enter a number from {} to {}.	Indtast et tal fra {} til {}.
+{} (Custom)	{} (tilpasset)
+Same as Above	Som ovenfor
+Automatic	Automatisk
+Automatic ({})	Automatisk ({})
+Default	Standard
+Unlimited	Ubegrænset
+Match Screen	Som skærmen
+Match Screen ({})	Som skærmen ({})
+Windowed	Vindue
+Borderless	Kantløst vindue
+Fullscreen	Fuld skærm
+Full Width	Fuld bredde
+Original (PS5)	Original (PS5)
+{} (Original)	{} (original)
+{} % (Original)	{} % (original)
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (native)
+Visual Mode	Visuel tilstand
+Native AA	Native AA
+Quality	Quality
+Balanced	Balanced
+Performance	Performance
+Ultra Performance	Ultra Performance
+Headphones	Hovedtelefoner
+Stereo	Stereo
+{} Surround	{} surround
+Documents	Dokumenter
+Saved Games Folder	Mappen Gemte spil
+
+# Boxes in the game's picture
+Enter Text	Indtast tekst
+Load Game	Indlæs spil
+Confirm	Bekræft
+Cancel	Annuller
+Done	Færdig
+Type	Skriv
+Erase	Slet
+Caps	Caps
+Load	Indlæs
+Select	Vælg
+Back	Tilbage
+Up/Down Choose	Op/ned vælg
+Up/Down or wheel Choose	Op/ned eller hjul vælg
+Enter or left click Load	Enter eller venstreklik indlæs
+Enter or left click Select	Enter eller venstreklik vælg
+Esc or right click Back	Esc eller højreklik tilbage
+Preparing the game for this PC	Spillet gøres klar til denne pc
+This takes a few minutes the first time and again after a driver update.	Det tager nogle minutter første gang og igen efter en driveropdatering.
+
+# The launcher
+Play	Spil
+Open Logs	Åbn logfiler
+Join the Discord	Kom med på Discord
+Uninstall	Afinstaller
+Uninstall...	Afinstaller...
+Update	Opdater
+Undo Update	Fortryd opdatering
+Reset	Nulstil
+Reset Settings...	Nulstil indstillinger...
+Game Folder	Spilmappe
+Choose...	Gennemse...
+Open	Åbn
+Stop	Stop
+Close	Luk
+OK	OK
+Yes	Ja
+No	Nej
+Start	Start
+Try Again	Prøv igen
+Please wait.	Vent venligst.
+Game found, version {}	Spillet er fundet, version {}
+Choose the folder that holds the game and its update.	Vælg mappen med spillet og opdateringen.
+Choose the game in the launcher first.	Vælg først spillet i launcheren.
+The game isn't in this folder.	Spillet ligger ikke i denne mappe.
+The game isn't in this archive. It must hold eboot.bin and sce_sys.	Spillet er ikke i dette arkiv. Det skal indeholde eboot.bin og sce_sys.
+The archive can't be read. It may be damaged.	Arkivet kan ikke læses. Det er måske beskadiget.
+Update {} is missing. Put it in the game's folder or beside it.	Opdatering {} mangler. Læg den i spillets mappe eller ved siden af.
+{} is missing.	{} mangler.
+{} is missing. Unzip the whole download again.	{} mangler. Udpak hele downloaden igen.
+{} is still encrypted. The port needs decrypted files.	{} er stadig krypteret. Pc-porten kræver dekrypterede filer.
+{} can't be read. Copy it again.	{} kan ikke læses. Kopiér filen igen.
+{} is untested but should work.	{} er ikke testet, men burde virke.
+This is {}. The port needs Demon's Souls.	Dette er {}. Pc-porten kræver Demon's Souls.
+The game's program is version {}, the launcher {}. Unzip the new version again.	Spillets program er version {}, launcheren {}. Udpak den nye version igen.
+Shaders	Shaders
+Not prepared yet, takes a few minutes	Ikke klar endnu, tager et par minutter
+Not prepared yet, takes about {} minutes	Ikke klar endnu, tager ca. {} minutter
+Preparing shaders, {} %	Klargører shaders, {} %
+Preparing shaders, {} %, {} minutes left	Klargør shaders, {} %, {} minutter tilbage
+Ready	Klar
+Ready, except for some shaders	Klar, på nær enkelte shaders
+Prepare Shaders	Klargør shaders
+The shaders are ready.	Alle shaders er klar.
+The shaders aren't prepared yet. The game may stutter without them.	Shaders er ikke klargjort endnu. Uden dem kan spillet hakke.
+Play Anyway	Spil alligevel
+Archive	Arkiv
+Compress...	Komprimer...
+A .zar file of the game takes a third less room.	En .zar-fil med spillet fylder en tredjedel mindre.
+Choose a place outside the game's folder.	Vælg et sted uden for spillets mappe.
+Make an archive of the game? It needs about {}, and the folder stays as it is.	Lav et arkiv af spillet? Det kræver omkring {}, og mappen forbliver, som den er.
+Making the archive, {} %	Laver arkivet, {} %
+The archive is ready, {} instead of {}. Play from it from now on?	Arkivet er klar, {} i stedet for {}. Spil fra det fra nu af?
+Stopped. No archive was kept.	Stoppet. Intet arkiv blev gemt.
+The archive can't be made. The disk may be full.	Arkivet kan ikke laves. Disken er måske fuld.
+There isn't enough room there.	Der er ikke plads nok der.
+Shaders and Logs	Shaders og logfiler
+Move...	Flyt...
+Moving shaders and logs, {} %	Flytter shaders og logfiler, {} %
+They are in the new folder now.	De er i den nye mappe nu.
+They are in the new folder now. Delete the old one by hand, {}.	De er i den nye mappe nu. Slet den gamle selv, {}.
+They are in that folder already.	De er allerede i den mappe.
+That folder can't be used. Choose one apart from the game and the port.	Den mappe kan ikke bruges. Vælg en uden for spillet og porten.
+That folder holds other files. Choose another one.	Den mappe indeholder andre filer. Vælg en anden.
+The folder can't be changed. The disk may be full.	Mappen kan ikke ændres. Disken er måske fuld.
+The folder can't be moved. Everything is where it was.	Mappen kan ikke flyttes. Alt er, hvor det var.
+Stopped. Everything is where it was.	Stoppet. Alt er, hvor det var.
+The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Mappen {} er der ikke. Tilslut dens drev, eller vælg en anden i launcheren.
+The folder for shaders and logs can't be found. Choose another one in the launcher.	Mappen til shaders og logfiler kan ikke findes. Vælg en anden i launcheren.
+Safe Mode	Fejlsikret tilstand
+Starts once in a window with default settings.	Starter én gang i et vindue med standardindstillinger.
+Check for Updates	Søg efter opdateringer
+Looks for a new version when the launcher starts.	Søger efter en ny version, når launcheren starter.
+Desktop Shortcut	Genvej på skrivebordet
+Start Menu Shortcut	Genvej i menuen Start
+App Menu Shortcut	Menupunkt
+The shortcut can't be changed. {}	Genvejen kan ikke ændres. {}
+This graphics card lacks something the game needs. Surfaces will look faceted.	Grafikkortet mangler noget, spillet kræver. Overflader ser kantede ud.
+The game needs a graphics card with at least 4 GB.	Spillet kræver et grafikkort med mindst 4 GB.
+This graphics card has little memory. The Low preset helps.	Grafikkortet har lidt hukommelse. Forvalget Lav hjælper.
+The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	Porten er ikke testet på AMD- og Intel-kort endnu. Fortæl os, hvordan den kører.
+The game needs 16 GB of memory.	Spillet kræver 16 GB hukommelse.
+With this much memory, keep 30 GB free on the system drive.	Med så meget hukommelse skal 30 GB holdes fri på systemdrevet.
+This processor may be slow for the game.	Processoren er måske for langsom til spillet.
+Press the new key for {}. Esc keeps {}.	Tryk på den nye tast til {}. Esc beholder {}.
+Press the new button for {}. Esc keeps {}.	Tryk på den nye knap til {}. Esc beholder {}.
+All keys and buttons are back to default.	Alle taster og knapper er nulstillet.
+Put all settings back to default?	Nulstil alle indstillinger til standard?
+All settings are back to default.	Alle indstillinger er nulstillet.
+The settings can't be read.	Indstillingerne kan ikke læses.
+The settings can't be saved. {}	Indstillingerne kan ikke gemmes. {}
+Download	Hent
+License	Licens
+Not Now	Ikke nu
+DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS kræver en fil fra NVIDIA. Vil du hente den nu? Dermed accepterer du NVIDIAs licens.
+Downloading DLSS, {} %	Henter DLSS, {} %
+DLSS is ready.	DLSS er klar.
+The file can't be saved. {}	Filen kan ikke gemmes. {}
+Settings and saves were carried over from {}.	Indstillinger og gemte spil er overført fra {}.
+Some settings or saves weren't carried over. {}	Nogle indstillinger eller gemte spil blev ikke overført. {}
+Taking over the shaders, {} %	Overtager shaders, {} %
+Remove the port from this PC? The game's files stay.	Vil du fjerne pc-porten? Spillets filer bliver liggende.
+Delete saves too	Slet også gemte spil
+The port is removed.	Pc-porten er fjernet.
+The port is removed. Delete the rest by hand. {}	Pc-porten er fjernet. Slet selv resten. {}
+There are no logs yet.	Der er ingen logfiler endnu.
+Report It	Rapportér
+The launcher isn't done yet. Stop and close?	Launcheren er ikke færdig endnu. Stop og luk?
+The launcher can't open its window. Unzip the whole download again.	Launcheren kan ikke åbne sit vindue. Udpak hele downloaden igen.
+
+# Updates
+Version {} is out.	Version {} er ude.
+Downloading version {}, {} %	Henter version {}, {} %
+Installing...	Installerer...
+Version {} is installed.	Version {} er installeret.
+The download stopped. {}	Downloadet blev afbrudt. {}
+The download is damaged. Nothing was changed.	Downloadet er beskadiget. Intet er ændret.
+The update can't be installed. {}	Opdateringen kan ikke installeres. {}
+The port's folder can't be changed. Get the new version from its page.	Portens mappe kan ikke ændres. Hent den nye version fra dens side.
+The new version didn't start. The old one is back.	Den nye version startede ikke. Den gamle er gendannet.
+The new version didn't start. Get it from its page and unzip it here.	Den nye version startede ikke. Hent den fra dens side, og udpak den her.
+The old version can't be put back. Close other programs and try again.	Den gamle version kan ikke lægges tilbage. Luk andre programmer, og prøv igen.
+The old version isn't there any more.	Den gamle version er der ikke længere.
+The update was interrupted. The old version is back.	Opdateringen blev afbrudt. Den gamle version er gendannet.
+The update was interrupted. Close other programs and start the launcher again.	Opdateringen blev afbrudt. Luk andre programmer, og start launcheren igen.
+
+# How the game ended
+The game is running.	Spillet kører.
+Close the game first.	Luk spillet først.
+The game can't be started. {}	Spillet kan ikke startes. {}
+The game didn't close properly last time. Safe Mode may help.	Spillet blev ikke lukket rigtigt sidst. Fejlsikret tilstand kan måske hjælpe.
+The game was closed by another program.	Spillet blev lukket af et andet program.
+The game was started the wrong way. Use the launcher.	Spillet blev startet forkert. Brug launcheren.
+The graphics driver stopped responding. Updating it may help.	Grafikdriveren holdt op med at svare. En opdatering kan måske hjælpe.
+The game is already running.	Spillet kører allerede.
+The game's files are incomplete or damaged.	Spillets filer er ufuldstændige eller beskadigede.
+The game needs Vulkan 1.3. Updating your graphics driver may help.	Spillet kræver Vulkan 1.3. En nyere grafikdriver kan måske hjælpe.
+The port can't write to its folder. The disk may be full.	Pc-porten kan ikke skrive til sin egen mappe. Disken er måske fuld.
+Another program is blocking the game. Close overlays and try again.	Et andet program blokerer spillet. Luk overlays, og prøv igen.
+Your processor is too old for the game.	Din processor er for gammel til spillet.
+Your PC ran out of memory. Close other programs and try again.	Din pc løb tør for hukommelse. Luk andre programmer, og prøv igen.
+The game couldn't start. The logs show what happened.	Spillet kunne ikke starte. Logfilerne viser, hvad der skete.
+The game crashed. The logs show what happened.	Spillet crashede. Logfilerne viser, hvad der skete.
+
+# Keys, mouse buttons and buttons
 Cross	Kryds
 Circle	Cirkel
 Square	Firkant
 Triangle	Trekant
 Touch Pad	Touchpad
-Options	Options
 View	View
-D-pad Up	Retningsknap op
-D-pad Down	Retningsknap ned
-D-pad Left	Retningsknap venstre
-D-pad Right	Retningsknap højre
+D-pad Up	D-pad op
+D-pad Down	D-pad ned
+D-pad Left	D-pad venstre
+D-pad Right	D-pad højre
 Left Mouse	Venstre museknap
 Right Mouse	Højre museknap
 Middle Mouse	Midterste museknap
@@ -236,7 +476,7 @@ Left Ctrl	Venstre Ctrl
 Right Ctrl	Højre Ctrl
 Alt	Alt
 Left Alt	Venstre Alt
-Right Alt	Højre Alt
+Right Alt	Alt Gr
 Caps Lock	Caps Lock
 Insert	Insert
 Delete	Delete
@@ -244,205 +484,3 @@ Home	Home
 End	End
 Page Up	Page Up
 Page Down	Page Down
-# Boxes in the game's picture
-Enter Text	Indtast tekst
-Load Game	Indlæs spil
-Confirm	Bekræft
-Cancel	Annuller
-Done	Færdig
-Type	Skriv
-Erase	Slet
-Caps	Caps
-Load	Indlæs
-Back	Tilbage
-Up/Down Choose	Op/ned vælg
-Up/Down or wheel Choose	Op/ned eller hjul vælg
-Enter or left click Load	Enter eller venstreklik indlæs
-Esc or right click Back	Esc eller højreklik tilbage
-Preparing the game for this PC	Spillet gøres klar til denne pc
-This takes a few minutes the first time and again after a driver update.	Det tager nogle minutter første gang og igen efter en driveropdatering.
-# The player's copy of the game
-The game's files are fine.	Spillets filer er i orden.
-The game isn't in this folder. Choose the one that holds eboot.bin and sce_sys.	Spillet er ikke i denne mappe. Vælg den, der indeholder eboot.bin og sce_sys.
-The game isn't in this archive. It must hold eboot.bin and sce_sys.	Spillet er ikke i dette arkiv. Det skal indeholde eboot.bin og sce_sys.
-The archive can't be read. It may be damaged.	Arkivet kan ikke læses. Det er måske beskadiget.
-This is another game, {}. The port needs Demon's Souls for PS5.	Dette er et andet spil, {}. Porten kræver Demon's Souls til PS5.
-This is version {}. Put the update {} into this folder or into one beside it.	Dette er version {}. Læg opdateringen {} i denne mappe eller i en ved siden af.
-{} is missing.	{} mangler.
-{} is still encrypted. The port needs decrypted files.	{} er stadig krypteret. Porten kræver dekrypterede filer.
-{} can't be read. Copy it again.	{} kan ikke læses. Kopiér filen igen.
-The folder {} is missing. The game's files aren't complete.	Mappen {} mangler. Spillets filer er ikke komplette.
-The game's files are incomplete. {} is missing.	Spillets filer er ufuldstændige. {} mangler.
-# How the game ended
-The game was ended from outside.	Spillet blev afsluttet udefra.
-The game was started in a way it doesn't know.	Spillet blev startet på en ukendt måde.
-The game's files aren't right.	Spillets filer er ikke rigtige.
-The graphics card stopped answering. A current driver may help.	Grafikkortet holdt op med at svare. En ny driver kan hjælpe.
-The PC ran out of memory. Close other programs and try again.	Pc'en løb tør for hukommelse. Luk andre programmer og prøv igen.
-This PC's processor is too old for the game.	Pc'ens processor er for gammel til spillet.
-The game is already running.	Spillet kører allerede.
-Another program is in the way of the game. Close overlays and try again.	Et andet program står i vejen for spillet. Luk overlays og prøv igen.
-The graphics card can't be used. Restart the PC or update its driver.	Grafikkortet kan ikke bruges. Genstart pc'en, eller opdater driveren.
-The game couldn't start. The logs show what happened.	Spillet kunne ikke starte. Logfilerne viser, hvad der skete.
-The game stopped because of a fault. The logs show what happened.	Spillet stoppede på grund af en fejl. Logfilerne viser, hvad der skete.
-The port can't write to its folder. The disk may be full.	Porten kan ikke skrive til sin mappe. Disken er måske fuld.
-The folder {} isn't there. Connect its drive, or choose another one in the launcher.	Mappen {} er der ikke. Tilslut dens drev, eller vælg en anden i launcheren.
-The folder for shaders and logs can't be found. Choose another one in the launcher.	Mappen til shadere og logge kan ikke findes. Vælg en anden i launcheren.
-# The launcher
-Game	Spil
-Display	Visning
-Graphics	Grafik
-Image	Billede
-Effects	Effekter
-Controls	Styring
-Keys and Buttons	Taster og knapper
-General	Generelt
-Saves	Gemte data
-Play	Spil
-Reset Settings	Nulstil indstillinger
-Open Logs	Åbn logfiler
-Uninstall	Afinstallér
-Update	Opdatér
-Undo Update	Fortryd opdatering
-Join the Discord	Gå ind på Discord
-Game Folder	Spilmappe
-Choose...	Vælg...
-Open	Åbn
-Choose the folder or .zar file with your own copy of the game, version {}, decrypted.	Vælg mappen eller .zar-filen med dit eget eksemplar af spillet, version {}, dekrypteret.
-Choose the game on the Game page first.	Vælg først spillet på siden Spil.
-Choose the game in the launcher first.	Vælg først spillet i launcheren.
-{} is missing. Unzip the whole download again.	{} mangler. Udpak hele downloaden igen.
-The port wasn't tested with this release, {}.	Porten er ikke testet med denne udgave, {}.
-The game's program isn't the tested one. It may not work.	Spillets program er ikke det testede. Det virker måske ikke.
-Stop	Stop
-Checking...	Kontrollerer...
-Preparing for your graphics card, {} %	Forbereder dit grafikkort, {} %
-Play now? The game may stutter until your graphics card is prepared.	Spil nu? Spillet kan hakke, indtil dit grafikkort er forberedt.
-Wait	Vent
-Play Now	Spil nu
-The game starts when your graphics card is prepared, {} %	Spillet starter, når dit grafikkort er forberedt, {} %
-The game's program is version {}, the launcher {}. Unzip the new version again.	Spillets program er version {}, launcheren {}. Udpak den nye version igen.
-Stopping...	Stopper...
-Archive	Arkiv
-Compress...	Komprimer...
-A .zar file of the game takes a third less room.	En .zar-fil med spillet fylder en tredjedel mindre.
-Choose a place outside the game's folder.	Vælg et sted uden for spillets mappe.
-Make an archive of the game? It needs about {}, and the folder stays as it is.	Lav et arkiv af spillet? Det kræver omkring {}, og mappen forbliver, som den er.
-Making the archive, {} %	Laver arkivet, {} %
-The archive is ready, {} instead of {}. Play from it from now on?	Arkivet er klar, {} i stedet for {}. Spil fra det fra nu af?
-Stopped. No archive was kept.	Stoppet. Intet arkiv blev gemt.
-The archive can't be made. The disk may be full.	Arkivet kan ikke laves. Disken er måske fuld.
-There isn't enough room there.	Der er ikke plads nok der.
-Safe Mode	Fejlsikret tilstand
-Starts once in a window with default settings.	Starter én gang i et vindue med standardindstillinger.
-Check for Updates	Søg efter opdateringer
-Looks for a new version at every start.	Leder efter en ny version ved hver start.
-Desktop Shortcut	Genvej på skrivebordet
-Start Menu Shortcut	Genvej i menuen Start
-Menu Entry	Menupunkt
-The shortcut can't be made.	Genvejen kan ikke laves.
-Graphics Card	Grafikkort
-Graphics Driver	Grafikdriver
-Memory	Hukommelse
-The graphics driver is too old for the game. Please update it.	Grafikdriveren er for gammel til spillet. Opdater den.
-This graphics card lacks something the game needs. Surfaces will look faceted.	Grafikkortet mangler noget, spillet kræver. Overflader ser kantede ud.
-The game needs a graphics card with at least 4 GB.	Spillet kræver et grafikkort med mindst 4 GB.
-This graphics card has little memory. The Low preset helps.	Grafikkortet har lidt hukommelse. Forvalget Lav hjælper.
-The port wasn't tested on AMD and Intel cards yet. Please report how it runs.	Porten er ikke testet på AMD- og Intel-kort endnu. Fortæl os, hvordan den kører.
-The game needs 16 GB of memory.	Spillet kræver 16 GB hukommelse.
-With this much memory, keep 30 GB free on the system drive.	Med så meget hukommelse skal 30 GB holdes fri på systemdrevet.
-This processor may be slow for the game.	Processoren er måske for langsom til spillet.
-Enter a number from {} to {}.	Indtast et tal fra {} til {}.
-Download DLSS	Hent DLSS
-Download	Hent
-License	Licens
-Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Hent DLSS fra NVIDIA? Dermed accepterer du NVIDIAs licens.
-Downloading DLSS, {} %	Henter DLSS, {} %
-DLSS is ready.	DLSS er klar.
-DLSS can't be put in the port's folder. Move the port to another folder.	DLSS kan ikke lægges i portens mappe. Flyt porten til en anden mappe.
-Shaders and Logs	Shadere og logge
-Move...	Flyt...
-Moving shaders and logs, {} %	Flytter shadere og logge, {} %
-They are in the new folder now.	De er i den nye mappe nu.
-They are in the new folder now. Delete the old one by hand, {}.	De er i den nye mappe nu. Slet den gamle selv, {}.
-They are in that folder already.	De er allerede i den mappe.
-That folder can't be used. Choose one apart from the game and the port.	Den mappe kan ikke bruges. Vælg en uden for spillet og porten.
-That folder holds other files. Choose another one.	Den mappe indeholder andre filer. Vælg en anden.
-The folder can't be changed. The disk may be full.	Mappen kan ikke ændres. Disken er måske fuld.
-The folder can't be moved. Everything is where it was.	Mappen kan ikke flyttes. Alt er, hvor det var.
-Stopped. Everything is where it was.	Stoppet. Alt er, hvor det var.
-Action	Handling
-Controller	Controller
-No Key	Ingen tast
-Reset	Nulstil
-Press the new key for {}. Escape keeps {}.	Tryk på ny tast for {}. Escape beholder {}.
-Press the new button for {}. Escape keeps {}.	Tryk på ny knap for {}. Escape beholder {}.
-All keys and buttons are back to default.	Alle taster og knapper er sat til standard.
-Backup	Sikkerhedskopi
-Made	Lavet
-Why	Årsag
-Restore	Gendan
-Back Up Now	Sikkerhedskopiér nu
-Import Saves	Importer data
-Open Backups	Åbn sikkerhedskopier
-PS5 Saves	PS5 Saves
-Characters	Figurer
-While Playing	Under spillet
-By Hand	Manuelt
-Before an Import	Før import
-Before a Restore	Før gendannelse
-Restore {} from {}? What it replaces is backed up first.	Gendan {} fra {}? Det, der erstattes, sikkerhedskopieres først.
-The backup is back. What it replaced was backed up.	Sikkerhedskopien er gendannet. De data, den erstattede, er sikkerhedskopieret.
-The backup can't be put back. Nothing was changed.	Sikkerhedskopien kan ikke gendannes. Intet blev ændret.
-All saves are backed up.	Alle gemte data er sikkerhedskopieret.
-There are no saves yet.	Der er ingen gemte data endnu.
-The saves can't be backed up. The disk may be full.	De gemte data kan ikke sikkerhedskopieres. Disken er måske fuld.
-The saves are there already.	De gemte data ligger der allerede.
-The saves were copied there.	De gemte data blev kopieret dertil.
-The saves in that folder are used from now on.	De gemte data i den mappe bruges fra nu af.
-The saves can't be copied there.	De gemte data kan ikke kopieres dertil.
-There is no save in that folder.	Der er ingen gemte data i den mappe.
-Not all saves could be imported.	Ikke alle gemte data kunne importeres.
-The saves are imported.	De gemte data er importeret.
-The saves are imported. The ones they replaced are backed up.	De gemte data er importeret. De erstattede er sikkerhedskopieret.
-Put all settings back to default?	Sæt alle indstillinger til standard?
-All settings are back to default.	Alle indstillinger er sat til standard.
-The settings can't be read now.	Indstillingerne kan ikke læses lige nu.
-The settings can't be written. The disk may be full.	Indstillingerne kan ikke skrives. Disken er måske fuld.
-There are no logs yet.	Der er ingen logfiler endnu.
-Report It	Rapportér
-Close	Luk
-OK	OK
-Yes	Ja
-No	Nej
-Start	Start
-Try Again	Prøv igen
-The game is running.	Spillet kører.
-The game can't be started.	Spillet kan ikke startes.
-Close the game first.	Luk spillet først.
-The game didn't end properly last time. Safe Mode may help.	Spillet sluttede ikke rigtigt sidst. Fejlsikret tilstand kan hjælpe.
-The launcher isn't done yet. Stop and close?	Launcheren er ikke færdig endnu. Stop og luk?
-The launcher can't open its window. Unzip the whole download again.	Launcheren kan ikke åbne sit vindue. Udpak hele downloaden igen.
-The settings and saves of the earlier version are here.	Indstillinger og gemte data fra den tidligere version er overført.
-Not all of the earlier version could be taken over. It is still there.	Ikke alt fra den tidligere version kunne overføres. Den er der stadig.
-Taking over the shaders, {} %	Overtager shaderne, {} %
-Remove the port from this PC? The game's files stay.	Fjern porten fra denne pc? Spillets filer bliver liggende.
-Delete saves too	Slet også gemte data
-The port is removed.	Porten er fjernet.
-The port is removed. Delete what is left by hand. {}	Porten er fjernet. Slet resten i hånden. {}
-# Updates
-Version {} is out.	Version {} er udkommet.
-Downloading version {}, {} %	Henter version {}, {} %
-Installing...	Installerer...
-Version {} is installed.	Version {} er installeret.
-The download stopped. Try again later.	Downloaden stoppede. Prøv igen senere.
-The download isn't right. Nothing was changed.	Download er ikke rigtig. Intet blev ændret.
-The update can't be written. The disk may be full.	Opdateringen kan ikke skrives. Disken er måske fuld.
-The update can't be installed. Close other programs and try again.	Opdateringen kan ikke installeres. Luk andre programmer, og prøv igen.
-The port's folder can't be changed. Get the new version from its page.	Portens mappe kan ikke ændres. Hent den nye version fra dens side.
-The new version didn't start. The old one is back.	Den nye version startede ikke. Den gamle er tilbage.
-The new version didn't start. Get it from its page and unzip it here.	Den nye version startede ikke. Hent den fra dens side, og udpak den her.
-The old version can't be put back. Close other programs and try again.	Den gamle version kan ikke lægges tilbage. Luk andre programmer, og prøv igen.
-The old version isn't there any more.	Den gamle version er der ikke længere.
-The update was interrupted. The old version is back.	Opdateringen blev afbrudt. Den gamle version er tilbage.
-The update was interrupted. Close other programs and start the launcher again.	Opdateringen blev afbrudt. Luk andre programmer, og start launcheren igen.

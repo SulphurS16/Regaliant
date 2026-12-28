@@ -166,8 +166,18 @@ impl Work {
             t.tell(Told::Carried(crate::carry::take_shaders(&from, &to, &far, &stop)));
         });
     }
-    pub fn dlss(&self, folder: PathBuf) {
-        self.on(move |t| t.tell(Told::Dlss(crate::dlss::fetch(&folder, &|f| t.tell(Told::Far(f))))));
+    pub fn dlss(&self, p: &Paths) {
+        let p = p.clone();
+        self.on(move |t| t.tell(Told::Dlss(crate::dlss::fetch(&p, &|f| t.tell(Told::Far(f))))));
+    }
+    /// NVIDIA's files that lie beside this version's program, kept for the next ones too.
+    pub fn keep_dlss(&self, p: &Paths) {
+        let p = p.clone();
+        self.on(move |_| {
+            if let Err(e) = crate::dlss::keep(&p) {
+                crate::log::log(&p, &format!("DLSS: its files aren't kept for later versions, {e}"));
+            }
+        });
     }
     pub fn release(&self, address: String) {
         self.on(move |t| t.tell(Told::Release(update::check(&address))));

@@ -48,9 +48,9 @@ pub struct Offer {
 }
 
 /// What a player is told where the download is not what it should be, and where the disk doesn't take it.
-const NOT_RIGHT: &str = "The download isn't right. Nothing was changed.";
-const NO_ROOM: &str = "The update can't be written. The disk may be full.";
-const STOPPED: &str = "The download stopped. Try again later.";
+const NOT_RIGHT: &str = "The download is damaged. Nothing was changed.";
+const NO_ROOM: &str = "The update can't be installed. {}";
+const STOPPED: &str = "The download stopped. {}";
 /// The folder the port is in can't be changed (Program Files, or a folder Windows guards).
 pub const REFUSED: &str = "The port's folder can't be changed. Get the new version from its page.";
 
@@ -657,7 +657,7 @@ fn all_of(names: &[String]) -> Vec<String> {
 pub fn install(paths: &Paths, o: &Offer, names: &[String]) -> Result<(), Failed> {
     let (install, staging) = (&paths.exe_dir, staging_dir(&paths.exe_dir, &o.version));
     let backup = backup_dir(install, VERSION);
-    swap(install, &staging, names, &all_of(names), &backup).map_err(|e| Failed("The update can't be installed. Close other programs and try again.", e))?;
+    swap(install, &staging, names, &all_of(names), &backup).map_err(|e| Failed("The update can't be installed. {}", e))?;
     let _ = std::fs::remove_dir_all(&staging);
     log(paths, &format!("update: {} installed, {VERSION} kept in {}", o.version, backup.file_name().unwrap_or_default().to_string_lossy()));
     let dir = download_dir(paths);

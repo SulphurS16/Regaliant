@@ -62,6 +62,11 @@ pub fn menu_depth() -> Option<u64> {
     vec_len(manager()?, 0x1260)
 }
 
+/// Whether a menu is open, or on its way in or out.
+pub fn menus() -> bool {
+    menu_depth().is_some_and(|n| n > 0) || manager().and_then(|m| Some(rd64(m + 0x918)? != rd64(m + 0x910)?)).unwrap_or(false)
+}
+
 /// Active HUD scenes.
 pub fn hud_count() -> Option<u64> {
     let m = manager()?;

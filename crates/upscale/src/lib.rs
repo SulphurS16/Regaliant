@@ -191,10 +191,17 @@ pub fn available(m: Method) -> Result<(), String> {
             if beside || has("nvngx_dlss.dll") {
                 Ok(())
             } else {
-                Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder".into())
+                Err(NO_FILE.into())
             }
         }
     }
+}
+
+const NO_FILE: &str = "NVIDIA's nvngx_dlss.dll is not in the upscalers folder";
+/// Whether DLSS could run here if only NVIDIA's file for it were there: an RTX card (the makers' name for those that can) with a driver that has NGX. (After another port of the owner's.)
+pub fn lacks_only_the_file() -> bool {
+    let rtx = || DEVICE.get().is_some_and(|c| unsafe { c.instance.get_physical_device_properties(c.pdev) }.device_name_as_c_str().is_ok_and(|n| n.to_string_lossy().contains("RTX")));
+    available(Method::Dlss).is_err_and(|why| why == NO_FILE) && rtx()
 }
 
 /// What AMD's and Intel's libraries are built upon: Microsoft's runtime for C++, which nearly every PC has from some other program, but a fresh Windows doesn't. (After another port of the owner's.)

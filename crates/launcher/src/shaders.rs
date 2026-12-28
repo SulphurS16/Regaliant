@@ -26,6 +26,8 @@ pub struct Answer {
     pub card: String,
     pub ready: bool,
     pub all: bool,
+    /// About how many minutes it takes on this PC to make those that aren't there.
+    pub minutes: Option<u32>,
 }
 
 /// The program is asked by one at a time, and isn't asked while its file is being replaced.
@@ -37,7 +39,7 @@ pub fn wait_check() {
 
 fn read_answer(out: &str) -> Option<Answer> {
     let get = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k)?.trim_start().strip_prefix('=')).map(|v| v.trim().to_string());
-    Some(Answer { version: get("version")?, card: format!("{}, driver {}", get("device")?, get("driver")?), ready: get("prepared")? != "no", all: get("prepared")? == "all" })
+    Some(Answer { version: get("version")?, card: format!("{}, driver {}", get("device")?, get("driver")?), ready: get("prepared")? != "no", all: get("prepared")? == "all", minutes: get("minutes").and_then(|m| m.parse().ok()) })
 }
 
 /// Asks the game's program.
@@ -137,9 +139,10 @@ mod tests {
     #[test]
     fn the_programs_answer_is_read() {
         let a = read_answer("version = 0.3.0\r\ndevice = Radeon RX 6700 XT\ndriver = AMD 26.1\nprepared = yes\n").unwrap();
-        assert_eq!(a, Answer { version: "0.3.0".into(), card: "Radeon RX 6700 XT, driver AMD 26.1".into(), ready: true, all: false });
+        assert_eq!(a, Answer { version: "0.3.0".into(), card: "Radeon RX 6700 XT, driver AMD 26.1".into(), ready: true, all: false, minutes: None });
         assert!(read_answer("version = 1\ndevice = a\ndriver = b\nprepared = all").is_some_and(|a| a.ready && a.all));
-        assert!(!read_answer("version = 1\ndevice = a\ndriver = b\nprepared = no").unwrap().ready);
+        let a = read_answer("version = 1\ndevice = a\ndriver = b\nprepared = no\nminutes = 12").unwrap();
+        assert_eq!((a.ready, a.minutes), (false, Some(12)));
         assert_eq!(read_answer("version = 1\n"), None);
     }
 
