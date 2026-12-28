@@ -95,6 +95,8 @@ pub struct KeptImage {
     pub looks: Vec<([u32; 8], bool, u32)>,
     /// So many of its largest levels weren't loaded: they aren't in `images.bin`.
     pub drop: u32,
+    /// Its image's own size, where that isn't its descriptor's (`How::real`).
+    pub real: Option<(u32, u32)>,
 }
 
 /// A queue as kept.
@@ -155,9 +157,13 @@ impl Kept {
         o.u32(self.images.len() as u32);
         for i in &self.images {
             o.words(&i.t);
-            o.u32(i.kind | (i.written as u32) << 8 | i.drop.min(0xFF) << 16);
+            o.u32(i.kind | (i.written as u32) << 8 | (i.real.is_some() as u32) << 9 | i.drop.min(0xFF) << 16);
             o.u64(i.stencil);
             o.u32(i.first);
+            if let Some((w, h)) = i.real {
+                o.u32(w);
+                o.u32(h);
+            }
             o.u32(i.looks.len() as u32);
             for (t, s, n) in &i.looks {
                 o.words(t);
@@ -242,7 +248,10 @@ impl Kept {
         for _ in 0..i.u32()? {
             let t = eight(i.words()?)?;
             let kind = i.u32()?;
-            let mut x = KeptImage { t, kind: kind & 0xFF, written: kind >> 8 & 1 != 0, stencil: i.u64()?, first: i.u32()?, looks: Vec::new(), drop: kind >> 16 & 0xFF };
+            let mut x = KeptImage { t, kind: kind & 0xFF, written: kind >> 8 & 1 != 0, stencil: i.u64()?, first: i.u32()?, looks: Vec::new(), drop: kind >> 16 & 0xFF, real: None };
+            if kind >> 9 & 1 != 0 {
+                x.real = Some((i.u32()?, i.u32()?));
+            }
             for _ in 0..i.u32()? {
                 x.looks.push((eight(i.words()?)?, i.u32()? != 0, i.u32()?));
             }
@@ -703,7 +712,7 @@ impl Reader {
                         let mut h = [0u8; 8];
                         f.read_exact(&mut h).map_err(e)?;
                         let (raw, packed) = (u32::from_le_bytes(h[..4].try_into().unwrap()), u32::from_le_bytes(h[4..].try_into().unwrap()));
-                        left = left.checked_sub(raw as u64).ok_or("images.bin does not hold what frame.bin says")?;
+                        left = left.checked_sub(raw as u64).ok_or_else(|| format!("images.bin does not hold what frame.bin says: {raw} bytes where {left} are left, level {m} of image {} at {:#x}, {}x{}x{} {:?}, {} levels, {} left out", work.len(), x.t.base, x.t.width, x.t.height, x.t.depth, x.image.desc.format, x.levels, k.drop))?;
                         l.push((at + 8, raw, packed));
                         at += 8 + packed as u64;
                         f.seek_relative(packed as i64).map_err(e)?;
@@ -831,7 +840,7 @@ mod tests {
         let k = Kept {
             card: "a card".into(),
             places: vec![(0x10_0000_0000, 1 << 20)],
-            images: vec![KeptImage { t: [1, 2, 3, 4, 5, 6, 7, 8], kind: 2, written: true, stencil: 0x99, first: 40, looks: vec![([8, 7, 6, 5, 4, 3, 2, 1], true, 50)], drop: 3 }],
+            images: vec![KeptImage { t: [1, 2, 3, 4, 5, 6, 7, 8], kind: 2, written: true, stencil: 0x99, first: 40, looks: vec![([8, 7, 6, 5, 4, 3, 2, 1], true, 50)], drop: 3, real: Some((640, 360)) }],
             samplers: vec![([1, 2, 3, 4], 5)],
             cleared: vec![(0x202, 0xcc0010)],
             gds: vec![1, 2, 3],

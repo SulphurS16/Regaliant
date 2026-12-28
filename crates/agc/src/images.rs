@@ -549,6 +549,7 @@ impl Tex {
             first: self.first,
             looks: self.looks.lock().all.iter().map(|(l, (e, w))| (*w, l.stencil, e.first)).collect(),
             drop: self.drop,
+            real: self.real,
         }
     }
 
@@ -1158,7 +1159,7 @@ impl Images {
     pub fn restore(&self, k: &crate::keep::KeptImage, drop: u32) -> Result<Arc<Tex>, String> {
         let drop = left_out(&TDesc::decode(&k.t), k.written, drop, 0).max(k.drop);
         let kind = [Kind::Sampled, Kind::Color, Kind::Depth][k.kind.min(2) as usize];
-        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil), by_slices: false, real: None }, Some(k.first), drop)?;
+        let x = self.make_at(&k.t, How { kind, written: k.written, stencil: (k.stencil != 0).then_some(k.stencil), by_slices: false, real: k.real }, Some(k.first), drop)?;
         for (w, stencil, n) in &k.looks {
             x.number(w, *stencil, Some(*n))?;
         }
