@@ -223,6 +223,8 @@ pub(super) struct All {
     lent: BTreeMap<u64, Lent>,
     before: BTreeMap<u64, (u32, Instant)>,
     leaving: Vec<Loan>,
+    /// How often addresses waited for that (`held`).
+    kept_back: u64,
     /// Makers whose buffers the processor touched: the first instruction, whether it wrote, how many touches.
     touched: BTreeMap<u64, (u64, bool, u32)>,
     /// How many went back to the card, their bytes.
@@ -261,6 +263,7 @@ pub(super) static ALL: Mutex<All> = Mutex::new(All {
     lent: BTreeMap::new(),
     before: BTreeMap::new(),
     leaving: Vec::new(),
+    kept_back: 0,
     touched: BTreeMap::new(),
     returned: (0, 0),
     gone: (0, 0),
@@ -520,6 +523,14 @@ impl All {
         Ok(at)
     }
 
+    /// Whether the card may still hold memory that was lent at some of these addresses. **Nobody else gets them until then**: the memory of the next loan there has its place at the same addresses beside (`Loan::host_of`), and
+    /// as long as the old one is there it finds none. What was being filled then faulted for good. (A buffer's rest is counted in flips, and while a place loads those come faster than the card is through. It hardly ever happened as long as every
+    /// loan waited for the card itself. Found by the release's checks on 2026-12-28, a crash as 1-1 was loaded.)
+    fn held(&self, at: u64, size: u64) -> bool {
+        let host = Loan::host_of(at);
+        self.leaving.iter().any(|l| l.host() < host + size && host < l.host() + l.size())
+    }
+
     /// What has rested long enough can be used again.
     fn wake(&mut self) {
         let flip = crate::host::FRAMES.load(Relaxed);
@@ -529,8 +540,10 @@ impl All {
         }
         while self.resting.front().is_some_and(|x| x.2 <= flip) {
             let Some((at, b, _)) = self.resting.pop_front() else { return };
-            if !b.small && self.lent.contains_key(&at) {
-                // (Not back on the card yet: `tend`.)
+            let held = !b.small && self.held(at, b.size);
+            if !b.small && (self.lent.contains_key(&at) || held) {
+                // (Not back on the card yet, or the card still holds what was lent there: `tend`.)
+                self.kept_back += held as u64;
                 self.resting.push_back((at, b, flip + REST));
                 return;
             }
@@ -542,7 +555,7 @@ impl All {
                     for (w, n) in empty {
                         // (What comes to lie there next is something else.)
                         self.before.remove(&w);
-                        if !self.lent.contains_key(&w) {
+                        if !self.lent.contains_key(&w) && !self.held(w, n) {
                             self.free(w, n);
                         } else if let Some(own) = self.small.get_mut(&(b.maker, b.kind)) {
                             own.add(w, n, true);
@@ -786,6 +799,7 @@ impl All {
             None => Loan::new(lo, hi - lo)?,
         };
         if loan.size() != hi - lo {
+            self.leaving.push(loan);
             return Err(format!("{lo:#x}: lent before with another size"));
         }
         keep(lo, hi - lo, None);
@@ -1404,7 +1418,7 @@ pub fn status() -> String {
     }
     let mib = |n: u64| n as f64 / 1048576.0;
     let mut s = format!(
-        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces ({} given back, {:.0} MiB; {} buffers and windows moved together, {:.0} MiB, {} times one waited); {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way{}\n",
+        "    render: buffers: {} in the card's own memory, {:.1} MiB of {:.0} MiB in {} pieces ({} given back, {:.0} MiB; {} buffers and windows moved together, {:.0} MiB, {} times one waited); {} made in all, {} resting; {} windows or groups of them lent to the processor now ({:.1} MiB), {} went back ({:.1} MiB), {} on their way, {} times addresses waited for one{}\n",
         g.live.len(),
         mib(g.live.values().map(|b| b.size).sum()),
         mib(g.books.iter().map(Book::bytes).sum()),
@@ -1421,6 +1435,7 @@ pub fn status() -> String {
         g.returned.0,
         mib(g.returned.1),
         g.leaving.len(),
+        g.kept_back,
         g.full.as_ref().map(|e| format!("; no more of them: {}", e.0)).unwrap_or_default()
     );
     let mut l: Vec<_> = g.makers.iter().collect();
