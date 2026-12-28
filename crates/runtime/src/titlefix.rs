@@ -553,6 +553,25 @@ const FIXES: &[Fix] = &[
         why: "the mouse pointer selects the grid cell under it at once instead of stepping toward it",
         only_with: None,
     },
+    // The interface's nodes, noted as the game makes and destroys them (their constructor and destructor, the only places that name their table of functions): `push rbp; mov rbp,rsp; push r14` / `r15`.
+    Fix {
+        name: "menu nodes noted (made)",
+        offset: 0xe0cf40,
+        from: (6, 0x82d75b35aabe3a5d),
+        change: Change::Hook { at: 0, handler: crate::uistate::made_hook },
+        kind: "PC controls",
+        why: "the mouse pointer has to know what lies under it",
+        only_with: None,
+    },
+    Fix {
+        name: "menu nodes noted (gone)",
+        offset: 0xe0d0d0,
+        from: (6, 0x82d75a35aabe38aa),
+        change: Change::Hook { at: 0, handler: crate::uistate::gone_hook },
+        kind: "PC controls",
+        why: "the mouse pointer has to know what lies under it",
+        only_with: None,
+    },
     Fix {
         name: "button prompts (glyphs)",
         offset: 0x150e645,

@@ -137,7 +137,7 @@ fn dump_by_vtable(dir: &std::path::Path, name: &str, vtable: u64, words_n: u64) 
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct Tree {
     pub nodes: Vec<u64>,
@@ -160,81 +160,60 @@ impl Tree {
 const NODE_BYTES: u64 = 0x310;
 
 static TREE: Mutex<Option<Arc<Tree>>> = Mutex::new(None);
-static SCANNING: AtomicBool = AtomicBool::new(false);
-static LAST_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// The node tree (None while the first scan runs: it starts on the first call, on a thread of
-/// its own).
-pub fn tree() -> Option<Arc<Tree>> {
-    let t = TREE.lock().clone();
-    match t {
-        // Scanned before the title made its UI's pools: again (at most every 20 s).
-        Some(t) if t.nodes.is_empty() => {
-            rescan();
-            None
-        }
-        Some(t) => Some(t),
-        None => {
-            start_scan();
-            None
-        }
+/// Every node there is, noted as the game makes it and until it destroys it (`titlefix`: the two functions' beginnings, rdi the node); how often that changed. (Until 2026-12-28 they were looked for in all of the
+/// game's memory whenever another screen of a menu opened, by a thread beside the game: 0.3 to 0.6 s of reading gigabytes here, up to 1.8 s on a processor with eight threads, and the menu stuttered that long.)
+static LIVE: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+pub extern "sysv64" fn made_hook(regs: *const u64, _arg: u32) {
+    // SAFETY: the registers as they were (`patch::Patcher::hook`): rdi is the eighth.
+    let n = unsafe { *regs.add(7) };
+    LIVE.lock().get_or_insert_default().insert(n);
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+pub extern "sysv64" fn gone_hook(regs: *const u64, _arg: u32) {
+    // SAFETY: as above.
+    let n = unsafe { *regs.add(7) };
+    if LIVE.lock().get_or_insert_default().remove(&n) {
+        CHANGES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// For comparisons (`uiscan 0`): no scan of the menus any more.
+/// The node tree as it was put together last (None: the title has none yet). `renew` keeps it current.
+pub fn tree() -> Option<Arc<Tree>> {
+    TREE.lock().clone()
+}
+
+/// For comparisons (`uiscan 0`): the menus' nodes aren't looked at any more.
 pub static SCANS: AtomicBool = AtomicBool::new(true);
 
-fn start_scan() -> bool {
-    if SCANS.load(Ordering::Relaxed) && checked().is_some() && manager().is_some() && !SCANNING.swap(true, Ordering::SeqCst) {
-        *LAST_SCAN.lock() = Some(std::time::Instant::now());
-        std::thread::Builder::new()
-            .name("ui-tree".into())
-            .spawn(|| {
-                let t0 = std::time::Instant::now();
-                let t = scan();
-                crate::info!("uistate: {} UI nodes ({} with children) in {} ms", t.nodes.len(), t.children.len(), t0.elapsed().as_millis());
-                *TREE.lock() = Some(Arc::new(t));
-                SCANNING.store(false, Ordering::SeqCst);
-            })
-            .ok();
-        return true;
-    }
-    false
-}
-
-/// A new scan (the old tree serves meanwhile), at most every 20 s: nodes the index misses.
-pub fn rescan() {
-    if LAST_SCAN.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20)) {
+/// Puts the tree together again where nodes came or went, on another screen (`top`), and now and then (a node may get another parent). Asked before each look at it, by the one thread that looks.
+pub fn renew(top: u64) {
+    static LAST: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None);
+    if !SCANS.load(Ordering::Relaxed) || checked().is_none() {
         return;
     }
-    crate::info!("uistate: the UI nodes are scanned again (a focused item outside the index)");
-    start_scan();
-}
-
-/// A screen's scan asked for and not started yet (`rescan_screen`).
-static SCREEN_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// A new scan for a menu screen just opened (its rows may be new nodes: the lists a data
-/// provider fills, as equipment and inventory): it starts once no scan runs and 3 s have passed
-/// since the last one started (`screen_tick`), so a screen opened soon after another is not
-/// missed.
-pub fn rescan_screen() {
-    SCREEN_PENDING.store(true, Ordering::SeqCst);
-    screen_tick();
-}
-
-/// Each vblank while a menu is open: starts a screen's scan that waits for its turn.
-pub fn screen_tick() {
-    if !SCREEN_PENDING.load(Ordering::SeqCst) || SCANNING.load(Ordering::SeqCst) {
-        return;
+    let changes = CHANGES.load(Ordering::Relaxed);
+    let mut last = LAST.lock();
+    if let Some((at, c, t)) = *last
+        && TREE.lock().is_some()
+    {
+        let least = if (c, t) != (changes, top) { 60 } else { 500 };
+        if at.elapsed() < std::time::Duration::from_millis(least) {
+            return;
+        }
     }
-    if LAST_SCAN.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
-        return;
+    let t0 = std::time::Instant::now();
+    let mut nodes: Vec<u64> = LIVE.lock().iter().flatten().copied().collect();
+    nodes.sort_unstable();
+    let t = put_together(nodes);
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
+        crate::info!("uistate: {} UI nodes ({} with children) put together in {:.1} ms", t.nodes.len(), t.children.len(), t0.elapsed().as_secs_f64() * 1e3);
     }
-    if start_scan() {
-        SCREEN_PENDING.store(false, Ordering::SeqCst);
-        crate::info!("uistate: the UI nodes are scanned again (another menu screen)");
-    }
+    *TREE.lock() = (!t.nodes.is_empty()).then(|| Arc::new(t));
+    *last = Some((std::time::Instant::now(), changes, top));
 }
 
 /// The top of the active menu stack (its entry's first word: the scene), None without a menu.
@@ -295,22 +274,15 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
     }
 }
 
-fn scan() -> Tree {
-    let Some(b) = checked() else { return Tree { nodes: Vec::new(), children: HashMap::new(), spans: Vec::new() } };
-    let vt = b + NODE_VTABLE;
-    let mut found: Vec<(u64, (u64, u64))> = Vec::new();
-    sweep(vt, NODE_BYTES, |a, m| found.push((a, m)));
-    // The pools: node objects merged within the mapping each was found in (a page's gap at most).
+fn put_together(nodes: Vec<u64>) -> Tree {
+    // The pools: node objects merged (a page's gap at most).
     let mut spans: Vec<(u64, u64)> = Vec::new();
-    let mut last_map = (0, 0);
-    for &(a, m) in &found {
+    for &a in &nodes {
         match spans.last_mut() {
-            Some(s) if m == last_map && a <= s.1 + 0x1000 => s.1 = s.1.max(a + NODE_BYTES),
+            Some(s) if a <= s.1 + 0x1000 => s.1 = s.1.max(a + NODE_BYTES),
             _ => spans.push((a, a + NODE_BYTES)),
         }
-        last_map = m;
     }
-    let nodes: Vec<u64> = found.into_iter().map(|(a, _)| a).collect();
     let mut t = Tree { nodes, children: HashMap::new(), spans };
     let children = guarded(&t, || {
         let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -356,9 +328,8 @@ fn scan() -> Tree {
                 t.spans = merged;
             }
         }
-        // The pools changed while the sweep ran: an empty index (scanned again on the next use).
+        // The pools changed meanwhile: an empty index (put together again on the next use).
         None => {
-            crate::warn!("uistate: the UI's node pools changed during the scan: scanned again later");
             t.nodes.clear();
             t.spans.clear();
         }
@@ -378,7 +349,7 @@ pub fn guarded<R>(t: &Tree, f: impl FnOnce() -> R) -> Option<R> {
         if let Some(&(s, e)) = t.spans.iter().find(|&&(s, e)| !crate::mem::host_readable(s, e - s)) {
             static GONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if GONE.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::info!("uistate: a node pool [{s:#x}, {e:#x}) is no longer mapped: the nodes are scanned again");
+                crate::info!("uistate: a node pool [{s:#x}, {e:#x}) is no longer mapped");
             }
             *TREE.lock() = None;
             return None;

@@ -150,15 +150,44 @@ static DIRECT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// order (top to bottom, left to right), with the target they were counted for.
 static DIRECT_STEP: Mutex<Option<(u64, i64)>> = Mutex::new(None);
 
+/// The title's lists by the node their items lie in: the list's object and its first word (its class), noted as its selection changes (`select_hook`; the first change comes as its screen opens).
+static LISTS: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A list's entries, three words each with the item's node first: where they begin and end (+0x158, +0x160).
+fn entries(begin: u64, end: u64) -> Option<u64> {
+    (begin >= 0x10000 && end > begin && (end - begin) % 0x18 == 0 && end - begin <= 0x18 * 4096).then(|| (end - begin) / 0x18)
+}
+
+/// The items a list has in use, where the list is known. (A list that a data provider fills keeps the rows of another category as well, where they were and not marked as hidden. The inventory's Key Items lay
+/// under its Weapons that way: the pointer took one of those for the item under it, and the step toward it went to the tabs. A tester's report of 2026-12-28.)
+fn in_use(t: &uistate::Tree, group: u64) -> Option<Vec<u64>> {
+    let (list, class) = *LISTS.lock().get(&group)?;
+    let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let mut head = [0u8; 0x168];
+    if !crate::mem::copied(list, &mut head) || word(&head, 0) != class {
+        return None;
+    }
+    let (begin, end) = (word(&head, 0x158), word(&head, 0x160));
+    let mut all = vec![0u8; entries(begin, end)? as usize * 0x18];
+    if !crate::mem::copied(begin, &mut all) {
+        return None;
+    }
+    let items: Vec<u64> = all.chunks_exact(0x18).map(|e| word(e, 0)).collect();
+    items.iter().any(|&n| t.holds(n) && uistate::parent(n) == group).then_some(items)
+}
+
+/// The items of a list that are there to be pointed at: in use and shown.
+fn items(t: &uistate::Tree, group: u64) -> Vec<u64> {
+    let used = in_use(t, group);
+    let there = |n: &u64| uistate::flags(*n) & uistate::NOT_SHOWN == 0 && used.as_ref().is_none_or(|u| u.contains(n));
+    t.children.get(&group).map(|k| k.iter().copied().filter(there).collect()).unwrap_or_default()
+}
+
 /// The rows from `from` to `to` among `group`'s shown items in reading order (lines by their
 /// centres' heights, left to right within a line).
 fn reading_step(t: &uistate::Tree, group: u64, from: u64, to: u64) -> Option<i64> {
-    let mut rows: Vec<(u64, (f32, f32), f32)> = t
-        .children
-        .get(&group)?
-        .iter()
-        .copied()
-        .filter(|&k| uistate::flags(k) & uistate::NOT_SHOWN == 0)
+    let mut rows: Vec<(u64, (f32, f32), f32)> = items(t, group)
+        .into_iter()
         .filter_map(|k| uistate::bounds(t, k).map(|r| (k, center(r), r.3 - r.1)))
         .filter(|&(_, _, h)| h > 1.0)
         .collect();
@@ -188,6 +217,17 @@ fn reading_step(t: &uistate::Tree, group: u64, from: u64, to: u64) -> Option<i64
 /// the list's own jump to that item: no direction (xmm0 zero), its index in esi, the other
 /// arguments as the list's focus handler passes them (0).
 pub extern "sysv64" fn select_hook(regs: *const u64, _arg: u32) {
+    // SAFETY: the title calls its function with a list of its own (rdi), on its own thread.
+    unsafe {
+        let list = *regs.add(7);
+        if list >= 0x10000
+            && entries(*((list + 0x158) as *const u64), *((list + 0x160) as *const u64)).is_some()
+            && let first = *(*((list + 0x158) as *const u64) as *const u64)
+            && first >= 0x10000
+        {
+            LISTS.lock().insert(*((first + 0x2C8) as *const u64), (list, *(list as *const u64)));
+        }
+    }
     let mut g = DIRECT.lock();
     let Some((target, since)) = *g else { return };
     if since.elapsed() > DIRECT_WAIT {
@@ -200,12 +240,8 @@ pub extern "sysv64" fn select_hook(regs: *const u64, _arg: u32) {
         if list < 0x10000 {
             return;
         }
-        // The list's items: entries of three words, the item's node first (`items` at +0x158,
-        // their end at +0x160).
         let (begin, end) = (*((list + 0x158) as *const u64), *((list + 0x160) as *const u64));
-        if begin == 0 || end < begin || (end - begin) % 0x18 != 0 || end - begin > 0x18 * 4096 {
-            return;
-        }
+        let Some(n) = entries(begin, end) else { return };
         // A list a data provider fills (its pointer at +0x2a0): its rows are recycled, a row's
         // place is not its item's index. The item's index is the selected one's (+0x2b0, where
         // this function stores it) moved by the rows from the selected row to the item in reading
@@ -215,7 +251,6 @@ pub extern "sysv64" fn select_hook(regs: *const u64, _arg: u32) {
             let step = *DIRECT_STEP.lock();
             // (Only the target's own list: a press meant for another list (the storage screen's
             // panels) runs the focused list's move, which must not take the step.)
-            let n = (end - begin) / 0x18;
             let here = (0..n).any(|i| *((begin + i * 0x18) as *const u64) == target);
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             let Some(d) = step.filter(|&(t, d)| here && t == target && sel >= 0 && d != 0).map(|s| s.1) else {
@@ -266,7 +301,6 @@ pub extern "sysv64" fn select_hook(regs: *const u64, _arg: u32) {
             }
             return;
         }
-        let n = (end - begin) / 0x18;
         let Some(i) = (0..n).find(|&i| *((begin + i * 0x18) as *const u64) == target) else {
             DIRECT_STATS[1].fetch_add(1, Relaxed);
             return;
@@ -423,8 +457,27 @@ fn canvas_pos() -> Option<(f32, f32)> {
 /// e.g. the start menu's tab bar (L1/R1) and the SETTINGS tab list (Up/Down); it moves to a
 /// page's list as the page is entered and back as it is left).
 fn focused(t: &uistate::Tree) -> Vec<u64> {
-    t.nodes
-        .iter()
+    // (Of forty thousand nodes a few hundred are items of a list that has a selected one, and the selection only goes from one of them to another: those are looked at each time, all of them ten times a second.)
+    static NEAR: Mutex<Option<(usize, Instant, Vec<u64>)>> = Mutex::new(None);
+    let mut g = NEAR.lock();
+    let key = t as *const uistate::Tree as usize;
+    if g.as_ref().is_none_or(|n| n.0 != key || n.1.elapsed() >= Duration::from_millis(100)) {
+        let mut lists = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        for &n in t.nodes.iter().filter(|&&n| uistate::flags(n) & uistate::SELECTED != 0) {
+            let p = uistate::parent(n);
+            match t.children.get(&p).filter(|_| p != 0) {
+                Some(l) if lists.insert(p) => items.extend(l),
+                Some(_) => {}
+                None => items.push(n),
+            }
+        }
+        items.sort_unstable();
+        items.dedup();
+        *g = Some((key, Instant::now(), items));
+    }
+    let near = &g.as_ref().unwrap().2;
+    near.iter()
         .copied()
         .filter(|&n| uistate::flags(n) & uistate::SELECTED != 0)
         .filter(|&n| {
@@ -442,6 +495,13 @@ fn focused(t: &uistate::Tree) -> Vec<u64> {
 /// Whether a node within `depth` levels below `n` is on the input focus's path.
 fn path_below(t: &uistate::Tree, n: u64, depth: u32) -> bool {
     depth > 0 && t.children.get(&n).is_some_and(|k| k.iter().any(|&c| uistate::flags(c) & uistate::FOCUS_PATH != 0 || path_below(t, c, depth - 1)))
+}
+
+/// Whether two items lie at one place: they share more than half of the smaller one. (Neighbours share a frame's width at most.)
+fn one_place(a: Rect, b: Rect) -> bool {
+    let area = |r: Rect| (r.2 - r.0).max(0.0) * (r.3 - r.1).max(0.0);
+    let both = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    area(both) > 0.5 * area(a).min(area(b))
 }
 
 fn center(r: (f32, f32, f32, f32)) -> (f32, f32) {
@@ -573,13 +633,32 @@ impl Drag {
 }
 
 /// The vblank thread, each vblank.
+/// At each vblank: the pointer's thread is called. (Until 2026-12-28 all of it was done right here, by the thread that shows the frames, up to 240 times a second and over all of the interface's nodes: some
+/// milliseconds each time on an older processor, so in every menu frames came late and that thread was busy all the time.)
 pub fn tick() {
-    // The node index is built once the title shows its first menu (the UI's node pools exist
-    // by then; a scan of some seconds, usually done before the player uses the pointer).
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if !STARTED.load(Relaxed) && uistate::menu_depth().unwrap_or(0) > 0 && uistate::tree().is_some() {
-        STARTED.store(true, Relaxed);
-    }
+    static CALLED: std::sync::LazyLock<crate::thread::Waker> = std::sync::LazyLock::new(crate::thread::Waker::new);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let run = || {
+            crate::log::set_thread_name("menu-pointer");
+            loop {
+                crate::thread::sleep_or_wake(Duration::from_millis(50), &CALLED);
+                let t = Instant::now();
+                look();
+                // (A hundred and twenty times a second are as quick as any hand.)
+                if let Some(rest) = Duration::from_millis(8).checked_sub(t.elapsed()) {
+                    crate::thread::short_sleep(rest);
+                }
+            }
+        };
+        if let Err(e) = crate::thread::spawn_host("menu-pointer", 1 << 20, Box::new(run)) {
+            crate::warn!("pointer: no thread for it: {e}");
+        }
+    });
+    CALLED.wake();
+}
+
+fn look() {
     // (Not while the system text box is open over a menu: the character's name. The box takes
     // the keys; the pointer has nothing to point at there.)
     let menu = uistate::menu_depth().unwrap_or(0) > 0 && !crate::hle::libs::ime_dialog::active() && !crate::hle::libs::savedata::list_active();
@@ -602,8 +681,7 @@ pub fn tick() {
         *STATE.lock() = None;
         return;
     }
-    // Another menu screen: its rows may be nodes made for it (lists a data provider fills): the
-    // index is made again (in the background; the old one serves meanwhile).
+    // Another menu screen: its rows may be nodes made for it (lists a data provider fills).
     {
         static TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let top = uistate::menu_top().unwrap_or(0);
@@ -612,19 +690,14 @@ pub fn tick() {
             // no longer apply; node pools are reused across screens.)
             *GRID_CELLS.lock() = None;
             *DIRECT_STEP.lock() = None;
-            if top != 0 && STARTED.load(Relaxed) {
-                uistate::rescan_screen();
-            }
         }
-        uistate::screen_tick();
+        uistate::renew(top);
     }
     let Some(tree) = uistate::tree() else { return };
-    // The nodes are read with their pools held mapped (`uistate::guarded`; a skipped vblank
-    // when the title's mappings change meanwhile); a new scan is asked for after it.
+    // The nodes are read with their pools held mapped (`uistate::guarded`; skipped once
+    // when the title's mappings change meanwhile).
     let kbm = input::last_device() == input::DEVICE_KBM;
-    if uistate::guarded(&tree, || tick_nodes(&tree, want, kbm)) == Some(true) {
-        uistate::rescan();
-    }
+    uistate::guarded(&tree, || tick_nodes(&tree, want, kbm));
 }
 
 /// When the last screen with items to point at was seen (`tick`'s condition for the pointer).
@@ -646,12 +719,10 @@ const POINTABLE_SETTLE: Duration = Duration::from_millis(120);
 /// or above another focused list (the inventory's categories over its items). The pointer does
 /// not switch them as it passes over; a click switches without pressing Cross. The row's top.
 fn tab_row(t: &uistate::Tree, group: u64, found: &[u64]) -> Option<f32> {
-    let kids = t.children.get(&group)?;
     // (The items' own rectangles, not their subtrees': the selected tab's glow reaches lower.)
-    let rows: Vec<(f32, f32)> = kids
-        .iter()
-        .filter(|&&k| uistate::flags(k) & uistate::NOT_SHOWN == 0)
-        .filter_map(|&k| {
+    let rows: Vec<(f32, f32)> = items(t, group)
+        .into_iter()
+        .filter_map(|k| {
             let (_, y) = uistate::absolute(t, k)?;
             let (_, _, _, h) = uistate::local(k);
             (h.is_finite() && h > 0.0 && h < 1080.0).then_some((y, y + h))
@@ -703,10 +774,7 @@ fn other_item_at(t: &uistate::Tree, found: &[u64], (x, y): (f32, f32)) -> Option
     }
     let mut best: Option<(f32, u64, u64)> = None;
     for &list in &lists {
-        for &k in t.children.get(&list).map(|v| v.as_slice()).unwrap_or(&[]) {
-            if uistate::flags(k) & uistate::NOT_SHOWN != 0 {
-                continue;
-            }
+        for k in items(t, list) {
             if let Some(r) = uistate::bounds(t, k) {
                 let area = (r.2 - r.0) * (r.3 - r.1);
                 if x >= r.0 && x < r.2 && y >= r.1 && y < r.3 && area > 16.0 && best.is_none_or(|b| area < b.0) {
@@ -737,14 +805,13 @@ fn other_item_at(t: &uistate::Tree, found: &[u64], (x, y): (f32, f32)) -> Option
 
 /// A narrow column of items at the left (the SETTINGS categories): where its right edge is.
 fn column(t: &uistate::Tree, list: u64) -> Option<f32> {
-    let xs: Vec<f32> = t.children.get(&list)?.iter().filter(|&&k| uistate::flags(k) & uistate::NOT_SHOWN == 0).filter_map(|&k| uistate::absolute(t, k).map(|p| p.0)).collect();
+    let xs: Vec<f32> = items(t, list).into_iter().filter_map(|k| uistate::absolute(t, k).map(|p| p.0)).collect();
     let right = uistate::bounds(t, list)?.2;
     (xs.len() >= 2 && xs.iter().all(|x| (x - xs[0]).abs() < 4.0) && right < 768.0).then_some(right)
 }
 /// Whether one of a list's shown items lies there.
 fn shown_item_at(t: &uistate::Tree, list: u64, (x, y): (f32, f32)) -> bool {
-    let shown = |&&k: &&u64| root_shown(t, k).1;
-    t.children.get(&list).is_some_and(|l| l.iter().filter(shown).filter_map(|&k| uistate::bounds(t, k)).any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3))
+    items(t, list).into_iter().filter(|&k| root_shown(t, k).1).filter_map(|k| uistate::bounds(t, k)).any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
 }
 
 /// A jump to `item` of another group in the focused scene: the title's next list or grid move
@@ -763,9 +830,8 @@ fn jump_to(s: &mut State, t: &uistate::Tree, found: &[u64], item: u64, click: bo
     s.jump = Some((item, Instant::now() + Duration::from_millis(500), click));
 }
 
-/// `tick`'s part that reads the UI nodes (under `uistate::guarded`): true when the index
-/// misses the focused item (a new scan wanted).
-fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bool {
+/// `look`'s part that reads the UI nodes (under `uistate::guarded`).
+fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) {
     let mut g = STATE.lock();
     let s = g.get_or_insert_with(|| State {
         target: None,
@@ -838,14 +904,14 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
         s.drag = None;
         s.queue.clear();
         s.moves_seen = MOVES.load(Relaxed);
-        return false;
+        return;
     }
     let events: Vec<Event> = std::mem::take(&mut *EVENTS.lock());
     let moves = MOVES.load(Relaxed);
     let moved = moves != s.moves_seen;
     s.moves_seen = moves;
     if found.is_empty() {
-        // No focused item (a screen without a list, or one the index misses: scanned again).
+        // No focused item (a screen without a list).
         for e in events {
             match e {
                 Event::Right => s.queue.push_back("circle"),
@@ -854,7 +920,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             }
         }
         pump(s);
-        return true;
+        return;
     }
     // The items: each focused item's list (its parent's children), where they cover the pointer:
     // the one whose centre is nearest (an item's glow or frame may reach into its neighbours').
@@ -864,11 +930,11 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             let (cx, cy) = center(r);
             (cx - x).powi(2) + (cy - y).powi(2)
         };
-        found
+        let under = found
             .iter()
             .flat_map(|&f| {
                 let group = uistate::parent(f);
-                let siblings = tree.children.get(&group).map(|v| v.as_slice()).unwrap_or(&[]).iter().map(move |&n| (group, n));
+                let siblings = items(tree, group).into_iter().map(move |n| (group, n));
                 // A grid's other columns: the cells under the group's siblings of the focused
                 // cell's size (as placed), taken as the focused group's (the move toward one runs
                 // the grid's own selection, `grid_hook`).
@@ -899,12 +965,11 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             // (Not whole panels: the storage screen's Inventory and Storage Box are the two items
             // of a list that a screen's own button switches, not a pointer's target.)
             .filter(|(_, _, r)| !(r.2 - r.0 >= PANEL_SIDE && r.3 - r.1 >= PANEL_SIDE))
-            // (Of two at one place the selected one: the Exit Game page has a second button behind its own, which can't be selected, and a click there went to that one and was lost.)
-            .min_by(|a, b| {
-                let far = |i: &(u64, u64, Rect)| dist(i.2) - if found.contains(&i.1) { 16.0 } else { 0.0 };
-                far(a).total_cmp(&far(b))
-            })
-            .map(|(group, n, _)| (group, n))
+            .collect::<Vec<_>>();
+        // (Of two at one place the selected one: the Exit Game page has a second button behind its own, which can't be selected, and a click there went to that one and was lost.)
+        let nearest = under.iter().min_by(|a, b| dist(a.2).total_cmp(&dist(b.2)))?;
+        let on_top = under.iter().find(|i| found.contains(&i.1) && one_place(i.2, nearest.2));
+        on_top.or(Some(nearest)).map(|&(group, n, _)| (group, n))
     });
     let focused_in = |group: u64| found.iter().copied().find(|&n| uistate::parent(n) == group);
     if moved {
@@ -1039,7 +1104,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
     }
     if !s.queue.is_empty() {
         pump(s);
-        return false;
+        return;
     }
     // The value the button holds, as long as its item is the selected one.
     if let Some(mut d) = s.drag.take().filter(|d| found.contains(&d.item)) {
@@ -1051,7 +1116,7 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             let _ = input::press_quiet(name, Duration::from_millis(20));
         }
         if on {
-            return false;
+            return;
         }
     }
     // Toward the target, one press at a time, from its list's selected item.
@@ -1123,6 +1188,10 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
                             (false, true) => "l1",
                         }
                     };
+                    if s.logged < 60 {
+                        s.logged += 1;
+                        crate::info!("pointer: {dir} from {f:#x} at {a:?} to {t:#x} at {b:?} (list {group:#x}, {} of its items shown)", items(tree, group).len());
+                    }
                     press(dir);
                     s.next_press = Instant::now() + if direct { DIRECT_WAIT } else { Duration::from_millis(110) };
                 } else {
@@ -1137,7 +1206,6 @@ fn tick_nodes(tree: &std::sync::Arc<uistate::Tree>, want: bool, kbm: bool) -> bo
             }
         }
     }
-    false
 }
 
 /// A click on the selected item: a step of its value, or Cross; the button held down goes on with the value.
@@ -1176,6 +1244,13 @@ mod tests {
     }
 
     /// The knob goes to the pointer by the title's own steps and stays there, one press a step; it follows on while the button is down, and arrives when it was let go before.
+    #[test]
+    fn a_row_behind_another_is_at_its_place_and_a_neighbour_is_not() {
+        // (The inventory's list as the tester had it: Weapons' first row, Key Items' first row left behind it, Weapons' second row.)
+        let (row, left, next) = ((107.0, 298.0, 1311.0, 430.0), (107.0, 298.0, 1201.0, 430.0), (107.0, 412.0, 1201.0, 544.0));
+        assert!(one_place(row, left) && one_place(left, row));
+        assert!(!one_place(row, next) && !one_place(left, next));
+    }
     #[test]
     fn a_held_slider_goes_to_the_pointer() {
         let t0 = Instant::now();
