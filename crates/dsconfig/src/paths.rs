@@ -271,7 +271,8 @@ impl Paths {
     /// How many run folders are kept (a development run's KEEP mark keeps one apart).
     pub fn logs_kept(&self) -> usize {
         match self.layout {
-            Layout::Dev => 100,
+            // (A night of tests is a hundred: with 100 the ones the notes name were gone two days later.)
+            Layout::Dev => 400,
             // (One shader preparation alone makes 8-10 sessions' folders, retries more: with 10
             // a player's report lost its first steps, the review of 2026-11-20.)
             _ => 40,
