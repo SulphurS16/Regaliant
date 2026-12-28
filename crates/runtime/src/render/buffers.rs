@@ -555,7 +555,9 @@ impl All {
                     for (w, n) in empty {
                         // (What comes to lie there next is something else.)
                         self.before.remove(&w);
-                        if !self.lent.contains_key(&w) && !self.held(w, n) {
+                        let held = self.held(w, n);
+                        self.kept_back += held as u64;
+                        if !self.lent.contains_key(&w) && !held {
                             self.free(w, n);
                         } else if let Some(own) = self.small.get_mut(&(b.maker, b.kind)) {
                             own.add(w, n, true);
