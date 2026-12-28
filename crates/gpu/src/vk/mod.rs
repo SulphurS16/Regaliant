@@ -210,6 +210,8 @@ pub(crate) enum Garbage {
     /// Memory behind parts of an image.
     Pages(Vec<pages::Run>),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
+    /// What frees itself as it is dropped (another maker's library's).
+    Other(Box<dyn std::any::Any + Send>),
 }
 
 /// A structure with one switch, for extensions newer than the bindings. Some have a second one (unified layouts': for video), which
@@ -1070,6 +1072,11 @@ impl Gpu {
         self.garbage.put(g, self.submitted.load(Acquire) + REST);
     }
 
+    /// Something that frees what it has on the device by itself as it is dropped (another maker's library): it is once nothing recorded so far names it and the device is through with it.
+    pub fn let_go<T: Send + 'static>(&self, x: T) {
+        self.retire(Garbage::Other(Box::new(x)));
+    }
+
     /// A point behind everything recorded so far, sent or not (`passed`): for what isn't this layer's and is named in recordings, another maker's.
     pub fn point(&self) -> Point {
         Point { begun: self.garbage.begun(), at: None }
@@ -1164,7 +1171,7 @@ impl Gpu {
         // reads one anyway through a number a descriptor kept, finds nothing rather than a destroyed view.)
         due.sort_by_key(|g| !matches!(g, Garbage::Slots(..)));
         for g in due {
-            let kind = match g { Garbage::Image(..) => 7, Garbage::View(..) => 8, Garbage::Slots(..) => 9, Garbage::Buffer(..) => 10, Garbage::Pages(..) => 11, Garbage::Pipeline(..) => 12 };
+            let kind = match g { Garbage::Image(..) => 7, Garbage::View(..) => 8, Garbage::Slots(..) => 9, Garbage::Buffer(..) => 10, Garbage::Pages(..) => 11, Garbage::Pipeline(..) => 12, Garbage::Other(..) => 8 };
             self.work[kind].fetch_add(1, Relaxed);
             // SAFETY: no submission names these any more.
             unsafe {
@@ -1195,6 +1202,7 @@ impl Gpu {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);
                     }
+                    Garbage::Other(x) => drop(x),
                 }
             }
         }

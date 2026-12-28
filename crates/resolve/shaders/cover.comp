@@ -1,0 +1,17 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+// How much of the scene the interface covers, kept for the pictures generated before this one: by the time those are made its layer may be the next frame's already.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uvec2 size;     // of the layer
+    uint from, to;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    imageStore(stores[to], p, vec4(clamp(texelFetch(images[from], p, 0).a, 0.0, 1.0)));
+}

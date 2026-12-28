@@ -397,7 +397,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         c.buffers(Access::All, Access::Work);
         c.barriers();
         for o in &m.out[..n] {
-            with.lay_over(c, size, m.whole[0].slots.first, m.whole[1].slots.first, o.slots.first);
+            with.lay_over(c, size, m.whole[0].slots.first, m.whole[1].slots.first, o.slots.first, f.hdr);
         }
         c.buffers(Access::Compute, Access::Work);
         c.barriers();

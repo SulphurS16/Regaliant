@@ -3,17 +3,34 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_image_load_formatted : require
 // A generated picture gets the interface: it was made from pictures without one, so that nothing of it is pulled along by what moves behind it. Of the finished picture that comes next
-// both are there, with it and without it, and how much of the scene shows through it is its layer's alpha: what the scene behind it differs in here is all that changes.
+// both are there, with it and without it, and how much of the scene shows through it is what its layer doesn't cover (`cover.comp`): what the scene behind it differs in here is all that changes.
+// The game puts both together as light and gives the sum the display's curve, so it is done as light here too.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D images[];
 layout(set = 0, binding = 1) uniform writeonly image2D stores[];
 layout(push_constant) uniform Constants {
     uvec2 size;     // of the pictures
     uvec2 layer;    // of the interface's layer
-    uint from;      // that layer
+    uint from;      // how much that covers
     uint whole, plain;  // the finished picture, and without the interface
     uint made;      // the generated one, read and written
+    uint hdr;       // the display's curve is HDR10's
 };
+vec3 light(vec3 v) {
+    if (hdr != 0) {
+        vec3 p = pow(max(v, 0.0), vec3(1.0 / 78.84375));
+        return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125));
+    }
+    return mix(pow((max(v, 0.0) + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(0.04045)));
+}
+vec3 curve(vec3 l) {
+    l = max(l, 0.0);
+    if (hdr != 0) {
+        vec3 p = pow(l, vec3(0.1593017578125));
+        return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));
+    }
+    return mix(1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, l * 12.92, lessThanEqual(l, vec3(0.0031308)));
+}
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, ivec2(size)))) return;
@@ -28,11 +45,12 @@ void main() {
         for (int x = lo.x; x <= hi.x; x++) {
             vec2 part = min(d, vec2(x, y) + 1.0) - max(c, vec2(x, y));
             float n = max(part.x, 0.0) * max(part.y, 0.0);
-            sum += n * clamp(texelFetch(images[from], ivec2(x, y), 0).a, 0.0, 1.0);
+            sum += n * texelFetch(images[from], ivec2(x, y), 0).r;
             all_ += n;
         }
     }
     float through = 1.0 - sum / max(all_, 1e-6);
     vec3 g = texelFetch(images[made], p, 0).rgb;
-    imageStore(stores[made], p, vec4(clamp(w + through * (g - b), 0.0, 1.0), 1.0));
+    vec3 o = through > 0.002 ? curve(light(w) + through * (light(g) - light(b))) : w;
+    imageStore(stores[made], p, vec4(clamp(o, 0.0, 1.0), 1.0));
 }

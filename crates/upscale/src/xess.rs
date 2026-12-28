@@ -208,8 +208,15 @@ pub fn range(render: (u32, u32), output: (u32, u32)) -> Result<Option<((u32, u32
     Ok(best.map(|b| b.1))
 }
 
+/// So many of its pictures may be under way. It keeps what its programs are told (sets of descriptors) for ten and then writes over the oldest, whether the card is through with it or not (watched in another port of
+/// the owner's, 2026-12-28); a frame with three pictures between has four, and up to three frames are under way.
+const UNDER_WAY: usize = 8;
+
 pub struct Xess {
     ctx: Context,
+    /// Behind its last pictures' recordings, and how many there were.
+    sent: [Option<gpu::Point>; UNDER_WAY],
+    pictures: usize,
 }
 
 // (Used by one thread at a time: `upscale::STATE`'s lock.)
@@ -279,7 +286,7 @@ impl Xess {
             unsafe { (a.destroy)(x) };
             return Err(format!("xessVKInit returned {r}"));
         }
-        Ok(Xess { ctx: x })
+        Ok(Xess { ctx: x, sent: [const { None }; UNDER_WAY], pictures: 0 })
     }
 }
 
@@ -326,6 +333,18 @@ impl Backend for Xess {
             reserved: [0; 2],
             output_base: [0; 2],
         };
+        if let Some(g) = crate::gpu() {
+            // (The one before those under way was handed over frames ago. Should it ever not have been, nobody waits for it for good.)
+            let i = self.pictures % UNDER_WAY;
+            if let Some(mut p) = self.sent[i].take() {
+                let t = std::time::Instant::now();
+                while !g.passed(&mut p) && t.elapsed() < std::time::Duration::from_millis(250) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
+            self.sent[i] = Some(g.point());
+            self.pictures += 1;
+        }
         let mut inputs = vec![f.color.image, f.mv.image, f.depth.image];
         inputs.extend(f.mask.map(|m| m.image));
         inputs.extend(f.exposure.map(|m| m.image));
