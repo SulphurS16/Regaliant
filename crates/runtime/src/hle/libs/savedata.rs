@@ -6,9 +6,10 @@
 //! structure layouts and error codes per public sources (docs/PROVENANCE.md).
 //! Transactions: a title mounts read-only (mode 1), calls Prepare, writes,
 //! and calls Commit. Prepare gives the mount point a writable staging copy
-//! (`<title>/.staging/<dir>`); Commit swaps it in by two renames (a crash
-//! leaves the old or the new directory; `recover` completes it at the next
-//! mount); unmounting without a commit discards it. Mounts without mode 1
+//! (`<title>/.staging/<dir>`); Commit marks that copy as whole and puts its
+//! files in place one by one (`commit_dir`; what a crash or another program
+//! kept from it is done at the next mount, `recover`); unmounting without a
+//! commit discards it. Mounts without mode 1
 //! are written directly. The save-data dialog (system UI) is answered
 //! automatically and logged; prompts of the delete type are declined.
 
@@ -85,7 +86,7 @@ fn dir_name_match(name: &[u8], pat: &[u8]) -> bool {
     }
 }
 
-/// Mounts `path` at the first free /savedataN point.
+/// Mounts `path` at the first free /savedataN point. (A save whose files couldn't be put in their places yet is read where it lies whole.)
 fn mount_at_free_slot(path: PathBuf, writable: bool) -> Result<String, i32> {
     let mut mounts = MOUNTS.lock();
     if is_mounted(&mounts, &path) {
@@ -94,7 +95,7 @@ fn mount_at_free_slot(path: PathBuf, writable: bool) -> Result<String, i32> {
     let Some(slot) = mounts.iter().position(|s| s.is_none()) else { return Err(ERR_MOUNT_FULL) };
     mounts[slot] = Some(Mounted { dir: path.clone(), writable, staging: None });
     let mp = format!("/savedata{slot}");
-    crate::hle::kernel::fs::mount(&mp, vec![path], writable);
+    crate::hle::kernel::fs::mount(&mp, vec![where_it_lies(&path)], writable);
     Ok(mp)
 }
 
@@ -146,36 +147,111 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
     Ok(n)
 }
 
-/// Makes `staging` the content of `dir`: dir -> old, staging -> dir, old
-/// removed. Renaming a directory fails on Windows while a file in it is
-/// open; then the files are copied over instead (not atomic, logged).
-fn commit_dir(staging: &Path, dir: &Path) -> std::io::Result<()> {
-    let old = old_path(dir);
-    let _ = std::fs::remove_dir_all(&old);
-    let had_dir = dir.exists();
-    if had_dir {
-        if let Err(e) = std::fs::rename(dir, &old) {
-            crate::warn!("savedata: commit of '{}' could not rename ({e}); copying the files instead (not atomic)", dir_label(dir));
-            copy_dir(staging, dir)?;
-            let _ = std::fs::remove_dir_all(staging);
-            return Ok(());
+/// Says that the staged files of `dir` are the save: all of them are there, and on the disk.
+fn whole_mark(dir: &Path) -> PathBuf {
+    let mut p = staging_path(dir).into_os_string();
+    p.push(".whole");
+    PathBuf::from(p)
+}
+
+/// Where a save's files are to be read: beside its place as long as they couldn't be put there.
+fn where_it_lies(dir: &Path) -> PathBuf {
+    if whole_mark(dir).exists() { staging_path(dir) } else { dir.to_path_buf() }
+}
+
+/// So long another program may be in the way of a save's file. (A virus scanner looks at every file right after it was written, and holds it that long.)
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn patiently<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let until = std::time::Instant::now() + PATIENCE;
+    loop {
+        let t = std::time::Instant::now();
+        match files::again(&mut f) {
+            // (What is settled comes back at once.)
+            Err(_) if std::time::Instant::now() < until && t.elapsed() > std::time::Duration::from_millis(100) => {}
+            r => return r,
         }
     }
-    if let Err(e) = std::fs::rename(staging, dir) {
-        if had_dir {
-            let _ = std::fs::rename(&old, dir);
+}
+
+/// Puts the files of `from` into `to`, each whole and on the disk before it takes the old one's place, and takes away what `from` doesn't have.
+fn put_in_place(from: &Path, to: &Path) -> std::io::Result<()> {
+    patiently(|| std::fs::create_dir_all(to))?;
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            put_in_place(&e.path(), &target)?;
+        } else {
+            let new = patiently(|| std::fs::read(e.path()))?;
+            // (Most of them stay as they are: the icon, the size.)
+            if std::fs::read(&target).ok().as_deref() != Some(&new[..]) {
+                patiently(|| files::replace_for_good(&target, &new))?;
+            }
         }
-        return Err(e);
+        names.push(e.file_name());
     }
-    let _ = std::fs::remove_dir_all(&old);
+    for e in std::fs::read_dir(to)?.flatten().filter(|e| !names.contains(&e.file_name())) {
+        let _ = if e.path().is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+    }
     Ok(())
+}
+
+/// All staged files on the disk.
+fn on_the_disk(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            on_the_disk(&e.path())?;
+        } else {
+            patiently(|| std::fs::OpenOptions::new().write(true).open(e.path())?.sync_all())?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes `staging` the content of `dir`. From the mark on the save can't be lost: its files are put in place one by one, and where another program keeps one from it, or the PC goes down in between, that is done
+/// the next time the save is needed (`recover`); until then it is read where it lies. (Until 2026-12-28 the whole folder changed places by its name. Windows refuses that while anybody has any file in it open, and a
+/// virus scanner had, for a few milliseconds after each was written: four of a tester's 125 saves were refused so, and only the game's trying again saved them.)
+fn commit_dir(staging: &Path, dir: &Path) -> std::io::Result<()> {
+    let mark = whole_mark(dir);
+    if let Err(e) = on_the_disk(staging) {
+        crate::warn!("savedata: '{}': its new files may not be on the disk yet ({e})", dir_label(dir));
+    }
+    patiently(|| std::fs::File::create(&mark)?.sync_all())?;
+    match put_in_place(staging, dir) {
+        Ok(()) => in_place(staging, &mark),
+        Err(e) => crate::warn!("savedata: '{}' is saved, but not in its place yet, another program is in the way ({e})", dir_label(dir)),
+    }
+    Ok(())
+}
+
+/// The staged files are where they belong: the mark goes first, then they.
+fn in_place(staging: &Path, mark: &Path) {
+    if patiently(|| std::fs::remove_file(mark)).is_ok() {
+        let _ = std::fs::remove_dir_all(staging);
+    }
 }
 
 /// Finishes or rolls back a commit a crash interrupted (see `commit_dir`)
 /// and drops staged writes that were never committed. Not for mounted
 /// directories.
 fn recover(dir: &Path) {
-    let (staging, old) = (staging_path(dir), old_path(dir));
+    let (staging, old, mark) = (staging_path(dir), old_path(dir), whole_mark(dir));
+    if mark.exists() && staging.exists() {
+        match put_in_place(&staging, dir) {
+            Ok(()) => {
+                in_place(&staging, &mark);
+                crate::warn!("savedata: '{}' is in its place now", dir_label(dir));
+            }
+            Err(e) => crate::warn!("savedata: '{}' still isn't in its place ({e})", dir_label(dir)),
+        }
+        if mark.exists() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&mark);
     if !dir.exists() && old.exists() {
         // Between the two renames: the staging copy was complete.
         let new = staging.exists() && std::fs::rename(&staging, dir).is_ok();
@@ -409,7 +485,10 @@ sysv! {
         if !path.exists() { return ERR_NOT_FOUND; }
         crate::info!("sceSaveDataDelete '{name}'");
         backup_once(&path);
-        if std::fs::remove_dir_all(&path).is_err() { return ERR_INTERNAL; }
+        // (What may lie beside its place is the same save.)
+        let _ = std::fs::remove_file(whole_mark(&path));
+        let _ = std::fs::remove_dir_all(staging_path(&path));
+        if patiently(|| std::fs::remove_dir_all(&path)).is_err() { return ERR_INTERNAL; }
         0
     }
     fn sceSaveDataSetupSaveDataMemory(user: i32, size: u64, param: *const u8) -> i32 {
@@ -494,6 +573,11 @@ sysv! {
         let mut mounts = MOUNTS.lock();
         let Some(m) = mounts[i].as_mut() else { return ERR_NOT_MOUNTED };
         if m.staging.is_none() {
+            // (The last save first, if it isn't in its place yet: its files lie where this one's are to go.)
+            if whole_mark(&m.dir).exists() {
+                recover(&m.dir);
+                if whole_mark(&m.dir).exists() { return ERR_INTERNAL; }
+            }
             backup_once(&m.dir);
             let staging = staging_path(&m.dir);
             let _ = std::fs::remove_dir_all(&staging);
@@ -527,7 +611,7 @@ sysv! {
                 return ERR_INTERNAL;
             }
             m.staging = None;
-            crate::hle::kernel::fs::mount(&format!("/savedata{i}"), vec![m.dir.clone()], m.writable);
+            crate::hle::kernel::fs::mount(&format!("/savedata{i}"), vec![where_it_lies(&m.dir)], m.writable);
             done.push(dir_label(&m.dir));
         }
         if done.is_empty() {
@@ -1125,7 +1209,44 @@ mod tests {
         assert_eq!(tree(&dir), vec![("USR-DATA".into(), "new".into()), ("sce_sys/param.bin".into(), "p".into())]);
         assert!(!staging.exists() && !old_path(&dir).exists());
 
-        // Crash between the renames: the staged copy wins.
+        // One of the files is held by another program, as a virus scanner does: the save is there all the same, and in its place as soon as that lets go.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (Read with, but neither written nor replaced meanwhile.)
+            let hold = |p: &Path| std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap();
+            copy_dir(&dir, &staging).unwrap();
+            std::fs::write(staging.join("USR-DATA"), "held").unwrap();
+            let h = hold(&dir.join("USR-DATA"));
+            commit_dir(&staging, &dir).unwrap();
+            assert_eq!(std::fs::read_to_string(where_it_lies(&dir).join("USR-DATA")).unwrap(), "held");
+            assert_ne!(where_it_lies(&dir), dir);
+            drop(h);
+            recover(&dir);
+            assert_eq!((std::fs::read_to_string(dir.join("USR-DATA")).unwrap().as_str(), where_it_lies(&dir)), ("held", dir.clone()));
+            assert!(!staging.exists());
+            // Held for a moment only: nobody notices.
+            copy_dir(&dir, &staging).unwrap();
+            std::fs::write(staging.join("USR-DATA"), "soon").unwrap();
+            let (a, b) = (hold(&staging.join("USR-DATA")), hold(&dir.join("USR-DATA")));
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                drop((a, b));
+            });
+            commit_dir(&staging, &dir).unwrap();
+            t.join().unwrap();
+            assert_eq!((std::fs::read_to_string(dir.join("USR-DATA")).unwrap().as_str(), where_it_lies(&dir)), ("soon", dir.clone()));
+        }
+
+        // The PC went down when half of the files were in place: the rest follows.
+        copy_dir(&dir, &staging).unwrap();
+        std::fs::write(staging.join("USR-DATA"), "half").unwrap();
+        std::fs::write(whole_mark(&dir), "").unwrap();
+        recover(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join("USR-DATA")).unwrap(), "half");
+        assert!(!staging.exists() && !whole_mark(&dir).exists());
+
+        // An earlier version's crash between two renames: the staged copy wins.
         copy_dir(&dir, &staging).unwrap();
         std::fs::write(staging.join("USR-DATA"), "newer").unwrap();
         std::fs::rename(&dir, old_path(&dir)).unwrap();

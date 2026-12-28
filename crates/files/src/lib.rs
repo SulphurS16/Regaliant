@@ -50,10 +50,25 @@ pub fn read_text(path: &Path) -> io::Result<Option<String>> {
 /// `new` in the place of a file, whole or not at all: written beside it and put there when it is complete. A game that ends
 /// half way leaves what was there before.
 pub fn replace(path: &Path, new: &[u8]) -> io::Result<()> {
+    put(path, new, false)
+}
+
+/// The same for what must be there even if the PC goes down the moment after: it is on the disk before it takes the old one's place.
+pub fn replace_for_good(path: &Path, new: &[u8]) -> io::Result<()> {
+    put(path, new, true)
+}
+
+fn put(path: &Path, new: &[u8], for_good: bool) -> io::Result<()> {
+    use std::io::Write;
     let mut beside = path.as_os_str().to_owned();
     beside.push(".new");
     let beside = std::path::PathBuf::from(beside);
-    let r = again(|| std::fs::write(&beside, new)).and_then(|_| again(|| std::fs::rename(&beside, path)));
+    let write = || {
+        let mut f = std::fs::File::create(&beside)?;
+        f.write_all(new)?;
+        if for_good { f.sync_all() } else { Ok(()) }
+    };
+    let r = again(write).and_then(|_| again(|| std::fs::rename(&beside, path)));
     if r.is_err() {
         let _ = std::fs::remove_file(&beside);
     }
