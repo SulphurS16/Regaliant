@@ -20,9 +20,11 @@ use crate::{reg, sysv};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 unsafe extern "C" {
+    fn Atrac9MakeTables();
     fn Atrac9GetHandle() -> *mut c_void;
     fn Atrac9ReleaseHandle(h: *mut c_void);
     fn Atrac9InitDecoder(h: *mut c_void, config: *mut u8) -> i32;
@@ -165,12 +167,16 @@ impl Drop for Decoder {
     }
 }
 
-static INSTANCES: Mutex<Option<HashMap<u32, Instance>>> = Mutex::new(None);
+/// (Each with a lock of its own: voices are decoded beside each other, `crate::sound`.)
+static INSTANCES: Mutex<Option<HashMap<u32, Arc<Mutex<Instance>>>>> = Mutex::new(None);
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
 static NEXT_BATCH: AtomicU32 = AtomicU32::new(1);
 
-fn with_instances<R>(f: impl FnOnce(&mut HashMap<u32, Instance>) -> R) -> R {
+fn with_instances<R>(f: impl FnOnce(&mut HashMap<u32, Arc<Mutex<Instance>>>) -> R) -> R {
     f(INSTANCES.lock().get_or_insert_with(HashMap::new))
+}
+fn instance_of(id: u32) -> Option<Arc<Mutex<Instance>>> {
+    with_instances(|m| m.get(&id).cloned())
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +282,9 @@ fn at9_multi_config(cfg: [u8; 4]) -> Option<(usize, [u8; 4])> {
 
 /// A fresh ATRAC9 decoder for 4 config bytes, standard or multi-stream.
 unsafe fn new_at9(cfg: [u8; 4]) -> Option<Decoder> {
+    // (The library's shared tables: written here alone, only read from then on. Until 2026-12-28 every decoder made them again, some sixty times a second in play.)
+    static TABLES: std::sync::Once = std::sync::Once::new();
+    TABLES.call_once(|| unsafe { Atrac9MakeTables() });
     let open = |c: [u8; 4]| -> Option<(*mut c_void, At9Info)> {
         let mut c = c;
         let h = unsafe { Atrac9GetHandle() };
@@ -307,7 +316,7 @@ unsafe fn new_at9(cfg: [u8; 4]) -> Option<Decoder> {
     Some(Decoder::At9Multi { handles, info, stream_sf })
 }
 
-/// Time decoding under the instances' lock (status reports).
+/// Time decoding (status reports).
 static DECODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Decoders set up (multi-stream ones also apart) and contexts cleared
 /// (status reports).
@@ -580,7 +589,7 @@ static STATS: Stats = Stats {
 /// Decode statistics for status reports.
 pub fn status() -> String {
     format!(
-        "    ajm: {} run job(s), {} frame(s) decoded, {} PCM bytes, {} with errors (last result {:#x}); {} ATRAC9 decoder(s) set up ({} multi-stream), {} context clear(s); {} ms decoding under the lock\n",
+        "    ajm: {} run job(s), {} frame(s) decoded, {} PCM bytes, {} with errors (last result {:#x}); {} ATRAC9 decoder(s) set up ({} multi-stream), {} context clear(s); {} ms decoding\n",
         STATS.jobs.load(Ordering::Relaxed),
         STATS.frames.load(Ordering::Relaxed),
         STATS.bytes.load(Ordering::Relaxed),
@@ -631,12 +640,12 @@ unsafe fn run_job(p: u64) -> i32 {
         let out_cap: usize = (0..nout).map(|i| *((outs + 16 * i + 8) as *const u64) as usize).sum();
         let mut pcm = Vec::with_capacity(out_cap);
         let (outcome, fmt) = {
-            let mut g = INSTANCES.lock();
-            let m = g.get_or_insert_with(HashMap::new);
-            let Some(inst) = m.get_mut(&instance) else {
+            let Some(inst) = instance_of(instance) else {
                 write_result(sb, sbsize, RESULT_INVALID_PARAMETER);
                 return 0;
             };
+            let mut g = inst.lock();
+            let inst = &mut *g;
             let t = std::time::Instant::now();
             let o = decode(inst, &input, out_cap, flags & FLAG_RUN_MULTIPLE_FRAMES != 0, &mut pcm);
             DECODE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -709,8 +718,9 @@ unsafe fn control_job(p: u64) {
         let instance = *((p + 8) as *const u32);
         let q = (p + 16) as *const u64;
         let (a, b, result) = (*q, *q.add(1), *q.add(2));
-        let r = with_instances(|m| {
-            let Some(inst) = m.get_mut(&instance) else { return RESULT_INVALID_PARAMETER };
+        let r = instance_of(instance).map_or(RESULT_INVALID_PARAMETER, |inst| {
+            let mut g = inst.lock();
+            let inst = &mut *g;
             if inst.ops.len() < 8 {
                 inst.ops.push(op);
             }
@@ -837,7 +847,7 @@ sysv! {
             ops: Vec::new(),
             reported: false,
         };
-        with_instances(|m| m.insert(id, inst));
+        with_instances(|m| m.insert(id, Arc::new(Mutex::new(inst))));
         *out = id;
         0
     }
@@ -926,10 +936,7 @@ sysv! {
         if config.is_null() || out.is_null() { return ERR_INVALID_PARAMETER; }
         let mut cfg = [0u8; 4];
         std::ptr::copy_nonoverlapping(config, cfg.as_mut_ptr(), 4);
-        // Decoder setup writes libatrac9's shared tables: under the lock the
-        // decoders run under.
         let info = {
-            let _g = INSTANCES.lock();
             match new_at9(cfg) {
                 Some(Decoder::At9 { info, .. }) | Some(Decoder::At9Multi { info, .. }) => info,
                 _ => return ERR_INVALID_PARAMETER,

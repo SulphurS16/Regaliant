@@ -28,12 +28,21 @@ At9Status InitDecoder(Atrac9Handle* handle, unsigned char* configData, int wleng
 {
 	ERROR_CHECK(InitConfigData(&handle->Config, configData));
 	ERROR_CHECK(InitFrame(handle));
-	InitMdctTables(handle->Config.FrameSamplesPower);
-	InitHuffmanCodebooks();
-	GenerateGradientCurves();
 	handle->Wlength = wlength;
 	handle->Initialized = 1;
 	return ERR_SUCCESS;
+}
+
+/* Changed for Regaliant (2026-12-28): the tables all decoders share are made once, before the first of them, for every
+   frame size there is (64, 128 and 256 samples). They were made anew with each decoder, while others read them. */
+void Atrac9MakeTables(void)
+{
+	for (int power = 6; power <= 8; power++)
+	{
+		InitMdctTables(power);
+	}
+	InitHuffmanCodebooks();
+	GenerateGradientCurves();
 }
 
 static At9Status InitConfigData(ConfigData* config, unsigned char* configData)

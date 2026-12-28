@@ -40,7 +40,7 @@ pub fn bundle(bytes: &[u8]) {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let threads = *THREADS.get_or_init(|| {
         b.programs.rules(rules(super::gpu().is_none_or(|g| g.caps.dynamic_clamp)));
-        std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 8))
+        (gpulayer::processors() / 3).clamp(1, 8)
     });
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| super::gpu().is_some_and(|g| have() == (name(), made_for(g, super::space().is_some_and(|s| s.windows().is_some())), true)));
@@ -243,7 +243,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let own = std::thread::Builder::new().name("render-ours".into()).spawn(move || ours(g));
     let programs = std::sync::Arc::new(agc::programs::Programs::new(g, space.windows().is_some(), (Vec::new(), None)));
     // (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
-    let threads = std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2)));
+    let threads = std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| gpulayer::processors().saturating_sub(2).max(2));
     programs.memory(super::memory_left);
     programs.warm(&cache.join("programs.bin"), threads);
     let files = game_bundles();
@@ -452,7 +452,7 @@ pub fn start(code_dir: String) {
         let clamps = super::gpu().is_none_or(|g| g.caps.dynamic_clamp);
         let l = if done(&programs) { Some(Vec::new()) } else { records(&code_dir, &files, clamps) };
         // (The game waits for them, `before_the_game`: all of the processor but what the window needs. Beside it, a third, and quietly.)
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = gpulayer::processors();
         let threads = if ahead {
             programs.calm(calm);
             (n / 3).max(1)

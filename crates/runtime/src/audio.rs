@@ -491,12 +491,8 @@ fn output_thread() {
         crate::info!("audio: silent (no output device opened)");
         null_device();
     }
-    // Little work per wake-up, but late work is heard: above the title's
-    // threads and the GPU front end's (`gpu::prio`).
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
+    // Little work per wake-up, but late work is heard: before all others (`sound`).
+    crate::sound::urgent();
     match wasapi::run() {
         Ok(()) => {}
         Err(e) => {

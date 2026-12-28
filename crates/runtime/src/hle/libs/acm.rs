@@ -11,16 +11,22 @@
 //! builder below use this runtime's own private opcode (the builder is a
 //! library function, so the encoding is ours).
 //!
-//! Batches are consumed at submission: the title builds its per-tick batch in
+//! Batches are read at submission: the title builds its per-tick batch in
 //! a stack buffer and returns right after `sceAcmBatchStartBuffers`, so the
-//! records cannot be read later. Waits therefore always find the batch done.
-//! Convolution jobs are computed then, on the submitting thread
-//! (`acm_conv`; `tune acm_reverb 0` / `DS_ACM_REVERB=0`: left undone, the
-//! dry stand-in of before).
+//! records cannot be read later. What they ask for is computed beside the
+//! title's sound (`acm_conv`), as the coprocessor does it, and is there when
+//! the title waits for it a grain later: a wait or a poll takes part in what
+//! is left of it, and always finds the batch done. (Until 2026-12-28 it was
+//! computed in the submission itself: up to ten convolvers of 0.4 ms each in
+//! one grain of 5.3 ms, the sound's own thread. `DS_SOUND_THREADS=0`: so still.
+//! `tune acm_reverb 0` / `DS_ACM_REVERB=0`: left undone, the dry stand-in of
+//! before.)
 
 use crate::hle::Registry;
 use crate::{reg, sysv};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use parking_lot::{Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const ERR_INVALID_PARAMETER: i32 = 0x8194_0002u32 as i32;
 const ERR_BUFFER_FULL: i32 = 0x8194_0004u32 as i32;
@@ -38,6 +44,8 @@ static NEXT_BATCH: AtomicU32 = AtomicU32::new(1);
 /// the wait summed, the longest].
 static STARTED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Waits that came before the batch was done, and the nanoseconds they took.
+static LATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn now_ns() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -50,7 +58,7 @@ pub fn wait_line() -> String {
     if w(0) == 0 {
         return String::new();
     }
-    format!("    acm: {} batch waits ({} polls), {:.0} us from the start on average, at most {:.0} us\n", w(0), w(1), w(2) as f64 / 1e3 / w(0) as f64, w(3) as f64 / 1e3)
+    format!("    acm: {} batch waits ({} polls), {:.0} us from the start on average, at most {:.0} us; {} came before it was done, {} ms in all\n", w(0), w(1), w(2) as f64 / 1e3 / w(0) as f64, w(3) as f64 / 1e3, LATE[0].load(Ordering::Relaxed), LATE[1].load(Ordering::Relaxed) / 1_000_000)
 }
 
 static JOBS: AtomicU64 = AtomicU64::new(0);
@@ -205,27 +213,35 @@ fn reverb_on() -> bool {
     crate::host::tune::acm_reverb() != 0
 }
 
-/// Computes a convolution job (builder arguments after the batch: convolver
+/// A convolution job: its convolver, impulse response set, gain, output.
+type Job = (u64, u64, f32, u64);
+
+/// What a record asks for (builder arguments after the batch: convolver
 /// count, convolvers, input count, impulse response set pointers, gains,
-/// output pointers). One convolver and one set per job is what the title
+/// output pointers): read as it is submitted, the last three lists lie on the
+/// title's stack. One convolver and one set per job is what the title
 /// builds; others are reported once and left undone.
-fn convolve(_job: u64, a: [u64; 6]) {
+unsafe fn job(a: [u64; 6]) -> Option<Job> {
     let [n_conv, conv, n_in, inputs, gains, outputs] = a;
     if !reverb_on() {
         static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !OFF.swap(true, Ordering::Relaxed) {
             crate::warn!("acm: convolution jobs left undone (`tune acm_reverb 0`: no reverb)");
         }
-        return;
+        return None;
     }
-    static WARNED: AtomicU32 = AtomicU32::new(0);
     if n_conv != 1 || n_in != 1 || inputs < 0x10000 || gains < 0x10000 || outputs < 0x10000 {
-        if WARNED.fetch_add(1, Ordering::Relaxed) == 0 {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
             crate::warn!("acm: convolution job with {n_conv} convolvers and {n_in} inputs not computed (one of each handled)");
         }
-        return;
+        return None;
     }
-    let (irs, gain, out) = unsafe { (*(inputs as *const u64), *(gains as *const f32), *(outputs as *const u64)) };
+    Some(unsafe { (conv, *(inputs as *const u64), *(gains as *const f32), *(outputs as *const u64)) })
+}
+
+fn convolve((conv, irs, gain, out): Job) {
+    static WARNED: AtomicU32 = AtomicU32::new(0);
     if let Err(e) = super::acm_conv::run(conv, irs, gain, out) {
         if WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::warn!("acm: convolution job not computed: {e}");
@@ -233,8 +249,59 @@ fn convolve(_job: u64, a: [u64; 6]) {
     }
 }
 
-/// Executes the records of one batch buffer descriptor.
-unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
+/// A batch under way: its convolution jobs, the next to begin, those done.
+struct Batch {
+    id: u32,
+    jobs: Vec<Job>,
+    next: AtomicUsize,
+    done: AtomicUsize,
+}
+static GOING: Mutex<Vec<Arc<Batch>>> = Mutex::new(Vec::new());
+static COMES: Condvar = Condvar::new();
+static IS_DONE: Condvar = Condvar::new();
+
+impl Batch {
+    fn over(&self) -> bool {
+        self.done.load(Ordering::Acquire) >= self.jobs.len()
+    }
+    /// Does the next job nobody has begun; whether there was one.
+    fn help(&self) -> bool {
+        let i = self.next.fetch_add(1, Ordering::AcqRel);
+        let Some(j) = self.jobs.get(i) else { return false };
+        convolve(*j);
+        if self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.jobs.len() {
+            GOING.lock().retain(|b| b.id != self.id);
+            IS_DONE.notify_all();
+        }
+        true
+    }
+}
+
+/// The thread beside the sound that computes them. Whether there is one.
+fn beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::sound::wanted()
+            && crate::sound::begin("sound reverb", || {
+                loop {
+                    let b = {
+                        let mut g = GOING.lock();
+                        loop {
+                            if let Some(b) = g.iter().find(|b| b.next.load(Ordering::Relaxed) < b.jobs.len()) {
+                                break b.clone();
+                            }
+                            COMES.wait(&mut g);
+                        }
+                    };
+                    while b.help() {}
+                }
+            })
+            .is_ok()
+    })
+}
+
+/// Reads the records of one batch buffer descriptor: the convolution jobs in it.
+unsafe fn read_buffer(desc: *const u64, jobs: &mut Vec<Job>) -> Result<(), String> {
     let (data, used) = unsafe { (*desc, *desc.add(1)) };
     let mut off = 0u64;
     while off < used {
@@ -254,10 +321,10 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
                 if size < 16 {
                     return Err(format!("bad record size {size:#x} at +{off:#x}"));
                 }
-                let job = JOBS.fetch_add(1, Ordering::Relaxed);
+                let number = JOBS.fetch_add(1, Ordering::Relaxed);
                 let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
-                dump_buffers(&[0, w(2), w(3), w(4), w(5), w(6), w(7)], job);
-                convolve(job, [w(2), w(3), w(4), w(5), w(6), w(7)]);
+                dump_buffers(&[0, w(2), w(3), w(4), w(5), w(6), w(7)], number);
+                jobs.extend(unsafe { job([w(2), w(3), w(4), w(5), w(6), w(7)]) });
                 off += size;
             }
             other => return Err(format!("unknown record opcode {other:#x} at +{off:#x} (buffer {data:#x}, {used:#x} bytes)")),
@@ -277,21 +344,30 @@ sysv! {
     /// (ctx, buffer count, buffer descriptor pointers, flags, out batch id)
     fn sceAcmBatchStartBuffers(ctx: u32, count: u32, descs: *const u64, flags: u32, out_id: *mut u32) -> i32 {
         if descs.is_null() { return ERR_INVALID_PARAMETER; }
+        let mut jobs = Vec::new();
         for i in 0..count as usize {
             let d = *descs.add(i) as *const u64;
             if d.is_null() { return ERR_INVALID_PARAMETER; }
-            if let Err(e) = run_buffer(d) {
+            if let Err(e) = read_buffer(d, &mut jobs) {
                 crate::error!("acm: batch buffer {i}: {e}");
                 return ERR_INVALID_PARAMETER;
             }
         }
         let id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
         STARTED[id as usize % 64].store(now_ns(), Ordering::Relaxed);
+        if !jobs.is_empty() {
+            if beside() {
+                GOING.lock().push(Arc::new(Batch { id, jobs, next: AtomicUsize::new(0), done: AtomicUsize::new(0) }));
+                COMES.notify_one();
+            } else {
+                jobs.into_iter().for_each(convolve);
+            }
+        }
         if !out_id.is_null() { *out_id = id; }
         0
     }
     /// (ctx, batch id, timeout in microseconds; 0 polls, !0 waits forever).
-    /// Batches complete at submission, so waits always succeed.
+    /// Back with the batch done, whichever was asked.
     fn sceAcmBatchWait(ctx: u32, batch: u32, timeout: u32) -> i32 {
         let started = STARTED[batch as usize % 64].load(Ordering::Relaxed);
         if started != 0 {
@@ -300,6 +376,19 @@ sysv! {
             WAITS[1].fetch_add((timeout == 0) as u64, Ordering::Relaxed);
             WAITS[2].fetch_add(gap, Ordering::Relaxed);
             WAITS[3].fetch_max(gap, Ordering::Relaxed);
+        }
+        let b = GOING.lock().iter().find(|b| b.id == batch).cloned();
+        if let Some(b) = b {
+            let t = std::time::Instant::now();
+            while b.help() {}
+            if !b.over() {
+                let mut g = GOING.lock();
+                while !b.over() {
+                    IS_DONE.wait_for(&mut g, std::time::Duration::from_millis(1));
+                }
+            }
+            LATE[0].fetch_add(1, Ordering::Relaxed);
+            LATE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         0
     }

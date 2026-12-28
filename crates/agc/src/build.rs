@@ -382,7 +382,7 @@ fn hands(host: &Arc<dyn Host>) -> usize {
     if host.switch("alone") || host.switch("split") || host.trace() > 0 || host.frame().is_some() || !host.watch().is_empty() || !host.dump().0.is_empty() {
         return 0;
     }
-    host.crew().unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(2, 8))
+    host.crew().unwrap_or_else(|| (gpu::processors() / 3).clamp(2, 8))
 }
 
 /// `AGC_LABELS=1` (tests): the kinds of labels the game writes (`record::label_kinds`).
@@ -1247,7 +1247,7 @@ impl Walker {
         }
         let (want, wanted) = mpsc::channel::<Wanted>();
         let wanted = Arc::new(Mutex::new(wanted));
-        let n = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 12));
+        let n = (gpu::processors() / 2).clamp(2, 12);
         for _ in 0..n {
             let (wanted, host, programs) = (wanted.clone(), host.clone(), programs.clone());
             let run = move || {

@@ -17,6 +17,29 @@ pub use vk::{
     BINARIES, SAID_IN_PLAY, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
+/// How many threads the processor runs at once for this program: fewer than it has where the player, or a test, keeps the program to some of them.
+/// (The standard library's count doesn't look at that on Windows.)
+pub fn processors() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn GetProcessAffinityMask(process: *mut std::ffi::c_void, own: *mut usize, system: *mut usize) -> i32;
+            }
+            let (mut own, mut system) = (0usize, 0usize);
+            // SAFETY: this process's own, and two words of ours.
+            if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system) } != 0 && own != 0 && own != system {
+                return (own.count_ones() as usize).min(all);
+            }
+        }
+        all
+    })
+}
+
 /// What a device can do beyond the base path.
 #[derive(Clone, Debug, Default)]
 pub struct Caps {

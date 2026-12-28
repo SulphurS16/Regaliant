@@ -56,6 +56,7 @@ mod rest;
 mod render;
 mod sample;
 mod sections;
+mod sound;
 mod spatial;
 mod scene;
 mod speeds;
@@ -597,6 +598,7 @@ fn thread_summary_ex(with_stacks: bool) -> String {
     s.push_str(&hle::libs::audio2::status());
     s.push_str(&hle::libs::ajm::status());
     s.push_str(&hle::libs::acm_conv::status());
+    s.push_str(&sound::status());
     s.push_str(&hle::libs::ampr::stats_line());
     s.push_str(&hle::iostat::status());
     s
@@ -761,7 +763,7 @@ fn system_line() -> String {
             "power unknown".to_string()
         }
     };
-    format!("{build}; {mem}; {} logical processors; {power}; args {:?}", std::thread::available_parallelism().map_or(0, |n| n.get()), args)
+    format!("{build}; {mem}; {} logical processors; {power}; args {:?}", gpulayer::processors(), args)
 }
 
 /// One game at a time for a data folder (two would share its saves, settings and programs): a second start is told and ends. The

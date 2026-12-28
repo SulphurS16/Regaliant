@@ -57,6 +57,10 @@ struct Context {
     last_push: Option<std::time::Instant>,
     levels: [u64; 9],
     gaps: [u64; 7],
+    /// When the last push returned, and how long after that the next one came: what the title took to make a grain (status: [<1 ms, <2, <3, <4, <5, <8, <12, longer], and the sum in ns).
+    last_end: Option<std::time::Instant>,
+    makes: [u64; 8],
+    made_ns: u64,
 }
 
 /// Each context's 3D-field renderer (its filters' state is the context's own).
@@ -278,8 +282,8 @@ pub fn status() -> String {
     if let Some(cs) = CONTEXTS.try_lock() {
         for (h, c) in cs.iter().flat_map(|m| m.iter()).filter(|(_, c)| c.pushes > 0) {
             out.push_str(&format!(
-                "    AudioOut2 context {h}: {} pushes ({} frames each, queue depth {}); the queue each found (grains 0..8+): {:?}; gaps between pushes (<2, <6, <12, <25, <50, <100 ms, longer): {:?}\n",
-                c.pushes, c.num_grains, c.queue_depth, c.levels, c.gaps
+                "    AudioOut2 context {h}: {} pushes ({} frames each, queue depth {}); the queue each found (grains 0..8+): {:?}; gaps between pushes (<2, <6, <12, <25, <50, <100 ms, longer): {:?}; from one push's end to the next {:.2} ms on the mean (<1, <2, <3, <4, <5, <8, <12 ms, longer): {:?}\n",
+                c.pushes, c.num_grains, c.queue_depth, c.levels, c.gaps, c.made_ns as f64 / 1e6 / c.makes.iter().sum::<u64>().max(1) as f64, c.makes
             ));
         }
     }
@@ -743,7 +747,7 @@ sysv! {
         let depth = if *p.add(3) == 0 { 4 } else { *p.add(3) };
         let grains = if *p.add(4) == 0 { 512 } else { *p.add(4) };
         let h = NEXT.fetch_add(1, Ordering::Relaxed);
-        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7] });
+        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7], last_end: None, makes: [0; 8], made_ns: 0 });
         crate::info!("sceAudioOut2ContextCreate -> {h} ({grains} samples/grain, queue depth {depth}, max ports {}, objects {})", *p, *p.add(1));
         *out = h;
         0
@@ -795,6 +799,12 @@ sysv! {
                 }
             }
             c.last_push = Some(now);
+            if let Some(t) = c.last_end {
+                let took = now.saturating_duration_since(t);
+                let ms = took.as_secs_f64() * 1000.0;
+                c.makes[[1.0, 2.0, 3.0, 4.0, 5.0, 8.0, 12.0].iter().position(|&b| ms < b).unwrap_or(7)] += 1;
+                c.made_ns += took.as_nanos() as u64;
+            }
             (c.num_grains as usize, c.queue_depth, c.stream)
         }) else {
             return ERR_INVALID_PARAM;
@@ -880,6 +890,9 @@ sysv! {
         }
         // Blocks while `depth` grains are queued (the title's pacing).
         crate::audio::push_stream_ch(stream, mix, och, depth as usize);
+        if let Some(c) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx) {
+            c.last_end = Some(std::time::Instant::now());
+        }
         0
     }
     /// The title's own view: at most its depth queued, room until the depth and the PC's slack
