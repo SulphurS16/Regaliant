@@ -512,7 +512,8 @@ fn noted(b: &agc::build::Builder) {
 /// 2026-12-28. Without a launcher beside it, and in tests, the game prepares itself, `before_the_game`.) True: it is open, and this program has nothing more to do.
 pub fn over_to_the_launcher() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let test = ["DS_WINDOW_BEHIND", "DS_RENDER_AHEAD", "DS_RENDER_LIST", "DS_RENDER_REST", "DS_RENDER_WAIT"].iter().any(|v| std::env::var_os(v).is_some());
+    // (`DS_ASK_LAUNCHER=1`: in a test too.)
+    let test = std::env::var_os("DS_ASK_LAUNCHER").is_none() && ["DS_WINDOW_BEHIND", "DS_RENDER_AHEAD", "DS_RENDER_LIST", "DS_RENDER_REST", "DS_RENDER_WAIT"].iter().any(|v| std::env::var_os(v).is_some());
     let launcher = crate::paths().exe_dir.join(dsconfig::paths::LAUNCHER_EXE);
     if AT_ONCE.load(Relaxed) || test || super::BUILDER.get().is_none() || !launcher.is_file() {
         return false;
