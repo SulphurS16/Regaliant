@@ -11,6 +11,9 @@
 //!   stencil plane), and its small textures of one value, filled by the processor (0x8fef40).
 //! - The movie player: its planes' sampled descriptors are copies it changes, once when a movie is
 //!   opened (0x97ee90) and at every picture (0x9808a0).
+//! - What is compressed while the game runs (0x91f540): the colours of a face and body it put together
+//!   itself. One that is sRGB is to be read as the plain numbers it holds, and the engine writes that
+//!   into a copy of its descriptor by hand (0x91dab0).
 //! - A texture given up (its destructor, 0x900bd0).
 //! - The clears of colour and depth targets (0x1d237c0, 0x1d25310), which the library makes by writing
 //!   the console's compression data or the target's memory: one command of ours each.
@@ -93,6 +96,14 @@ extern "sysv64" fn of_depth(to: u64, target: u64, part: u32, compression: u32) -
         number_at(to, if part == 0 { "a depth target's texture" } else { "a stencil plane's texture" }, false);
     }
     r
+}
+
+/// A texture goes through the block compressor: how, the descriptors of what it becomes and of what it is, the commands. (Until 2026-12-28 the copy the engine had changed kept the number of the sRGB view.
+/// The colours came out of it as light, went into the compressed texture as they were, and were taken for sRGB there once more: the player's skin was dark and red as after a day in the sun, in the character
+/// creation and everywhere else, his paint too rough.)
+extern "sysv64" fn compressed(how: u64, to: u64, from: u64, cb: u64) -> u64 {
+    number_at(from, "a texture to be compressed", false);
+    own::compressed().map_or(0, |game| game(how, to, from, cb))
 }
 
 extern "sysv64" fn alias(parent: u64, how: u64) -> u64 {
@@ -251,6 +262,7 @@ crate::own::own! {
     described (also): 0x1d19a80, fn(u64, u64) -> i32, described;
     of_target (also): 0x1d1ca60, fn(u64, u64, u32, u32) -> i32, of_target;
     of_depth (also): 0x1d1cbf0, fn(u64, u64, u32, u32) -> i32, of_depth;
+    compressed (also): 0x91f540, fn(u64, u64, u64, u64) -> u64, compressed;
     alias (also): 0x8ff4e0, fn(u64, u64) -> u64, alias;
     default_texture (also): 0x8fef40, fn(u32) -> u64, default_texture;
     gone (also): 0x900bd0, fn(u64), gone;
