@@ -20,12 +20,18 @@ use std::time::{Duration, Instant};
 
 /// Whose buffers (where the call that made them returns to): the meshes' streams; the light probes' files; a skinned mesh's vertices as they are on screen.
 const OF: [u64; 6] = [0xaa118f, 0xb9127a, 0xb912fd, 0xb91376, 0xb911f3, SKINS];
+/// The light probes' files among them: read all over in the one frame that puts their tree in (`probes`), and never again. So they don't come to the card for having been read.
+const PROBES: [u64; 4] = [0xb9127a, 0xb912fd, 0xb91376, 0xb911f3];
 const SKINS: u64 = 0x9d897c;
 
 /// How often it is looked at what programs came to. (A copy of half a MiB on the card, and a look through it here.)
 const LOOK: Duration = Duration::from_millis(60);
-/// What nobody came to for so long may leave the card. (Each window is asked for once in 64 frames.)
-const IDLE: Duration = Duration::from_secs(4);
+/// What nobody came to for so long may leave the card, and for so long where the textures have less than what is in sight needs (`pool::NEEDED`) or something is asked for that doesn't fit otherwise. (Each window is asked for once in
+/// 64 frames.) **The first is long**: the engine keeps
+/// textures nobody sees any more for as long as there is room, so a card is always nearly full, and what a look back needs again costs a frame or two of 30 to 80 ms each time it has to come. A texture that isn't
+/// there any more is only blurred for a moment. (Four seconds for both until 2026-12-28, which did as long as the textures were held short by a fault, `pixels::leaves`. Without that one 11,000 buffers left and
+/// 10,000 came in 100 s of 1-1 on a card of 8 GB, with 52 late pictures instead of 12.)
+const IDLE: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(15), Duration::from_secs(4)];
 const IDLE_FRAMES: u64 = 100;
 /// So much goes at a time to the card and away from it: what never changes, beside the frame's work; what the card writes, between two pieces of it (5 ms for 100 MiB, and every frame without them there costs many times that).
 const AT_ONCE: u64 = 512 << 20;
@@ -117,10 +123,14 @@ pub(super) fn pc_has_room() -> bool {
     super::memory_left() > LEAST_MIB
 }
 
-/// Whether a buffer made there begins in the PC's memory: most of a place's never leave it.
-pub fn begins_far(maker: u64) -> bool {
+/// Whether a buffer of `size` bytes made there begins in the PC's memory: most of a place's never leave it.
+pub fn begins_far(maker: u64, size: u64) -> bool {
     // (What fits anyway stays: a third of the card's memory free is more than a place brings.)
-    on() && maker != SKINS && OF.contains(&maker) && share().is_some_and(|(used, may)| used > may / 100 * 55) && pc_has_room()
+    if !on() || maker == SKINS || !OF.contains(&maker) || !pc_has_room() || !share().is_some_and(|(used, may)| used > may / 100 * 55) {
+        return false;
+    }
+    // (The probes of a part that comes in while somebody plays are read a moment later. Over the bus that takes 24 ms for 137 MiB, there 4.)
+    crate::loading::busy() || !PROBES.contains(&maker) || left(FULL + 5) < size as i64
 }
 
 /// Called again and again with the buffers' books in hand (`buffers::tend`).
@@ -198,7 +208,7 @@ fn decide(g: &mut All, s: &mut State, space: &agc::space::Space, now: u64) {
         return;
     }
     let hot = std::mem::take(&mut s.hot);
-    let mut come: Vec<(u64, u64, usize)> = hot.iter().filter(|&&a| !g.is_lent(a)).filter_map(|a| g.lies.get(a).filter(|l| l.far).map(|l| (*a, l.size, l.kind))).collect();
+    let mut come: Vec<(u64, u64, usize)> = hot.iter().filter(|&&a| !g.is_lent(a)).filter_map(|a| g.lies.get(a).filter(|l| l.far && !PROBES.contains(&l.maker)).map(|l| (*a, l.size, l.kind))).collect();
     // (The smaller ones first: they are read as often, and cost less.)
     come.sort_unstable_by_key(|x| x.1);
     let want: u64 = come.iter().map(|x| x.1).sum();
@@ -234,7 +244,8 @@ fn decide(g: &mut All, s: &mut State, space: &agc::space::Space, now: u64) {
     if short <= 0 || !pc_has_room() {
         return;
     }
-    let idle = (IDLE_FRAMES).max((IDLE.as_secs_f64() * rate()) as u64);
+    let idle = IDLE[if want as i64 > left(MOST) + room { 2 } else if super::pool::given() < super::pool::NEEDED { 1 } else { 0 }];
+    let idle = IDLE_FRAMES.max((idle.as_secs_f64() * rate()) as u64);
     let mut l: Vec<(u64, u64, u64, usize)> = g
         .lies
         .iter()

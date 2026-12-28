@@ -13,7 +13,7 @@
 
 One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11. Smaller cards were simulated on it. That shows how much memory the game needs, not how fast a smaller card is.
 
-- The game takes about 5 GB of memory and 7 to 9 GB of graphics memory at 2560x1440.
+- The game takes about 5 GB of memory. At 2560x1440 it uses 7 to 11 GB of graphics memory where the card has it.
 - With less graphics memory it keeps only what it needs. A card with 6 GB held the tested places at 1920x1080, and one with 4 GB with smaller textures.
 - With 16 GB of memory, leave Windows' page file on automatic and about 30 GB free on the system drive.
 - AMD and Intel graphics cards and Intel processors have not been tested with this version. The port uses only standard Vulkan features on these cards.

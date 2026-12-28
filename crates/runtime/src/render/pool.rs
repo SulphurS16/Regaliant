@@ -14,6 +14,8 @@ const MIB: u64 = 1 << 20;
 const FULL: u64 = 8192;
 const LEAST: u64 = 512;
 const REDUCED: u64 = 1536;
+/// What is in sight at once and near it: with less, detail is lost.
+pub const NEEDED: u64 = 1536;
 /// The engine's keeper of its textures (a pointer to it), and what they take together now, in bytes, as it counts them.
 const KEEPER: u64 = 0x2f6a138;
 const HELD: u64 = 0x286048;
@@ -41,10 +43,13 @@ fn held() -> Option<u64> {
 }
 
 /// The budget for textures of `held` where the program has `used` of the `budget` the system lets it have, all in MiB.
+///
+/// The engine fills it with whatever it has seen, so the card would always be as full as this allows. 16 of 100 stay free: for what comes and goes (targets of another resolution, an upscaler, uploads), for buffers a
+/// look at something else needs at once (`heat`), and because the driver takes up to 45 ms for a block on a card that is nearly full, where we can't keep any ready (`gpu`'s `full`). Only where textures would have
+/// less than `NEEDED` they may have half of that. (A twelfth of the budget for all until 2026-12-28. It hardly ever came to that, as a fault held them short, `pixels::leaves`.)
 fn share(held: u64, used: u64, budget: u64) -> u64 {
-    // (Kept free for what comes and goes: targets of another resolution, an upscaler, uploads.)
-    let spare = (budget / 12).max(384);
-    budget.saturating_sub(spare).saturating_sub(used.saturating_sub(held)).clamp(LEAST, FULL)
+    let left = |spare: u64| budget.saturating_sub(spare).saturating_sub(used.saturating_sub(held));
+    left(budget * 16 / 100).max(left((budget / 12).max(384)).min(NEEDED)).clamp(LEAST, FULL)
 }
 
 /// The next budget after `now`, where `want` would be right: less at once, more only where it is worth the engine's trouble.
@@ -121,6 +126,11 @@ fn beside() {
     }
 }
 
+/// The budget as given last, in MiB (0: none given yet).
+pub fn given() -> u64 {
+    GIVEN.load(Relaxed)
+}
+
 pub fn status() -> String {
     let [held, used, budget] = SEEN.each_ref().map(|s| s.load(Relaxed));
     format!("    render: the engine's textures: {held} MiB, may take {} ({} changes); this program has {used} MiB of the card's memory, the system lets it have {budget}\n", GIVEN.load(Relaxed), CHANGES.load(Relaxed))
@@ -132,9 +142,12 @@ mod tests {
 
     #[test]
     fn textures_get_what_the_rest_leaves() {
-        // (A card of 24 GB: the engine's own budget. One of 8 GB with 4 GB in use for the rest: what is left but the spare part.)
+        // (A card of 24 GB: the engine's own budget. One of 8 GB with 4 GB in use for the rest: what is left but the spare part; with 5 GB, what is needed out of that.)
         assert_eq!(share(5000, 9000, 22000), FULL);
-        assert_eq!(share(5000, 9000, 7200), 7200 - 600 - 4000);
+        assert_eq!(share(5000, 9000, 7200), 7200 - 1152 - 4000);
+        assert_eq!(share(5000, 10000, 7200), NEEDED);
+        // (One of 6 GB: as much as the rest leaves with the smaller part free.)
+        assert_eq!(share(1500, 5500, 5700), 5700 - 475 - 4000);
         // (Nothing left: the least.)
         assert_eq!(share(1000, 5000, 4000), LEAST);
     }

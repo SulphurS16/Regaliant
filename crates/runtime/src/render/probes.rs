@@ -1,4 +1,5 @@
-//! **The light probes' room follows the place** (docs/native/AGC.md 43), where the card has little memory.
+//! **The light probes' room follows the place** (docs/native/AGC.md 43), where the card has very little memory, 4 or 6 GB. (On all below 12 GB until 2026-12-28. Where many probes came at once that took the
+//! processor 20 ms in the middle of play, and a place as large as 1-1 has nearly all of it in the end.)
 //!
 //! The engine keeps its light probes in two arrays of 360 slices, 256 probes a slice (`GIStorage`, "ProbeStorage": a picture of 16x16 texels and depths of 24x24 for each), 281 MiB: room for the 92,160
 //! a place may have at most (eboot+0x9a21e0). Every part of a world brings a tree with its own (`GITreeManager::UpdateTree`, 0x9bb7a0), and what is in at once are 24,000 to 60,000 where a place begins.
@@ -70,7 +71,7 @@ pub fn table_gone(at: u64) {
 }
 
 fn wanted() -> bool {
-    WANTED.get_or_init(|| std::env::var("DS_RENDER_PROBES").ok().map(|v| v.trim() != "0")).unwrap_or_else(|| super::gpu().is_some_and(super::little))
+    WANTED.get_or_init(|| std::env::var("DS_RENDER_PROBES").ok().map(|v| v.trim() != "0")).unwrap_or_else(super::small_card)
 }
 
 /// One of the arrays was made at the engine's object `t`: the slices the trees that are in need, at once. (The storage it begins with has room for two probes and all of its memory.)

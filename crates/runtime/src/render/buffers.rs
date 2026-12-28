@@ -492,7 +492,7 @@ impl All {
     ///
     /// `put`: so many bytes are put there next (`put`), which need no zeros before.
     fn place(&mut self, space: &agc::space::Space, maker: u64, size: u64, small: bool, kind: usize, filled: bool, put: u64) -> Result<u64, String> {
-        let far = super::heat::begins_far(maker);
+        let far = super::heat::begins_far(maker, size);
         let (at, used) = if small {
             let lent = &self.lent;
             let own = self.small.entry((maker, kind)).or_insert_with(Book::new);
