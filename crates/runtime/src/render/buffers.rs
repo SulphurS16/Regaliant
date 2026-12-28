@@ -209,6 +209,8 @@ pub(super) struct All {
     pub copying: std::collections::BTreeSet<u64>,
     /// What the processor is putting there in the PC's memory just now, without the lock (`put`), by its address: it stays where it is meanwhile (`is_lent`).
     filling: Vec<u64>,
+    /// `DS_BUFFERS_SPOIL`: what was given up, to be filled with rubbish at that flip.
+    spoil: VecDeque<(u64, u64, u64)>,
     /// Places something has moved out of (book, place, bytes), and the flip from which on nothing recorded before reads them any more.
     left: VecDeque<(usize, u64, u64, u64)>,
     /// Each maker's windows for small ones, by what they hold.
@@ -254,6 +256,7 @@ pub(super) static ALL: Mutex<All> = Mutex::new(All {
     whose: BTreeMap::new(),
     copying: std::collections::BTreeSet::new(),
     filling: Vec::new(),
+    spoil: VecDeque::new(),
     left: VecDeque::new(),
     small: BTreeMap::new(),
     parts: BTreeMap::new(),
@@ -531,9 +534,23 @@ impl All {
         self.leaving.iter().any(|l| l.host() < host + size && host < l.host() + l.size())
     }
 
+    /// (`DS_BUFFERS_SPOIL`.)
+    fn spoil(&mut self, space: &agc::space::Space) {
+        let (flip, Some((_, with, _))) = (crate::host::FRAMES.load(Relaxed), spoils()) else { return };
+        while let Some(&(at, size, _)) = self.spoil.front().filter(|x| x.2 <= flip) {
+            self.spoil.pop_front();
+            if !self.lent.contains_key(&(at & !(GRAIN - 1))) && let Err(e) = space.fill(at, size, with) {
+                crate::warn!("render: buffers: {at:#x} could not be spoilt: {e}");
+            }
+        }
+    }
+
     /// What has rested long enough can be used again.
     fn wake(&mut self) {
         let flip = crate::host::FRAMES.load(Relaxed);
+        if !self.spoil.is_empty() && let Some(space) = super::space() {
+            self.spoil(space);
+        }
         while self.left.front().is_some_and(|x| x.3 <= flip) {
             let Some((book, place, size, _)) = self.left.pop_front() else { break };
             self.books[book].give(place, size);
@@ -796,9 +813,9 @@ impl All {
         }
         // (The memory it had last time, if the card still holds it: its alias's place is taken meanwhile.)
         let host = Loan::host_of(lo);
-        let mut loan = match self.leaving.iter().position(|l| l.host() == host) {
-            Some(k) => self.leaving.swap_remove(k),
-            None => Loan::new(lo, hi - lo)?,
+        let (mut loan, old) = match self.leaving.iter().position(|l| l.host() == host) {
+            Some(k) => (self.leaving.swap_remove(k), true),
+            None => (Loan::new(lo, hi - lo)?, false),
         };
         if loan.size() != hi - lo {
             self.leaving.push(loan);
@@ -806,6 +823,10 @@ impl All {
         }
         keep(lo, hi - lo, None);
         self.changed(lo);
+        if old && !contents {
+            // SAFETY: the loan's own view of all of it, nobody else's until it is shown. (Zeros all over, as new memory of the console's: parts of it nothing lay in yet count as that.)
+            unsafe { std::ptr::write_bytes(host as *mut u8, 0, (hi - lo) as usize) };
+        }
         // SAFETY: the loan's view, which stays until the card has let go of it (`tend`).
         let home = unsafe { space.share(lo, host, hi - lo, contents, &|| true) }?;
         loan.show()?;
@@ -884,7 +905,15 @@ fn ahead(space: &agc::space::Space, spares: [u64; 3]) {
 fn tend() {
     let (mut swept, mut ticks, mut spare) = (Instant::now(), 0u32, [1, 1, 0]);
     loop {
-        std::thread::sleep(TEND);
+        // (What waits for a moment between two pictures is tried again within that.)
+        let until = Instant::now() + TEND;
+        while super::heat::waits() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+            if let Some(space) = super::space() {
+                super::heat::again(&mut ALL.lock(), space);
+            }
+        }
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
         let Some(space) = super::space() else { continue };
         // (How full the card is is a question to the driver: now and then.)
         if ticks % 25 == 0 {
@@ -892,6 +921,9 @@ fn tend() {
         }
         ahead(space, spare);
         let mut g = ALL.lock();
+        if !g.spoil.is_empty() {
+            g.spoil(space);
+        }
         if swept.elapsed() >= SWEEP {
             swept = Instant::now();
             g.wake();
@@ -1018,10 +1050,8 @@ fn take(maker: u64, bytes: u64, filled: bool, fixed: bool) -> Option<u64> {
     if filled {
         let (lo, hi) = (at & !(GRAIN - 1), (at + size).next_multiple_of(GRAIN));
         let had = g.lent.contains_key(&lo);
-        // (Nothing of anybody's lies there: `place`. Not lent, it is as soon as it is written: only slower.)
+        // (Nothing of anybody's lies there, and it is lent with zeros: `place`, `lend`. Not lent, it is as soon as it is written: only slower.)
         match g.lend(space, lo, hi, false) {
-            // SAFETY: the loan's view of its whole window, this part of it nobody else's.
-            Ok(()) if small && !had => unsafe { std::ptr::write_bytes((g.lent[&lo].loan.host() + (at - lo)) as *mut u8, 0, size as usize) },
             Ok(()) => {}
             Err(e) => {
                 crate::warn!("render: buffers: {lo:#x} could not be lent for its first contents: {e}");
@@ -1282,8 +1312,23 @@ fn given_up(memory: u64) -> bool {
     if !b.small {
         g.before.remove(&memory);
     }
-    g.resting.push_back((memory, b, crate::host::FRAMES.load(Relaxed) + REST));
+    let flip = crate::host::FRAMES.load(Relaxed);
+    if let Some((n, ..)) = spoils().filter(|x| x.2.is_none_or(|m| m == b.maker)) {
+        g.spoil.push_back((memory, b.size, flip + n));
+    }
+    g.resting.push_back((memory, b, flip + REST));
     true
+}
+
+/// `DS_BUFFERS_SPOIL=<flips>,<hex>[,<maker, hex>]`: a buffer that is given up holds that number everywhere so many flips later (less than `REST`): whatever still reads it then shows at once, and not once in 200 times.
+fn spoils() -> Option<(u64, u32, Option<u64>)> {
+    static SET: std::sync::OnceLock<Option<(u64, u32, Option<u64>)>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var("DS_BUFFERS_SPOIL").ok()?;
+        let mut l = v.split(',').map(str::trim);
+        let hex = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+        Some((l.next()?.parse().ok()?, l.next().and_then(hex)? as u32, l.next().and_then(hex)))
+    })
 }
 
 /// The engine's delayed free: its backend, the memory (of buffers and textures).

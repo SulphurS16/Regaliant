@@ -165,8 +165,9 @@ pub trait Host: Send + Sync {
     }
     /// Whether this work comes again with a picture in between: what depends on where the camera stands, and nothing that goes on with the
     /// game's time. A draw or dispatch with its registers (asked once for draws into the same targets), a clear, a copy, a report. `next`: the
-    /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it).
-    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _next: &dyn Fn() -> Option<u64>) -> Again {
+    /// program of the dispatch after this one in a compute queue's list, where it is near (a small copy may be for it). `late`: it is of a frame flipped already (a compute
+    /// queue's work may wait for something until then), and comes again with that one's pictures or with none.
+    fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _late: bool, _next: &dyn Fn() -> Option<u64>) -> Again {
         Again::No
     }
     /// A draw of `Again::Apart`, before it is recorded.
@@ -1744,13 +1745,15 @@ impl Walker {
     /// Whether a command of queue `i` comes again with a picture in between (`Host::repeats`); None: it does no work, and stays with what is
     /// before it.
     fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Option<Again> {
+        // (The graphics queue's flips themselves say where its frames end.)
+        let late = self.queues[i].state.id != crate::tape::GRAPHICS && self.queues[i].came <= self.frame.1;
         let q = &mut self.queues[i];
         match op {
             Op::Draw { .. } | Op::DrawIndirect { .. } => {
                 use crate::draws::cx;
                 let now = [cx::DB_Z_WRITE_BASE, cx::CB_COLOR0_BASE, cx::DB_DEPTH_VIEW].map(|r| q.state.regs.ctx[r as usize]);
                 if std::mem::replace(&mut q.into, now) != now {
-                    q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None);
+                    q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, late, &|| None);
                 }
                 if q.repeats == Again::Apart {
                     self.host.apart(q.state.id, &q.state.regs, op, w);
@@ -1765,8 +1768,8 @@ impl Walker {
                 }
                 Some(q.repeats)
             }
-            Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, if q.state.id == crate::tape::GRAPHICS { &|| None } else { next })),
-            Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, &|| None)),
+            Op::Dispatch { .. } | Op::DispatchIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR | crate::tape::CLEAR_DEPTH | 10 | 13, .. } => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, late, if q.state.id == crate::tape::GRAPHICS { &|| None } else { next })),
+            Op::Effect { op: o, .. } if matches!(Effect::of(o, w), Effect::Copy { .. }) => Some(self.host.repeats(q.state.id, &q.state.regs, op, w, late, &|| None)),
             _ => None,
         }
     }

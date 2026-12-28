@@ -9,8 +9,8 @@
 //! - its virtual memory (0x7f9f70: reserve, commit, give back), which nothing but its texture code calls (ten places):
 //!   streamed textures level by level, arrays slice by slice.
 //!
-//! It gives both up through its delayed free (`buffers::give_up`). Nothing else ever lies at these addresses. **In its own
-//! heaps it does**: a texture's memory given up there goes to whoever asks next, still mapped. Taken for "behind images
+//! It gives both up through its delayed free (`buffers::give_up`), but for the targets that go with the picture's size: those come out of arenas of its own (`RenderTargetArenaAllocator`), emptied as a whole before
+//! they are made for another size, and their textures give nothing back (`leaves`). Nothing else ever lies at these addresses. **In its own heaps it does**: a texture's memory given up there goes to whoever asks next, still mapped. Taken for "behind images
 //! only" and kept from the card, some of it came back as the index buffers of a dozen plants (run 20261222-054838) and as
 //! file buffers.
 //!
@@ -177,6 +177,26 @@ pub fn gone(memory: u64) -> bool {
         None => crate::error!("render: textures: {memory:#x} given up, which is no texture's memory of ours"),
     }
     true
+}
+
+/// The texture `t` is destroyed. One whose memory isn't its own by the engine's books (bit 2 at +0x64: an arena's) gives none back, and there is nothing to be heard when the arena is emptied that would do: two groups
+/// of targets share one, which is emptied before each of them is made, in the same change of the size, while the first is in use here all the same. With us each has addresses of its own, and they are free once the
+/// texture is gone. (Until 2026-12-28 each change of the size left some 230 targets' behind, a gigabyte that counted as in use, so that textures nobody saw went early. After 150 changes no addresses were left.)
+pub fn leaves(t: u64) {
+    // SAFETY: readable, just asked.
+    let read = |a: u64| crate::mem::readable(a, 8).then(|| unsafe { std::ptr::read_volatile(a as *const u64) }).unwrap_or(0);
+    if read(t + 0x60) >> 32 & 4 == 0 {
+        return;
+    }
+    let flip = crate::host::FRAMES.load(Relaxed) + REST;
+    // (Its pixels, and what the console keeps beside them.)
+    for at in [0x98, 0xa0, 0xa8, 0xb0].map(|o| read(t + o)).into_iter().filter(|&a| ours(a)) {
+        let mut g = ALL.lock();
+        if let Some(m) = g.live.remove(&at) {
+            BYTES.fetch_sub(m.committed, Relaxed);
+            g.resting.push_back((at, m.size, flip));
+        }
+    }
 }
 
 crate::own::own! {

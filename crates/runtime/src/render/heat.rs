@@ -3,8 +3,10 @@
 //! while a place begins and never again, of 700 figures' skins a fifth is in sight.
 //!
 //! The rest lies in the PC's memory (`agc::space::Space::piece`, `far`). **Nothing is ever missing**: its game address stays, and the card reads it over the bus as soon as it needs it, only slower. That it
-//! does the programs tell by themselves (`rdna::translate::Spec::heat`): at once where a buffer lies far, by turns, each once in 64 frames, where it lies on the card. What they come to goes back to the card,
-//! 64 MiB at a time and beside the frame's work; what they haven't come to for some seconds leaves it, the longest unused first, and only as far as the card needs the room.
+//! does the programs tell by themselves (`rdna::translate::Spec::heat`): at once where a buffer lies far, by turns, each once in 64 frames, where it lies on the card. What they come to goes back to the card
+//! all in one go and beside the frame's work, as soon as it is known; what they haven't come to for some seconds leaves it, the longest unused first, and only as far as the card needs the room, **after** that. (Until
+//! 2026-12-28 room was made first, and it came 64 MiB at a time with a sixth of a second between: a cut to another part of the Nexus needs 155 MiB that no picture before had, and was drawn at ten frames a
+//! second for three seconds.)
 //!
 //! Only for buffers no pixel program reads (`OF`): those can't tell without the card giving up its early depth test for them.
 //!
@@ -20,14 +22,16 @@ use std::time::{Duration, Instant};
 const OF: [u64; 6] = [0xaa118f, 0xb9127a, 0xb912fd, 0xb91376, 0xb911f3, SKINS];
 const SKINS: u64 = 0x9d897c;
 
-/// How often it is looked at what programs came to.
-const LOOK: Duration = Duration::from_millis(150);
+/// How often it is looked at what programs came to. (A copy of half a MiB on the card, and a look through it here.)
+const LOOK: Duration = Duration::from_millis(60);
 /// What nobody came to for so long may leave the card. (Each window is asked for once in 64 frames.)
 const IDLE: Duration = Duration::from_secs(4);
 const IDLE_FRAMES: u64 = 100;
-/// So much goes one way or the other at a time: what never changes, beside the frame's work; what the card writes, between two pieces of it.
-const AT_ONCE: u64 = 64 << 20;
-const AT_ONCE_WRITTEN: u64 = 12 << 20;
+/// So much goes at a time to the card and away from it: what never changes, beside the frame's work; what the card writes, between two pieces of it (5 ms for 100 MiB, and every frame without them there costs many times that).
+const AT_ONCE: u64 = 512 << 20;
+const AWAY_AT_ONCE: u64 = 64 << 20;
+const AT_ONCE_WRITTEN: u64 = 128 << 20;
+const AWAY_AT_ONCE_WRITTEN: u64 = 12 << 20;
 /// The PC keeps at least so much of its own memory free, in MiB.
 const LEAST_MIB: u64 = 1536;
 
@@ -39,6 +43,8 @@ struct State {
     looked: Instant,
     /// What far windows came up in the last look.
     hot: Vec<u64>,
+    /// What the card writes that is to come to it and couldn't yet: a picture in between writes there at the card's own address (`Space::held`), for some milliseconds of nearly every frame.
+    wait: Vec<u64>,
     /// Copies under way beside the frame's work: the submission, where they go, whether that is far.
     under_way: Option<(u64, Vec<Goes>, bool)>,
     /// For the report: looks; stretches and bytes that came to the card and that left it; the most that was read over the bus in a look.
@@ -64,7 +70,7 @@ pub fn tell(gpu: &gpulayer::Gpu) -> bool {
 /// As the game's renderer starts.
 pub fn start(gpu: &gpulayer::Gpu) {
     if tell(gpu) {
-        *STATE.lock() = Some(State { last: vec![0; HEAT_WINDOWS as usize], look: None, looked: Instant::now(), hot: Vec::new(), under_way: None, counts: [0; 6] });
+        *STATE.lock() = Some(State { last: vec![0; HEAT_WINDOWS as usize], look: None, looked: Instant::now(), hot: Vec::new(), wait: Vec::new(), under_way: None, counts: [0; 6] });
         crate::info!("render: far: buffers the card doesn't come to lie in the PC's memory");
     }
 }
@@ -152,6 +158,7 @@ pub(super) fn tend(g: &mut All, space: &agc::space::Space) {
         s.hot.dedup();
         s.counts[0] += 1;
         s.counts[5] = s.counts[5].max(far);
+        decide(g, s, space, now);
     }
     if s.look.is_none() && s.looked.elapsed() >= LOOK {
         s.looked = Instant::now();
@@ -159,7 +166,29 @@ pub(super) fn tend(g: &mut All, space: &agc::space::Space) {
             Ok(l) => s.look = Some(l),
             Err(e) => crate::warn!("render: far: what programs came to can't be read: {e}"),
         }
-        decide(g, s, space, now);
+    }
+}
+
+/// Whether something waits for a moment nobody writes there: it is tried `again` soon (`buffers::tend`).
+static WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn waits() -> bool {
+    WAITS.load(Relaxed)
+}
+pub(super) fn again(g: &mut All, space: &agc::space::Space) {
+    if let Some(s) = STATE.lock().as_mut() {
+        let l = std::mem::take(&mut s.wait);
+        written_comes(g, s, space, l);
+    }
+}
+
+/// These of what the card writes come to it in one step with the table, all work before it done; those something writes to just now wait.
+fn written_comes(g: &mut All, s: &mut State, space: &agc::space::Space, l: Vec<u64>) {
+    let l = l.into_iter().filter(|a| !g.is_lent(*a) && g.lies.get(a).is_some_and(|x| x.far));
+    let (wait, now): (Vec<u64>, Vec<u64>) = l.partition(|&a| space.held(a));
+    WAITS.store(!wait.is_empty(), Relaxed);
+    s.wait = wait;
+    if !now.is_empty() && let Some(to) = g.places(space, &now, false) {
+        moved(g, s, space, &to, false, true);
     }
 }
 
@@ -174,67 +203,72 @@ fn decide(g: &mut All, s: &mut State, space: &agc::space::Space, now: u64) {
     come.sort_unstable_by_key(|x| x.1);
     let want: u64 = come.iter().map(|x| x.1).sum();
     let room = g.room(STAYS).min(1 << 30) as i64;
-    // What the card needs back: what is asked for and doesn't fit, or what is there too much. (What left already but still rests in its pieces counts as gone.)
-    let short = want as i64 - left(FULL) - room;
-    if short > 0 && pc_has_room() {
-        let idle = (IDLE_FRAMES).max((IDLE.as_secs_f64() * rate()) as u64);
-        let mut l: Vec<(u64, u64, u64, usize)> = g
-            .lies
-            .iter()
-            .filter(|(at, l)| !l.far && OF.contains(&l.maker) && !g.is_lent(**at))
-            .filter_map(|(&at, l)| {
-                let k = ((at - HEAT_FROM) >> 16) as usize;
-                let last = s.last.get(k..k + (l.size >> 16) as usize)?.iter().copied().max()?;
-                (now.saturating_sub(last) > idle).then_some((last, at, l.size, l.kind))
-            })
-            .collect();
-        l.sort_unstable();
-        let (mut sum, mut out, mut written) = (0, Vec::new(), Vec::new());
-        for (_, at, size, kind) in l {
-            if sum >= (short as u64).min(AT_ONCE) {
+    // What is asked for, all of it that fits.
+    let free = left(MOST) + room;
+    if !come.is_empty() && free > 0 {
+        let (mut sum, mut stays, mut written, mut of_those) = (0u64, Vec::new(), Vec::new(), 0u64);
+        for (at, size, kind) in come {
+            if sum + size > (free as u64).min(AT_ONCE) && sum > 0 {
                 break;
             }
-            if kind == WRITTEN {
-                if written.iter().map(|x: &(u64, u64)| x.1).sum::<u64>() + size <= AT_ONCE_WRITTEN {
-                    written.push((at, size));
-                    sum += size;
-                }
+            if kind != WRITTEN {
+                stays.push(at);
+            } else if of_those + size <= AT_ONCE_WRITTEN || written.is_empty() {
+                written.push(at);
+                of_those += size;
             } else {
-                out.push(at);
-                sum += size;
+                continue;
             }
+            sum += size;
         }
-        // (What the card writes goes in one step with the table, and all work before it done.)
-        let written: Vec<u64> = written.into_iter().map(|x| x.0).collect();
         if !written.is_empty() {
-            if let Some(to) = g.places(space, &written, true) {
-                moved(g, s, space, &to, true, true);
-            }
+            written_comes(g, s, space, written);
         }
-        if !out.is_empty() {
-            begin(g, s, space, &out, true);
+        if !stays.is_empty() {
+            begin(g, s, space, &stays, false);
             return;
         }
     }
-    let free = left(MOST) + room;
-    if come.is_empty() || free <= 0 {
+    // What the card needs back: what is asked for and doesn't fit, or what is there too much. (What left already but still rests in its pieces counts as gone.)
+    let short = want as i64 - left(FULL) - room;
+    if short <= 0 || !pc_has_room() {
         return;
     }
-    let (mut sum, mut out, mut written) = (0u64, Vec::new(), Vec::new());
-    for (at, size, kind) in come {
-        if sum + size > (free as u64).min(AT_ONCE) && sum > 0 {
+    let idle = (IDLE_FRAMES).max((IDLE.as_secs_f64() * rate()) as u64);
+    let mut l: Vec<(u64, u64, u64, usize)> = g
+        .lies
+        .iter()
+        .filter(|(at, l)| !l.far && OF.contains(&l.maker) && !g.is_lent(**at))
+        .filter_map(|(&at, l)| {
+            let k = ((at - HEAT_FROM) >> 16) as usize;
+            let last = s.last.get(k..k + (l.size >> 16) as usize)?.iter().copied().max()?;
+            (now.saturating_sub(last) > idle).then_some((last, at, l.size, l.kind))
+        })
+        .collect();
+    l.sort_unstable();
+    let (mut sum, mut stays, mut written) = (0, Vec::new(), Vec::new());
+    for (_, at, size, kind) in l {
+        if sum >= (short as u64).min(AWAY_AT_ONCE) {
             break;
         }
-        sum += size;
-        if kind == WRITTEN { written.push(at) } else { out.push(at) }
-    }
-    if !written.is_empty() {
-        if let Some(to) = g.places(space, &written, false) {
-            moved(g, s, space, &to, false, true);
+        if kind == WRITTEN {
+            if written.iter().map(|x: &(u64, u64)| x.1).sum::<u64>() + size <= AWAY_AT_ONCE_WRITTEN {
+                written.push((at, size));
+                sum += size;
+            }
+        } else {
+            stays.push(at);
+            sum += size;
         }
     }
-    if !out.is_empty() {
-        begin(g, s, space, &out, false);
+    let written: Vec<u64> = written.into_iter().map(|x| x.0).collect();
+    if !written.is_empty() {
+        if let Some(to) = g.places(space, &written, true) {
+            moved(g, s, space, &to, true, true);
+        }
+    }
+    if !stays.is_empty() {
+        begin(g, s, space, &stays, true);
     }
 }
 

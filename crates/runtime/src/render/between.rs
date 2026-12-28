@@ -67,7 +67,7 @@ fn patient(each: Duration, n: usize, card: f64) -> Duration {
 /// (27, 28: pieces of the interface put where they belong in a picture; those whose corners lie where they can't be.)
 /// (29: pictures whose fog was taken over from the frame's; 30: how often Automatic chose another number; 31: how often none was wanted for so long that the frames went without what they need;
 /// 32: those left out because the next camera wasn't known and the view turned fast.)
-static COUNTS: [AtomicU64; 33] = [const { AtomicU64::new(0) }; 33];
+static COUNTS: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -967,12 +967,12 @@ fn cloth(user: &[u32; 16], brought: &HashMap<u64, u32>) -> Vec<(u64, u64, u32)> 
 }
 
 /// `agc::build::Host::repeats`. The interface comes again apart: where something in it moves.
-pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Again {
+pub fn repeats(queue: u32, regs: &Regs, op: Op, w: &[u32], late: bool, next: &dyn Fn() -> Option<u64>) -> Again {
     if let Some(p) = programs() {
         if interface(regs, op, w) {
             return Again::Apart;
         }
-        if comes_again(p, queue, regs, op, w, next) {
+        if comes_again(p, queue, regs, op, w, late, next) {
             return Again::Yes;
         }
     }
@@ -1086,12 +1086,33 @@ fn write_down(view: u64, cam: &crate::jitter::Cam, time: (f32, f32), l: &[Drawn]
     let _ = f.write_all(s.as_bytes());
 }
 
-fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> bool {
+fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], late: bool, next: &dyn Fn() -> Option<u64>) -> bool {
     use agc::draws::cx;
     let mut g = STATE.lock();
     let state = g.get_or_insert_default();
-    let (s, written, shadows, fog) = (&mut state.seen, &mut state.written, &mut state.shadows, &mut state.fog);
     let watched = super::watching::on();
+    // **A step that comes behind its frame's flip is that frame's still**: it goes with that one's pictures, or with none if they are made. Counted to the next frame, its view and its table were put back into
+    // memory the engine had for the frame behind that by then (it uses a frame's again as soon as that one's pictures are drawn): one frame of the engine's in some hundred thousand was drawn with another's
+    // numbers, mostly where the size of the picture changes. White all over, its fog's program without an end (run mix of 2026-12-28).
+    if late {
+        if let What::Again(k, _) | What::Smaller(k) | What::Fur(k) = p.what(regs.compute().address) {
+            COUNTS[33].fetch_add(1, Relaxed);
+            // (While the watch is on: which steps, each the first times.)
+            static SAID: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+            if watched && SAID.get(k as usize).is_some_and(|n| n.fetch_add(1, Relaxed) < 3) {
+                crate::info!("render: between: a step of queue {queue:#x} came behind its frame's flip, whose pictures are {}: {}", if state.plan.is_some() { "to come" } else { "made" }, between::REPEATS[k as usize]);
+            }
+        }
+    }
+    let seen = if late && !without("late") {
+        match &mut state.plan {
+            Some(p) => &mut p.seen,
+            None => return false,
+        }
+    } else {
+        &mut state.seen
+    };
+    let (s, written, shadows, fog) = (seen, &mut state.written, &mut state.shadows, &mut state.fog);
     // The fog isn't lit anew for a picture: it takes over what the frame has (`between::FOG_SEEN`), where the last frame's could be.
     let had = *fog;
     let takes = |s: &mut Seen| *s.takes_fog.get_or_insert_with(|| had.is_some() && !without("fogwarp"));
@@ -1739,7 +1760,7 @@ pub fn told(number: u64) -> Option<String> {
 
 /// `DS_RENDER_BETWEEN_WITHOUT=<what>+<what>` (diagnosis; `betweenwithout` on the control channel): left as the frame has it in the pictures between, to find
 /// which of them a fault comes from: `lights`, `fog`, `probes`, `rows`, `blur`, `others`, `things`, `skins` (`cloth`, `fur` of them), `particles`, `thrown`, `cards`, `carried`, `shadows`, `interface`; `hands`: memory that changes hands is as the next
-/// frame has it; `ahead`: that one's first lists wait.
+/// frame has it; `ahead`: that one's first lists wait; `late`: a step that comes behind its frame's flip counts to the next one; `still`: what the engine wrote there meanwhile is written over.
 fn without(what: &str) -> bool {
     let l = LEFT_OUT.lock();
     let all = l.as_deref().map_or_else(|| std::env::var("DS_RENDER_BETWEEN_WITHOUT").unwrap_or_default(), str::to_string);
@@ -1934,6 +1955,12 @@ fn stretch(a: u64, old: Vec<f32>) -> Option<Stretch> {
     Some(Stretch { guest: a, at, offset, old })
 }
 
+/// Whether `old` stands at `a` still, as far as the processor can tell.
+fn stands(a: u64, old: &[f32]) -> bool {
+    let mut now = vec![0u32; old.len()];
+    !read(a, &mut now) || now.iter().zip(old).all(|(n, o)| *n == o.to_bits())
+}
+
 /// What stands in a table and is made anew for a picture.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -2083,6 +2110,11 @@ impl State {
             }
         }
         p.seen.passes.iter().for_each(|&t| table(Kind::Rows(4), t));
+        // (What is put there and back has to be this frame's still. Where the engine wrote something else meanwhile, that is a frame's to come: better no picture than a broken frame.)
+        if !without("still") && there.iter().any(|(_, s)| !stands(s.guest, &s.old)) {
+            COUNTS[34].fetch_add(1, Relaxed);
+            return Ok(Vec::new());
+        }
         // Things that moved, by their records; skinned meshes.
         let mut things: Vec<Thing> = Vec::new();
         let mut moved = Moved { skins: p.seen.skins.iter().chain(&p.seen.fur).map(|s| s.0).collect(), ..Moved::default() };
@@ -2878,6 +2910,7 @@ pub fn status() -> String {
     let went = if c(22) > 0 { format!("{went}; {} times the next frame's first lists waited, there was no room for what they write over", c(22)) } else { went };
     let went = if c(23) > 0 { format!("{went}; {} BLOCKS OF THE VIEW LEFT WITH THE FRAME'S OWN CAMERA", c(23)) } else { went };
     let over = if c(17) > 0 { format!(", {} of the places their steps read written over by the engine before they were made", c(17)) } else { String::new() };
+    let over = if c(33) + c(34) > 0 { format!("{over}, {} steps came behind their frame's flip, {} times none because the engine had gone on", c(33), c(34)) } else { over };
     format!(
         "    render: between: of {} frames {} pictures asked for, those with the next camera known {}, without {} (figures and things between two known poses in {}, made {:.2} ms after the flip); none for: no camera {}, no block of the view {}, a cut {}, a fast turn nobody knew the end of {}, trouble {}, no image of the window's to spare {}; {:.0} us to make a frame's, {:.0} things and {:.0} skinned corners moved on in each ({} skinning steps not understood, {:.1} meshes a frame stay, not skinned in the one before, {:.1} tables with another camera); shown {} at their moment, {} with the frame after them; {each:.2} ms from one frame to the next; by itself the engine takes {own:.1}, the card {:.1} for a frame and {:.1} for a picture between; room for {number} (Automatic chose another number {} times, {} times none for so long that frames went without what they need){over}{went}\n",
         c(10), c(0), c(1), c(2), c(18), c(19) as f64 / 1e3 / made, c(3), c(4), c(5), c(32), c(6), c(16), c(7) as f64 / made, c(12) as f64 / made, c(13) as f64 / made, c(11), c(14) as f64 / made, c(15) as f64 / made, c(8), c(9), work.0, work.1, c(30), c(31)

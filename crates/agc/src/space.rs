@@ -182,7 +182,7 @@ struct Change {
 #[derive(Default)]
 struct Pending {
     /// Zeros: which memory, from where, how many bytes.
-    zeros: Vec<(Arc<Import>, u64, u64)>,
+    zeros: Vec<(Arc<Import>, u64, u64, u32)>,
     /// Bytes: which memory, where in it, in which of `from`, where in that, how many.
     bytes: Vec<(Arc<Import>, u64, usize, u64, u64)>,
     from: Vec<Buffer>,
@@ -848,7 +848,7 @@ impl Space {
         if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
             return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
         }
-        self.pending.lock().zeros.push((new.clone(), 0, size));
+        self.pending.lock().zeros.push((new.clone(), 0, size, 0));
         if !self.show(guest - PT_BASE, size, &new, 0) {
             return Err(format!("{guest:#x}+{size:#x}: the table can't show memory at {:#x}", new.buffer.address));
         }
@@ -861,7 +861,7 @@ impl Space {
         let buffer = if far { self.gpu.staging_buffer(size)? } else { self.gpu.buffer(size)? };
         let new = Arc::new(Import { host: 0, size, buffer: std::mem::ManuallyDrop::new(buffer), gpu: self.gpu, graves: self.graves.clone(), writers: Default::default(), closing: Default::default(), grown: Default::default(), far });
         if !far {
-            self.pending.lock().zeros.push((new.clone(), 0, size));
+            self.pending.lock().zeros.push((new.clone(), 0, size, 0));
         }
         Ok(new)
     }
@@ -915,7 +915,7 @@ impl Space {
         if let Some(x) = g.range(..guest + size).next_back().map(|p| p.1).filter(|x| x.guest + x.size > guest) {
             return Err(format!("{guest:#x}+{size:#x}: {:#x}+{:#x} is mapped there", x.guest, x.size));
         }
-        self.pending.lock().zeros.push((new.clone(), 0, has.min(size)));
+        self.pending.lock().zeros.push((new.clone(), 0, has.min(size), 0));
         if !self.show(guest - PT_BASE, size, &new, 0) {
             return Err(format!("{guest:#x}+{size:#x}: the table can't show memory at {:#x}", new.buffer.address));
         }
@@ -936,7 +936,7 @@ impl Space {
         let had = g.has;
         self.gpu.more(&p.import.buffer, g, upto)?;
         if clean && g.has > had {
-            self.pending.lock().zeros.push((p.import.clone(), had, g.has - had));
+            self.pending.lock().zeros.push((p.import.clone(), had, g.has - had, 0));
         }
         Ok(g.has)
     }
@@ -964,8 +964,8 @@ impl Space {
             // place, and what goes to one place twice in the order it was asked for.)
             c.buffers(if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo }, Access::CopyTo);
             c.barriers();
-            for (own, at, n) in &p.zeros {
-                c.fill_buffer(&own.buffer, *at, *n, 0);
+            for (own, at, n, with) in &p.zeros {
+                c.fill_buffer(&own.buffer, *at, *n, *with);
             }
             if !p.bytes.is_empty() {
                 if !p.zeros.is_empty() {
@@ -1048,8 +1048,13 @@ impl Space {
 
     /// The card's own memory at [guest, guest + size) holds zeros for the next `settle`'s submission and all after it (dwords).
     pub fn clear(&self, guest: u64, size: u64) -> Result<(), Said> {
+        self.fill(guest, size, 0)
+    }
+
+    /// The same with another number in every dword.
+    pub fn fill(&self, guest: u64, size: u64, with: u32) -> Result<(), Said> {
         let (own, at) = self.owned(guest, size)?;
-        self.pending.lock().zeros.push((own, at, size));
+        self.pending.lock().zeros.push((own, at, size, with));
         Ok(())
     }
 
@@ -1221,6 +1226,11 @@ impl Space {
             g.insert(*guest, Place { guest: *guest, size: *size, import: to.clone(), offset: *at });
         }
         Ok(true)
+    }
+
+    /// Whether something writes at the card's own address into the memory `g` lies in (`to_write`), so that nothing in there can move now.
+    pub fn held(&self, g: u64) -> bool {
+        self.find(g).is_some_and(|x| x.import.writers.load(std::sync::atomic::Ordering::SeqCst) != 0)
     }
 
     /// Where game address `g` lies, for something that writes there at the card's own address: it stays there as long as the second is kept.

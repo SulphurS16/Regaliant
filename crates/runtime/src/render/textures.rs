@@ -119,6 +119,7 @@ pub fn gone(t: u64) {
             crate::info!("render: textures: given up {}x{} at {:#x} format {} number {}", t.width, t.height, t.base, t.format, agc::images::number(&w));
         }
         im.gone(&w);
+        super::pixels::leaves(t);
     }
     OUTPUT.lock().retain(|x| x.0 != t);
     super::probes::gone(t);
