@@ -201,13 +201,22 @@ fn let_go(dir: &std::path::Path, names: &[&str]) -> usize {
     names.iter().filter(|n| gone(n)).count()
 }
 
-/// How long everything took where it was timed last, in seconds, and how many programs a second that PC compiled there (`pace`), on 22 threads: the owner's, 2026-12-28. (Timed anew whenever the list, the
+/// How long everything took where it was timed last, in seconds, and how many programs a second that PC compiled there (`pace`), on 24 threads: the owner's, 2026-12-28. (Timed anew whenever the list, the
 /// rules or the translator change: `--prepare` says both at its end, docs/native/TESTING.md.)
 const TIMED: (f64, f64) = (498.0, 200.0);
 
-/// How many threads the preparation takes: all but two. (`DS_PREPARE_THREADS`: as a smaller processor, or beside other work.)
+/// How many threads the preparation takes: all, and it gives way to everything else on the PC (`give_way`). (`DS_PREPARE_THREADS`: as a smaller processor. All but two until 2026-12-28: with 8 that was a tenth slower.)
 fn threads() -> usize {
-    std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| gpulayer::processors().saturating_sub(2).max(2))
+    std::env::var("DS_PREPARE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| gpulayer::processors().max(2))
+}
+
+/// This program goes behind the others, the driver's own threads with it.
+fn give_way() {
+    // SAFETY: this process's own priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
 }
 
 /// How many programs a second this PC compiles on so many threads, tried for a moment with one of the port's own. Each time its third word is another (which tool made it, nothing else, as with `GPU_COLD`),
@@ -282,11 +291,12 @@ pub fn check() -> Result<Vec<String>, String> {
 }
 
 /// The preparation as a run of its own, without the game (`--prepare`): everything in the store and on the list compiled for this card
-/// and driver, on all of the processor but two threads. Its progress goes into `progress` as the launcher reads it (thousandths), and
+/// and driver, on all of the processor, behind whatever else runs. Its progress goes into `progress` as the launcher reads it (thousandths), and
 /// a file beside it ending in `.stop` ends it; what was made stays. Exit status: 0 done, 2 the game's files not read, 3 no device,
 /// 4 stopped.
 pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let t = std::time::Instant::now();
+    give_way();
     super::log_here();
     let cache = crate::render::cache();
     let _ = std::fs::create_dir_all(&cache);
