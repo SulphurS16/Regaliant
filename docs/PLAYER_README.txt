@@ -10,15 +10,17 @@ Report bugs at https://github.com/SulphurS16/Regaliant/issues
 PLAY
 1. Unzip everything into a folder of its own, not into Program Files.
 2. Start regaliant-launcher.exe.
-3. Choose your game folder and press Play.
+3. Choose your game folder.
+4. Press Prepare Shaders and wait until they are ready.
+5. Press Play.
 
 Windows may warn about an unknown program. Choose "More info" and "Run anyway".
 To check your download, compare its SHA-256 with the one on the release page.
     certutil -hashfile Regaliant-{VERSION}.zip SHA256
 
-The launcher first prepares the game for your graphics card, once, and again
-after a new graphics driver. That takes about nine minutes on a fast PC and
-longer on others. You can play before it is done, but the game may stutter then.
+The launcher says about how long preparing the shaders takes on your PC. It is
+needed once, and again after a new graphics driver. You can play without it, but
+the game may stutter then.
 
 
 THE GAME
@@ -32,7 +34,7 @@ Only the European release PPSA01341 could be tried so far.
 
 YOUR PC
 Windows 10 or 11, 64-bit
-A processor with six cores or more, Intel Core from 2013 on or AMD Ryzen
+A processor with eight threads or more, Intel Core from 2013 on or AMD Ryzen
 A graphics card with Vulkan 1.3 and 4 GB, with a current driver
 16 GB of memory
 About 3 GB of disk space besides the game
@@ -55,7 +57,10 @@ button can be changed. These are the keys at first.
 GOOD TO KNOW
 - All settings are in the launcher and in the game, on the PC tab of its
   settings. Most of them take effect at once.
-- DLSS needs a file from NVIDIA. The launcher fetches it on its page Image.
+- The launcher's first page offers all of the game's languages for its texts,
+  subtitles and voices.
+- DLSS needs a file from NVIDIA. The port offers to download it when you choose
+  DLSS.
 - FSR and XeSS need Microsoft's Visual C++ Runtime, which most PCs have. Without
   it the port doesn't offer them.
 - If buttons press twice, turn off Steam Input or DS4Windows for this game.
@@ -70,6 +75,8 @@ GOOD TO KNOW
 
 TESTED
 One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11.
+On another with an RTX 3070 Ti, eight threads and Windows 10 an earlier build of
+this version was played for two hours.
 AMD and Intel graphics cards and PCs with 16 GB of memory have not been tested.
 
 
