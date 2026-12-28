@@ -5,7 +5,8 @@
 - The port is native now. A renderer of its own draws the whole game, made for PC graphics cards,
   and takes over from everything that still followed the PS5's.
 - **Prepare Shaders** in the launcher makes the whole game ready for your graphics card, every
-  effect in it, and says how long that takes on your PC. PREPTIME
+  effect in it, and says about how long that takes on your PC. A fast PC needs less than ten
+  minutes, where it took about 20.
 - A first play no longer stutters while shaders are made, on the first visit to a place either.
 - Frames In Between draws real pictures between the game's own for smoother motion. It starts on
   Automatic, which shows the most it can while the game still makes about 60 of its own. DLSS and

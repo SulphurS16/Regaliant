@@ -201,9 +201,10 @@ fn let_go(dir: &std::path::Path, names: &[&str]) -> usize {
     names.iter().filter(|n| gone(n)).count()
 }
 
-/// How long everything took where it was timed last, in seconds, and how many programs a second that PC compiled there (`pace`), on 24 threads: the owner's, 2026-12-28. (Timed anew whenever the list, the
+/// How long everything takes where it was timed last, in seconds, and how many programs a second that PC compiles then (`pace`): the owner's, a Ryzen 9 5900X with nothing else to do. It took 498 s on 2026-12-28 in the morning;
+/// since then the large programs take a third of their time, some 3 of 10 of everything (AGC.md 44, worked out from a sample). Beside two other ports it took 522 s that night. (To be timed anew whenever the list, the
 /// rules or the translator change: `--prepare` says both at its end, docs/native/TESTING.md.)
-const TIMED: (f64, f64) = (498.0, 200.0);
+const TIMED: (f64, f64) = (350.0, 1080.0);
 
 /// How many threads the preparation takes: all, and it gives way to everything else on the PC (`give_way`). (`DS_PREPARE_THREADS`: as a smaller processor. All but two until 2026-12-28: with 8 that was a tenth slower.)
 fn threads() -> usize {
@@ -253,10 +254,10 @@ fn pace(g: &'static gpulayer::Gpu, threads: usize) -> Option<f64> {
     (p > 0.0).then_some(p)
 }
 
-/// About how many minutes the preparation still takes on this PC.
-fn minutes(g: &'static gpulayer::Gpu, whom: &str) -> Option<u32> {
-    let left = 1.0 - part(whom);
-    Some((TIMED.0 * left * TIMED.1 / pace(g, threads())? / 60.0).round().max(1.0) as u32)
+/// About how many minutes the preparation still takes on this PC, and how many programs a second it compiles.
+fn minutes(g: &'static gpulayer::Gpu, whom: &str) -> Option<(u32, f64)> {
+    let (left, pace) = (1.0 - part(whom), pace(g, threads())?);
+    Some(((TIMED.0 * left * TIMED.1 / pace / 60.0).round().max(1.0) as u32, pace))
 }
 
 fn part_file() -> std::path::PathBuf {
@@ -285,7 +286,7 @@ pub fn check() -> Result<Vec<String>, String> {
     let made = list == name() && whom == here && kept("programs.bin") && kept("pipelines.kept");
     let mut l = vec![format!("device = {}", g.caps.name), format!("driver = {}", g.caps.driver), format!("prepared = {}", if made && all { "all" } else if made { "yes" } else { "no" })];
     if !(made && all) {
-        l.extend(minutes(g, &here).map(|m| format!("minutes = {m}")));
+        l.extend(minutes(g, &here).into_iter().flat_map(|(m, pace)| [format!("minutes = {m}"), format!("pace = {pace:.0}")]));
     }
     Ok(l)
 }
@@ -395,7 +396,9 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     }
     let _ = std::fs::remove_file(progress);
     let _ = std::fs::remove_file(&stop);
-    crate::info!("prepare: {} after {:.1} s (`TIMED`: with {pace:.0} programs a second): {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
+    let end = format!("prepare: {} after {:.1} s (`TIMED`: with {pace:.0} programs a second): {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
+    println!("{end}");
+    crate::info!("{end}");
     if stopping { 4 } else { 0 }
 }
 

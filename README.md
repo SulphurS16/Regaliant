@@ -41,7 +41,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 
 On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game runs at about 120 frames a second on average over 20 places from the whole game. That is with Frames In Between on Automatic.
 
-The first start prepares the game's shaders on your PC, once. This takes about nine minutes on a fast PC and longer on others. You can play before it is done, but the game may stutter then. A new graphics driver makes it start again.
+Before you play, the launcher prepares the game's shaders on your PC, once, and again after a new graphics driver. This takes less than ten minutes on a fast PC and longer on others, and the launcher says about how long on yours. You can play without it, but the game may stutter then.
 
 ## Known issues
 
