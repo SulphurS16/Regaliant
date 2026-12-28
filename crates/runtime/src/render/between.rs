@@ -356,15 +356,21 @@ fn lost_time(lost: f64, busy: f64, each: f64) -> f64 {
     if busy < 0.7 * each { lost } else { lost * 0.9 + (each - busy).clamp(0.0, 1.5) * 0.1 }
 }
 
-/// The most pictures a second: the limit that is set, and the display's own rate (every picture is on it for a refresh at least: `present::how`).
-/// (Generated pictures are on the display as well, but the limit that is set is the game's own.)
+/// The most pictures a second, the engine's and those between them: the limit that is set, and the display's own rate where V-Sync holds them to it or that is the limit. The generated ones have their
+/// share of it.
 fn limit() -> f64 {
     use crate::host::tune;
-    let set = Some(tune::frame_cap()).filter(|&f| f > 0).map_or(if tune::uncapped() != 0 { f64::MAX } else { 59.94 }, |f| f as f64);
-    set.min(display().map_or(f64::MAX, |d| d / super::generate::share() as f64))
+    let display = || display().unwrap_or(f64::MAX);
+    let set = match (tune::frame_cap(), tune::uncapped() != 0) {
+        (n @ 1.., _) => n as f64,
+        (_, false) => 59.94,
+        _ if super::present::unlimited() => f64::MAX,
+        _ => display(),
+    };
+    (if super::present::free() { set } else { set.min(display()) }) / super::generate::share() as f64
 }
 
-fn display() -> Option<f64> {
+pub fn display() -> Option<f64> {
     crate::displayclock::snapshot().map(|s| if s.mode_hz > 0 { s.mode_hz as f64 } else { 1.0 / s.period.as_secs_f64() })
 }
 
@@ -374,9 +380,14 @@ static SHARE: AtomicU32 = AtomicU32::new(1);
 pub fn share() -> u32 {
     SHARE.load(Relaxed)
 }
-/// The least time from one of the engine's frames to the next where no limit is set: so long that the display can show what comes between.
+/// The same with the generated ones: all the player sees for each of the engine's frames.
+pub fn shown_for_each() -> u32 {
+    share() * super::generate::share()
+}
+/// The least time from one of the engine's frames to the next where the display's rate is the limit: so long that the display can show all that comes for each. (None at all: nothing is held back.)
 pub fn least_apart() -> Duration {
-    match (share() * super::generate::share(), display()) {
+    match (shown_for_each(), display()) {
+        _ if super::present::unlimited() => Duration::ZERO,
         (n @ 2.., Some(hz)) => Duration::from_secs_f64(n as f64 / hz),
         _ => Duration::ZERO,
     }

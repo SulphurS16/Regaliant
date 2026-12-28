@@ -276,22 +276,25 @@ fn vblank_thread() {
             }
             None => {}
         }
-        // (Without any limit a frame is shown when it is done: until 2026-12-25 at the next tick of the game's 240 a second, so that a frame of 8.4 ms took 12.5.)
-        let grid = crate::host::tune::flip_grid() != 0 && !vrr && !(uncapped && crate::render::present::unlimited());
+        // (Without any limit a frame is shown when it is done: until 2026-12-25 at the next tick of the game's 240 a second, so that a frame of 8.4 ms took 12.5. A limit above the display's rate goes
+        // by the clock too where V-Sync doesn't hold it to the display: until 2026-12-28 it was the display's rate whatever the player had chosen.)
+        let above = crate::render::present::free() && uncapped && crate::render::between::display().is_some_and(|hz| crate::host::tune::frame_cap() as f64 > hz * 1.01);
+        let grid = crate::host::tune::flip_grid() != 0 && !vrr && !above && !(uncapped && crate::render::present::unlimited());
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
-        // (With pictures between them the engine's frames have their share of it: `render::between::share`.)
-        let share = crate::render::between::share();
+        // (The limit is what the player sees (the owner, 2026-12-28): the engine's frames have their share of it, with those between them and the generated ones. Until then those came on top: a limit of 60
+        // showed 120.)
+        let share = crate::render::between::shown_for_each();
         let limit_gap = |flip_rate: u32| -> Duration {
             let cap = crate::host::tune::frame_cap();
+            // (Sixty is the title's own rate, with no cap beside it.)
+            let least = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { base * share };
             if uncapped {
-                // (A limit above the title's own: 90 frames a second and more.)
-                let least = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { Duration::ZERO };
-                return crate::render::between::least_apart().max(least);
+                // (A limit above the title's own, 90 frames a second and more, the display's rate, or none. With none nothing is held back: until 2026-12-28 a generated picture beside each frame held
+                // them at half the display's rate, 30 a second on a display of 60 Hz.)
+                return if cap > 0 { least } else { crate::render::between::least_apart() };
             }
-            let own = base * (flip_rate + 1);
-            // (And so many refreshes as there are pictures to show for each, generated ones with them.)
-            if cap > 0 { own.max(Duration::from_secs_f64(share as f64 / cap as f64)).max(if crate::render::generate::share() > 1 { crate::render::between::least_apart() } else { Duration::ZERO }) } else { own }
+            (base * (flip_rate + 1)).max(least)
         };
         let now = Instant::now();
         if grid {
@@ -355,8 +358,8 @@ fn vblank_thread() {
             let limit_fps: Option<f64> = if uncapped {
                 (cap > 0).then(|| cap as f64 / share as f64)
             } else {
-                let own = 1.0 / (base * (p.flip_rate + 1)).as_secs_f64();
-                Some(if cap > 0 { own.min(cap as f64 / share as f64) } else { own })
+                let hz = |frames: u32| 1.0 / (base * frames).as_secs_f64();
+                Some(hz(p.flip_rate + 1).min(if cap > 0 { cap as f64 / share as f64 } else { hz(share) }))
             };
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
             let (interval, pace): (u64, Duration) = match locked {

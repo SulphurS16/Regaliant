@@ -2,11 +2,9 @@
 //! 2026-11-26 evening), in the picture's bottom-right corner (the top-left one hid the health
 //! bar, and the top-right the souls):
 //! - the frame rate over the last second, and its 1% and 0.1% lows over the last 20 seconds: the
-//!   mean of the slowest 1% and 0.1% of the flips' intervals, as a rate (a hitch stays in them
-//!   for 20 s). With frame generation the frames shown (every present below DLSS-G's or AMD's
-//!   swapchain, generated ones included: the native presenter's hook, `note_shown`) give the
-//!   rate and the lows, and the game's own rate follows them ("game") where it differs by more
-//!   than a tenth (the user, 2026-12-11: the overlay showed only the game's rate);
+//!   mean of the slowest 1% and 0.1% of the intervals, as a rate (a hitch stays in them
+//!   for 20 s). One number with all the pictures shown in it, those between the engine's frames and
+//!   generated ones too (`note_shown`; the owner, 2026-12-28: until then the engine's own rate stood beside it);
 //! - the latency: from the moment the game reads the controls for a frame to that frame going to the display, over the last second (`latency`);
 //! - the CPU use of the game's busiest thread: the share of the time it ran, 100% a whole core
 //!   (the frame rate's limit when one thread holds it, which the total over all cores hides).
@@ -19,7 +17,7 @@
 //!   Windows counters: `hostload`) of its size;
 //! - memory: the game's working set and the PC's memory in use.
 //!
-//! "Frame Rate" shows the first line alone. A sampler thread gathers the figures twice a second
+//! "FPS Only" shows the rate alone. A sampler thread gathers the figures twice a second
 //! and draws the lines with GDI, and the presenter puts the picture over the frame
 //! (`gpu::vk::present`). Off, a flip costs one atomic load.
 
@@ -28,7 +26,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// 0 Off, 1 Frame Rate (the first line), 2 Full.
+/// 0 Off, 1 FPS Only, 2 Detailed.
 pub static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// The flips' times (process time, us) over the last `LOWS_US`.
@@ -62,7 +60,7 @@ pub fn set_device(vendor: u32, uuid: [u8; 16]) {
     *DEVICE.lock() = Some((vendor, uuid));
 }
 
-/// The setting (`pcsettings::apply`): 0 Off, 1 Frame Rate, 2 Full. The sampler starts at the
+/// The setting (`pcsettings::apply`): 0 Off, 1 FPS Only, 2 Detailed. The sampler starts at the
 /// first time it is on.
 pub fn set_mode(mode: u8) {
     let was = MODE.swap(mode.min(2), Relaxed);
@@ -320,14 +318,10 @@ impl Sampler {
         let v = |s: String| (s, true);
         let l = |s: &str| (s.to_string(), false);
         let mut out = Vec::new();
-        let game = rates(now, &FLIPS);
-        let shown = shown_rates(now);
-        out.push(match (shown, game) {
-            (Some((fps, low1, low01)), Some((g, _, _))) if fps > g * 1.1 => {
-                vec![l("FPS "), v(format!("{fps:.0}")), l("   game "), v(format!("{g:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))]
-            }
-            (_, Some((fps, low1, low01))) => vec![l("FPS "), v(format!("{fps:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))],
-            _ => vec![l("FPS "), v("-".into())],
+        out.push(match shown_rates(now).or_else(|| rates(now, &FLIPS)) {
+            Some((fps, ..)) if mode < 2 => vec![l("FPS "), v(format!("{fps:.0}"))],
+            Some((fps, low1, low01)) => vec![l("FPS "), v(format!("{fps:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))],
+            None => vec![l("FPS "), v("-".into())],
         });
         if mode < 2 {
             self.threads = None;

@@ -122,6 +122,10 @@ pub fn beyond(on: bool) {
 pub fn unlimited() -> bool {
     BEYOND.load(Relaxed) || HURRY.load(Relaxed)
 }
+/// Whether more pictures may come than the display has refreshes: V-Sync doesn't keep each for one (or there is no limit, and the newest is shown at each).
+pub fn free() -> bool {
+    BEYOND.load(Relaxed) || V_SYNC.load(Relaxed) != 0
+}
 /// The player's V-Sync: 0 on, 1 fast (the newest at each refresh), 2 off (at once, torn).
 pub static V_SYNC: AtomicU32 = AtomicU32::new(0);
 /// A place loads, step by step with every frame: no frame waits for the window, those it has no image for aren't shown. The way the window's pictures are shown stays, though: until 2026-12-26 it went
