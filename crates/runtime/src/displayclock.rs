@@ -8,8 +8,10 @@
 //! steady 60 fps; the user, 2026-11-15: "near 60 it didn't feel all that smooth"), and against
 //! a 120 Hz screen it drifts (a frame shown three refreshes every ~9 s). So at every refresh
 //! rate the title's vblank ticks at each of the display's own (`lock`), and the frame limit
-//! is a whole number of them between flips (`refreshes_for`): every frame at the limit stays
-//! that many refreshes, and a frame done late is shown one refresh later, not a whole frame.
+//! is a whole number of them between flips where one keeps it (`refreshes_for`), else the two
+//! around it in turns (`mixed_refreshes`, at every rate since 2026-12-28, when the owner said
+//! that a limit is the number of frames the player sees; until then 165 Hz showed an even 55 at
+//! 60). A frame done late is shown one refresh later, not a whole frame.
 //!
 //! On a variable-refresh screen (G-Sync, FreeSync) the vblanks follow the frames presented, so
 //! a lock would feed back on itself: `vrr::active` (the driver's word where there is one, else
@@ -131,8 +133,8 @@ pub fn vrr_seen() -> bool {
 /// How many of a display's refreshes a frame is shown for under a frame limit: the fewest
 /// that keep the rate at or under the limit (5% over counts as at it: 60 fps on a 60.0 or a
 /// 62 Hz screen is every refresh). 60 fps: 1 at 60 Hz, 2 at 120, 3 at 144 (48 fps) and 165
-/// (55 fps), 4 at 240; no whole number of refreshes makes 60 where the rate is no multiple of
-/// it, and an uneven mix of them is what the limit is there to avoid.
+/// (55 fps), 4 at 240. No whole number of refreshes makes 60 where the rate is no multiple of
+/// it: `mixed_refreshes`.
 pub fn refreshes_for(display_hz: f64, limit_fps: f64) -> u32 {
     if !(display_hz > 0.0 && limit_fps > 0.0) {
         return 1;
@@ -145,19 +147,22 @@ pub fn refreshes_for(display_hz: f64, limit_fps: f64) -> u32 {
 
 /// Under a frame limit on a fixed-refresh screen whose rate is no multiple of the limit's: the
 /// average number of refreshes between flips that keeps the limit, where no whole number keeps
-/// it within 3% (`refreshes_for`) and the screen gives at least four refreshes a frame. Flips
-/// are then one or the other of the two whole numbers around it apart, at most one refresh, a
-/// quarter of a frame or less, from each other (60 fps at 320 Hz: 5 or 6, 53.3 fps before, GitHub
-/// issue 60), and the game's step follows the flips' own times. None: a whole number serves
-/// (144 and 165 Hz keep an even 48 and 55, a mix of 2 and 3 being a third of a frame uneven).
-/// `DS_PACE_MIX=0`: never.
+/// it within 3% (`refreshes_for`). Flips are then one or the other of the two whole numbers
+/// around it apart, at most one refresh from each other (60 fps at 320 Hz: 5 or 6, 53.3 fps
+/// before, GitHub issue 60; at 165 Hz 2 or 3), and the game's step follows the flips' own times.
+/// None: a whole number serves. **A limit is the number of frames the player sees** (the owner,
+/// 2026-12-28): until then 144 and 165 Hz kept an even 48 and 55 at a limit of 60, a mix of 2 and
+/// 3 being a third of a frame uneven. `DS_PACE_MIX=0`: never.
 pub fn mixed_refreshes(display_hz: f64, limit_fps: f64) -> Option<f64> {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !(display_hz > 0.0 && limit_fps > 0.0) || *OFF.get_or_init(|| std::env::var("DS_PACE_MIX").ok().as_deref() == Some("0")) {
         return None;
     }
     let (n, r) = (refreshes_for(display_hz, limit_fps), display_hz / limit_fps);
-    (display_hz / (n as f64) < limit_fps * 0.97 && r >= 4.0).then_some(r)
+    let even = display_hz / n as f64;
+    // (A screen of 62 Hz shows 62 of them: one frame in thirty for two refreshes would be seen.)
+    let over = if r >= 4.0 { 1.03 } else { 1.05 };
+    (r > 1.0 && (even < limit_fps * 0.97 || even > limit_fps * over)).then_some(r)
 }
 
 /// The refreshes between flips the vblank thread keeps now (0: its own timer), for the status.
@@ -438,9 +443,14 @@ mod tests {
     }
 
     #[test]
-    fn a_mix_only_where_one_refresh_is_a_quarter_of_a_frame_or_less() {
-        let m60 = |hz: f64| super::mixed_refreshes(hz, 59.94).map(|r| (r * 100.0).round() / 100.0);
-        assert_eq!([m60(320.0), m60(280.0), m60(390.0)], [Some(5.34), Some(4.67), Some(6.51)]);
-        assert_eq!([m60(60.0), m60(120.0), m60(144.0), m60(165.0), m60(240.0), m60(300.0), m60(360.0), m60(500.0)], [None; 8]);
+    fn a_mix_only_where_no_whole_number_keeps_the_limit() {
+        let mix = |hz: f64, limit: f64| super::mixed_refreshes(hz, limit).map(|r| (r * 100.0).round() / 100.0);
+        let m60 = |hz: f64| mix(hz, 59.94);
+        assert_eq!([m60(320.0), m60(280.0), m60(390.0), m60(500.0)], [Some(5.34), Some(4.67), Some(6.51), Some(8.34)]);
+        assert_eq!([m60(75.0), m60(100.0), m60(144.0), m60(165.0)], [Some(1.25), Some(1.67), Some(2.4), Some(2.75)]);
+        assert_eq!([mix(165.0, 120.0), mix(144.0, 90.0), mix(240.0, 144.0)], [Some(1.38), Some(1.6), Some(1.67)]);
+        assert_eq!([m60(50.0), m60(60.0), m60(62.0), m60(120.0), m60(240.0), m60(300.0), m60(360.0)], [None; 7]);
+        // (A limit at or above the display's rate is every refresh.)
+        assert_eq!([mix(60.0, 120.0), mix(165.0, 165.0), mix(59.94, 60.0)], [None; 3]);
     }
 }

@@ -169,6 +169,37 @@ pub fn flip_time(n: u64) -> Option<Instant> {
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
 
+/// Where the next flip belongs while V-Sync doesn't hold the frames to the display (`present::free`), in the display's refreshes: at one of them while the engine keeps up with the limit, so that no tear is
+/// seen, and between two after a frame that came late. That one is shown as it is done. (Until 2026-12-28 it waited for the next refresh with V-Sync off too: a frame of 18 ms was one of 33 on a display of
+/// 60 Hz, most of the late frames in a tester's log, and 1-1 showed 84 of the 100 frames a second it makes at 165 Hz.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seat {
+    at: f64,
+    /// At a refresh.
+    on: bool,
+    /// Its place on the limit's line, which goes on from there.
+    line: f64,
+}
+impl Seat {
+    /// By so much of a refresh a frame between two moves towards the nearer one, each time.
+    const EASE: f64 = 0.1;
+    /// After a flip at `x` (`on`: at a refresh) whose place on the line was `line`; `pace`: how many refreshes apart the limit wants them.
+    fn after(x: f64, on: bool, line: f64, pace: f64) -> Seat {
+        if on {
+            // (A frame later than its place starts the line again there.)
+            let line = if x > line + 0.5 || x < line - 0.5 { x } else { line } + pace;
+            return Seat { at: line.round().clamp(x + pace.floor(), x + pace.ceil()), on: true, line };
+        }
+        let line = x + pace;
+        let near = line.round();
+        if (near - line).abs() <= Self::EASE * 1.5 {
+            return Seat { at: near, on: true, line: near };
+        }
+        let at = line + Self::EASE * (near - line).signum();
+        Seat { at, on: false, line: at }
+    }
+}
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
@@ -221,6 +252,9 @@ fn vblank_thread() {
     // (`displayclock::mixed_refreshes`): the average (0: no mix), the next flip's ideal place
     // in the title's vblanks and the refreshes to the vblank nearest it (0: none yet).
     let (mut mix_r, mut mix_ideal, mut mix_next) = (0.0f64, 0.0f64, 0u64);
+    // The next flip's place while V-Sync doesn't hold it to the display (None: none yet), and when the last refresh was.
+    let mut seat: Option<Seat> = None;
+    let mut last_tick = Instant::now();
     let mut ticked = true;
     crate::displayclock::start();
     crate::vrr::start();
@@ -280,6 +314,11 @@ fn vblank_thread() {
         // by the clock too where V-Sync doesn't hold it to the display: until 2026-12-28 it was the display's rate whatever the player had chosen.)
         let above = crate::render::present::free() && uncapped && crate::render::between::display().is_some_and(|hz| crate::host::tune::frame_cap() as f64 > hz * 1.01);
         let grid = crate::host::tune::flip_grid() != 0 && !vrr && !above && !(uncapped && crate::render::present::unlimited());
+        // On the grid, but a frame that is late for its refresh doesn't wait for the next (`Seat`).
+        let loose = locked.filter(|_| grid && crate::render::present::free());
+        if loose.is_none() {
+            seat = None;
+        }
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
         // (The limit is what the player sees (the owner, 2026-12-28): the engine's frames have their share of it, with those between them and the generated ones. Until then those came on top: a limit of 60
@@ -297,7 +336,23 @@ fn vblank_thread() {
             (base * (flip_rate + 1)).max(least)
         };
         let now = Instant::now();
-        if grid {
+        if let Some(refresh) = loose {
+            let (ready, vblanks) = PORT.lock().as_ref().map_or((false, 0), |p| (p.pending.front().is_some_and(|f| f.ready), p.vblanks));
+            if !ready {
+                if next > now {
+                    crate::thread::sleep_or_wake(next - now, &FLIP_READY);
+                }
+            } else {
+                let wake = match seat {
+                    Some(s) if s.at > vblanks as f64 && s.on => next,
+                    Some(s) if s.at > vblanks as f64 => next.min(last_tick + refresh.mul_f64(s.at - vblanks as f64)),
+                    _ => now,
+                };
+                if wake > now {
+                    crate::thread::short_sleep(wake - now);
+                }
+            }
+        } else if grid {
             if next > now {
                 crate::thread::short_sleep(next - now);
             }
@@ -329,6 +384,7 @@ fn vblank_thread() {
         };
         if tick {
             ticked = true;
+            last_tick = tick_at;
             if locked.is_some() {
                 lock_target += 1;
                 // (Recomputed from the display's vblanks at the next pass.)
@@ -418,7 +474,14 @@ fn vblank_thread() {
             }
             // On a grid: at a tick, `interval` ticks after the last flip. Off it: once the
             // limit's time has passed since the last flip's place on the line.
-            let due = if grid { tick && p.vblanks - p.last_flip_vblank >= interval } else { now + Duration::from_micros(50) >= last_flip + pace };
+            // (Where this moment is among the display's refreshes.)
+            let here = loose.map_or(0.0, |r| p.vblanks as f64 + if tick { 0.0 } else { (now.saturating_duration_since(last_tick).as_secs_f64() / r.as_secs_f64()).min(0.999) });
+            let due = match (loose, seat) {
+                (Some(r), Some(s)) => here + 5e-5 / r.as_secs_f64() * (!s.on) as u32 as f64 >= s.at,
+                (Some(_), None) => true,
+                _ if grid => tick && p.vblanks - p.last_flip_vblank >= interval,
+                _ => now + Duration::from_micros(50) >= last_flip + pace,
+            };
             if p.pending.front().is_some_and(|f| f.ready) && due {
                 let f = p.pending.pop_front().unwrap();
                 p.current = f.index;
@@ -433,6 +496,9 @@ fn vblank_thread() {
                     p.tsc = unsafe { core::arch::x86_64::_rdtsc() };
                 }
                 p.last_flip_vblank = p.vblanks;
+                if loose.is_some() {
+                    seat = Some(Seat::after(here, tick, seat.map_or(here, |s| s.line), if mix_r > 0.0 { mix_r } else { interval as f64 }));
+                }
                 // (The mix's next flip: at the vblank nearest the ideal place one average on.
                 // A flip later than its ideal place starts the line again there: a late frame
                 // is not made up for by shorter ones.)
@@ -446,8 +512,10 @@ fn vblank_thread() {
                 }
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
-                last_flip = if grid {
+                last_flip = if grid && (tick || loose.is_none()) {
                     tick_at
+                } else if loose.is_some() {
+                    now
                 } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
                     last_flip + pace
                 } else {
@@ -869,5 +937,58 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             _ => format!("screenshot-{flip}.png"),
         };
         crate::render::present::shot(b.addr, dir.join(name), crop, half, flip);
+    }
+}
+
+#[cfg(test)]
+mod seats {
+    use super::Seat;
+
+    /// An engine that takes `takes` refreshes for each frame, two of them under way at once, under a limit of one frame every `pace` refreshes: when each was shown, and how many at a refresh.
+    fn play(takes: impl Fn(usize) -> f64, pace: f64) -> (Vec<f64>, usize) {
+        let (mut shown, mut on, mut done, mut seat) = (vec![0.0f64], 0, 0.0f64, Seat::after(0.0, true, 0.0, pace));
+        for k in 1..600 {
+            // (The engine begins a frame once the one before the last is shown.)
+            done = f64::max(done, if k > 1 { shown[k - 2] } else { 0.0 }) + takes(k);
+            let at = done.max(seat.at);
+            let tick = seat.on && at == seat.at;
+            on += tick as usize;
+            shown.push(at);
+            seat = Seat::after(at, tick, seat.line, pace);
+        }
+        (shown, on)
+    }
+    fn mean(shown: &[f64]) -> f64 {
+        (shown[shown.len() - 1] - shown[100]) / (shown.len() - 101) as f64
+    }
+
+    #[test]
+    fn frames_in_time_stand_at_the_refreshes_and_keep_the_limit() {
+        for (takes, pace) in [(0.8, 1.0), (0.99, 1.0), (1.5, 2.0), (2.0, 2.75), (1.0, 1.375), (3.0, 5.508)] {
+            let (shown, on) = play(|_| takes, pace);
+            assert_eq!(on, shown.len() - 1, "{takes} under {pace}");
+            assert!((mean(&shown) - pace).abs() < 0.01, "{takes} under {pace}: {}", mean(&shown));
+        }
+    }
+
+    #[test]
+    fn a_frame_that_is_late_isnt_held_for_the_next_refresh() {
+        // (60 Hz and frames of 18 ms: 55 a second, not 30. 165 Hz and frames of 10 ms: 100, not 82.)
+        for (takes, pace) in [(1.08, 1.0), (1.65, 1.0), (1.3, 1.0), (2.9, 2.75), (1.05, 1.0)] {
+            let m = mean(&play(|_| takes, pace).0);
+            assert!(m >= takes - 0.01 && m <= takes + 0.12, "{takes} under {pace}: {m}");
+        }
+    }
+
+    #[test]
+    fn after_one_late_frame_the_others_find_the_refreshes_again() {
+        for late in [1.1, 1.3, 1.5, 1.7, 2.2, 5.45] {
+            for pace in [1.0, 2.0, 2.75] {
+                let (shown, _) = play(|k| if k == 200 { 2.0 * pace + late } else { 0.7 * pace }, pace);
+                assert!(shown[210..].iter().all(|x| x.fract() == 0.0), "{late} under {pace}: {:?}", &shown[198..212]);
+                assert!(shown.windows(2).all(|w| w[1] - w[0] >= pace.floor() - 0.15), "{late} under {pace}");
+                assert!(mean(&shown) >= pace - 0.01);
+            }
+        }
     }
 }

@@ -104,8 +104,8 @@ pub fn wanted_mode(device: &str) -> Option<Mode> {
 /// highest of the rates `at` that is a whole multiple of 60 Hz (59, 60, 119, 120, 239, 240:
 /// within 2%), so the limit is a whole number of refreshes and the game runs at a true 60;
 /// None when there is none (or uncapped: the highest rate serves). At a rate that is no
-/// multiple (165 Hz) the limit's frames are three refreshes each: an even 55 a second
-/// (`displayclock::refreshes_for`).
+/// multiple (165 Hz) the limit's frames are two or three refreshes each
+/// (`displayclock::mixed_refreshes`).
 fn paced_rate(at: &[Mode]) -> Option<u32> {
     if crate::host::tune::uncapped() != 0 {
         return None;
