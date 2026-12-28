@@ -242,14 +242,13 @@ static TIMER_PERIOD_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub fn apply_power_optout(on: bool) {
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE};
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        // Controlled with the state bits clear: throttling off. Not
-        // controlled: the system decides.
-        ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION } else { 0 },
-        StateMask: 0,
+    // Controlled with the state bits clear: throttling off. Not controlled: the system decides.
+    let control = |mask: u32| {
+        let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: mask, StateMask: 0 };
+        unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) != 0 }
     };
-    let set = unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) } != 0;
+    // (Windows 10 doesn't know the second, whose rule it doesn't have either, and refuses the call as a whole: a tester's log, 2026-12-28.)
+    let set = if on { control(PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION) || control(PROCESS_POWER_THROTTLING_EXECUTION_SPEED) } else { control(0) };
     let held = TIMER_PERIOD_HELD.load(Ordering::Relaxed);
     let timer = if on && !held {
         let ok = unsafe { timeBeginPeriod(1) } == 0;
@@ -315,6 +314,23 @@ pub fn run_key_destructors(t: &'static GuestThread) {
         if !any {
             break;
         }
+    }
+}
+
+/// How far the renderer's threads (`on_a_frame`) go before the others: 0 not at all, 1 above normal, 2 highest.
+pub static FRAME_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// The calling thread, one of the renderer's, does what every frame waits for: it goes before the engine's thirteen job workers, which poll for work and fill a processor of eight threads by themselves.
+/// (As on 8 threads in 1-1, 2026-12-28: 64 frames a second where there were 60, and 72 with four threads to record instead of two. The engine's main and render thread before the workers too made the late
+/// frames later, 38 ms and not 24 for one in a hundred, and five threads to record were slower than four.)
+pub fn on_a_frame() {
+    thread_local!(static APPLIED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) });
+    let p = FRAME_PRIORITY.load(Ordering::Relaxed);
+    if APPLIED.get() != p {
+        APPLIED.set(p);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: this thread's own priority (THREAD_PRIORITY_NORMAL 0, ABOVE_NORMAL 1, HIGHEST 2).
+        unsafe { SetThreadPriority(GetCurrentThread(), p) };
     }
 }
 

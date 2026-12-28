@@ -257,6 +257,15 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 Ok(())
             }
             // `between <n>`: so many pictures between two of the engine's frames, 9 as many as there is room for (`render::between`).
+            // `crew <n>`: only so many threads record (0: all). `urgent <0|1|2>`: how far the renderer's threads go before the others (`thread::on_a_frame`).
+            "crew" => {
+                agc::HANDS.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "urgent" => {
+                thread::FRAME_PRIORITY.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(1), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "between" => {
                 render::between::set(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
                 Ok(())

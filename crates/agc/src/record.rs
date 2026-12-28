@@ -22,8 +22,11 @@ use gpu::{Access, Commands, Gpu, Queue};
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc;
+
+/// (Tests, `crew <n>`: only so many of the threads that record take work. 0: all.)
+pub static HANDS: AtomicUsize = AtomicUsize::new(0);
 
 /// A command recorded, kept until its submission is done: said when the card stops answering in it.
 #[derive(Clone, Debug)]
@@ -994,11 +997,16 @@ impl Shared {
     /// `threads` threads that record what is asked for.
     pub fn crew(self: &Arc<Shared>, threads: usize) -> usize {
         (0..threads)
-            .filter(|k| {
+            .filter(|&k| {
                 let me = self.clone();
                 let run = move || {
                     let mut r = Recorder::new(me.clone());
                     loop {
+                        // (Tests: only the first `HANDS` of them.)
+                        while HANDS.load(Relaxed).checked_sub(1).is_some_and(|n| k > n) {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        me.host.on_a_frame();
                         let p = {
                             let mut g = me.work.lock();
                             loop {

@@ -250,6 +250,8 @@ pub trait Host: Send + Sync {
     fn crew(&self) -> Option<usize> {
         None
     }
+    /// The builder's and the recorders' threads say so before each piece of a frame: the system may let them go before others.
+    fn on_a_frame(&self) {}
     /// Programs whose words and translation are written out as they are made, and the folder
     /// (diagnosis: the game's code, so the run's folder, never published).
     fn dump(&self) -> (Vec<u64>, Option<std::path::PathBuf>) {
@@ -376,13 +378,14 @@ pub struct Builder {
     parked: Arc<Mutex<Vec<(u32, Wait)>>>,
 }
 
-/// How many threads record: a third of the processor's, the game's own jobs want the others. (`Host::switch("alone")`, and
-/// whatever looks at commands one by one: none.)
+/// How many threads record: half of the processor's, the game's own jobs want the others. (`Host::switch("alone")`, and
+/// whatever looks at commands one by one: none. A third until 2026-12-28: as on 8 threads two of them took 23 ms of a frame in
+/// 1-1, longer than anything else, and four 9 frames a second more. On 12 four, six and eight are level.)
 fn hands(host: &Arc<dyn Host>) -> usize {
     if host.switch("alone") || host.switch("split") || host.trace() > 0 || host.frame().is_some() || !host.watch().is_empty() || !host.dump().0.is_empty() {
         return 0;
     }
-    host.crew().unwrap_or_else(|| (gpu::processors() / 3).clamp(2, 8))
+    host.crew().unwrap_or_else(|| (gpu::processors() / 2).clamp(2, 8))
 }
 
 /// `AGC_LABELS=1` (tests): the kinds of labels the game writes (`record::label_kinds`).
@@ -862,6 +865,7 @@ impl Walker {
         loop {
             // New submissions: wait for one while nothing can go on, but look at parked waits every
             // millisecond (the processor may meet them).
+            self.shared.host.on_a_frame();
             let parked_only = self.queues.iter().enumerate().all(|(i, q)| q.walk.is_none() && (q.pending.is_empty() || self.held(i)) || q.parked.is_some());
             let first = if parked_only {
                 match rx.recv_timeout(std::time::Duration::from_millis(1)) {

@@ -301,6 +301,9 @@ impl agc::build::Host for GameHost {
             _ => v.as_deref() == Some("1"),
         }
     }
+    fn on_a_frame(&self) {
+        crate::thread::on_a_frame();
+    }
     fn crew(&self) -> Option<usize> {
         // (`DS_RENDER_CREW=<n>`: so many threads record beside the builder's; 0: its own does.)
         std::env::var("DS_RENDER_CREW").ok().and_then(|v| v.trim().parse().ok()).map(|n: usize| n.min(32))

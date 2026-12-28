@@ -36,6 +36,7 @@ pub mod places;
 pub mod programs;
 pub mod quick;
 mod record;
+pub use record::HANDS;
 pub mod regs;
 pub mod samplers;
 pub mod space;
