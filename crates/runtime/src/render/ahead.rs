@@ -39,7 +39,7 @@ pub fn bundle(bytes: &[u8]) {
     let Some(b) = super::BUILDER.get() else { return };
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let threads = *THREADS.get_or_init(|| {
-        b.programs.rules(agc::outline::passes(LIST));
+        b.programs.rules(rules(super::gpu().is_none_or(|g| g.caps.dynamic_clamp)));
         std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 8))
     });
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -99,8 +99,17 @@ fn game_bundles() -> (Vec<bundles::Bundle>, usize) {
     (b, bad.len())
 }
 
-/// The list's records with the programs out of the game's files; None: said why.
-fn records(code_dir: &str, (bundles, bad): &(Vec<bundles::Bundle>, usize)) -> Option<Vec<Vec<u8>>> {
+/// The rules for what no test run met. `clamps`: the card can clamp depth as it draws, as the one could that they were made on.
+fn rules(clamps: bool) -> Vec<agc::guess::Pass> {
+    let mut l = agc::outline::passes(LIST);
+    if !clamps {
+        l.iter_mut().for_each(|p| p.key.clamp = false);
+    }
+    l
+}
+
+/// The list's records with the programs out of the game's files; None: said why. `clamps`: as for `rules`.
+fn records(code_dir: &str, (bundles, bad): &(Vec<bundles::Bundle>, usize), clamps: bool) -> Option<Vec<Vec<u8>>> {
     let t = std::time::Instant::now();
     let Some(mut o) = agc::outline::Outline::read(LIST) else {
         crate::error!("render: the list of programs to make ahead can't be read");
@@ -124,7 +133,7 @@ fn records(code_dir: &str, (bundles, bad): &(Vec<bundles::Bundle>, usize)) -> Op
     }
     let (wanted, missing) = o.missing();
     crate::info!("render: {n} programs in the game's files ({bad} files not read) looked at in {:.1} s: {wanted} on the list, {missing} not found", t.elapsed().as_secs_f64());
-    (n > 0).then(|| o.filled())
+    (n > 0).then(|| if clamps { o.filled() } else { agc::outline::without_clamp(o.filled()) })
 }
 
 /// Everything on the list and in the store is made for `whom` (`all`: and whatever else the game's files hold, by the rules): noted, for the next start and the launcher.
@@ -239,7 +248,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     programs.warm(&cache.join("programs.bin"), threads);
     let files = game_bundles();
     if !done(&programs) {
-        match records(code_dir, &files) {
+        match records(code_dir, &files, g.caps.dynamic_clamp) {
             Some(l) => {
                 programs.more(l, threads, || {});
             }
@@ -247,7 +256,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
         }
     }
     // (What comes after those counts from the start on: it is one wait for the player.)
-    let rest = rest_of_the_game(&programs, &files.0, threads);
+    let rest = rest_of_the_game(&programs, &files.0, threads, g.caps.dynamic_clamp);
     drop(files);
     let write = |f: f64| {
         let new = progress.with_extension("tmp");
@@ -299,9 +308,9 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
 }
 
 /// What the rules say of everything that isn't on the list and not made yet, the longest first, and counted in the progress from now on.
-fn rest_of_the_game(programs: &agc::programs::Programs, bundles: &[bundles::Bundle], threads: usize) -> Vec<agc::programs::Cases> {
+fn rest_of_the_game(programs: &agc::programs::Programs, bundles: &[bundles::Bundle], threads: usize, clamps: bool) -> Vec<agc::programs::Cases> {
     let t = std::time::Instant::now();
-    programs.rules(agc::outline::passes(LIST));
+    programs.rules(rules(clamps));
     let (next, all) = (std::sync::atomic::AtomicUsize::new(0), parking_lot::Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -440,7 +449,8 @@ pub fn start(code_dir: String) {
     RESTING.store(rest, std::sync::atomic::Ordering::Relaxed);
     let run = move || {
         let files = game_bundles();
-        let l = if done(&programs) { Some(Vec::new()) } else { records(&code_dir, &files) };
+        let clamps = super::gpu().is_none_or(|g| g.caps.dynamic_clamp);
+        let l = if done(&programs) { Some(Vec::new()) } else { records(&code_dir, &files, clamps) };
         // (The game waits for them, `before_the_game`: all of the processor but what the window needs. Beside it, a third, and quietly.)
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads = if ahead {
@@ -456,7 +466,7 @@ pub fn start(code_dir: String) {
         }
         if rest && read {
             // (As the launcher's preparation, `prepare`.)
-            let l = rest_of_the_game(&programs, &files.0, threads);
+            let l = rest_of_the_game(&programs, &files.0, threads, clamps);
             drop(files);
             READING.store(false, std::sync::atomic::Ordering::Relaxed);
             while { let (made, of) = programs.warmed(); made < of } {

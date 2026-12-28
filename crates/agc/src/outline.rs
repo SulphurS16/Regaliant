@@ -100,6 +100,17 @@ pub fn passes(bytes: &[u8]) -> Vec<crate::guess::Pass> {
     body(bytes).and_then(|b| In(&b).bytes().map(crate::guess::read)).unwrap_or_default()
 }
 
+/// Records for a device that can't clamp depth as it draws (`gpu::Caps::dynamic_clamp`): it never does, so a pipeline with it is asked for without (`record`). Each once.
+pub fn without_clamp(records: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    let plain = |r: Vec<u8>| {
+        let mut i = In(&r);
+        let k = (i.u32() == Some(PIPELINE)).then(|| crate::programs::read_pipeline(&mut i)).flatten().filter(|k| k.clamp);
+        k.map_or(r, |k| crate::programs::pipeline_record(&crate::programs::GfxKey { clamp: false, ..k }))
+    };
+    records.into_iter().map(plain).filter(|r| seen.insert(crate::programs::digest(r))).collect()
+}
+
 /// What an outline asks for, being filled with the player's programs.
 pub struct Outline {
     /// Each record: its bytes (before the words' number, or whole), and the program it wants.
@@ -179,6 +190,15 @@ impl Outline {
 mod tests {
     use super::*;
     use crate::programs::{compute_record, shader_record, Formats};
+
+    /// Only pipelines that clamp depth change, and what is the same then comes once.
+    #[test]
+    fn a_device_without_clamping_asks_for_others() {
+        let k = |vs: u64, clamp: bool| crate::programs::pipeline_record(&crate::programs::GfxKey { vs, ps: 2, topology: 4, colors: [0; 8], blend: Default::default(), depth: 20, clamp, rect: None });
+        let shader = shader_record(&[1, 2, 3], 0, None, None, &Formats::default());
+        let l = without_clamp(vec![shader.clone(), k(1, true), k(1, false), k(5, true), k(7, false)]);
+        assert_eq!(l, vec![shader, k(1, false), k(5, false), k(7, false)]);
+    }
 
     /// Two buffers' formats.
     fn made_for() -> Formats {
