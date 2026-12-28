@@ -499,13 +499,15 @@ fn said(name: &[u8], t: std::time::Instant) {
 pub(crate) struct Apart {
     dev: ash::Device,
     file: Mutex<File>,
+    /// Pieces that lie in many of them, by their names in the file (`cut`).
+    pieces: Mutex<HashMap<[u8; 8], Arc<Vec<u8>>>>,
     /// Found, compiled and kept, compiled and not kept.
     pub(crate) counts: [std::sync::atomic::AtomicU64; 3],
 }
 
 impl Apart {
     pub(crate) fn new(dev: &ash::Device, path: &std::path::Path, identity: &[u8]) -> Apart {
-        Apart { dev: dev.clone(), file: Mutex::new(open(path, &[b"caches of ", identity].concat())), counts: Default::default() }
+        Apart { dev: dev.clone(), file: Mutex::new(open(path, &[b"caches of ", identity].concat())), pieces: Default::default(), counts: Default::default() }
     }
 
     /// How many pipelines the file holds, and its size in bytes.
@@ -522,7 +524,7 @@ impl Apart {
     pub(crate) fn made(&self, key: u64, make: &mut dyn FnMut(vk::PipelineCache) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
         use std::sync::atomic::Ordering::Relaxed;
         let name = key.to_le_bytes();
-        let had = read(&self.file, &name).map(|x| x.0).unwrap_or_default();
+        let had = read(&self.file, &name).and_then(|x| self.whole(&x.0)).unwrap_or_default();
         // SAFETY: a cache of ours, whose data the driver looks at before it takes it.
         let empty = || unsafe { self.dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) };
         // SAFETY: the same.
@@ -538,16 +540,74 @@ impl Apart {
             said(&name, t);
             // SAFETY: the cache above.
             let d = unsafe { self.dev.get_pipeline_cache_data(cache) }.unwrap_or_default();
-            let mut f = self.file.lock();
-            // (One that didn't do: another in its place.)
-            f.forget(&name);
-            kept = !d.is_empty() && f.write(&name, &[(name.to_vec(), d)]);
+            kept = !d.is_empty() && self.keep(&name, &d);
         }
         // SAFETY: ours, and nobody else knows it.
         unsafe { self.dev.destroy_pipeline_cache(cache, None) };
         self.counts[if known { 0 } else if kept { 1 } else { 2 }].fetch_add(1, Relaxed);
         p.map(|p| (p, kept.then(|| name.to_vec())))
     }
+
+    /// `d` in the file by that name, in place of what was there.
+    ///
+    /// **NVIDIA's dictionary is in every one** whose program is packed with it (`plain`): 2 MiB, one time out of two before the program, and 3.4 GB of them after two minutes of a preparation. So the 2 MiB from a dictionary's
+    /// head on are kept by themselves, once, and the rest says which they were and where: which piece (8 bytes, zeros: none), where in it (u64), what is left.
+    fn keep(&self, name: &[u8], d: &[u8]) -> bool {
+        let (piece, at, rest) = match cut(d) {
+            None => ([0; 8], 0, d.to_vec()),
+            Some(at) => {
+                let p = &d[at..at + PIECE];
+                let own = {
+                    use std::hash::Hasher;
+                    let mut h = crate::guard::Fnv::default();
+                    h.write(p);
+                    h.finish().max(1).to_le_bytes()
+                };
+                let there = self.piece(&own).is_some_and(|x| x[..] == *p) || {
+                    let named = [b"piece ", &own[..]].concat();
+                    let kept = self.file.lock().write(&named, &[(named.clone(), p.to_vec())]);
+                    if kept {
+                        self.pieces.lock().insert(own, Arc::new(p.to_vec()));
+                    }
+                    kept
+                };
+                if there { (own, at as u64, [&d[..at], &d[at + PIECE..]].concat()) } else { ([0; 8], 0, d.to_vec()) }
+            }
+        };
+        let mut f = self.file.lock();
+        // (One that didn't do: another in its place.)
+        f.forget(name);
+        f.write(name, &[(name.to_vec(), [&piece[..], &at.to_le_bytes(), &rest].concat())])
+    }
+
+    /// What `keep` was given.
+    fn whole(&self, x: &[u8]) -> Option<Vec<u8>> {
+        let (piece, x) = x.split_first_chunk::<8>()?;
+        let (at, rest) = x.split_first_chunk::<8>()?;
+        if *piece == [0; 8] {
+            return Some(rest.to_vec());
+        }
+        let (before, behind) = rest.split_at_checked(u64::from_le_bytes(*at) as usize)?;
+        Some([before, &self.piece(piece)?, behind].concat())
+    }
+
+    fn piece(&self, own: &[u8; 8]) -> Option<Arc<Vec<u8>>> {
+        if let Some(p) = self.pieces.lock().get(own) {
+            return Some(p.clone());
+        }
+        let p = Arc::new(read(&self.file, &[b"piece ", &own[..]].concat())?.0);
+        self.pieces.lock().insert(*own, p.clone());
+        Some(p)
+    }
+}
+
+/// How large a piece is that many of the driver's caches have in common (`Apart::keep`).
+const PIECE: usize = 2 << 20;
+
+/// Where it begins: with a dictionary of zstd's, and all of it there.
+fn cut(d: &[u8]) -> Option<usize> {
+    let most = d.len().checked_sub(PIECE)?;
+    (0..=most).find(|&i| d[i] == 0x37 && dictionary_number(&d[i..]).is_some())
 }
 
 impl File {
@@ -994,5 +1054,28 @@ mod tests {
         // What isn't of that form is left as it is.
         assert_eq!((packed_with(b"\0\0\0\0anything"), packed_with(b""), dictionary_number(b"")), (None, None, None));
         assert!(is_dictionary(b"\x23\x4d_NVDICT_\xff") && !is_dictionary(b"\x23\x4d"));
+    }
+
+    /// What many caches have in common lies in the file once, and each comes back as it was, from another start too.
+    #[test]
+    fn a_dictionary_is_kept_once() {
+        let p = std::env::temp_dir().join(format!("caches-{}.kept", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        // SAFETY: a table of functions nobody calls.
+        let dev = || unsafe { ash::Device::load_with(|_| std::ptr::null(), vk::Device::null()) };
+        let dictionary: Vec<u8> = [0x37, 0xA4, 0x30, 0xEC].into_iter().chain((0..PIECE as u32).map(|i| (i * 7 >> 3) as u8)).take(PIECE).collect();
+        let l: Vec<Vec<u8>> = vec![[&b"head"[..], &dictionary, b"program one"].concat(), [&b"head, then program two"[..], &dictionary].concat(), b"a small one".to_vec(), dictionary[..PIECE - 1].to_vec(), [&dictionary[..], &[1; 9]].concat()];
+        let a = Apart::new(&dev(), &p, b"card");
+        l.iter().enumerate().for_each(|(k, d)| assert!(a.keep(&[k as u8], d)));
+        assert!(a.keep(&[2], b"another in its place"));
+        drop(a);
+        assert!(std::fs::metadata(&p).unwrap().len() < 2 * PIECE as u64 + 1000, "the one with a part of it, and the piece");
+        let a = Apart::new(&dev(), &p, b"card");
+        for (k, d) in l.iter().enumerate().filter(|x| x.0 != 2) {
+            assert!(a.keeps(&[k as u8]) && a.whole(&read(&a.file, &[k as u8]).unwrap().0).as_ref() == Some(d));
+        }
+        assert_eq!(a.whole(&read(&a.file, &[2]).unwrap().0).unwrap(), b"another in its place");
+        assert!(a.whole(b"short").is_none() && !Apart::new(&dev(), &p, b"another card").keeps(&[0]));
+        let _ = std::fs::remove_file(&p);
     }
 }

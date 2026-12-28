@@ -714,7 +714,10 @@ impl All {
     fn tidy(&mut self, space: &agc::space::Space) -> bool {
         // (**Only what never changes.** A recording names indices and arguments where they lie on the card, and the programs before them in the same recording write them through the table: one recorded
         // before a move and sent after it would draw with the last frame's. It is little that this leaves: 130 MiB more where the most is in use, 2026-12-25.)
-        let mut l: Vec<_> = [STAYS, FAR].into_iter().chain((moves() == 4).then_some(WRITTEN)).flat_map(|k| self.books[k].loose().into_iter().map(move |l| (k, l))).collect();
+        // (And only for holes worth it, a 64th of the card or where nearly all of it is taken: a piece that goes is asked for again with the next part of a level. In the PC's memory where the PC has little left.)
+        let (worth, full) = super::gpu().map_or((0, true), |g| (g.memory_whole() / 64, g.full()));
+        let wanted = |k: usize| if k == FAR { !super::heat::pc_has_room() } else { full || self.books[k].holes() >= worth };
+        let mut l: Vec<_> = [STAYS, FAR].into_iter().chain((moves() == 4).then_some(WRITTEN)).filter(|&k| wanted(k)).flat_map(|k| self.books[k].loose().into_iter().map(move |l| (k, l))).collect();
         if matches!(moves(), 2 | 3) {
             static TURN: AtomicU64 = AtomicU64::new(0);
             let t = TURN.fetch_add(1, Relaxed) as usize;
@@ -834,7 +837,7 @@ const SWEEP: Duration = Duration::from_secs(2);
 /// in while somebody plays take those, 20 pieces and more in the first minutes of 1-1. With nearly all of the card taken none. The last: of the PC's memory, where buffers the card doesn't come to lie there.
 fn spares() -> [u64; 3] {
     let Some(gpu) = super::gpu() else { return [1, 1, 0] };
-    let far = if super::heat::on() { 4 } else { 0 };
+    let far = if super::heat::on() && super::heat::pc_has_room() { 8 } else { 0 };
     if gpu.full() {
         return [0, 0, far];
     }

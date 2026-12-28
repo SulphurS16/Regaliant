@@ -107,7 +107,7 @@ const FULL: u64 = 85;
 const MOST: u64 = 95;
 
 /// The PC has memory to spare.
-fn pc_has_room() -> bool {
+pub(super) fn pc_has_room() -> bool {
     super::memory_left() > LEAST_MIB
 }
 

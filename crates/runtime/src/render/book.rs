@@ -93,10 +93,15 @@ impl Book {
     /// Pieces that hold something and could hold a quarter more at least, the emptiest first: where each lies, its size, how much of it is in use. Only those whose contents the others have room for, with
     /// half as much to spare (the holes are of all sizes). Pieces nothing lies in don't count: they are there for what comes (`buffers::spares`), and what moved into one would only have changed its place.
     pub fn loose(&self) -> Vec<(u64, u64, u64)> {
-        let all: u64 = self.pieces.iter().map(|(a, &n)| self.room[a] % n).sum();
+        let all = self.holes();
         let mut l: Vec<(u64, u64, u64)> = self.pieces.iter().map(|(&a, &n)| (a, n, n - self.room[&a])).filter(|&(a, n, used)| used > 0 && used <= n / 4 * 3 && all - self.room[&a] >= used / 2 * 3).collect();
         l.sort_unstable_by_key(|x| (x.2, x.0));
         l
+    }
+
+    /// How much is free in pieces something lies in.
+    pub fn holes(&self) -> u64 {
+        self.pieces.iter().map(|(a, &n)| self.room[a] % n).sum()
     }
 
     /// The same for a test: any piece with something in it but the largest, by turns.
