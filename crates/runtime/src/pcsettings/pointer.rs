@@ -264,6 +264,25 @@ pub fn arrow_at(parts: &[Rect], (x, y): (f32, f32)) -> Option<&'static str> {
     None
 }
 
+/// A row that is a number in its middle and nothing else (how many to store, to buy, to leave behind): whether `at` is on the arrow to its left. Both arrows lie in the row's middle here, one over the other, and are
+/// only drawn beside the number. None: the row isn't like that, or it is the number itself.
+pub fn beside(parts: &[Rect], row: Rect, (x, y): (f32, f32)) -> Option<bool> {
+    // (`own_rect`'s corners.)
+    let (mx, my) = ((row.0 + row.2) / 2.0, (row.1 + row.3) / 2.0);
+    let small: Vec<&Rect> = parts.iter().filter(|r| small(r)).collect();
+    let one = !small.is_empty() && small.iter().all(|r| (cx(r) - mx).abs() < 4.0 && (cy(r) - my).abs() < 16.0);
+    (one && y >= row.1 && y < row.3 && (x - mx).abs() >= 20.0 && (x - mx).abs() < 100.0).then_some(x < mx)
+}
+
+/// A row whose number stands at its right end with the arrows in the same text (the level-up's), so that nothing of them is known but the narrow field the text ends in: whether `at` is on the arrow to its left. The
+/// one to its right comes behind the field's end. None: the row isn't like that, or `at` is on its name.
+pub fn written(parts: &[Rect], row: Rect, (x, y): (f32, f32)) -> Option<bool> {
+    let field = parts.iter().filter(|r| r.3 <= 8.0 && r.2 >= 40.0 && r.2 <= 160.0).max_by(|a, b| (a.0 + a.2).total_cmp(&(b.0 + b.2)))?;
+    let end = field.0 + field.2;
+    // (Two digits are 30 wide.)
+    (row.2 - end >= 16.0 && row.2 - end < 80.0 && y >= row.1 && y < row.3 && x >= field.0 - 12.0 && x < row.2 + 12.0).then_some(x < end - 30.0)
+}
+
 /// A slider, a thin wide bar with a small knob on it (at `at`, where that is given): its bar, and where its knob's centre is.
 pub fn slider(parts: &[Rect], at: Option<(f32, f32)>) -> Option<(Rect, f32)> {
     parts.iter().filter(|r| r.2 >= 150.0 && r.3 >= 2.0 && r.3 <= 24.0).find_map(|bar| {
@@ -544,6 +563,14 @@ mod tests {
     fn arrows_and_sliders_are_where_they_are_drawn() {
         let parts = vec![(1000.0, 500.0, 20.0, 20.0), (1080.0, 500.0, 40.0, 20.0), (1200.0, 500.0, 20.0, 20.0)];
         assert_eq!((arrow_at(&parts, (1005.0, 510.0)), arrow_at(&parts, (1210.0, 510.0)), arrow_at(&parts, (700.0, 510.0))), (Some("left"), Some("right"), None));
+        // How many items to store: a line and both arrows in the row's middle, one over the other. The number itself confirms.
+        let (row, how_many) = ((747.5, 551.9, 1172.3, 589.9), [(854.0, 588.0, 212.0, 2.0), (950.0, 556.0, 20.0, 20.0)]);
+        assert_eq!([919.0, 960.0, 1000.0, 1160.0].map(|x| beside(&how_many, row, (x, 566.0))), [Some(true), None, Some(false), None]);
+        assert_eq!((arrow_at(&how_many, (919.0, 566.0)), beside(&parts, row, (919.0, 566.0))), (None, None));
+        // The level-up's Vitality, 12 and what it is to be: that number's arrows are at 513 and 586, its name to the left does nothing.
+        let (row, vitality) = ((96.0, 472.0, 604.0, 516.0), [(333.0, 474.0, 271.0, 32.0), (373.0, 501.0, 80.0, 5.0), (463.0, 482.0, 11.0, 20.0), (484.0, 501.0, 80.0, 5.0)]);
+        assert_eq!([140.0, 440.0, 513.0, 552.0, 586.0, 640.0].map(|x| written(&vitality, row, (x, 498.0))), [None, None, Some(true), Some(false), Some(false), None]);
+        assert_eq!((arrow_at(&vitality, (586.0, 498.0)), beside(&vitality, row, (586.0, 498.0)), written(&how_many, (747.5, 551.9, 1172.3, 589.9), (919.0, 566.0))), (None, None, None));
         let bar: Rect = (1000.0, 500.0, 300.0, 8.0);
         let parts = vec![bar, (1018.0, 492.0, 24.0, 24.0)];
         assert_eq!((slider(&parts, Some((1200.0, 504.0))), slider(&parts, Some((700.0, 504.0)))), (Some((bar, 1030.0)), None));

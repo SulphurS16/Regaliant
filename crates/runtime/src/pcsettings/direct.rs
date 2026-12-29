@@ -513,7 +513,7 @@ impl List {
             there
                 .filter_map(|(k, &n)| Some((k, n, uistate::covers(t, living, n)?)))
                 .filter(|(_, _, r)| x >= r.0 - GAP && x < r.2 + GAP && y >= r.1 - GAP && y < r.3 + GAP)
-                // (Not whole panels: the storage screen's Inventory and Storage Box are two items of a list that a button of the screen's own switches.)
+                // (Not whole panels: `panel_at`.)
                 .filter(|(_, _, r)| !(r.2 - r.0 >= pointer::PANEL_SIDE && r.3 - r.1 >= pointer::PANEL_SIDE))
                 .collect()
         });
@@ -523,6 +523,20 @@ impl List {
         };
         l.sort_by(|a, b| { let (a, b) = (near(a), near(b)); a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)) });
         l
+    }
+
+    /// The row at a place where the list's rows are whole panels, each with a list of its own (the storage's Inventory and Storage Box, which only a button of that screen goes between).
+    fn panel_at(&self, t: &uistate::Tree, (x, y): (f32, f32)) -> Option<usize> {
+        let large = |r: &Rect| r.2 - r.0 >= pointer::PANEL_SIDE && r.3 - r.1 >= pointer::PANEL_SIDE;
+        let there: Vec<(usize, Rect)> = uistate::with_living(|living| {
+            let shown = self.rows.iter().enumerate().filter(|(_, n)| living.contains(n)).filter(|&(_, &n)| !uistate::hidden(n));
+            shown.filter_map(|(k, &n)| Some((k, uistate::own_rect(n).filter(large).or_else(|| uistate::covers(t, living, n).filter(large))?))).collect()
+        });
+        // (Side by side: pages that lie over each other are shown one at a time.)
+        if there.len() < 2 || !there.windows(2).all(|w| w[1].1.0 > w[0].1.0 + 100.0 || w[1].1.1 > w[0].1.1 + 100.0) {
+            return None;
+        }
+        there.iter().filter(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3).min_by(|a, b| off(a.1, (x, y)).total_cmp(&off(b.1, (x, y)))).map(|x| x.0)
     }
 
     /// The number the list knows a row by. (One that somebody fills has the rows of what is in sight, each for a stretch of its things.)
@@ -608,6 +622,15 @@ impl List {
         let click = h.click.filter(|c| c.through || c.scene == p.scene);
         let Some(at) = click.map(|c| c.at).or(p.at) else { return false };
         let there = self.rows_at(&tree, at);
+        // (To the panel the pointer is over: the list in it gets the input next, in this frame, and the click with it.)
+        if there.is_empty() && let Some((k, n)) = self.panel_at(&tree, at).and_then(|k| Some((k, self.number(k)?))) {
+            p.on = true;
+            if n != self.selected && (p.moved || click.is_some()) && self.may(k, n) {
+                self.choose(n);
+                say(|| format!("over to panel {n} of the list {:#x} (it was at {}), {at:.0?}", self.at, self.selected));
+            }
+            return false;
+        }
         let Some(&(k, node, r)) = there.first() else { return click.is_some() && self.turns(p, h, &tree, at) };
         p.on = true;
         // (A resting pointer chooses nothing: who goes on with the keys isn't held up by it. But where a click opened this list, the row the pointer has come to lie on is meant.)
@@ -698,11 +721,11 @@ impl List {
     fn press(&self, p: &mut Pass, h: &mut Hand, tree: &uistate::Tree, node: u64, of: &[(u64, u64)], at: (f32, f32)) -> bool {
         let kind = |at: u64| of.iter().find(|x| x.0 == at).map(|x| x.1);
         let drawn = |node: u64| uistate::with_living(|living| pointer::value_parts(tree, living, node));
-        let side = kind(CHOICE).and_then(|_| pointer::arrow_at(&drawn(node), at));
+        let side = kind(CHOICE).and_then(|_| arrow_of(tree, node, at));
         let bar = kind(SLIDER).and_then(|part| line_of(part).or_else(|| Some(pointer::slider(&drawn(node), Some(at))?.0))).filter(|b| at.0 >= b.0 - 48.0 && at.0 < b.0 + b.2 + 48.0 && (at.1 - b.1 - b.3 / 2.0).abs() <= 40.0);
         let mut button = Button::Confirm;
         if let Some(side) = side {
-            button = if side == "left" { Button::Left } else { Button::Right };
+            button = side;
             h.hold = Some(Hold { list: self.at, item: node, what: Held::Arrow(button, Instant::now() + HOLDS.0, None) });
         } else if let Some((button, sign)) = bar.and_then(|bar| Some((if at.0 < bar.0 + bar.2 / 2.0 { Button::Left } else { Button::Right }, sign_at(tree, node, bar, at)?))) {
             // (The minus and the plus at its ends: one step each.)
@@ -736,7 +759,7 @@ impl List {
         let now = Instant::now();
         match &mut hold.what {
             Held::Arrow(b, next, sign) => {
-                let arrow = |at| uistate::tree().is_some_and(|t| pointer::arrow_at(&uistate::with_living(|l| pointer::value_parts(&t, l, hold.item)), at).is_some_and(|s| (s == "left") == (*b == Button::Left)));
+                let arrow = |at| uistate::tree().is_some_and(|t| arrow_of(&t, hold.item, at) == Some(*b));
                 let on = held && p.at.is_some_and(|at| sign.map_or_else(|| arrow(at), |r| at.0 >= r.0 - 8.0 && at.0 < r.2 + 8.0 && at.1 >= r.1 - 8.0 && at.1 < r.3 + 8.0));
                 if on && now >= *next && h.down.is_none() && h.line.is_empty() {
                     *next = now + HOLDS.1;
@@ -763,6 +786,16 @@ fn within(t: &uistate::Tree, part: u64, (x, y): (f32, f32)) -> bool {
     // SAFETY: a part of the menu the game hands its input to in this frame, on its thread.
     let node = unsafe { game!(NODE_OF, fn(u64) -> u64)(part + 0xe0) };
     node != 0 && uistate::with_living(|living| uistate::covers(t, living, uistate::parent(node))).is_some_and(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+}
+
+/// The arrow of a choice's row at a place: Left or Right.
+fn arrow_of(t: &uistate::Tree, row: u64, at: (f32, f32)) -> Option<Button> {
+    let parts = uistate::with_living(|living| pointer::value_parts(t, living, row));
+    let side = |left: bool| if left { Button::Left } else { Button::Right };
+    pointer::arrow_at(&parts, at).map(|s| side(s == "left")).or_else(|| {
+        let row = uistate::own_rect(row)?;
+        Some(side(pointer::beside(&parts, row, at).or_else(|| pointer::written(&parts, row, at))?))
+    })
 }
 
 /// Where a slider's line is, as x, y, width and height, by the slider's own node where that is the line (the character creator's: its rows have a line of their own right above it).
