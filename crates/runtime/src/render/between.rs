@@ -181,6 +181,8 @@ struct Room {
     /// The same of numbers that were too many here, and when there were fewer for that last.
     failed: [Option<(f64, f64, Instant)>; MOST as usize + 1],
     fell: Option<Instant>,
+    /// What a frame of the card's took alone when the last more came, and when that was.
+    tried: Option<(f64, Instant)>,
     /// What a frame of the card's takes alone, over the last four seconds, and how many frames that knows of: one more comes by this. (A look at a wall is lighter than the place is.)
     alone: f64,
     frames: u32,
@@ -211,10 +213,17 @@ const PART: f64 = 0.5;
 const SEEN_FOR: Duration = Duration::from_secs(20);
 /// And that one was too many, though the view may be lighter by now (what is known goes by that): each try that fails is seen, the engine's frames take twice as long for half a second.
 /// (Until 2026-12-29 as long as the others: every 23 seconds one came and went again on the owner's desktop.)
-const FAILED_FOR: Duration = Duration::from_secs(300);
+const FAILED_FOR: Duration = Duration::from_secs(600);
+/// One that fails sooner than this says nothing of what the view weighs: that is known from before it. (What the card takes for a frame alone is worked out while there are some, by what they are thought to cost. Where
+/// they cost more than that the view looked half as heavy again as it was, the next look at it light enough for another try.)
+const TRY: Duration = Duration::from_secs(2);
+/// What pictures between cost here is half forgotten after so long without any (seconds): other programs may have gone by then.
+const FORGOTTEN: f64 = 600.0;
 /// So long after there were fewer again a number has to fit in well: a view that is lighter for a moment is no reason to change it.
 const FELL_FOR: Duration = Duration::from_secs(60);
 const WELL: f64 = 0.92;
+/// And somewhat wherever it is known what they cost: one that would only just do is no gain worth a try. (Where it isn't, the first shows it.)
+const SURELY: f64 = 0.95;
 /// How long the card stands still in each frame with pictures between, before that was seen (3 to 6.5 ms on an RTX 4090, 2026-12-29). The most that is believed.
 const OVER: (f64, f64) = (3.5, 8.0);
 
@@ -262,14 +271,22 @@ impl Room {
 
     /// Whether the number is another one now.
     fn judge(&mut self, t: &Told, engines: &dyn Fn(f64) -> Option<f64>) -> bool {
+        if self.number == 0 {
+            let left = 0.5f64.powf(t.each / 1e3 / FORGOTTEN);
+            for (x, first) in [(&mut self.over, OVER.0), (&mut self.part, PART), (&mut self.usual, PART)] {
+                if *x > 0.0 {
+                    *x = first + (*x - first) * left;
+                }
+            }
+        }
         // (All of these frames had as many behind them as there are to be, or as few of them had any that it is no matter.)
         let whole = (t.made - self.number as f64).abs() <= 0.1 * self.number.max(1) as f64;
         if whole {
             if let Some((n, was)) = self.before.take() {
                 self.part = part(self.part, (n, was), (self.number, t.busy));
             }
-            // (Somewhat less than in the last place where it wasn't seen in this one.)
-            let part = if self.part > 0.0 { self.part } else { (0.9 * self.usual).max(PART) };
+            // (As in the last place where it wasn't seen in this one.)
+            let part = if self.part > 0.0 { self.part } else { self.usual.max(PART) };
             let alone = t.busy / (1.0 + self.number as f64 * part);
             self.work = (alone, alone * part);
             self.frames += 1;
@@ -307,7 +324,11 @@ impl Room {
             }
         });
         let lost = (self.lost, if self.over > 0.0 { self.over } else { OVER.0 });
-        let well = if self.fell.is_some_and(|f| now - f < FELL_FOR) { WELL } else { 1.0 };
+        let well = match () {
+            _ if self.fell.is_some_and(|f| now - f < FELL_FOR) => WELL,
+            _ if self.over > 0.0 && self.part.max(self.usual) > 0.0 => SURELY,
+            _ => 1.0,
+        };
         let right = if whole { room(self.number, self.own, self.work, lost, &seen, t.limit, (well, heavier)) } else { self.number };
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if self.more.holds(now) {
@@ -322,8 +343,11 @@ impl Room {
                 crate::info!("render: between: Automatic goes from {} to {right}: a frame of the engine's came every {:.1} ms, {:.1} lately; by itself it takes {:.1}, the card {:.1} and {:.1} more for a picture between, {:.1} stood still, {:.1} with pictures between", self.number, t.each, self.lately.said(), self.own, self.work.0, self.work.1, self.lost, lost.1);
             }
             if right < self.number {
-                self.failed[self.number] = Some((self.work.0, self.lately.said().max(t.each), now));
+                let weighs = self.tried.filter(|w| now - w.1 < TRY).map_or(self.work.0, |w| w.0);
+                self.failed[self.number] = Some((weighs, self.lately.said().max(t.each), now));
                 self.fell = Some(now);
+            } else {
+                self.tried = Some((self.work.0, now));
             }
             if whole {
                 self.before = Some((self.number, t.busy));
@@ -359,14 +383,15 @@ impl Lately {
 }
 
 /// What a picture between costs of a frame's own work (`was` so far, 0: not known), by what the card took for a frame with `a.0` pictures behind it and, a moment later, with `b.0`. What can't be is left out:
-/// something else changed at the same time.
+/// something else changed at the same time. (More than a whole frame can be: other programs' turns on the card fall into ours, more of them the longer it works. That was left out until 2026-12-29, so a try that
+/// failed for this taught nothing: 8.5 ms alone and 18.7 with one between, in the owner's play and the tests'.)
 fn part(was: f64, a: (usize, f64), b: (usize, f64)) -> f64 {
     let of = b.0 as f64 * a.1 - a.0 as f64 * b.1;
     if a.0 == b.0 || of.abs() < 0.1 {
         return was;
     }
     match (b.1 - a.1) / of {
-        now if !(0.4..=1.0).contains(&now) => was,
+        now if !(0.4..=1.6).contains(&now) => was,
         now if was == 0.0 => now,
         now => was * 0.4 + now * 0.6,
     }
@@ -3210,6 +3235,15 @@ mod tests {
         // And one where two are right gets two.
         let l = play(&mut super::Room::default(), from, &|_| 5.0, 0.8, 3.5, 8.0, 60.0);
         assert!(l.last().is_some_and(|x| x.1 == 2) && l.len() <= 3, "{l:?}");
+        // Beside other programs a picture between costs more than a whole frame: one try shows that, and it isn't forgotten in forty minutes' play but for one more now and then, a third of a second each.
+        let l = play(&mut super::Room::default(), from, &|t| 7.8 + 1.1 * (t * 0.9).sin(), 1.15, 5.0, 12.0, 2400.0);
+        assert!(l.len() <= 8 && l.chunks(2).all(|w| w.len() == 2 && w[1].0 - w[0].0 < 0.5) && l.windows(3).step_by(2).all(|w| w[2].0 - w[1].0 > 590.0), "{l:?}");
+        // And once they are gone it has its pictures between again.
+        let mut r = super::Room::default();
+        play(&mut r, from, &|_| 7.8, 1.15, 5.0, 12.0, 60.0);
+        r.past.clear();
+        let l = play(&mut r, from + Duration::from_secs(60), &|_| 6.2, 0.6, 3.5, 9.0, 1200.0);
+        assert!(l.len() <= 2 && l.last().is_some_and(|x| x.1 == 2) && l.iter().all(|x| x.1 > 0), "{l:?}");
         // On the edge, where a turn of the camera decides, it changes now and then, and never at once back again.
         let l = play(&mut super::Room::default(), from, &|t| 7.2 + 1.2 * (t * 0.4).sin(), 0.8, 3.5, 9.0, 300.0);
         assert!(l.len() <= 12 && l.windows(2).skip(1).filter(|w| w[1].0 - w[0].0 < 3.0).count() == 0, "{l:?}");

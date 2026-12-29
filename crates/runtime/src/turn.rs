@@ -13,7 +13,8 @@
 //! to go on as it does for the rest (`ahead`), nine thousandths of a second at most: so the view is nearly as close behind it with them as without.
 //!
 //! **The eye goes around with it.** It circles the player at some four metres. A view turned about the eye alone has him swing aside for a picture. The point the camera looks at is known (`Update::about`), and
-//! how far the eye may go is asked of the game's own camera, as it asks for walls itself (`rooms`): further than that it stays, and the view turns by itself, `SWING` at most.
+//! how near to him the eye has to be at the angles the hand is on its way to is asked as the game's own camera asks for walls (`camera_placed`, `Way`): so it stands where that one will put it. Where nobody asked, the
+//! eye stays, and the view turns by itself, `SWING` at most.
 //!
 //! What hangs on the world in the interface (the bar over an enemy) is put where the game's own camera saw it, on the main thread, before anyone knew of the turn. It is moved along as it is drawn
 //! (`render::between::apart`). How far off it is the game says itself (`mark_placed`).
@@ -99,6 +100,15 @@ impl Mouse {
             _ => f(self.total),
         }
     }
+    /// Which way it goes, in counts a second: in the last hundredths, or in the last tenth, where it rests now.
+    fn goes(&self, now: Instant) -> [f64; 2] {
+        let since = |ms: u64| {
+            let from = now.checked_sub(Duration::from_millis(ms)).map_or(self.total.map(|x| x as f64), |t| self.until(t));
+            std::array::from_fn::<f64, 2, _>(|k| (self.total[k] as f64 - from[k]) * 1e3 / ms as f64)
+        };
+        let now = since(25);
+        if now == [0.0; 2] { since(100) } else { now }
+    }
     /// How fast it goes, in counts a second: the most of the last tenth.
     fn speed(&self, now: Instant) -> [f64; 2] {
         let at = |ms: u64| now.checked_sub(Duration::from_millis(ms)).map_or(self.total.map(|x| x as f64), |t| self.until(t));
@@ -121,13 +131,47 @@ pub struct Update {
     /// How far down it looks, between which limits.
     down: f64,
     limits: [f64; 2],
-    /// How far the eye may go with a view that turns to the right, to the left, down, up (metres).
-    room: [f64; 4],
+    /// How near to the player its eye has to be where the hand is on its way to.
+    way: Way,
     /// Where the interface has something on the world, so many of them (`mark_placed`): across and up in the picture from -1 to 1, how far ahead.
     placed: [[f32; 3]; PLACES],
     places: usize,
 }
 const PLACES: usize = 16;
+
+/// How near to the player the eye has to be at some angles. The game's camera has a ball set out to it from the point it looks at and puts it where that one meets a wall.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    /// Where the ball sets out (the renderer's world).
+    start: [f64; 3],
+    /// From a little behind the hand to ahead of it: so far to the right and down from where the camera is (radians), and the part of the way out that is free there.
+    at: [[f64; 3]; WAYS],
+    n: usize,
+}
+const WAYS: usize = 8;
+impl Way {
+    /// Nobody asked.
+    const NONE: Way = Way { start: [0.0; 3], at: [[0.0, 0.0, 1.0]; WAYS], n: 1 };
+    /// The place on it that is nearest to a turn by so much.
+    fn near(&self, by: [f64; 2]) -> [f64; 3] {
+        let far = |p: &[f64; 3]| (p[0] - by[0]).hypot(p[1] - by[1]);
+        self.at[..self.n].windows(2).fold(self.at[0], |best, w| {
+            let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            let long = d[0] * d[0] + d[1] * d[1];
+            let f = if long > 0.0 { (((by[0] - w[0][0]) * d[0] + (by[1] - w[0][1]) * d[1]) / long).clamp(0.0, 1.0) } else { 0.0 };
+            let p = std::array::from_fn(|k| w[0][k] + (w[1][k] - w[0][k]) * f);
+            if far(&p) < far(&best) { p } else { best }
+        })
+    }
+}
+
+/// A turn to the right and down (radians): of the view; of its eye around the player, which stands at such a part of the way out.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    view: [f64; 2],
+    eye: [f64; 2],
+    part: f64,
+}
 
 /// The last of them; what the views made from them have of the mouse, by their numbers; the clock.
 struct Turns {
@@ -135,9 +179,9 @@ struct Turns {
     views: VecDeque<View>,
     clock: Clock,
     /// What `camera_placed` found for the update under way.
-    room: [f64; 4],
+    way: Way,
 }
-static TURNS: Mutex<Turns> = Mutex::new(Turns { updates: VecDeque::new(), views: VecDeque::new(), clock: Clock { ago: 0.0, last: None }, room: [ASIDE; 4] });
+static TURNS: Mutex<Turns> = Mutex::new(Turns { updates: VecDeque::new(), views: VecDeque::new(), clock: Clock { ago: 0.0, last: None }, way: Way::NONE });
 
 /// A view the renderer draws: of which frame, from which update, with how much of the mouse; as the game had it.
 #[derive(Clone, Copy, Debug)]
@@ -160,10 +204,6 @@ impl View {
 
 /// How far the eye goes along where nobody has looked what stands there: less than the camera keeps from walls (metres).
 const ASIDE: f64 = 0.1;
-/// How much of what is free is left.
-const LEFT: f64 = 0.03;
-/// It is asked from so much nearer to the player: the ball rests against the wall behind it often enough, and what it touches as it sets out counts as in its way.
-const IN: f64 = 0.15;
 /// So much further than its eye can follow a view is turned at most: the player swings aside by that, and the rest comes with the next frame, whose eye is there.
 const SWING: f64 = 4.0 * std::f64::consts::PI / 180.0;
 /// For so long (seconds) the hand is taken to go on as it does, by how long the engine's frames wait to be shown from where they are turned: a little always, more where they wait for longer than frames without
@@ -178,8 +218,8 @@ fn ahead(waits: f64) -> f64 {
 static AHEAD: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Tests (`turn off`): the views as the game's camera has them.
 static ON: AtomicBool = AtomicBool::new(true);
-/// Views turned, pictures between turned, those whose eye couldn't go all the way, times the physics was asked.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Views turned, pictures between turned, views whose eye couldn't go all the way, those whose eye had to come nearer, times the physics was asked, how long that took (ns).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Whether the update under way takes the mouse (`camhook::stick_hook`).
 pub static FREE: AtomicBool = AtomicBool::new(false);
 /// How far the mouse turned the last view from the one before (degrees, a float's bits).
@@ -215,85 +255,132 @@ impl Clock {
     }
 }
 
-/// `eye` turned to the right and down (radians) about the point `about`, itself going there `far` metres at most.
-fn turned(eye: &Rows, about: [f64; 3], right: f64, down: f64, far: f64) -> (Rows, bool) {
-    let mut n = between::moved(eye, [0.0; 3], right.to_degrees() as f32, -down.to_degrees() as f32);
-    let axis = |m: &Rows, c: usize| [0, 1, 2].map(|r| m[r][c] as f64);
+/// `eye` turned about the point `about`, the view and itself, and as near to `start` as it has to be.
+fn turned(eye: &Rows, about: [f64; 3], start: [f64; 3], t: &Turn) -> Rows {
+    let turn = |by: [f64; 2]| between::moved(eye, [0.0; 3], by[0].to_degrees() as f32, -by[1].to_degrees() as f32);
+    let (mut n, m) = (turn(t.view), turn(t.eye));
     let from: [f64; 3] = std::array::from_fn(|r| eye[r][3] as f64 - about[r]);
-    let along: [f64; 3] = std::array::from_fn(|c| axis(eye, c).iter().zip(from).map(|(a, b)| a * b).sum());
-    let way: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| along[c] * n[r][c] as f64).sum::<f64>() - from[r]);
-    let long = way.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let part = if long > far { far / long } else { 1.0 };
-    (0..3).for_each(|r| n[r][3] = (eye[r][3] as f64 + way[r] * part) as f32);
-    (n, part == 1.0)
+    let along: [f64; 3] = std::array::from_fn(|c| (0..3).map(|r| eye[r][c] as f64 * from[r]).sum());
+    for r in 0..3 {
+        let out = about[r] + (0..3).map(|c| along[c] * m[r][c] as f64).sum::<f64>();
+        n[r][3] = if t.part < 1.0 { start[r] + (out - start[r]) * t.part } else { out } as f32;
+    }
+    n
 }
 
 impl Update {
     fn reach(&self) -> f64 {
         (0..3).map(|r| (self.eye[r][3] as f64 - self.about[r]).powi(2)).sum::<f64>().sqrt()
     }
-    /// What a turn by so many counts comes to here: to the right, down, no further than the camera looks up and down and than its eye can follow; and how far that one may go.
-    fn by(&self, counts: [f64; 2], down: f64) -> ([f64; 2], f64) {
+    /// What a turn by so many counts comes to here: to the right, down, no further than the camera looks up and down, and with an eye that goes along as far as somebody has looked (`way`) and `ASIDE` beyond.
+    fn by(&self, counts: [f64; 2], down: f64, way: &Way) -> Turn {
         let mut by: [f64; 2] = std::array::from_fn(|k| counts[k] * self.per[k]);
         by[1] = (down + by[1]).clamp(self.limits[0].min(down), self.limits[1].max(down)) - down;
-        let far = self.reach().max(0.1);
-        let room: [f64; 2] = std::array::from_fn(|k| self.room[2 * k + (by[k] < 0.0) as usize]);
-        by = std::array::from_fn(|k| by[k].clamp(-room[k] / far - SWING, room[k] / far + SWING));
-        // (Of a turn that goes both ways: as much as each way leaves.)
-        let far = [0, 1].map(|k| (by[k].abs() * far).min(room[k])).iter().map(|x| x * x).sum::<f64>().sqrt();
-        (by, far + 1e-4)
+        let p = way.near(by);
+        let off = [by[0] - p[0], by[1] - p[1]];
+        let long = off[0].hypot(off[1]);
+        let aside = (ASIDE / self.reach().max(0.1)).min(long);
+        let so_far = |far: f64| std::array::from_fn(|k| p[k] + if long > 0.0 { off[k] / long * far } else { 0.0 });
+        Turn { view: if long > aside + SWING { so_far(aside + SWING) } else { by }, eye: if long > aside { so_far(aside) } else { by }, part: p[2] }
     }
 }
 
-/// The game's own way of asking what stands between two places (0x190210: the ball its lens keeps from walls with, against what the camera minds).
-const SWEEP: u64 = 0x190210;
+/// How many radians one count of the mouse turns the camera by, to the right and down, with its speed `speed`.
+fn per_count(speed: f32) -> [f64; 2] {
+    let (yaw, pitch) = crate::input::camera_radians_per_count(speed);
+    let ((x, y), flip) = (crate::input::inverted(), if crate::pcsettings::convar::mirrored() { -1.0 } else { 1.0 });
+    [yaw as f64 * if x { -1.0 } else { 1.0 } * flip, pitch as f64 * if y { -1.0 } else { 1.0 }]
+}
 
-/// The camera's stages, and behind them, while its question to the physics can still be asked: how far its eye could go around to each side.
+/// The game's own two ways of asking what stands between two places: the ball its lens keeps from walls with, against what the camera minds (0x190210), then against what it minds only where its eye would be inside of it
+/// (0x1902f0).
+const SWEEPS: [u64; 2] = [0x190210, 0x1902f0];
+
+/// The camera's stages, and behind them, while its questions to the physics can still be asked: how near to the player its eye would have to be where the hand is on its way to.
 extern "sysv64" fn camera_placed(rig: u64, ctx: u64) {
     if let Some(f) = own::camera_placed() {
         f(rig, ctx);
     }
-    let mut room = [ASIDE; 4];
-    let now = Instant::now();
-    let speed = MOUSE.lock().speed(now);
-    if FREE.load(Relaxed) && ON.load(Relaxed) && speed != [0.0; 2] {
-        // SAFETY: the camera's own work context and controller, on the thread that works on it, right behind its own last question.
-        unsafe {
-            // (`ctx`: its controller first, the physics it asks at +0x10.)
-            let ctl: u64 = rd(ctx);
-            let at = |a: u64| rd::<[f32; 3]>(ctl + a).map(|x| x as f64);
-            let (about, eye) = (at(0xd0), at(0x40));
-            let (yaw, down) = crate::input::camera_radians_per_count(rd(ctl + 0x1f0));
-            // (As far as the hand may have it until the picture is made: what it does in a twentieth of a second.)
-            let far = [speed[0] * yaw.abs() as f64 * 0.05, speed[1] * down.abs() as f64 * 0.05].map(|a| a.min(0.5));
-            let from: [f64; 3] = std::array::from_fn(|k| eye[k] - about[k]);
-            let reach = from.iter().map(|x| x * x).sum::<f64>().sqrt();
-            let inner = 1.0 - (IN / reach.max(0.3)).min(0.5);
-            let place = |v: [f64; 3]| -> [f32; 4] { [(about[0] + v[0] * inner) as f32, (about[1] + v[1] * inner) as f32, (about[2] + v[2] * inner) as f32, 1.0] };
-            for (i, r) in room.iter_mut().enumerate() {
-                let a = far[i / 2] * if i % 2 == 0 { 1.0 } else { -1.0 };
-                if a.abs() * reach <= ASIDE || !(0.3..20.0).contains(&reach) {
-                    continue;
-                }
-                // (In the game's own world turning to the right makes the camera's angle about the upright larger, and looking down raises it.)
-                let to = if i < 2 {
-                    let (s, c) = a.sin_cos();
-                    [from[0] * c + from[2] * s, from[1], from[2] * c - from[0] * s]
-                } else {
-                    let flat = from[0].hypot(from[2]).max(1e-6);
-                    let up = from[1].atan2(flat) + a;
-                    [from[0] / flat * reach * up.cos(), reach * up.sin(), from[2] / flat * reach * up.cos()]
-                };
-                let long = (0..3).map(|k| (to[k] - from[k]).powi(2)).sum::<f64>().sqrt();
-                let (a, b, mut part, mut hit) = (Aligned(place(from)), Aligned(place(to)), 1.0f32, Aligned([0.0; 4]));
-                std::mem::transmute::<u64, extern "sysv64" fn(u64, *const Aligned, *const Aligned, *mut f32, *mut Aligned) -> u64>(base() + SWEEP)(ctx, &a, &b, &mut part, &mut hit);
-                COUNTS[3].fetch_add(1, Relaxed);
-                *r = (long * if part.is_finite() { part.clamp(0.0, 1.0) as f64 } else { 0.0 } - LEFT).max(ASIDE);
-            }
+    let mut way = Way::NONE;
+    if FREE.load(Relaxed) && ON.load(Relaxed) {
+        let now = Instant::now();
+        let (speed, goes) = {
+            let m = MOUSE.lock();
+            (m.speed(now), m.goes(now))
+        };
+        if goes != [0.0; 2] {
+            // SAFETY: the camera's own work context, on the thread that works on it, right behind its own last question.
+            way = unsafe { asked(ctx, speed, goes) };
+            COUNTS[5].fetch_add(now.elapsed().as_nanos() as u64, Relaxed);
         }
     }
-    TURNS.lock().room = room;
+    TURNS.lock().way = way;
 }
+
+/// The part of the way from `from` to `to` that is free (the game's world), by the game's own questions.
+unsafe fn free(ctx: u64, from: [f64; 3], to: [f64; 3]) -> f64 {
+    let place = |v: [f64; 3]| Aligned([v[0] as f32, v[1] as f32, v[2] as f32, 1.0]);
+    let (a, mut b, mut free) = (place(from), place(to), 1.0);
+    for f in SWEEPS {
+        let (mut part, mut hit) = (1.0f32, Aligned([0.0; 4]));
+        unsafe { std::mem::transmute::<u64, extern "sysv64" fn(u64, *const Aligned, *const Aligned, *mut f32, *mut Aligned) -> u64>(base() + f)(ctx, &a, &b, &mut part, &mut hit) };
+        if part < 1.0 {
+            free *= part.max(0.0) as f64;
+            b = hit;
+        }
+    }
+    COUNTS[4].fetch_add(1, Relaxed);
+    free
+}
+
+/// How near its eye has to be on the way the hand is on, a little behind it and ahead of it.
+unsafe fn asked(ctx: u64, speed: [f64; 2], goes: [f64; 2]) -> Way {
+    // SAFETY: as `camera_placed` says. (`ctx`: its controller first, the physics it asks at +0x10, whether it minds walls in +0x75, where its ball sets out at +0x190.)
+    unsafe {
+        let ctl: u64 = rd(ctx);
+        let at = |a: u64| rd::<[f32; 3]>(a).map(|x| x as f64);
+        let (about, eye, start) = (at(ctl + 0xd0), at(ctl + 0x40), at(ctx + 0x190));
+        let from: [f64; 3] = std::array::from_fn(|k| eye[k] - about[k]);
+        let reach = from.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let per = per_count(rd(ctl + 0x1f0));
+        let (down, limits) = (rd::<f32>(ctl + 0x130) as f64, [rd::<f32>(ctl + 0x1d8) as f64, rd::<f32>(ctl + 0x1d4) as f64]);
+        let goes = [goes[0] * per[0], goes[1] * per[1]];
+        let fast = goes[0].hypot(goes[1]);
+        if !(0.3..20.0).contains(&reach) || !(fast > 0.0) || !(limits[0] <= limits[1]) {
+            return Way::NONE;
+        }
+        // (As far as the hand may have it until the picture is made: what it does in a twentieth of a second.)
+        let far = (0.05 * (speed[0] * per[0]).hypot(speed[1] * per[1])).clamp(LEAST, 0.5);
+        let minds = rd::<u64>(ctx + 0x10) != 0 && rd::<u8>(ctx + 0x75) & 0x80 != 0;
+        let ask = |s: f64| -> [f64; 3] {
+            let right = goes[0] / fast * far * s;
+            let lower = (down + goes[1] / fast * far * s).clamp(limits[0].min(down), limits[1].max(down)) - down;
+            // (In the game's own world turning to the right makes the camera's angle about the upright larger, and looking down raises it.)
+            let (sin, cos) = right.sin_cos();
+            let flat = from[0].hypot(from[2]).max(1e-6);
+            let up = from[1].atan2(flat) + lower;
+            let out = reach * up.cos() / flat;
+            let to = [about[0] + (from[0] * cos + from[2] * sin) * out, about[1] + reach * up.sin(), about[2] + (from[2] * cos - from[0] * sin) * out];
+            [right, lower, if minds { free(ctx, start, to) } else { 1.0 }]
+        };
+        // How far on the way, and what is there. (Where it is now it stands right.)
+        let mut l: Vec<(f64, [f64; 3])> = vec![(-0.5, ask(-0.5)), (0.0, [0.0, 0.0, 1.0])];
+        let n = (far / LEAST).ceil().clamp(1.0, 3.0);
+        l.extend((1..=n as usize).map(|k| k as f64 / n).map(|s| (s, ask(s))));
+        // (A corner is somewhere between a place where all is free and one where it isn't.)
+        while l.len() < WAYS {
+            let Some((i, _)) = l.windows(2).map(|w| (w[1].1[2] - w[0].1[2]).abs() * reach).enumerate().filter(|(i, d)| *d > 0.3 && (l[i + 1].0 - l[*i].0) * far > 0.03).max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            let s = (l[i].0 + l[i + 1].0) / 2.0;
+            l.insert(i + 1, (s, ask(s)));
+        }
+        let mut way = Way { start: [-start[0], start[1], start[2]], n: l.len(), ..Way::NONE };
+        l.iter().enumerate().for_each(|(i, p)| way.at[i] = p.1);
+        way
+    }
+}
+/// So far (radians) it is asked at least, and as far apart at most where the hand is slow enough for three questions.
+const LEAST: f64 = 0.09;
+
 /// A place as the game's vector code takes it.
 #[repr(C, align(16))]
 struct Aligned([f32; 4]);
@@ -319,9 +406,7 @@ extern "sysv64" fn camera_step(dt: f32, rig: u64, player: u64, world: u64, how: 
         } else {
             ([-f(0xd0), f(0xd4), f(0xd8)], f(0x130), [f(0x1d8), f(0x1d4)], f(0x1f0))
         };
-        let (yaw, pitch) = crate::input::camera_radians_per_count(speed as f32);
-        let ((x, y), flip) = (crate::input::inverted(), if crate::pcsettings::convar::mirrored() { -1.0 } else { 1.0 });
-        let per = [yaw as f64 * if x { -1.0 } else { 1.0 } * flip, pitch as f64 * if y { -1.0 } else { 1.0 }];
+        let per = per_count(speed as f32);
         // (Counts nobody has taken yet wait beside the total.)
         let has = {
             let m = MOUSE.lock();
@@ -329,10 +414,10 @@ extern "sysv64" fn camera_step(dt: f32, rig: u64, player: u64, world: u64, how: 
             std::array::from_fn(|k| (m.total[k] - left[k]) as f64)
         };
         let free = ctl != 0 && matches!(kind, 0 | 2) && FREE.load(Relaxed) && crate::input::camera_takes_the_mouse() && limits[0] <= limits[1];
-        let room = if aims { [ASIDE; 4] } else { TURNS.lock().room };
-        Update { eye, about, has, per, free, down, limits, room, placed: [[0.0; 3]; PLACES], places: 0 }
+        let way = if aims { Way::NONE } else { TURNS.lock().way };
+        Update { eye, about, has, per, free, down, limits, way, placed: [[0.0; 3]; PLACES], places: 0 }
     };
-    crate::render::eyes::note(|t| format!("u {t:.3} {} {} {} {:.4} {:.4} {:.2?}", u.free as u8, u.has[0], u.has[1], u.eye[0][2].atan2(u.eye[2][2]).to_degrees(), u.down.to_degrees(), u.room));
+    crate::render::eyes::note(|t| format!("u {t:.3} {} {} {} {:.4} {:.4} {} {:.3}", u.free as u8, u.has[0], u.has[1], u.eye[0][2].atan2(u.eye[2][2]).to_degrees(), u.down.to_degrees(), u.way.n, u.way.at[..u.way.n].iter().map(|p| p[2]).fold(1.0, f64::min)));
     let mut t = TURNS.lock();
     if t.updates.len() == 16 {
         t.updates.pop_front();
@@ -394,15 +479,16 @@ extern "sysv64" fn view_made(renderer: u64, camera: u64, view: u64) {
                 let (waits, each) = crate::latency::waits().unwrap_or((0.02, 0.0));
                 let (moment, at) = t.clock.of(now, waits, each);
                 let hand = MOUSE.lock().at(moment, now);
-                let (by, far) = u.by(std::array::from_fn(|k| hand[k] - u.has[k]), u.down);
-                let (n, whole) = turned(&eye, u.about, by[0], by[1], far);
+                let turn = u.by(std::array::from_fn(|k| hand[k] - u.has[k]), u.down, &u.way);
+                let n = turned(&eye, u.about, u.way.start, &turn);
                 // (What of the hand is in it: less where it can't go all the way.)
-                v.has = std::array::from_fn(|k| u.has[k] + if u.per[k] != 0.0 { by[k] / u.per[k] } else { 0.0 });
+                v.has = std::array::from_fn(|k| u.has[k] + if u.per[k] != 0.0 { turn.view[k] / u.per[k] } else { 0.0 });
                 (v.eye, v.had) = (n, Some((moment, now)));
                 said = Some((moment, at));
-                if by != [0.0; 2] {
+                if turn.view != [0.0; 2] {
                     COUNTS[0].fetch_add(1, Relaxed);
-                    COUNTS[2].fetch_add(!whole as u64, Relaxed);
+                    COUNTS[2].fetch_add((turn.eye != turn.view) as u64, Relaxed);
+                    COUNTS[3].fetch_add((turn.part < 1.0) as u64, Relaxed);
                     let new: [[f32; 3]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| if c == 2 { -n[r][c] } else { n[r][c] }));
                     // SAFETY: as above.
                     unsafe { wr(camera + 8, new) };
@@ -459,10 +545,10 @@ pub fn late(a: &View, b: &View, part: f32, eye: &Rows) -> Option<(Rows, Instant)
     let has: [f64; 2] = std::array::from_fn(|k| a.has[k] + (b.has[k] - a.has[k]) * f);
     let (u, down) = (&b.of, a.of.down + (a.has[1] - a.of.has[1]) * a.of.per[1]);
     let down = down + (b.of.down + (b.has[1] - b.of.has[1]) * b.of.per[1] - down) * f;
-    let (by, far) = u.by(std::array::from_fn(|k| hand[k] - has[k]), down);
+    let turn = u.by(std::array::from_fn(|k| hand[k] - has[k]), down, &Way::NONE);
     let about: [f64; 3] = std::array::from_fn(|r| a.of.about[r] + (b.of.about[r] - a.of.about[r]) * f);
     COUNTS[1].fetch_add(1, Relaxed);
-    Some((turned(eye, about, by[0], by[1], far).0, moment))
+    Some((turned(eye, about, about, &turn), moment))
 }
 
 /// `turn on|off`, `turn ahead <ms>` (tests).
@@ -483,7 +569,7 @@ pub fn status() -> String {
         return String::new();
     }
     let ago = TURNS.lock().clock.ago;
-    format!("    the view and the hand: {} views and {} pictures between turned to where it is, {:.1} ms before they are shown; the eye couldn't follow all the way in {}, the camera's physics asked {} times\n", c(0), c(1), ago * 1e3, c(2), c(3))
+    format!("    the view and the hand: {} views and {} pictures between turned to where it is, {:.1} ms before they are shown; the eye couldn't follow all the way in {} and had to come nearer in {}, the camera's physics asked {} times, {:.1} us each\n", c(0), c(1), ago * 1e3, c(2), c(3), c(4), c(5) as f64 / 1e3 / c(4).max(1) as f64)
 }
 
 #[cfg(test)]
@@ -514,18 +600,19 @@ mod tests {
     fn the_eye_goes_around_what_it_looks_at() {
         let about = [3.0, 1.5, -7.0];
         let e = eye(30.0, about, 4.0);
-        for (right, down) in [(0.1, 0.0), (-0.3, 0.0), (0.0, 0.2), (0.15, -0.1)] {
-            let (n, whole) = turned(&e, about, right, down, 10.0);
-            assert!(whole);
+        let far = |n: &Rows, p: [f64; 3]| (0..3).map(|r| (n[r][3] as f64 - p[r]).powi(2)).sum::<f64>().sqrt();
+        for by in [[0.1, 0.0], [-0.3, 0.0], [0.0, 0.2], [0.15, -0.1]] {
+            let n = turned(&e, about, about, &Turn { view: by, eye: by, part: 1.0 });
             // It still looks at the same place, from as far.
-            let ahead: [f64; 3] = std::array::from_fn(|r| about[r] - n[r][3] as f64);
-            let long = ahead.iter().map(|x| x * x).sum::<f64>().sqrt();
-            assert!((long - 4.0).abs() < 1e-3 && (0..3).all(|r| (ahead[r] / long - n[r][2] as f64).abs() < 1e-4), "{n:?}");
+            let long = far(&n, about);
+            assert!((long - 4.0).abs() < 1e-3 && (0..3).all(|r| ((about[r] - n[r][3] as f64) / long - n[r][2] as f64).abs() < 1e-4), "{n:?}");
+            // From nearer, where a wall is in its way: it still looks there.
+            let n = turned(&e, about, about, &Turn { view: by, eye: by, part: 0.4 });
+            assert!((far(&n, about) - 1.6).abs() < 1e-3 && (0..3).all(|r| ((about[r] - n[r][3] as f64) / 1.6 - n[r][2] as f64).abs() < 1e-3));
         }
-        // As far as there is room, the rest by itself.
-        let (n, whole) = turned(&e, about, 0.1, 0.0, 0.1);
-        let way = (0..3).map(|r| (n[r][3] as f64 - e[r][3] as f64).powi(2)).sum::<f64>().sqrt();
-        assert!(!whole && (way - 0.1).abs() < 1e-4);
+        // The eye goes along as far as it may, the rest is the view's by itself.
+        let n = turned(&e, about, about, &Turn { view: [0.1, 0.0], eye: [0.025, 0.0], part: 1.0 });
+        assert!((far(&n, [e[0][3] as f64, e[1][3] as f64, e[2][3] as f64]) - 0.1).abs() < 1e-3);
         // To the right is to its right.
         assert!((0..3).map(|r| n[r][2] * e[r][0]).sum::<f32>() > 0.05);
     }
@@ -533,13 +620,21 @@ mod tests {
     #[test]
     fn no_further_than_it_looks_up_and_down_and_can_follow() {
         let about = [0.0; 3];
-        let u = Update { eye: eye(0.0, about, 4.0), about, has: [0.0; 2], per: [0.001, 0.001], free: true, down: 0.5, limits: [-0.6, 0.55], room: [1.0, 0.2, 0.3, 0.3], placed: [[0.0; 3]; PLACES], places: 0 };
-        assert!((u.by([100.0, 0.0], 0.5).0[0] - 0.1).abs() < 1e-9);
+        let mut u = Update { eye: eye(0.0, about, 4.0), about, has: [0.0; 2], per: [0.001, 0.001], free: true, down: 0.5, limits: [-0.6, 0.55], way: Way::NONE, placed: [[0.0; 3]; PLACES], places: 0 };
+        let by = |u: &Update, a: f64, b: f64| u.by([a, b], 0.5, &u.way);
         // The lowest look; the other way it is free.
-        assert!((u.by([0.0, 100.0], 0.5).0[1] - 0.05).abs() < 1e-9 && (u.by([0.0, -100.0], 0.5).0[1] + 0.1).abs() < 1e-9);
-        // To the left there are two hands' breadths: those and a swing.
-        assert!((u.by([-900.0, 0.0], 0.5).0[0] + 0.05 + SWING).abs() < 1e-9);
-        assert!((u.by([-900.0, 0.0], 0.5).1 - 0.2).abs() < 1e-3);
+        assert!((by(&u, 0.0, 100.0).view[1] - 0.05).abs() < 1e-9 && (by(&u, 0.0, -80.0).view[1] + 0.08).abs() < 1e-9);
+        // Nobody has looked: the eye goes along by a hand's breadth, the view a swing further.
+        let t = by(&u, -900.0, 0.0);
+        assert!((t.eye[0] + ASIDE / 4.0).abs() < 1e-6 && (t.view[0] + ASIDE / 4.0 + SWING).abs() < 1e-6 && t.part == 1.0, "{t:?}");
+        // To the right somebody has, and a corner stands there.
+        let l = [[-0.1, 0.0, 1.0], [0.0, 0.0, 1.0], [0.1, 0.0, 1.0], [0.12, 0.0, 0.4], [0.2, 0.0, 0.4]];
+        u.way = Way { n: l.len(), ..Way::NONE };
+        l.iter().enumerate().for_each(|(i, p)| u.way.at[i] = *p);
+        let at = |a: f64| by(&u, a, 0.0);
+        assert!(at(50.0).part == 1.0 && (at(110.0).part - 0.7).abs() < 1e-9 && (at(150.0).part - 0.4).abs() < 1e-9);
+        assert!([-90.0, 50.0, 150.0, 200.0].iter().all(|a| at(*a).eye == at(*a).view && (at(*a).view[0] - a / 1e3).abs() < 1e-9));
+        assert!((at(900.0).eye[0] - 0.2 - ASIDE / 4.0).abs() < 1e-6 && (at(900.0).part - 0.4).abs() < 1e-9);
     }
 
     #[test]

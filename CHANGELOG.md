@@ -65,8 +65,12 @@
 - The camera turns after you as fast as on the PS5 when you run sideways, and no longer comes too
   close in narrow places when the frame rate jumps.
 - Holding a direction in a menu moves as fast as on the PS5.
-- In the game's menus a slider follows the mouse while you hold the button, and an arrow goes on
-  while you hold it. A click on another page's name goes straight there.
+- In the game's menus what is under the mouse is chosen at once, and a click works right away, in
+  the character creation too. Before, both came late and some clicks did nothing.
+- A slider in the menus follows the mouse while you hold the button, and an arrow goes on while you
+  hold it. A click on another page's name goes straight there.
+- The view follows the mouse sooner, with Frames In Between and Frame Generation too, and when you
+  aim with a bow.
 - The mouse has a sensitivity for up and down of its own, and left and right can be inverted too.
   In the mirrored world it turns the right way.
 - The mouse and the keys work again right after you come back from another window, and a
@@ -77,7 +81,6 @@
 - The game can be muted or paused while another window is in front.
 - The sound no longer crackles where many sounds play at once on processors with few threads. The
   port has it ready with much less work.
-- In the inventory the mouse no longer jumps back to another category.
 - When the graphics driver stops answering the game says so and ends. Before, it stood still for
   good.
 - On NVIDIA cards before the RTX 20 series the game should start and look right now (issue #66).
