@@ -141,10 +141,11 @@ pub fn next() -> bool {
 /// How many pictures the frame just flipped is to have behind it, where there is `room` for so many.
 /// (None while a film plays. The engine draws an empty world behind it, so pictures between can come, but they only show the film's last picture again, and the film itself went by the engine's frames, 41 to 55 a
 /// second at 165 Hz: its thirty pictures stood for one of those or two by turns. The logos, the opening and the title's menu looked choppy, 2026-12-27. In a menu it is the interface that moves, which is the
-/// engine's own in every picture: it gets all the frames there are.)
+/// engine's own in every picture: it gets all the frames there are. Nor while a place loads: the loading goes on with each of the engine's frames, and what is shown of them keeps to the player's limit,
+/// `present::seen_while_loading`. A fixed number made them all the same until 0.3.0.)
 fn how_many(room: usize) -> usize {
     match MODE.load(Relaxed) {
-        _ if crate::films::playing() || crate::pcsettings::pointer::menu_open() => 0,
+        _ if crate::films::playing() || crate::pcsettings::pointer::menu_open() || crate::loading::on() => 0,
         AUTO => room,
         n => fixed(n as usize, limit()),
     }
