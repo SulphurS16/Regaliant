@@ -320,16 +320,21 @@ impl Room {
             let known = |s: Option<(f64, f64, Instant)>, long: Duration| s.filter(|s| now - s.2 < long);
             match known(self.failed[n], FAILED_FOR).filter(|_| n != self.number) {
                 Some(s) => 1.05 * s.1 * by / s.0,
-                None => self.seen[n].filter(|s| n == self.number || now - s.2 < SEEN_FOR).map_or(0.0, |s| s.1 * if n == self.number { 1.0 } else { by / s.0 }),
+                // (Fewer aren't taken to be quicker than they were seen: what the view weighs is worked out while there are more, and a cost taken for too much makes it too light. If it really is lighter, so
+                // is it with those there are.)
+                None => self.seen[n].filter(|s| n == self.number || now - s.2 < SEEN_FOR).map_or(0.0, |s| s.1 * if n == self.number { 1.0 } else if n < self.number { (by / s.0).max(1.0) } else { by / s.0 }),
             }
         });
         let lost = (self.lost, if self.over > 0.0 { self.over } else { OVER.0 });
+        let known = self.over > 0.0 && self.part.max(self.usual) > 0.0;
         let well = match () {
             _ if self.fell.is_some_and(|f| now - f < FELL_FOR) => WELL,
-            _ if self.over > 0.0 && self.part.max(self.usual) > 0.0 => SURELY,
+            _ if known => SURELY,
             _ => 1.0,
         };
         let right = if whole { room(self.number, self.own, self.work, lost, &seen, t.limit, (well, heavier)) } else { self.number };
+        // (One more at a time until it is known what one costs: three at once were too many for half a second as often as not.)
+        let right = if known { right } else { right.min(self.number + 1) };
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if self.more.holds(now) {
             self.failed[self.number] = None;
@@ -3244,6 +3249,12 @@ mod tests {
         r.past.clear();
         let l = play(&mut r, from + Duration::from_secs(60), &|_| 6.2, 0.6, 3.5, 9.0, 1200.0);
         assert!(l.len() <= 2 && l.last().is_some_and(|x| x.1 == 2) && l.iter().all(|x| x.1 > 0), "{l:?}");
+        // A place that has just begun: things still come in as the first picture between does, so what that one costs is taken for too much and the view for lighter than it is. It stays all the same.
+        // (The package in 1-1 at 1080p, 2026-12-29: it came, went after 1.6 s with the engine's frames 13 ms apart and came again 6 s later.)
+        for heavier in [6.8, 7.4, 8.0] {
+            let l = play(&mut super::Room::default(), from, &|t| if t < 0.8 { 5.5 } else if t < 1.7 { heavier } else { 5.2 }, 0.7, 3.5, 8.0, 30.0);
+            assert!(l.windows(2).all(|w| w[1].1 > w[0].1) && !l.is_empty(), "{heavier}: {l:?}");
+        }
         // On the edge, where a turn of the camera decides, it changes now and then, and never at once back again.
         let l = play(&mut super::Room::default(), from, &|t| 7.2 + 1.2 * (t * 0.4).sin(), 0.8, 3.5, 9.0, 300.0);
         assert!(l.len() <= 12 && l.windows(2).skip(1).filter(|w| w[1].0 - w[0].0 < 3.0).count() == 0, "{l:?}");
