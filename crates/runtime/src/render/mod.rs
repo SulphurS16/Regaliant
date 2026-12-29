@@ -26,6 +26,7 @@ pub mod buffers;
 pub mod chosen;
 pub mod contexts;
 pub mod drain;
+pub mod eyes;
 pub mod files;
 pub mod generate;
 pub mod heat;
@@ -209,8 +210,17 @@ impl agc::build::Host for GameHost {
     fn repeats(&self, queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], late: bool, next: &dyn Fn() -> Option<u64>) -> agc::build::Again {
         between::repeats(queue, regs, op, words, late, next)
     }
-    fn apart(&self, _queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, _words: &[u32]) {
-        between::apart(regs, op)
+    fn apart(&self, _queue: u32, regs: &agc::regs::Regs, op: agc::tape::Op, _words: &[u32], tag: u64) -> bool {
+        between::apart(regs, op, tag)
+    }
+    fn looks(&self) -> bool {
+        crate::turn::hangs()
+    }
+    fn looked_at(&self, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32], tag: u64) -> bool {
+        between::looked_at(regs, op, words, tag)
+    }
+    fn looked_through(&self, tag: u64) {
+        between::looked_through(tag)
     }
     fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
         between::notes()

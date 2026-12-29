@@ -11,6 +11,7 @@
 pub mod bindings;
 pub mod cgpr;
 pub mod convar;
+pub mod direct;
 pub mod glyphs;
 mod hud;
 pub mod pointer;

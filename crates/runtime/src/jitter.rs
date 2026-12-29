@@ -227,7 +227,9 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
     // SAFETY: the view's own object, read above.
     let time = unsafe { (((rdi + 0x130) as *const f32).read_volatile(), ((rdi + 0x134) as *const f32).read_volatile()) };
-    let mut j = Jitter { cam: cam_of(vc), hand: crate::camhook::by_hand(), time: if time.0.is_finite() && time.1.is_finite() && time.1 >= 0.0 { time } else { (0.0, 0.0) }, ..j };
+    let cam = cam_of(vc);
+    let hand = cam.as_ref().map_or(0.0, |c| crate::turn::numbered(j.frame, c.pos));
+    let mut j = Jitter { cam, hand, time: if time.0.is_finite() && time.1.is_finite() && time.1 >= 0.0 { time } else { (0.0, 0.0) }, ..j };
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {
@@ -248,7 +250,7 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     }
     *LAST_VIEW.lock() = (vc, j.frame);
     if let Some(now) = &j.cam {
-        crate::latency::viewed(now.fwd);
+        crate::latency::viewed(now);
         let last = q.back().filter(|l| l.frame + 1 == j.frame);
         let hand = j.hand + last.map_or(0.0, |l| l.hand);
         crate::camhook::blurs(hand, j.time.1 + last.map_or(0.0, |l| l.time.1));

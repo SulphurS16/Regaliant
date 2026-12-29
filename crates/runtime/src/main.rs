@@ -67,6 +67,7 @@ mod thread;
 mod titlefix;
 mod titlemem;
 mod tls;
+mod turn;
 mod uistate;
 mod vgdiag;
 mod vrr;
@@ -592,6 +593,8 @@ fn thread_summary_ex(with_stacks: bool) -> String {
     s.push_str(&render::status());
     s.push_str(&render::generate::status());
     s.push_str(&titlefix::status());
+    s.push_str(&pcsettings::direct::status());
+    s.push_str(&turn::status());
     s.push_str(&effects::status());
     s.push_str(&titlemem::status());
     s.push_str(&displayclock::status_line());

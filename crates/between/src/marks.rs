@@ -61,6 +61,8 @@ const STILL: f64 = 0.00015;
 const ROUNDED: f64 = 1.75 * 2.0 / 3840.0;
 /// So far at most from one frame to the next, a mark is taken for the same.
 const REACH: f64 = 0.35;
+/// So near a place the game named a mark is what it put there (a quarter of the picture's height is 0.5).
+const NEXT_TO: f64 = 0.3;
 /// How far what it belongs to may go by itself in a sixtieth of a second to be believed at once (15 points of 2560); further, it has to go as it did before.
 const OWN: f64 = 0.012;
 /// What it goes by itself wanes in so many sixtieths: of its last step 0.54 went on in the next one of 72 ms (3,000 steps of enemies in a fight, examples/marks.rs, 2026-12-24).
@@ -156,6 +158,31 @@ impl Marks {
                 (long(all) > STILL && long(all) < REACH as f64).then(|| all.map(|x| x as f32))
             })
             .collect()
+    }
+
+    /// How far a mark of the frame that comes now has to go, whose interface was laid out for the camera `laid` and whose picture is drawn from `drawn`: a view that was turned since. None: it is the
+    /// interface's own, or wasn't there before.
+    pub fn along(&self, m: &Mark, laid: &Eye, drawn: &Eye) -> Option<[f32; 2]> {
+        let before = self.eye?;
+        let far = |k: &Known, by: [f64; 2]| (0..2).map(|a| (m.low[a] as f64 - k.mark.low[a] as f64 - by[a]).abs() + (m.high[a] as f64 - k.mark.high[a] as f64 - by[a]).abs()).sum::<f64>() / 2.0;
+        let (d, k) = self.known.iter().filter(|k| k.mark.key == m.key).map(|k| (far(k, k.expected(&before, laid)).min(far(k, [0.0; 2])), k)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if !k.hangs() || d >= REACH as f64 {
+            return None;
+        }
+        let seen = middle(m);
+        let by = less(drawn.sees(laid.place(seen, camera_ahead(laid, &before, middle(&k.mark), k.ahead)))?.0, seen);
+        (long(by) > STILL && long(by) < 2.0 * REACH as f64).then(|| by.map(|x| x as f32))
+    }
+
+    /// Where the game itself says how far ahead something is that it put a mark on: across and up in the picture, metres. What stands next to such a place is as far.
+    pub fn said(&mut self, l: &[[f32; 3]]) {
+        for k in self.known.iter_mut().filter(|k| k.hangs()) {
+            let at = middle(&k.mark);
+            let near = l.iter().map(|p| (long([(p[0] as f64 - at[0]) * 1.78, p[1] as f64 - at[1]]), p[2])).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, ahead)) = near.filter(|n| n.0 < NEXT_TO) {
+                (k.ahead, k.unsure) = ((ahead as f64).clamp(NEAREST, FURTHEST), 1e-6);
+            }
+        }
     }
 
     /// How many the last frame had, and how many of them go with the world.
@@ -339,6 +366,28 @@ mod tests {
                 let d = off(&b, m.at(&on, 0.5)[0], on.sees(p).unwrap().0);
                 assert!(d < 0.5, "step {n}: {d} points off");
             }
+        }
+    }
+
+    /// The frame is drawn with a newer turn of the view than its interface was laid out for: the bar stands at the enemy all the same, from the third frame on; the player's own stays.
+    #[test]
+    fn a_view_turned_since() {
+        let mut m = Marks::default();
+        let own = Mark { key: 2, low: [-0.9, 0.9], high: [-0.6, 0.92] };
+        let p = [0.5, 1.4, 6.0];
+        let cam = |a: f64| eye([-3.5 * a.to_radians().sin(), 1.6, -3.5 * a.to_radians().cos()], a, -4.0);
+        for n in 0..40 {
+            let a = 2.0 * n as f64;
+            let (laid, drawn) = (cam(a), cam(a + 3.0));
+            let b = bar(2, &laid, p);
+            let by = m.along(&b, &laid, &drawn);
+            assert_eq!(m.along(&own, &laid, &drawn), None);
+            if n > 2 {
+                let d = off(&b, by, drawn.sees(p).unwrap().0);
+                assert!(d < 1.0, "frame {n}: {d} points off");
+            }
+            m.frame(laid, &[own, b], 1.0);
+            m.said(&[[middle(&b)[0] as f32, middle(&b)[1] as f32 - 0.05, laid.sees(p).unwrap().1 as f32]]);
         }
     }
 

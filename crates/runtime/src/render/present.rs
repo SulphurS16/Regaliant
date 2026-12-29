@@ -580,6 +580,11 @@ fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
 pub fn of(frame: u64) {
     if let Some(d) = DRAWN.lock().back_mut() {
         d.frame = frame;
+        if super::eyes::on()
+            && let Some(c) = crate::latency::eye(frame)
+        {
+            super::eyes::drawn(d.number, std::array::from_fn(|r| [c.right[r], c.up[r], c.fwd[r], c.pos[r]]), 0.0, crate::turn::had(c.pos));
+        }
     }
 }
 
@@ -729,6 +734,7 @@ fn hand_over(number: u64) {
             }
             let id = crate::latency::number(d.frame);
             crate::latency::presenting(id, true);
+            super::eyes::shown(d.number);
             // (A test that looks when each is on the screen numbers them all.)
             let seen = super::seen::on();
             let r = w.swap.present(d.image, if seen { d.number } else { id });

@@ -192,13 +192,13 @@ pub fn poll(path: &Path, offset: &mut u64) {
                         _ => Err("usage: pointer screen <x> <y>".into()),
                     },
                     (Some("click"), _) => {
-                        event(Event::Left);
+                        event(Event::Left(None));
                         Ok(())
                     }
                     (Some(k @ ("hold" | "release")), _) => {
                         pcsettings::pointer::HELD.store(k == "hold", std::sync::atomic::Ordering::Relaxed);
                         if k == "hold" {
-                            event(Event::Left);
+                            event(Event::Left(None));
                         }
                         Ok(())
                     }
@@ -632,6 +632,10 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     _ => Err("usage: mousemove <dx/s> <dy/s> <ms>".into()),
                 }
             }
+            // `turn on|off`, `turn ahead <ms>`: whether the view has the newest movement of the mouse, and for how long the hand is taken to go on (`turn`).
+            "turn" => crate::turn::command(parts.next(), parts.next()),
+            // `eyes on`, `eyes off <name>`: where each picture shown looks, and where the mouse was (`render::eyes`; tools/hand.py).
+            "eyes" => render::eyes::command(parts.next(), parts.next()),
             // `hand <seconds>`: the mouse as a hand moves it, quickly and unevenly (`capture on` first).
             "hand" => {
                 input::inject_hand(std::time::Duration::from_secs_f64(parts.next().and_then(|v| v.parse().ok()).unwrap_or(3.0)));

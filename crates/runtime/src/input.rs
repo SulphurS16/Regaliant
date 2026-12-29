@@ -285,61 +285,6 @@ pub fn control_now(line: &str) -> bool {
     true
 }
 
-/// The menu pointer's presses (`press_quiet`): the game's alone (the system text box takes the
-/// pad's and the control channel's, never these: a click or a hover step there would cancel
-/// or move it). One after another, each until its time is up and the game has read it, and let go for a flip after it: a frame longer than a press missed it, or took two for one.
-static QUIET: parking_lot::Mutex<Quiet> = parking_lot::Mutex::new(Quiet { line: std::collections::VecDeque::new(), free: 0, last: 0 });
-struct Quiet {
-    line: std::collections::VecDeque<QuietPress>,
-    /// The first flip the next one may begin in, and the one the last began in.
-    free: u64,
-    last: u64,
-}
-struct QuietPress {
-    step: Step,
-    dur: std::time::Duration,
-    asked: std::time::Instant,
-    /// When it is over, and the flip the game first read it in.
-    began: Option<(std::time::Instant, u64)>,
-}
-impl Quiet {
-    /// What is held as the game reads the pad in `flip`.
-    fn held(&mut self, now: std::time::Instant, flip: u64) -> Option<&Step> {
-        // (Nobody has read the pad for so long: what was meant then isn't any more.)
-        while self.line.front().is_some_and(|p| p.began.is_none() && now.duration_since(p.asked) > std::time::Duration::from_secs(1)) {
-            self.line.pop_front();
-        }
-        let p = self.line.front_mut()?;
-        let Some((until, first)) = p.began else {
-            if flip < self.free {
-                return None;
-            }
-            p.began = Some((now + p.dur, flip));
-            self.last = flip;
-            return self.line.front().map(|p| &p.step);
-        };
-        if now < until || flip == first {
-            return self.line.front().map(|p| &p.step);
-        }
-        self.free = flip + 1;
-        self.line.pop_front();
-        None
-    }
-}
-
-/// `press_for` without making the pad the device in use (the menu pointer's presses).
-pub fn press_quiet(names: &str, dur: std::time::Duration) -> Result<(), String> {
-    let steps = parse_script(&format!("0:{names}:1"))?;
-    let asked = std::time::Instant::now();
-    QUIET.lock().line.extend(steps.into_iter().map(|step| QuietPress { step, dur, asked, began: None }));
-    Ok(())
-}
-/// Every one of those is through, and the last began so many flips ago or more: the game has had the time to act on it.
-pub fn quiet_through(flips: u64) -> bool {
-    let q = QUIET.lock();
-    q.line.is_empty() && crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed) >= q.last + flips
-}
-
 /// Presses `names` from now for `dur`.
 pub fn press_for(names: &str, dur: std::time::Duration) -> Result<(), String> {
     let steps = parse_script(&format!("0:{names}:1"))?;
@@ -373,17 +318,9 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
     g.push((if flips > 0 { now } else { now + dur }, right, x.clamp(-128, 127), y.clamp(-128, 127), u64::MAX, flips));
 }
 
-/// The scripted presses and sticks into `st`; `quiet`: the menu pointer's presses too.
-fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
+/// The scripted presses and sticks into `st`.
+fn scripted(st: &mut PadState, flip: u64) {
     let now = std::time::Instant::now();
-    if quiet {
-        if let Some(step) = QUIET.lock().held(now, flip) {
-            st.buttons |= step.buttons;
-            for &s in &step.sticks {
-                apply_stick(st, s);
-            }
-        }
-    }
     for (until, right, x, y, first, flips) in STICKS.lock().iter_mut() {
         let on = if *flips > 0 {
             if *first == u64::MAX {
@@ -1123,10 +1060,9 @@ pub fn inject_hold(name: &str, dur: Duration) -> Result<(), String> {
 /// Diagnosis (control channel `mouse`, `wheel`): mouse motion in counts and
 /// wheel notches (up positive), as if reported by the window.
 pub fn inject_motion(dx: i64, dy: i64, wheel: i32) {
-    use crate::host::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
+    use crate::host::window::MOUSE_WHEEL;
     note_device(DEVICE_KBM);
-    MOUSE_DX.fetch_add(dx, Relaxed);
-    MOUSE_DY.fetch_add(dy, Relaxed);
+    moved(dx, dy);
     MOUSE_WHEEL.fetch_add(wheel * 120, Relaxed);
 }
 
@@ -1172,15 +1108,13 @@ pub fn inject_hand(dur: Duration) {
 
 /// The vblank thread's tick: the steady motion's counts since the last tick.
 pub fn motion_tick() {
-    use crate::host::window::{MOUSE_DX, MOUSE_DY};
     let mut g = MOTION.lock();
     let Some((vx, vy, until, last, fx, fy)) = *g else { return };
     let now = Instant::now().min(until);
     let dt = now.duration_since(last).as_secs_f64();
     let (ax, ay) = (fx + vx * dt, fy + vy * dt);
     let (ix, iy) = (ax.trunc(), ay.trunc());
-    MOUSE_DX.fetch_add(ix as i64, Relaxed);
-    MOUSE_DY.fetch_add(iy as i64, Relaxed);
+    moved(ix as i64, iy as i64);
     if ix != 0.0 || iy != 0.0 {
         note_device(DEVICE_KBM);
     }
@@ -1372,10 +1306,29 @@ fn raw_active() -> bool {
     raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed))
 }
 
+/// The mouse moved so many counts: they wait for whoever takes them, and it is kept when that was (`turn`).
+pub fn moved(dx: i64, dy: i64) {
+    use crate::host::window::{MOUSE_DX, MOUSE_DY};
+    if dx != 0 || dy != 0 {
+        crate::turn::moved([dx, dy], || {
+            MOUSE_DX.fetch_add(dx, Relaxed);
+            MOUSE_DY.fetch_add(dy, Relaxed);
+        });
+    }
+}
+
 /// Mouse motion waits for the gameplay camera (`camhook`).
 pub fn camera_motion_pending() -> bool {
     use crate::host::window::{MOUSE_DX, MOUSE_DY};
     raw_active() && (MOUSE_DX.load(Relaxed) != 0 || MOUSE_DY.load(Relaxed) != 0)
+}
+
+/// Whether the camera takes the mouse's counts straight, and which ways are turned round.
+pub fn camera_takes_the_mouse() -> bool {
+    raw_active()
+}
+pub fn inverted() -> (bool, bool) {
+    (PC_INVERT_X.load(Relaxed), invert_y(&layout()))
 }
 
 /// Mouse motion for the gameplay camera (`camhook`), taken: None when raw
@@ -1531,6 +1484,10 @@ static CROSS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn cross_presses() -> u32 {
     CROSS_PRESSES.load(Relaxed)
 }
+/// The menu's pointer confirmed (`pcsettings::direct`), which no controller tells.
+pub fn note_cross() {
+    CROSS_PRESSES.fetch_add(1, Relaxed);
+}
 
 /// Current combined pad state.
 pub fn pad_state() -> PadState {
@@ -1540,7 +1497,7 @@ pub fn pad_state() -> PadState {
     // the control channel's presses (tests) as the pad's; while it is open the game sees no
     // input (as on the console while its keyboard shows) and the window's keys are the box's.
     let mut sc = PadState::default();
-    scripted(&mut sc, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed), false);
+    scripted(&mut sc, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     let mut script_bits = 0u32;
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if sc.buttons & t != 0 {
@@ -1563,7 +1520,7 @@ pub fn pad_state() -> PadState {
     let kept = SCRIPT_KEPT.load(Relaxed) & script_bits;
     SCRIPT_KEPT.store(kept, Relaxed);
     keyboard_mouse(&mut st);
-    scripted(&mut st, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed), true);
+    scripted(&mut st, crate::host::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if kept & (1 << i) != 0 {
             st.buttons &= !t;
@@ -1591,38 +1548,6 @@ pub fn pad_state() -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The pointer's presses one by one, each seen by the game and let go of before the next, in frames of a tenth of a second and of four milliseconds.
-    #[test]
-    fn quiet_presses_are_seen_one_by_one() {
-        use std::time::{Duration, Instant};
-        for ms in [100u64, 4] {
-            let t0 = Instant::now();
-            let mut q = Quiet { line: Default::default(), free: 0, last: 0 };
-            let step = |b: &str| parse_script(&format!("0:{b}:1")).unwrap().remove(0);
-            for b in ["left", "left", "cross"] {
-                q.line.push_back(QuietPress { step: step(b), dur: Duration::from_millis(20), asked: t0, began: None });
-            }
-            let (left, cross) = (step("left").buttons, step("cross").buttons);
-            // (The pad is read twice in each frame.)
-            let seen: Vec<u32> = (1..60u64).map(|f| (0..2).map(|k| q.held(t0 + Duration::from_millis(f * ms + k), f).map_or(0, |s| s.buttons)).fold(0, |a, b| a | b)).collect();
-            let mut runs: Vec<(u32, usize)> = Vec::new();
-            for b in seen {
-                match runs.last_mut().filter(|r| r.0 == b) {
-                    Some(r) => r.1 += 1,
-                    None => runs.push((b, 1)),
-                }
-            }
-            let what: Vec<u32> = runs.iter().map(|r| r.0).collect();
-            assert_eq!(what, [left, 0, left, 0, cross, 0], "{runs:?}");
-            assert!(runs[0].1 as u64 * ms >= 20 && runs[1].1 >= 1);
-        }
-        // (Asked for long ago, when nobody read the pad: gone.)
-        let t0 = Instant::now();
-        let mut q = Quiet { line: Default::default(), free: 0, last: 0 };
-        q.line.push_back(QuietPress { step: parse_script("0:left:1").unwrap().remove(0), dur: Duration::from_millis(20), asked: t0, began: None });
-        assert!(q.held(t0 + Duration::from_millis(1500), 9).is_none());
-    }
 
     use dsconfig::bindings::DEFAULT;
 

@@ -77,7 +77,7 @@ pub fn hud_count() -> Option<u64> {
 /// Diagnosis (`uistack`): the manager, the stack's entries (raw words) and the HUD vector.
 pub fn report() -> String {
     let Some(m) = manager() else { return "uistack: no UI manager (not made yet, or another executable)".into() };
-    let mut s = format!("uistack: manager {m:#x}, menu stack {:?} scene(s), HUD bytes {:?}", menu_depth(), hud_count());
+    let mut s = format!("uistack: manager {m:#x}, menu stack {:?} scene(s), {:?} on top, HUD bytes {:?}", menu_depth(), menu_name(), hud_count());
     if let (Some(begin), Some(n)) = (rd64(m + 0x1260), menu_depth()) {
         for i in 0..n.min(8) {
             let e = begin + i * ENTRY;
@@ -185,6 +185,11 @@ pub extern "sysv64" fn gone_hook(regs: *const u64, _arg: u32) {
     }
 }
 
+/// Runs `f` with the nodes there are now. None of them is destroyed meanwhile (the game's functions for that wait), so on the game's own thread each may be read, whatever `Tree` it was found in.
+pub fn with_living<R>(f: impl FnOnce(&std::collections::HashSet<u64>) -> R) -> R {
+    f(LIVE.lock().get_or_insert_default())
+}
+
 /// The node tree as it was put together last (None: the title has none yet). `renew` keeps it current.
 pub fn tree() -> Option<Arc<Tree>> {
     TREE.lock().clone()
@@ -229,6 +234,14 @@ pub fn menu_top() -> Option<u64> {
         return None;
     }
     rd64(end - ENTRY)
+}
+
+/// What the scene on top is called, as far as it has it in it: sixteen letters behind a number (`cc_MenuAppearance`, less its last two).
+pub fn menu_name() -> Option<String> {
+    let top = menu_top()?;
+    let words = [rd64(top)?, rd64(top + 8)?, rd64(top + 16)?];
+    let name: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).skip(4).take(16).take_while(|c| *c != 0).collect();
+    (!name.is_empty() && name.iter().all(|c| c.is_ascii_graphic())).then(|| String::from_utf8_lossy(&name).into_owned())
 }
 
 /// Calls `f(a, mapping)` for each 8-byte aligned guest address `a` of the readable mappings whose
@@ -403,6 +416,69 @@ pub fn definition_size(n: u64) -> Option<(f32, f32)> {
 /// A node's rectangle relative to its parent (x, y, w, h).
 pub fn local(n: u64) -> (f32, f32, f32, f32) {
     (rdf(n + 0x2FC), rdf(n + 0x300), rdf(n + 0x304), rdf(n + 0x308))
+}
+
+/// Not shown, or outside its list's window.
+pub fn hidden(n: u64) -> bool {
+    flags(n) & NOT_SHOWN != 0
+}
+
+/// The flags of a node and of all it lies in, up to `end`, that one left out (0: up to the scene's root), as the game looks at them (0xe0a700). Of a living node, on the game's own thread.
+pub fn flags_up_to(n: u64, end: u64) -> u32 {
+    let (mut f, mut a) = (flags(n), n);
+    for _ in 0..64 {
+        a = parent(a);
+        if a == 0 || a == end {
+            break;
+        }
+        f |= flags(a);
+    }
+    f
+}
+
+/// `absolute` for a living node, on the game's own thread.
+pub fn place(n: u64) -> Option<(f32, f32)> {
+    let (mut x, mut y, mut a) = (0.0f32, 0.0f32, n);
+    for _ in 0..64 {
+        if a == 0 {
+            return Some((x, y));
+        }
+        let ((lx, ly, _, _), p) = (local(a), parent(a));
+        if !placed(lx) || !placed(ly) {
+            // (A scene's root without a placement is at the origin.)
+            return (p == 0 && a != n).then_some((x, y));
+        }
+        (x, y, a) = (x + lx, y + ly, p);
+    }
+    None
+}
+
+/// A living node's own rectangle, if it has a size; on the game's own thread.
+pub fn own_rect(n: u64) -> Option<(f32, f32, f32, f32)> {
+    let ((x, y), (_, _, w, h)) = (place(n)?, local(n));
+    (placed(w) && placed(h) && w > 1.0 && h > 1.0).then_some((x, y, x + w, y + h))
+}
+
+/// `bounds` for a living node, on the game's own thread: what lies in it by `t`, of what is still there and shown. (The cells of a strip that are scrolled out of its window lie far to its side.)
+pub fn covers(t: &Tree, living: &std::collections::HashSet<u64>, n: u64) -> Option<(f32, f32, f32, f32)> {
+    let at = place(n)?;
+    let mut all: Option<(f32, f32, f32, f32)> = None;
+    let mut stack = vec![(n, at.0, at.1, 0u32)];
+    while let Some((n, x, y, deep)) = stack.pop() {
+        let (_, _, w, h) = local(n);
+        if placed(w) && placed(h) && w > 1.0 && h > 1.0 {
+            all = Some(all.map_or((x, y, x + w, y + h), |a| (a.0.min(x), a.1.min(y), a.2.max(x + w), a.3.max(y + h))));
+        }
+        if deep <= 12 {
+            for &k in t.children.get(&n).into_iter().flatten().filter(|&&k| living.contains(&k) && !hidden(k)) {
+                let (kx, ky, _, _) = local(k);
+                if placed(kx) && placed(ky) {
+                    stack.push((k, x + kx, y + ky, deep + 1));
+                }
+            }
+        }
+    }
+    all
 }
 
 fn placed(v: f32) -> bool {

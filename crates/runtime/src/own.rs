@@ -42,6 +42,8 @@ pub fn all() -> Vec<Replace> {
     t.extend(crate::attacks::table());
     t.extend(crate::rates::table());
     t.extend(crate::films::table());
+    t.extend(crate::pcsettings::direct::table());
+    t.extend(crate::turn::table());
     t.extend(crate::effects::table());
     t.extend(crate::sound::table());
     t.extend(crate::heapwho::hooks());

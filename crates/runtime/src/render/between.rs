@@ -66,8 +66,8 @@ fn patient(each: Duration, n: usize, card: f64) -> Duration {
 /// (18, 19: made between two known poses; the microseconds they waited for what they were made from.)
 /// (27, 28: pieces of the interface put where they belong in a picture; those whose corners lie where they can't be.)
 /// (29: pictures whose fog was taken over from the frame's; 30: how often Automatic chose another number; 31: how often none was wanted for so long that the frames went without what they need;
-/// 32: those left out because the next camera wasn't known and the view turned fast.)
-static COUNTS: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
+/// 32: those left out because the next camera wasn't known and the view turned fast; 35: pieces of the interface that went along with a view turned since they were laid out.)
+static COUNTS: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -167,25 +167,56 @@ struct Room {
     /// What the card takes for a frame with nothing between, and for a picture between on top of that; how those two go together in this place (`part`, 0: not known).
     work: (f64, f64),
     part: f64,
-    /// Milliseconds of each frame the card stands still although it is what holds the engine up: until the next frame's work comes.
+    /// Milliseconds of each frame the card stands still although it is what holds the engine up: until the next frame's work comes. With pictures between it stands for longer (`over`, 0: not known; kept from place
+    /// to place, as is what a picture between cost in the last one, `usual`).
     lost: f64,
+    over: f64,
+    usual: f64,
     /// With the number before this one: how many there were, and what the card took for a frame and them. Until it has told `part`.
     before: Option<(usize, f64)>,
     /// From one of the engine's frames to the next since there is this number, in milliseconds.
     lately: Lately,
     /// And with each number there was in this place: what a frame of the card's took alone then, how far apart the engine's were, and when.
     seen: [Option<(f64, f64, Instant)>; MOST as usize + 1],
+    /// The same of numbers that were too many here, and when there were fewer for that last.
+    failed: [Option<(f64, f64, Instant)>; MOST as usize + 1],
+    fell: Option<Instant>,
+    /// What a frame of the card's takes alone, over the last four seconds, and how many frames that knows of: one more comes by this. (A look at a wall is lighter than the place is.)
+    alone: f64,
+    frames: u32,
     /// The limit all that was under.
     limit: f64,
 }
 
-/// Frames looked back over.
+/// What a frame that is over tells (`Room::judge`), in milliseconds and on the mean of the last `PAST` of them.
+#[derive(Clone, Copy, Debug)]
+struct Told {
+    now: Instant,
+    /// From one of the engine's frames to the next, how long the card worked in that, how many pictures between were made.
+    each: f64,
+    busy: f64,
+    made: f64,
+    /// The step the limit asks for; the most pictures a second.
+    pace: f64,
+    limit: f64,
+}
+
+/// Frames looked back over; so few where one more has just come.
 const PAST: usize = 24;
+const TRIED: usize = 8;
 /// What a picture between is taken to cost the card in a place where none was made yet, of a frame's own work: as little as it ever does, so that one is tried wherever it could do. (Two thirds on the mean over
 /// 20 places, 0.5 to 0.9 from one view to another, 2026-12-27. Taken for two thirds, 4-1 stood for five seconds without one that then left the engine 59 frames.)
 const PART: f64 = 0.5;
 /// So long what a number made in this place is held to be right.
 const SEEN_FOR: Duration = Duration::from_secs(20);
+/// And that one was too many, though the view may be lighter by now (what is known goes by that): each try that fails is seen, the engine's frames take twice as long for half a second.
+/// (Until 2026-12-29 as long as the others: every 23 seconds one came and went again on the owner's desktop.)
+const FAILED_FOR: Duration = Duration::from_secs(300);
+/// So long after there were fewer again a number has to fit in well: a view that is lighter for a moment is no reason to change it.
+const FELL_FOR: Duration = Duration::from_secs(60);
+const WELL: f64 = 0.92;
+/// How long the card stands still in each frame with pictures between, before that was seen (3 to 6.5 ms on an RTX 4090, 2026-12-29). The most that is believed.
+const OVER: (f64, f64) = (3.5, 8.0);
 
 impl Room {
     /// A frame is over: how many pictures after it.
@@ -196,7 +227,7 @@ impl Room {
         // (While a place is on its way what frames take changes from one to the next, and what pictures cost in the last place says nothing of the new one: all is learned anew behind it. Kept, a cost once
         // thought to be too high never let one come that could have shown otherwise.)
         if crate::loading::busy() {
-            *self = Room { longer: self.longer, ..Room::default() };
+            *self = Room { longer: self.longer, over: self.over, usual: if self.part > 0.0 { self.part } else { self.usual }, ..Room::default() };
             return 0;
         }
         let gap = self.past.back().map(|p| (now.0 - p.0).as_secs_f64() * 1e3);
@@ -207,61 +238,102 @@ impl Room {
         } else if let Some(g) = gap {
             self.lately.frame(g);
         }
-        self.past.push_back(now);
-        if self.past.len() <= PAST {
-            return self.number;
-        }
-        let old = self.past.pop_front().unwrap();
-        let each = (now.0 - old.0).as_secs_f64() * 1e3 / PAST as f64;
-        let busy = (now.1 - old.1) as f64 / 1e6 / PAST as f64;
-        let made = (now.2 - old.2) as f64 / PAST as f64;
-        // (All of these frames had as many behind them as there are to be, or as few of them had any that it is no matter.)
-        let whole = (made - self.number as f64).abs() <= 0.1 * self.number.max(1) as f64;
-        if whole {
-            if let Some((n, was)) = self.before.take() {
-                self.part = part(self.part, (n, was), (self.number, busy));
-            }
-            let part = if self.part > 0.0 { self.part } else { PART };
-            let alone = busy / (1.0 + self.number as f64 * part);
-            self.work = (alone, alone * part);
-            if self.lately.said() > 0.0 {
-                self.seen[self.number] = Some((alone, self.lately.said(), now.0));
-            }
-        }
-        let pace = crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 / 1e6;
-        match crate::latency::engines(made * self.work.1) {
-            Some(steps) => {
-                let free = made == 0.0 && busy < 0.7 * each && each > 1.05 * pace;
-                self.longer = longer(self.longer, steps, each, free);
-                self.own = steps * self.longer;
-            }
-            None => self.own = own_time(self.own, busy, each),
-        }
-        self.lost = lost_time(self.lost, busy, each);
-        let limit = limit();
-        if std::mem::replace(&mut self.limit, limit) != limit {
-            (self.seen, self.lately) = Default::default();
-        }
-        // (With another number they were as far apart as they were with it lately, by how much heavier the view is now: more goes into that than the card's work.)
-        let seen = std::array::from_fn(|n| self.seen[n].filter(|s| n == self.number || now.0 - s.2 < SEEN_FOR).map_or(0.0, |s| s.1 * if n == self.number { 1.0 } else { self.work.0 / s.0 }));
-        let right = if whole { room(self.number, self.own, self.work, self.lost, &seen, limit) } else { self.number };
-        // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
-        self.more.holds(now.0);
-        if right == self.number {
-            self.other = None;
-        } else if self.other.get_or_insert(now.0).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
-            self.more.changes(right > self.number, now.0);
-            // (What it went by, said the first times.)
-            if COUNTS[30].fetch_add(1, Relaxed) < 200 && MODE.load(Relaxed) == AUTO {
-                crate::info!("render: between: Automatic goes from {} to {right}: a frame of the engine's came every {each:.1} ms, {:.1} lately; by itself it takes {:.1}, the card {:.1} and {:.1} more for a picture between, {:.1} stood still", self.number, self.lately.said(), self.own, self.work.0, self.work.1, self.lost);
-            }
-            if whole {
-                self.before = Some((self.number, busy));
-            }
-            (self.number, self.other, self.lately) = (right, None, Lately::default());
+        let Some((each, busy, made)) = self.lately_done(now) else { return self.number };
+        let t = Told { now: now.0, each, busy, made, pace: crate::hle::libs::videoout::PACE_NS.load(Relaxed) as f64 / 1e6, limit: limit() };
+        // (What the engine takes by itself, by its steps.)
+        if self.judge(&t, &crate::latency::engines) {
             self.past.clear();
         }
         self.number
+    }
+
+    /// Another frame is over: how far apart the last ones were, how long the card worked for each, how many pictures were made behind each. None: too few yet.
+    fn lately_done(&mut self, now: (Instant, u64, u64)) -> Option<(f64, f64, f64)> {
+        self.past.push_back(now);
+        // (One that has just come is judged soon: a try that fails is seen for as long as it lasts.)
+        let back = if self.more.since.is_some_and(|t| now.0 - t < Duration::from_secs(1)) { TRIED } else { PAST };
+        while self.past.len() > PAST + 1 {
+            self.past.pop_front();
+        }
+        let old = *self.past.get(self.past.len().checked_sub(back + 1)?)?;
+        let each = |x: f64| x / back as f64;
+        Some((each((now.0 - old.0).as_secs_f64() * 1e3), each((now.1 - old.1) as f64 / 1e6), each((now.2 - old.2) as f64)))
+    }
+
+    /// Whether the number is another one now.
+    fn judge(&mut self, t: &Told, engines: &dyn Fn(f64) -> Option<f64>) -> bool {
+        // (All of these frames had as many behind them as there are to be, or as few of them had any that it is no matter.)
+        let whole = (t.made - self.number as f64).abs() <= 0.1 * self.number.max(1) as f64;
+        if whole {
+            if let Some((n, was)) = self.before.take() {
+                self.part = part(self.part, (n, was), (self.number, t.busy));
+            }
+            // (Somewhat less than in the last place where it wasn't seen in this one.)
+            let part = if self.part > 0.0 { self.part } else { (0.9 * self.usual).max(PART) };
+            let alone = t.busy / (1.0 + self.number as f64 * part);
+            self.work = (alone, alone * part);
+            self.frames += 1;
+            self.alone += (alone - self.alone) * (1.0 / self.frames as f64).max(t.each / 4e3).min(1.0);
+            if self.lately.said() > 0.0 {
+                self.seen[self.number] = Some((alone, self.lately.said(), t.now));
+            }
+            // (The card is what holds the engine up, no limit does.)
+            if self.number > 0 && t.busy > 0.6 * t.each && t.each > 1.03 * (self.number + 1) as f64 * 1e3 / t.limit {
+                let now = (t.each - t.busy).clamp(0.0, OVER.1);
+                self.over = if self.over == 0.0 { now } else { self.over + (now - self.over) * 0.05 };
+            }
+        }
+        match engines(t.made * self.work.1) {
+            Some(steps) => {
+                let free = t.made == 0.0 && t.busy < 0.7 * t.each && t.each > 1.05 * t.pace;
+                self.longer = longer(self.longer, steps, t.each, free);
+                self.own = steps * self.longer;
+            }
+            None => self.own = own_time(self.own, t.busy, t.each),
+        }
+        self.lost = lost_time(self.lost, t.busy, t.each);
+        if std::mem::replace(&mut self.limit, t.limit) != t.limit {
+            (self.seen, self.failed, self.lately) = Default::default();
+        }
+        // (With another number they were as far apart as they were with it lately, by how much heavier the view is now: more goes into that than the card's work.)
+        let now = t.now;
+        let heavier = (self.alone / self.work.0.max(0.01)).max(1.0);
+        let seen = std::array::from_fn(|n| {
+            let by = self.work.0 * if n > self.number { heavier } else { 1.0 };
+            let known = |s: Option<(f64, f64, Instant)>, long: Duration| s.filter(|s| now - s.2 < long);
+            match known(self.failed[n], FAILED_FOR).filter(|_| n != self.number) {
+                Some(s) => 1.05 * s.1 * by / s.0,
+                None => self.seen[n].filter(|s| n == self.number || now - s.2 < SEEN_FOR).map_or(0.0, |s| s.1 * if n == self.number { 1.0 } else { by / s.0 }),
+            }
+        });
+        let lost = (self.lost, if self.over > 0.0 { self.over } else { OVER.0 });
+        let well = if self.fell.is_some_and(|f| now - f < FELL_FOR) { WELL } else { 1.0 };
+        let right = if whole { room(self.number, self.own, self.work, lost, &seen, t.limit, (well, heavier)) } else { self.number };
+        // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
+        if self.more.holds(now) {
+            self.failed[self.number] = None;
+        }
+        if right == self.number {
+            self.other = None;
+        } else if now - *self.other.get_or_insert(now) >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
+            self.more.changes(right > self.number, now);
+            // (What it went by, said the first times.)
+            if COUNTS[30].fetch_add(1, Relaxed) < 200 && MODE.load(Relaxed) == AUTO {
+                crate::info!("render: between: Automatic goes from {} to {right}: a frame of the engine's came every {:.1} ms, {:.1} lately; by itself it takes {:.1}, the card {:.1} and {:.1} more for a picture between, {:.1} stood still, {:.1} with pictures between", self.number, t.each, self.lately.said(), self.own, self.work.0, self.work.1, self.lost, lost.1);
+            }
+            if right < self.number {
+                self.failed[self.number] = Some((self.work.0, self.lately.said().max(t.each), now));
+                self.fell = Some(now);
+            }
+            if whole {
+                self.before = Some((self.number, t.busy));
+            }
+            (self.number, self.other, self.lately) = (right, None, Lately::default());
+            // (What it was like before says nothing of now.)
+            self.seen[right] = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -319,10 +391,13 @@ impl More {
             self.waits = (self.after() * 2).min(Duration::from_secs(8));
         }
     }
-    fn holds(&mut self, now: Instant) {
-        if self.since.is_some_and(|t| now - t >= Duration::from_secs(10)) {
+    /// Whether the number has held for ten seconds by now, for the first time.
+    fn holds(&mut self, now: Instant) -> bool {
+        let long = self.since.is_some_and(|t| now - t >= Duration::from_secs(10));
+        if long {
             *self = More::default();
         }
+        long
     }
 }
 
@@ -402,18 +477,19 @@ const SLOW: f64 = 20.5;
 const SEEN: (f64, f64) = (1.05, 1.02);
 
 /// How many pictures to put in between: as many as show the most (the owner, 2026-12-27) while the engine's own frames still come about sixty times a second (`OWN`), or hardly later than they would by
-/// themselves where that is slower. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between and stands still for `lost` a frame, and no more than `limit`
-/// a second are shown. `seen`: how far apart the engine's frames really are with so many, where that was seen (0: it wasn't).
+/// themselves where that is slower. The engine takes `own` milliseconds for a frame by itself, the card `work` for it and for each one between and stands still for `lost` a frame, without any and with
+/// some, and no more than `limit` a second are shown. `seen`: how far apart the engine's frames really are with so many, where that was seen (0: it wasn't). `up`: for one more to come they have to be that much
+/// shorter than the longest there may be, with a view that is so much heavier.
 /// (Until then one more had to show nearly a third more: in none of 20 places it did, 104 pictures a second where one between shows 126. Another port of the owner's goes by sixty as well.)
 ///
 /// What there is `now` stays where it wouldn't come: the number is not to change all the time.
-fn room(now: usize, own: f64, work: (f64, f64), lost: f64, seen: &[f64; MOST as usize + 1], limit: f64) -> usize {
-    let own = own.max(work.0 + lost);
+fn room(now: usize, own: f64, work: (f64, f64), lost: (f64, f64), seen: &[f64; MOST as usize + 1], limit: f64, up: (f64, f64)) -> usize {
+    let own = own.max(work.0 + lost.0);
     // The engine's own frame with so many between: by the card's work, and held for the limit; what is shown then.
-    let with = |n: usize| if seen[n] > 0.0 { seen[n] } else { own.max(work.0 + n as f64 * work.1 + lost) }.max((n + 1) as f64 * 1e3 / limit);
+    let with = |n: usize| if seen[n] > 0.0 { seen[n] } else { own.max((work.0 + n as f64 * work.1) * if n > now { up.1 } else { 1.0 } + if n > 0 { lost.1 } else { lost.0 }) }.max((n + 1) as f64 * 1e3 / limit);
     let shown = |n: usize| (n + 1) as f64 / with(n);
     let right = |n: usize| {
-        let (longest, longer, more) = if n > now { (OWN.0, 1.05, SEEN.0) } else { (OWN.1, 1.15, SEEN.1) };
+        let (longest, longer, more) = if n > now { (OWN.0 * up.0, 1.05 * up.0.max(1.0 / 1.05), SEEN.0) } else { (OWN.1, 1.15, SEEN.1) };
         with(n) <= (own * longer).max(longest) && shown(n) >= shown(n - 1) * more
     };
     (1..=super::generate::most_between()).take_while(|n| right(*n)).last().unwrap_or(0)
@@ -1014,10 +1090,12 @@ fn interface(regs: &Regs, op: Op, w: &[u32]) -> bool {
     }
 }
 
-/// `agc::build::Host::apart`: a draw of the interface's. (One that isn't understood stays where the frame has it: said once for each program.)
-pub fn apart(regs: &Regs, op: Op) {
+/// `agc::build::Host::apart`: a draw of the interface's, of the frame whose view is `tag` - 1. Whether it was moved along with a view that was turned since the interface was laid out. (One that isn't
+/// understood stays where the frame has it: said once for each program.)
+pub fn apart(regs: &Regs, op: Op, tag: u64) -> bool {
     static SAID: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
-    if let Err(why) = mark_of(regs, op) {
+    let l = mark_of(regs, op, tag);
+    if let Err(why) = l {
         let program = agc::draws::Stage::both(regs).0.address;
         let mut l = SAID.lock();
         if l.len() < 64 && !l.contains(&(program, why)) {
@@ -1025,17 +1103,47 @@ pub fn apart(regs: &Regs, op: Op) {
             crate::info!("render: between: a draw of the interface's stays where the frame has it: {why}; vertex program {program:#x}, {op:?}");
         }
     }
+    l.unwrap_or(false)
 }
 
-fn mark_of(regs: &Regs, op: Op) -> Result<(), &'static str> {
+/// `agc::build::Host::looked_at`, `looked_through`: the interface without pictures in between, while something in it hangs on the world and the view turns (`turn::hangs`).
+pub fn looked_at(regs: &Regs, op: Op, w: &[u32], tag: u64) -> bool {
+    interface(regs, op, w) && matches!(op, Op::Draw { .. }) && apart(regs, op, tag)
+}
+pub fn looked_through(tag: u64) {
+    let mut g = STATE.lock();
+    let s = g.get_or_insert_default();
+    let l: Vec<between::marks::Mark> = std::mem::take(&mut s.seen.drawn).iter().map(|d| d.mark).collect();
+    s.seen.corners.clear();
+    s.seen.interface = false;
+    s.marked(tag, &l);
+}
+
+impl State {
+    /// The interface of the frame whose view is `tag` - 1 has these.
+    fn marked(&mut self, tag: u64, l: &[between::marks::Mark]) {
+        let Some((cam, time)) = crate::jitter::marked(tag).and_then(|j| Some((j.cam?, j.time))) else {
+            self.marks = Default::default();
+            return;
+        };
+        // (Where the game's own camera saw it from: that is what it was laid out for.)
+        let v = tag.checked_sub(1).and_then(crate::turn::view);
+        self.marks.frame(eye(&v.as_ref().map_or(rows(&cam), |v| v.game), &cam, 1.0), l, time.1 as f64 * 60.0);
+        if let Some(v) = v {
+            self.marks.said(v.placed());
+        }
+    }
+}
+
+fn mark_of(regs: &Regs, op: Op, tag: u64) -> Result<bool, &'static str> {
     use agc::draws::cx;
-    let Some(p) = programs() else { return Ok(()) };
+    let Some(p) = programs() else { return Ok(false) };
     // (Its list of corners gone through one after another: 0x2D.)
     let Op::Draw { kind: 0x2D, count, .. } = op else { return Err("it doesn't go through its list of corners one after another") };
     let c = |r: u32| regs.ctx[r as usize];
     let color = (c(cx::CB_COLOR0_BASE) as u64) << 8 | (c(cx::CB_COLOR0_BASE_EXT) as u64 & 0xFF) << 40;
     if color != LAYER.load(Relaxed) {
-        return Ok(());
+        return Ok(false);
     }
     let a = c(cx::CB_COLOR0_ATTRIB2);
     let size = [((a >> 14 & 0x3FFF) + 1) as f32, ((a & 0x3FFF) + 1) as f32];
@@ -1058,8 +1166,12 @@ fn mark_of(regs: &Regs, op: Op) -> Result<(), &'static str> {
     }
     // (Two triangles make a card: 4 is a list of them, 6 a strip.)
     let each = if uc(agc::draws::uc::VGT_PRIMITIVE_TYPE) & 0x3F == 4 && n % 6 == 0 { 6 } else { n };
+    // (A view that was turned since the interface was laid out: from where the game saw it, and from where it is drawn.)
+    let turned = tag.checked_sub(1).and_then(crate::turn::view).filter(|v| v.game != v.eye).zip(crate::jitter::marked(tag).and_then(|j| j.cam)).map(|(v, c)| (eye(&v.game, &c, 1.0), eye(&v.eye, &c, 1.0)));
+    let mut wrote = false;
     let mut g = STATE.lock();
-    let s = &mut g.get_or_insert_default().seen;
+    let State { seen: s, marks, .. } = g.get_or_insert_default();
+    let turned = turned.filter(|_| marks.hanging() > 0 && !without("along"));
     for (i, l) in l.chunks_exact((each * stride / 4) as usize).enumerate() {
         let mut m = between::marks::Mark { key, low: [f32::INFINITY; 2], high: [f32::NEG_INFINITY; 2] };
         for corner in l.chunks_exact(stride as usize / 4) {
@@ -1071,11 +1183,22 @@ fn mark_of(regs: &Regs, op: Op) -> Result<(), &'static str> {
         }
         // (One that lies wholly outside the picture is a menu's that waits there.)
         if s.drawn.len() < 4096 && (0..2).all(|k| m.low[k] < 1.0 && m.high[k] > -1.0) {
-            s.drawn.push(Drawn { mark: m, at: at + i as u64 * (each * stride) as u64, stride, n: each, points: points.then_some(size), first: s.corners.len() });
+            let d = Drawn { mark: m, at: at + i as u64 * (each * stride) as u64, stride, n: each, points: points.then_some(size), first: s.corners.len() };
             s.corners.extend_from_slice(l);
+            // (Its place in the memory the game wrote this frame's corners into: nothing else reads it, and the card hasn't got it yet.)
+            if let Some(by) = turned.as_ref().and_then(|(laid, drawn)| marks.along(&m, laid, drawn))
+                && !super::buffers::is_ours(d.at)
+            {
+                let v = d.on(&s.corners, by);
+                // SAFETY: so many words there, read just now and as many as are written.
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, d.at as *mut u8, 4 * v.len()) };
+                COUNTS[35].fetch_add(1, Relaxed);
+                wrote = true;
+            }
+            s.drawn.push(d);
         }
     }
-    Ok(())
+    Ok(wrote)
 }
 
 /// So many corners at most has a draw of the interface's: the engine begins another one then.
@@ -1400,12 +1523,7 @@ pub fn pictures(tag: u64) -> usize {
         COUNTS[k].fetch_add(1, Relaxed);
         0
     };
-    if let Some((cam, time)) = crate::jitter::marked(tag).and_then(|j| Some((j.cam?, j.time))) {
-        let l: Vec<between::marks::Mark> = seen.drawn.iter().map(|d| d.mark).collect();
-        s.marks.frame(eye(&rows(&cam), &cam, seen.size, 1.0), &l, time.1 as f64 * 60.0);
-    } else {
-        s.marks = Default::default();
-    }
+    s.marked(tag, &seen.drawn.iter().map(|d| d.mark).collect::<Vec<_>>());
     if n == 0 || s.number == 0 {
         return 0;
     }
@@ -1428,8 +1546,8 @@ pub fn pictures(tag: u64) -> usize {
 const MISSED: u32 = 4;
 
 /// A camera as the interface needs it, which sees so much wider than the frame's own `cam`. The interface's layer is 16:9 whatever the picture is.
-fn eye(back: &Rows, cam: &crate::jitter::Cam, size: (u32, u32), wider: f32) -> between::marks::Eye {
-    let shape = if size.1 > 0 { size.0 as f32 / size.1 as f32 / (16.0 / 9.0) } else { 1.0 };
+fn eye(back: &Rows, cam: &crate::jitter::Cam, wider: f32) -> between::marks::Eye {
+    let shape = cam.proj[1][1].abs() / cam.proj[0][0].abs().max(1e-3) / (16.0 / 9.0);
     between::marks::Eye { back: *back, scale: [cam.proj[0][0].abs() * shape / wider, cam.proj[1][1].abs() / wider] }
 }
 
@@ -2204,12 +2322,26 @@ impl State {
             self.fogs = Some(gpu.compute(&gpu.module(&words)?, 0)?);
         }
         let part = |k: usize| k as f32 / (p.n + 1) as f32;
-        let there_at = |f: f32| There { from, to: between::between(&from, b, f), f, wider: 1.0 + (wider - 1.0) * f, later: step * f };
+        // (Each has the hand where it was in a moment of its own between those of the two views: `turn`.)
+        let hands = crate::turn::view(p.view).zip(crate::turn::view(p.view + 1));
+        let mut had = vec![None; p.n + 1];
+        let theres: Vec<There> = (0..=p.n)
+            .map(|k| {
+                let f = part(k);
+                let mut to = between::between(&from, b, f);
+                if k > 0
+                    && let Some((n, moment)) = hands.and_then(|(a, b)| crate::turn::late(&a, &b, f, &to))
+                {
+                    (to, had[k]) = (n, Some(moment));
+                }
+                There { from, to, f, wider: 1.0 + (wider - 1.0) * f, later: step * f }
+            })
+            .collect();
         // (What hangs on the world in the interface: where each of its pieces is in each picture. One that moves in any of them is put in its place in all.)
         let moves: Vec<Vec<Option<[f32; 2]>>> = if p.seen.drawn.is_empty() || without("interface") || self.marks.len() != p.seen.drawn.len() {
             Vec::new()
         } else {
-            (1..=p.n).map(|k| self.marks.at(&eye(&there_at(part(k)).to, &p.cam, p.seen.size, there_at(part(k)).wider), (part(k) * own) as f64)).collect()
+            (1..=p.n).map(|k| self.marks.at(&eye(&theres[k].to, &p.cam, theres[k].wider), (part(k) * own) as f64)).collect()
         };
         let mut signs = Vec::new();
         for (i, d) in p.seen.drawn.iter().enumerate().filter(|(i, _)| moves.iter().any(|m| m[*i].is_some())) {
@@ -2223,12 +2355,13 @@ impl State {
         let mut out = Vec::new();
         for k in 1..=p.n {
             let f = part(k);
-            let now = there_at(f);
+            let now = &theres[k];
             super::generate::between(f, standing(&p.cam, &now.to, now.wider));
             let Some((shown, number)) = super::present::more(p.index) else {
                 COUNTS[16].fetch_add((p.n + 1 - k) as u64, Relaxed);
                 break;
             };
+            super::eyes::drawn(number, now.to, f, had[k]);
             let new = gpu.staging_buffer(bytes)?;
             let mut at = 0u64;
             let mut put = |v: &[f32]| {
@@ -2249,7 +2382,7 @@ impl State {
                 self.kept.swap(&mut c, p.view, false);
             }
             for (kind, s) in &there {
-                let o = put(&renewed(*kind, &s.old, &now));
+                let o = put(&renewed(*kind, &s.old, now));
                 c.copy_buffer(&new, o, s.at.import.buffer(), s.offset, 4 * s.old.len() as u64);
             }
             for t in &things {
@@ -2294,7 +2427,7 @@ impl State {
             let views = marks
                 .iter()
                 .map(|(m, old)| {
-                    let v = renewed(Kind::View, old, &now);
+                    let v = renewed(Kind::View, old, now);
                     // (Left as it was, though its camera is next to the frame's: that is what made whole pictures stand still until 2026-12-24.)
                     if now.to != from && v == *old && between::camera(old).is_some_and(|c| { let d = between::apart(&c.back, &from); d.0 < 0.5 && d.1 < 2.0 }) {
                         COUNTS[23].fetch_add(1, Relaxed);
@@ -2916,6 +3049,7 @@ pub fn status() -> String {
     let went = if c(24) > 0 { format!("{went}, room for {:.0} stones a picture", c(24) as f64 / made) } else { went };
     let went = if c(21) > 0 { format!("{went}, {:.1} figures' parts written over the same corners again", c(21) as f64 / made) } else { went };
     let went = if c(27) + c(28) > 0 { format!("{went}; {:.1} pieces of the interface a picture go with the world{}", c(27) as f64 / made, if c(28) > 0 { format!(", {} CAN'T BE REACHED", c(28)) } else { String::new() }) } else { went };
+    let went = if c(35) > 0 { format!("{went}; {} times a piece of the interface went along with a view that was turned since", c(35)) } else { went };
     let went = if c(25) > 0 { format!("{went}; {} stretches of memory the next frame gave to something new were kept", c(25)) } else { went };
     let went = if c(26) > 0 { format!("{went}; {} times the next frame's skinning came too late, and figures went on by their last step", c(26)) } else { went };
     let went = if c(22) > 0 { format!("{went}; {} times the next frame's first lists waited, there was no room for what they write over", c(22)) } else { went };
@@ -2931,10 +3065,13 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::{lost_time, opened, own_time, patient, wider};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
-        super::room(now, own, work, 0.0, &[0.0; 4], limit)
+        with(now, own, work, 0.0, &[0.0; 4], limit)
+    }
+    fn with(now: usize, own: f64, work: (f64, f64), lost: f64, seen: &[f64; 4], limit: f64) -> usize {
+        super::room(now, own, work, (lost, lost), seen, limit, (1.0, 1.0))
     }
 
     #[test]
@@ -2967,10 +3104,10 @@ mod tests {
         (0..60).for_each(|_| lost = lost_time(lost, 7.1, 8.7));
         assert!((lost - 1.5).abs() < 0.01);
         // (Two between show 165, one 155: the display's every refresh, and 55 frames of the engine's own.)
-        assert_eq!(super::room(0, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0), 2);
+        assert_eq!(with(0, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0), 2);
         // It stays: with it the engine is held for the display.
         (0..60).for_each(|_| lost = lost_time(lost, 11.4, 12.4));
-        assert_eq!([1, 2].map(|now| super::room(now, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0)), [1, 2]);
+        assert_eq!([1, 2].map(|now| with(now, 5.0, (7.1, 4.3), lost, &[0.0; 4], 165.0)), [1, 2]);
         // An engine that holds itself up says nothing about the card.
         assert_eq!(lost_time(1.0, 4.0, 8.0), 1.0);
     }
@@ -2982,11 +3119,11 @@ mod tests {
         (0..60).for_each(|_| l = super::longer(l, 24.0, 30.0, true));
         assert!((l - 1.25).abs() < 0.01);
         l = super::longer(l, 5.8, 21.5, false);
-        assert_eq!([0, 1].map(|now| super::room(now, 5.8 * l, (12.7, 8.0), 0.9, &[0.0; 4], 165.0)), [0, 0]);
+        assert_eq!([0, 1].map(|now| with(now, 5.8 * l, (12.7, 8.0), 0.9, &[0.0; 4], 165.0)), [0, 0]);
         // Held for two of the display's steps by the picture between: an engine that needs half of that is seen to.
-        assert_eq!(super::room(1, 4.8 * l, (3.0, 2.0), 0.0, &[0.0; 4], 165.0), 0);
+        assert_eq!(with(1, 4.8 * l, (3.0, 2.0), 0.0, &[0.0; 4], 165.0), 0);
         // And one that can't make more than 90 keeps it.
-        assert_eq!([0, 1].map(|now| super::room(now, 9.0 * l, (5.0, 3.5), 0.9, &[0.0; 4], 165.0)), [1, 1]);
+        assert_eq!([0, 1].map(|now| with(now, 9.0 * l, (5.0, 3.5), 0.9, &[0.0; 4], 165.0)), [1, 1]);
     }
 
     #[test]
@@ -2997,10 +3134,10 @@ mod tests {
         // (Something else changed at the same time.)
         assert_eq!([super::part(0.0, (0, 9.5), (1, 9.0)), super::part(0.7, (0, 5.0), (1, 30.0)), super::part(0.7, (1, 9.0), (1, 9.0))], [0.0, 0.7, 0.7]);
         // Where it begins one would leave the engine 52 frames: not to come, and gone where it was tried. Turned away it stays, in a heavy view for half a second too.
-        let with = |a: f64, b: f64, c: f64| [a, b, c, 0.0];
-        assert_eq!([super::room(0, 7.0, (9.5, 8.3), 1.4, &with(10.9, 0.0, 0.0), 165.0), super::room(1, 7.0, (9.5, 8.3), 1.4, &with(10.9, 19.3, 0.0), 165.0), super::room(1, 7.0, (9.6, 4.6), 2.0, &with(10.8, 16.4, 0.0), 165.0)], [0, 0, 1]);
+        let seen = |a: f64, b: f64, c: f64| [a, b, c, 0.0];
+        assert_eq!([with(0, 7.0, (9.5, 8.3), 1.4, &seen(10.9, 0.0, 0.0), 165.0), with(1, 7.0, (9.5, 8.3), 1.4, &seen(10.9, 19.3, 0.0), 165.0), with(1, 7.0, (9.6, 4.6), 2.0, &seen(10.8, 16.4, 0.0), 165.0)], [0, 0, 1]);
         // 4-2: the card would be through with one behind each in 12.7 ms, and the engine's frames come every 14.8. Two show the display's 165, one 135: they come, and stay.
-        assert_eq!([1, 2].map(|now| super::room(now, 9.0, (6.8, 4.4), 1.5, &with(9.0, 14.8, if now == 2 { 18.3 } else { 0.0 }), 165.0)), [2, 2]);
+        assert_eq!([1, 2].map(|now| with(now, 9.0, (6.8, 4.4), 1.5, &seen(9.0, 14.8, if now == 2 { 18.3 } else { 0.0 }), 165.0)), [2, 2]);
         let mut l = super::Lately::default();
         (0..300).for_each(|_| l.frame(16.4));
         (0..25).for_each(|_| l.frame(21.0));
@@ -3028,6 +3165,54 @@ mod tests {
         m.holds(at(t + 10.0));
         m.changes(false, at(t + 20.0));
         assert_eq!(m.after().as_secs_f64(), 0.5);
+    }
+
+    /// A place: what the card takes for a frame alone at a time (seconds), what for a picture between of that, how long it stands still with some, what the engine takes; for so many seconds. When the number changed.
+    fn play(r: &mut super::Room, from: Instant, alone: &dyn Fn(f64) -> f64, part: f64, over: f64, engine: f64, long: f64) -> Vec<(f64, usize)> {
+        let (mut t, mut l, mut k) = (0.0, Vec::new(), 0u32);
+        let (mut worked, mut made) = (0u64, 0u64);
+        while t < long {
+            let n = r.number as f64;
+            let busy = alone(t) * (1.0 + n * part);
+            // (Frames are uneven by a tenth.)
+            k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+            let each = engine.max(busy + if n > 0.0 { over } else { 1.5 }) * (0.9 + 0.2 * (k >> 8) as f64 / (1 << 24) as f64);
+            t += each / 1e3;
+            r.lately.frame(each);
+            (worked, made) = (worked + (busy * 1e6) as u64, made + r.number as u64);
+            let now = from + Duration::from_secs_f64(t);
+            let Some((each, busy, made)) = r.lately_done((now, worked, made)) else { continue };
+            if r.judge(&super::Told { now, each, busy, made, pace: 0.0, limit: f64::MAX }, &|_| Some(engine / 1.2)) {
+                l.push((t, r.number));
+                r.past.clear();
+            }
+        }
+        l
+    }
+
+    #[test]
+    fn a_number_that_was_too_many_does_not_come_again_and_again() {
+        let from = Instant::now();
+        // The owner's desktop on 2026-12-29: the card takes some 9 ms for a frame and 8 for a picture between, the engine 11, and with one between its frames came every 20 to 24 ms where 12 were
+        // possible. One was tried every 23 seconds. The view gets lighter and heavier as the player looks about.
+        let mut r = super::Room::default();
+        let l = play(&mut r, from, &|t| 8.9 + 1.4 * (t * 0.9).sin(), 0.88, 4.5, 11.0, 240.0);
+        assert!(l.len() <= 2 && r.number == 0 && l.windows(2).all(|w| w[1].0 - w[0].0 < 0.5), "{l:?}");
+        // In the next place, as heavy, none is tried any more.
+        let (over, usual) = (r.over, r.part);
+        let mut r = super::Room { over, usual, ..Default::default() };
+        let l = play(&mut r, from, &|t| 8.9 + 1.4 * (t * 0.9).sin(), 0.88, 4.5, 11.0, 240.0);
+        assert!(l.is_empty(), "{l:?}");
+        // A lighter one has its picture between soon and keeps it.
+        let mut r = super::Room { over, usual, ..Default::default() };
+        let l = play(&mut r, from, &|t| 5.8 + 0.6 * (t * 0.9).sin(), 0.8, 4.0, 9.0, 120.0);
+        assert!(l.len() == 1 && l[0].1 == 1 && l[0].0 < 2.0, "{l:?}");
+        // And one where two are right gets two.
+        let l = play(&mut super::Room::default(), from, &|_| 5.0, 0.8, 3.5, 8.0, 60.0);
+        assert!(l.last().is_some_and(|x| x.1 == 2) && l.len() <= 3, "{l:?}");
+        // On the edge, where a turn of the camera decides, it changes now and then, and never at once back again.
+        let l = play(&mut super::Room::default(), from, &|t| 7.2 + 1.2 * (t * 0.4).sin(), 0.8, 3.5, 9.0, 300.0);
+        assert!(l.len() <= 12 && l.windows(2).skip(1).filter(|w| w[1].0 - w[0].0 < 3.0).count() == 0, "{l:?}");
     }
 
     #[test]

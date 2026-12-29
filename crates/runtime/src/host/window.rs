@@ -607,8 +607,7 @@ unsafe fn raw_input(lp: LPARAM) {
         crate::input::note_device(crate::input::DEVICE_KBM);
     }
     if m.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-        MOUSE_DX.fetch_add(m.lLastX as i64, Ordering::Relaxed);
-        MOUSE_DY.fetch_add(m.lLastY as i64, Ordering::Relaxed);
+        crate::input::moved(m.lLastX as i64, m.lLastY as i64);
     } else {
         // 0..65535 over the (virtual) desktop: motion in pixels.
         let virt = m.usFlags & MOUSE_VIRTUAL_DESKTOP != 0;
@@ -623,8 +622,7 @@ unsafe fn raw_input(lp: LPARAM) {
         let y = m.lLastY as i64 * h as i64 / 65535;
         let (px, py) = (ABS_X.swap(x, Ordering::Relaxed), ABS_Y.swap(y, Ordering::Relaxed));
         if px != i64::MIN {
-            MOUSE_DX.fetch_add(x - px, Ordering::Relaxed);
-            MOUSE_DY.fetch_add(y - py, Ordering::Relaxed);
+            crate::input::moved(x - px, y - py);
         }
     }
     let f = unsafe { m.Anonymous.Anonymous.usButtonFlags } as u32;
@@ -783,7 +781,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN | WM_RBUTTONDOWN if pointer_on() => {
             use crate::pcsettings::pointer::{Event, event};
             crate::input::note_device(crate::input::DEVICE_KBM);
-            event(if msg == WM_LBUTTONDOWN { Event::Left } else { Event::Right });
+            event(if msg == WM_LBUTTONDOWN { Event::Left(None) } else { Event::Right });
             if msg == WM_LBUTTONDOWN {
                 // (The button may be let go outside the window: it is told of that too.)
                 crate::pcsettings::pointer::HELD.store(true, Ordering::Relaxed);

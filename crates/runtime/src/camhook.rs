@@ -201,15 +201,6 @@ pub fn live() -> bool {
     };
     READY.load(Ordering::Acquire) && (FREE.load(Ordering::Relaxed) && lately(&LAST_MS, &LAST_FLIP) || lately(&AIM_MS, &AIM_FLIP))
 }
-/// Degrees the mouse has turned the camera since somebody asked last (f32 bits).
-static HAND: AtomicU32 = AtomicU32::new(0);
-pub fn by_hand() -> f32 {
-    f32::from_bits(HAND.swap(0, Ordering::Relaxed))
-}
-fn swings(yaw: f32, pitch: f32) {
-    let more = yaw.hypot(pitch).to_degrees();
-    let _ = HAND.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some((f32::from_bits(b) + more).to_bits()));
-}
 /// How much of the title's motion blur a view keeps (f32 bits): what the mouse turned smears no farther than the stick does at its fastest, though a hand turns the view many times as fast.
 static BLUR: AtomicU32 = AtomicU32::new(1f32.to_bits());
 /// The stick held all the way turns the camera so far in a second (degrees; measured, 4.67 rad).
@@ -351,6 +342,7 @@ pub extern "sysv64" fn stick_hook(regs: *const u64, _arg: u32) {
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let free = ctl != 0 && unsafe { ((ctl + DEVICE) as *const u8).read_volatile() } == 1 && rd32(ctx + CTX_FLAGS) & 0x200 != 0;
     FREE.store(free, Ordering::Relaxed);
+    crate::turn::FREE.store(free, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
     LAST_FLIP.store(crate::host::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     if free {
@@ -461,7 +453,6 @@ pub extern "sysv64" fn apply_hook(regs: *const u64, _arg: u32) {
     STATS[4].fetch_add(dx.unsigned_abs(), Ordering::Relaxed);
     STATS[5].fetch_add(dy.unsigned_abs(), Ordering::Relaxed);
     let (yaw_per, pitch_per) = crate::input::camera_radians_per_count(rdf(ctl + YAW_SPEED));
-    swings(dx as f32 * yaw_per, dy as f32 * pitch_per);
     let pi = std::f32::consts::PI;
     let mut yaw = rdf(ctl + YAW) + dx as f32 * yaw_per;
     yaw -= (yaw / (2.0 * pi)).round() * 2.0 * pi;
@@ -493,6 +484,7 @@ pub extern "sysv64" fn aim_hook(regs: *const u64, _arg: u32) {
         return;
     }
     AIM_MS.store(now_ms(), Ordering::Relaxed);
+    crate::turn::FREE.store(true, Ordering::Relaxed);
     AIM_FLIP.store(crate::host::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     STATS[6].fetch_add(1, Ordering::Relaxed);
     let Some((dx, dy)) = crate::input::take_camera_motion().map(as_shown) else { return };
@@ -505,7 +497,6 @@ pub extern "sysv64" fn aim_hook(regs: *const u64, _arg: u32) {
     let zoom = rdf(ctl + AIM_FOV) / rdf(ctl + AIM_FOV_BASE);
     let zoom = if zoom.is_finite() && zoom > 0.0 && zoom <= 4.0 { zoom } else { 1.0 };
     let (yaw_per, pitch_per) = crate::input::camera_radians_per_count(rdf(ctl + AIM_YAW_SPEED) * zoom);
-    swings(dx as f32 * yaw_per, dy as f32 * pitch_per);
     let pi = std::f32::consts::PI;
     let mut yaw = rdf(ctl + AIM_YAW) + dx as f32 * yaw_per;
     yaw -= (yaw / (2.0 * pi)).round() * 2.0 * pi;

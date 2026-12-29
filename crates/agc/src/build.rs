@@ -170,8 +170,18 @@ pub trait Host: Send + Sync {
     fn repeats(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _late: bool, _next: &dyn Fn() -> Option<u64>) -> Again {
         Again::No
     }
-    /// A draw of `Again::Apart`, before it is recorded.
-    fn apart(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32]) {}
+    /// A draw of `Again::Apart`, before it is recorded; `tag`: its submission's. Whether the host changed something it reads in the memory the game wrote for it.
+    fn apart(&self, _queue: u32, _regs: &Regs, _op: Op, _words: &[u32], _tag: u64) -> bool {
+        false
+    }
+    /// Without pictures in between: whether the host looks at the first queue's draws and what clears a colour target (asked at every flip); one of them, as `apart`; the frame is over.
+    fn looks(&self) -> bool {
+        false
+    }
+    fn looked_at(&self, _regs: &Regs, _op: Op, _words: &[u32], _tag: u64) -> bool {
+        false
+    }
+    fn looked_through(&self, _tag: u64) {}
     /// Where the programs that move particles note how far each goes, for the pictures after the frame (`rdna::translate::notes`: its words). None: they don't.
     fn notes(&self) -> Option<[u32; rdna::translate::notes::WORDS as usize]> {
         None
@@ -614,6 +624,8 @@ impl Walker {
             twins: crate::depths::Twins::new(gpu, host.switch("lostdepths")),
             round: 0,
             taken: 0,
+            looks: false,
+            wrote: false,
             parked: Arc::default(),
             queues: Vec::new(),
             labels: Map::default(),
@@ -699,6 +711,8 @@ struct Under {
     after: u64,
     /// All before it ended behind a barrier.
     clean: bool,
+    /// The host wrote into the game's memory for it: that is looked for once more as it goes to the card.
+    wrote: bool,
     /// Which lanes measure what textures need where it begins (`Piece::round`).
     round: u32,
     /// Its flips.
@@ -751,6 +765,9 @@ struct Walker {
     keep_due: Option<(std::path::PathBuf, u64)>,
     /// Compute programs of submissions taken and not reached yet, made by threads of their own (`look_ahead`).
     ahead: Option<mpsc::Sender<Arc<Snapshot>>>,
+    /// `Host::looks`; the command at hand made the host write (`Under::wrote`).
+    looks: bool,
+    wrote: bool,
     /// `Host::between`, for what is gone through now; the last frame, the game's submissions behind the first up to the second.
     between: bool,
     frame: (u64, u64),
@@ -998,7 +1015,7 @@ impl Walker {
             let whys: Vec<String> = u.whys.iter().map(|w| format!("{:#x}:{}:{:#x}", w.0, w.1, w.2)).collect();
             t.2 += &format!("p {} {k} {} {} {} {} | {} | {}\n", u.number, u.before, u.after, u.work, closes as u32, of.join(" "), whys.join(" "));
         }
-        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: self.taken, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark, cut: Some(std::time::Instant::now()) };
+        let p = Piece { number: u.number, queue, before: u.before, after: u.after, parts: u.parts, clean: u.clean, closes, tickets: u.tickets, news: if u.wrote { u64::MAX } else { self.taken }, round: u.round, again: again != Again::No, apart: again == Again::Apart, came, mark, cut: Some(std::time::Instant::now()) };
         if let Some(d) = self.due.as_mut().filter(|d| k == 1 && d.open && !d.numbers.is_empty()) {
             // (What came after something behind the pictures can't be waited for by them.)
             d.open = p.after < d.numbers[0];
@@ -1558,7 +1575,7 @@ impl Walker {
                     Err(why) => self.once(why, 1, &format!("render: {why}")),
                 }
                 if self.between
-                    && let Some(again) = self.repeats(i, e.op, words, &|| next_program(l, at + 1))
+                    && let Some(again) = self.repeats(i, e.op, words, &|| next_program(l, at + 1), snap.tag)
                 {
                     let came = self.queues[i].came;
                     let u = &self.under[k];
@@ -1570,6 +1587,11 @@ impl Walker {
                     }
                     let mark = if again != Again::No { self.host.mark(self.queues[i].state.id) } else { 0 };
                     self.under(k).kind = Some((again, came, mark));
+                } else if self.looks && self.queues[i].state.id == crate::tape::GRAPHICS && matches!(e.op, Op::Draw { .. } | Op::DrawIndirect { .. } | Op::Private { op: crate::tape::CLEAR_COLOR, .. }) {
+                    self.wrote = self.host.looked_at(&self.queues[i].state.regs, e.op, words, snap.tag);
+                }
+                if std::mem::take(&mut self.wrote) {
+                    self.under(k).wrote = true;
                 }
                 match self.command(i, &snap, e.op, words) {
                     Do::Next => at += 1,
@@ -1704,6 +1726,9 @@ impl Walker {
                         if self.between {
                             self.ask_pictures(snap.tag);
                         } else {
+                            if self.looks {
+                                self.host.looked_through(snap.tag);
+                            }
                             self.say_end();
                         }
                         self.next_frame();
@@ -1748,7 +1773,7 @@ impl Walker {
 
     /// Whether a command of queue `i` comes again with a picture in between (`Host::repeats`); None: it does no work, and stays with what is
     /// before it.
-    fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>) -> Option<Again> {
+    fn repeats(&mut self, i: usize, op: Op, w: &[u32], next: &dyn Fn() -> Option<u64>, tag: u64) -> Option<Again> {
         // (The graphics queue's flips themselves say where its frames end.)
         let late = self.queues[i].state.id != crate::tape::GRAPHICS && self.queues[i].came <= self.frame.1;
         let q = &mut self.queues[i];
@@ -1760,7 +1785,7 @@ impl Walker {
                     q.repeats = self.host.repeats(q.state.id, &q.state.regs, op, w, late, &|| None);
                 }
                 if q.repeats == Again::Apart {
-                    self.host.apart(q.state.id, &q.state.regs, op, w);
+                    self.wrote = self.host.apart(q.state.id, &q.state.regs, op, w, tag);
                 } else if q.repeats == Again::Yes {
                     let program = crate::draws::Stage::both(&q.state.regs).0.address;
                     if q.watched.0 != program {
@@ -1871,6 +1896,7 @@ impl Walker {
     /// A frame ended: how the next one is gone through.
     fn next_frame(&mut self) {
         self.between = self.host.between();
+        self.looks = !self.between && self.host.looks();
         if !self.between {
             self.flipping.clear();
         }

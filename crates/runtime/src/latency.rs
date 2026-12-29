@@ -83,8 +83,8 @@ struct Frame {
     came: Instant,
     at: [Option<Instant>; STEPS],
     ticket: u64,
-    /// Where its camera looks.
-    ahead: Option<[f32; 3]>,
+    /// Its camera.
+    eye: Option<crate::jitter::Cam>,
     /// The nanoseconds the card had worked by its beginning.
     card: u64,
     /// The limit's step then (ms; 0: none).
@@ -126,7 +126,7 @@ fn begun(came: Instant) {
         let mut at = [None; STEPS];
         at[Step::Begun as usize] = Some(begun);
         let mut g = FRAMES.lock();
-        g.push_back(Frame { n, came, at, ticket: 0, ahead: None, card, pace: pace() });
+        g.push_back(Frame { n, came, at, ticket: 0, eye: None, card, pace: pace() });
         while g.len() > 4096 {
             g.pop_front();
         }
@@ -447,10 +447,28 @@ pub extern "sysv64" fn over(_: *const u64, _: u32) {
 }
 
 /// The camera of the frame the render thread is at.
-pub fn viewed(ahead: [f32; 3]) {
+pub fn viewed(eye: &crate::jitter::Cam) {
     let n = HANDED.load(Relaxed);
     note(n, Step::Viewed);
-    with(n, |f| f.ahead = Some(ahead));
+    with(n, |f| f.eye = Some(*eye));
+}
+/// The camera of frame `n`.
+pub fn eye(n: u64) -> Option<crate::jitter::Cam> {
+    with(n, |f| f.eye).flatten()
+}
+
+/// How long the last frames waited from where their view was made until they were shown, and how far apart they were (seconds, both on the mean of the last few). None: too few are known.
+pub fn waits() -> Option<(f64, f64)> {
+    let n = HANDED.load(Relaxed);
+    let g = FRAMES.lock();
+    let l: Vec<(u64, Instant, Instant)> = g.iter().rev().filter(|f| f.n < n).take(40).filter_map(|f| Some((f.n, f.at[Step::Viewed as usize]?, f.at[Step::Shown as usize]?))).take(17).collect();
+    let (last, first) = (*l.first()?, *l.last()?);
+    if last.0 < first.0 + 4 || n - last.0 > 8 {
+        return None;
+    }
+    let each = last.2.saturating_duration_since(first.2).as_secs_f64() / (last.0 - first.0) as f64;
+    let waits = l.iter().take(8).map(|x| x.2.saturating_duration_since(x.1).as_secs_f64()).sum::<f64>() / l.len().min(8) as f64;
+    (each < 0.1 && waits < 0.25).then_some((waits, each))
 }
 
 /// Work comes to the renderer: whose it is.
@@ -620,14 +638,14 @@ pub fn test(times: u32, name: String) {
         for k in 0..times {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             std::thread::sleep(Duration::from_micros(120_000 + (seed >> 8) as u64 % 60_000));
-            let was = FRAMES.lock().iter().rev().find_map(|f| f.ahead);
+            let was = FRAMES.lock().iter().rev().find_map(|f| f.eye.map(|e| e.fwd));
             let at = Instant::now();
             crate::input::inject_motion(if k % 2 == 0 { 40 } else { -40 }, 0, 0);
             let Some(was) = was else { continue };
             // (The first frame that looks elsewhere, once it is shown.)
             while at.elapsed() < Duration::from_millis(400) {
                 std::thread::sleep(Duration::from_millis(2));
-                let turned = |f: &&Frame| f.at[Step::Handed as usize].is_some_and(|t| t > at) && f.ahead.is_some_and(|a| (0..3).any(|k| (a[k] - was[k]).abs() > 1e-3));
+                let turned = |f: &&Frame| f.at[Step::Handed as usize].is_some_and(|t| t > at) && f.eye.is_some_and(|a| (0..3).any(|k| (a.fwd[k] - was[k]).abs() > 1e-3));
                 let g = FRAMES.lock();
                 if let Some(t) = g.iter().rev().take(200).filter(turned).last().and_then(|f| f.at[Step::Shown as usize]) {
                     l.push(t.saturating_duration_since(at).as_secs_f64() * 1e3);
