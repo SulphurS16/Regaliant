@@ -39,6 +39,8 @@ pub fn note_texts(language: &str) -> Vec<(&'static str, String)> {
         ("PC_NOTE_FG", not("Frame Generation")),
         ("PC_NOTE_DLSS_READY", end(capitals(language, "DLSS is ready."))),
         ("PC_NOTE_DLSS_NAME", "NVIDIA DLSS".to_string()),
+        ("PC_NOTE_FSR_NAME", "AMD FSR".to_string()),
+        ("PC_NOTE_RESTART", end(say(language, dsconfig::table::RESTART))),
         ("PC_NOTE_FG_OFF", end(say(language, "It stays off for now."))),
     ]
 }
@@ -106,8 +108,8 @@ pub fn tick() {
             s.ended = Some(now);
         }
     }
-    // (A notice waits while a menu is open: the caption is the HUD's, under the menu.)
-    let waits = matches!(s.queue.first(), Some(Item::Note(..))) && crate::uistate::menu_depth().is_some_and(|d| d > 0);
+    // (A notice waits while a menu is open: the caption is the HUD's, under the menu. And until the player is in a place and that one's name has gone, which stands where it would.)
+    let waits = matches!(s.queue.first(), Some(Item::Note(..))) && (crate::uistate::menu_depth().is_some_and(|d| d > 0) || !crate::loading::settled(Duration::from_secs(8)));
     if s.current.is_none() && !s.queue.is_empty() && !waits && s.ended.is_none_or(|e| now.duration_since(e) >= GAP) {
         let item = s.queue.remove(0);
         match item {

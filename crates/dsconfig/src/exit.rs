@@ -24,12 +24,16 @@ pub const START: u32 = 0xD502;
 /// What is said of every end that has no words of its own.
 pub const FAULT: &str = "The game crashed. The logs show what happened.";
 
+/// It was ended from outside: with the Task Manager, with its console, or at the end of the session.
+pub fn outside(code: u32) -> bool {
+    matches!(code, OUTSIDE | 0xC000_013A | 0x4001_0004)
+}
+
 /// What a player is told about an end. None: a good one.
 pub fn said(code: u32) -> Option<&'static str> {
     Some(match code {
         FINE => return None,
-        // (Closed with the console, and at the end of the session.)
-        OUTSIDE | 0xC000_013A | 0x4001_0004 => "The game was closed by another program.",
+        c if outside(c) => "The game was closed by another program.",
         ARGUMENT => "The game was started the wrong way. Use the launcher.",
         FILES => "The game's files are incomplete or damaged.",
         CARD => "The graphics driver stopped responding. Updating it may help.",
@@ -45,5 +49,5 @@ pub fn said(code: u32) -> Option<&'static str> {
 
 /// The game told the player itself before it ended (or somebody ended it on purpose): nobody has to be told again.
 pub fn told(code: u32) -> bool {
-    matches!(code, FINE | OUTSIDE | FILES | CARD | MEMORY | PROCESSOR | RUNNING | EARLY | NO_CARD | 0xD500..=0xD5FF | 0xC000_013A | 0x4001_0004)
+    outside(code) || matches!(code, FINE | FILES | CARD | MEMORY | PROCESSOR | RUNNING | EARLY | NO_CARD | 0xD500..=0xD5FF)
 }

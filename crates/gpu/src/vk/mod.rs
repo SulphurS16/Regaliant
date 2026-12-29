@@ -20,7 +20,7 @@ pub use binary::{SAID_IN_PLAY, Unkept};
 pub use commands::{Commands, Pass, Submission};
 pub use commands::{IDLE_MS, KEEP_BEGUN, SHOWN_BY_FIRST};
 pub use diary::LOST_FILE;
-pub use fault::MARKS;
+pub use fault::{MARKS, WHOSE};
 pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
 pub use pages::{Grown, MOST as PAGES_MOST, Pages};
@@ -60,6 +60,7 @@ pub struct Gpu {
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
     pub(crate) stats: Option<khr::pipeline_executable_properties::Device>,
+    pub(crate) tells_code: bool,
     pub(crate) surface: khr::surface::Instance,
     /// What a window's HDR10 frames were made for; a screen that is the window's own.
     pub(crate) hdr: Option<ash::ext::hdr_metadata::Device>,
@@ -167,6 +168,8 @@ fn caches_split(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The version of whoever uses this, set before `Gpu::new`: what a driver crashed on is asked for again by another one (it may be made otherwise, or never have been the driver's fault).
+pub static VERSION: Mutex<String> = Mutex::new(String::new());
 /// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
 pub static BINARIES: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
@@ -180,6 +183,14 @@ pub trait Extras {
     fn device(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<CString>;
     /// Structures of features by their type, alive as long as the library.
     fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const std::ffi::c_void)>;
+    /// Around the one call that makes the device; `with`: the extensions it is made with, everybody's.
+    fn making(&self, _with: &[&CStr], make: &mut dyn FnMut()) {
+        make();
+    }
+    /// The card couldn't be opened with what they ask for. Whether they ask for less from now on: then the same card is tried once more before the next one gets its turn.
+    fn less(&self, _why: &str) -> bool {
+        false
+    }
 }
 pub struct Raw<'a> {
     pub instance: &'a ash::Instance,
@@ -265,7 +276,14 @@ impl Gpu {
     pub fn new(cache: &[u8], validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
         let mut first = None;
         for k in 0.. {
-            match Self::open(cache, validate, extras, k) {
+            let mut r = Self::open(cache, validate, extras, k);
+            while let Err(e) = &r
+                && extras.is_some_and(|x| x.less(e))
+            {
+                gpu_log!(1, "{e}");
+                r = Self::open(cache, validate, extras, k);
+            }
+            match r {
                 Ok(Some(g)) => return Ok(g),
                 Ok(None) => break,
                 // (No fault of the card's: Vulkan itself isn't there.)
@@ -297,7 +315,8 @@ impl Gpu {
             let labels = has(ash::ext::debug_utils::NAME) && (validate || std::env::var("GPU_LABELS").is_ok_and(|v| v != "0"));
             let debug = has(ash::ext::debug_utils::NAME) && validate;
             // (Test runs that leave marks keep a diary too: which object each address belongs to, by the driver's own word.)
-            let diary = fault::MARKS.load(Relaxed) != 0 && has(ash::ext::debug_utils::NAME) && !without("diary");
+            // (After a lost device the game asks for this too, `WHOSE`.)
+            let diary = (fault::MARKS.load(Relaxed) != 0 || fault::WHOSE.load(Relaxed)) && has(ash::ext::debug_utils::NAME) && !without("diary");
             if labels || diary {
                 exts.push(ash::ext::debug_utils::NAME.as_ptr());
             }
@@ -554,6 +573,8 @@ impl Gpu {
                 reconverge: f_meet.on != 0,
                 nan_widths: p_float.shader_signed_zero_inf_nan_preserve_float16 | p_float.shader_signed_zero_inf_nan_preserve_float32 << 1 | p_float.shader_signed_zero_inf_nan_preserve_float64 << 2,
                 lanes_seen: vendor == 0x10DE && (0x1E00..0x2B80).contains(&device) && !without("lanes"),
+                // (Its newer drivers, for the RX 7000 and later, say LLPC there. `GPU_WITH=one_step`: tried on another card.)
+                one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || std::env::var("GPU_WITH").is_ok_and(|v| v.split(',').any(|w| w == "one_step")),
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
@@ -711,8 +732,9 @@ impl Gpu {
                     info.p_next = w as *const Switch as *const _;
                 }
             }
-            // (`GPU_STATS=1`: the driver says how large each program came out, `Pipeline::stats`; nothing comes from a store then.)
-            let stats = dhas(khr::pipeline_executable_properties::NAME) && std::env::var("GPU_STATS").is_ok_and(|v| v == "1");
+            // (`GPU_STATS=1`: the driver says how large each program came out, `Pipeline::stats`; nothing comes from a store then. `code`: what it made of it too, `Pipeline::code`.)
+            let tells_code = std::env::var("GPU_STATS").is_ok_and(|v| v == "code");
+            let stats = dhas(khr::pipeline_executable_properties::NAME) && (tells_code || std::env::var("GPU_STATS").is_ok_and(|v| v == "1"));
             let mut w_stats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
             if stats {
                 names.push(khr::pipeline_executable_properties::NAME.as_ptr());
@@ -767,7 +789,7 @@ impl Gpu {
                 names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
                 info = info.push_next(&mut w_binding);
             }
-            diary::ON.store(diary, Relaxed);
+            diary::ON.store(diary && fault::MARKS.load(Relaxed) != 0, Relaxed);
             let mark = match fault::MARKS.load(Relaxed) {
                 0 => None,
                 2 => Some((2, ash::nv::device_diagnostic_checkpoints::NAME)),
@@ -787,13 +809,19 @@ impl Gpu {
                 info = info.push_next(&mut w_mutable);
             }
             let info = info.enabled_extension_names(&names);
-            let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
+            let mut made = None;
+            let mut make = || made = Some(instance.create_device(pdev, &info, None));
+            match extras {
+                Some(x) => x.making(&names.iter().map(|&p| CStr::from_ptr(p)).collect::<Vec<_>>(), &mut make),
+                None => make(),
+            }
+            let dev = made.ok_or("device: it wasn't asked for")?.map_err(|e| format!("device: {e}"))?;
             let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
             let queue = families.map(|f| if offline { vk::Queue::null() } else { dev.get_device_queue(f, 0) });
             let shows = shows.then(|| Mutex::new(dev.get_device_queue(family, 1)));
             let binds = binds.map(|(f, n)| Mutex::new(dev.get_device_queue(f, n)));
             let binaries = if keep && !stats { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
-            let guard = crate::guard::Guard::new(BINARIES.lock().clone(), &caps.driver.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>());
+            let guard = crate::guard::Guard::new(BINARIES.lock().clone(), &format!("{} {}", caps.driver, VERSION.lock()).trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>());
             let cold = std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
             let apart = BINARIES.lock().clone().filter(|_| binaries.is_none() && !stats && !cold).map(|p| binary::Apart::new(&dev, &p, &identity));
             if let Some((n, bytes)) = binaries.as_ref().map(|b| b.held()).or(apart.as_ref().map(|b| b.held())) {
@@ -843,6 +871,7 @@ impl Gpu {
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 stats: stats.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev)),
+                tells_code,
                 surface: khr::surface::Instance::new(&entry, &instance),
                 hdr: hdr.then(|| ash::ext::hdr_metadata::Device::new(&instance, &dev)),
                 alone: alone.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &dev)),

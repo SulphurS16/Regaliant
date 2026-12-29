@@ -400,6 +400,8 @@ Not Now	ไม่ใช่ตอนนี้
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS ต้องใช้ไฟล์จาก NVIDIA ดาวน์โหลดเลยหรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
 Downloading DLSS, {} %	กำลังดาวน์โหลด DLSS, {} %
 DLSS is ready.	DLSS พร้อมใช้งานแล้ว
+{} couldn't start. Try it again at the next start?	เริ่ม {} ไม่ได้ ลองอีกครั้งเมื่อเปิดเกมครั้งหน้าหรือไม่
+DLSS couldn't start. Choose it again to try it once more.	เริ่ม DLSS ไม่ได้ เลือกอีกครั้งเพื่อลองใหม่
 The file can't be saved. {}	บันทึกไฟล์ไม่ได้ {}
 Settings and saves were carried over from {}.	นำการตั้งค่าและไฟล์เซฟมาจาก {} แล้ว
 Some settings or saves weren't carried over. {}	นำการตั้งค่าหรือไฟล์เซฟบางส่วนมาไม่ได้ {}

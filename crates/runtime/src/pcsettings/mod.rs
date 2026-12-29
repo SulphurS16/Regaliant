@@ -243,13 +243,13 @@ pub const GEOMETRY_DETAIL: [Option<(f32, f32, f32)>; 6] =
 /// Shadow Quality's points a side of each of the sun's shadow maps, by its numbers (the title's own 1024).
 pub const SHADOW_SIZES: [u32; 4] = [1024, 512, 2048, 4096];
 
-/// So many frames a second at most: 60 the title's own way, 0 as the display shows them, `u32::MAX` none. `aside`: it doesn't hold now.
+/// So many frames a second at most: 60 the title's own way, 0 as the display shows them, `u32::MAX` none. `aside`: the engine's frames needn't keep to it now, only what the window gets of them.
 fn set_limit(fps: u32, aside: bool) {
     let now = if aside { u32::MAX } else { fps };
     crate::host::tune::set_default("frame_cap", if now == 60 || now == u32::MAX { 0 } else { now as u64 });
     crate::host::tune::set_default("uncapped", (now == 0 || now > 60) as u64);
     crate::render::present::beyond(fps == u32::MAX);
-    crate::render::present::hurry(aside);
+    crate::render::present::hurry(aside, fps);
 }
 /// The player's limit in frames a second (0: the display's rate, `u32::MAX`: none).
 fn limit_set() -> u32 {
@@ -448,18 +448,29 @@ pub const XESS: u32 = 4;
 
 /// Whether an upscaler can run here, by its code (0: none is asked for).
 fn runs(code: u32) -> bool {
-    let offers = |m: &str| crate::render::upscale::offers(crate::render::chosen::Kind::parse(m));
-    match code {
-        DLSS => offers("dlss"),
-        FSR => offers("fsr"),
-        XESS => offers("xess"),
-        _ => true,
-    }
+    code < DLSS || crate::render::upscale::offers(upscaler(code))
 }
-/// Upscaling's list: none, and each maker's that can run here (codes and names). DLSS stands there on every card that can do it, with NVIDIA's file for it or without: whoever chooses it then is asked whether to
-/// fetch that (`crate::fetch`).
+/// The upscaler of a code.
+pub fn upscaler(code: u32) -> crate::render::chosen::Kind {
+    crate::render::chosen::Kind::parse(match code {
+        DLSS => "dlss",
+        FSR => "fsr",
+        XESS => "xess",
+        _ => "",
+    })
+}
+/// The one the player's settings have.
+pub fn upscaler_set() -> Option<crate::render::chosen::Kind> {
+    store::value("Setting_PC_Upscaling").filter(|c| *c >= DLSS).map(upscaler)
+}
+/// Why the upscaler of a code can't be had, where somebody can do something about it.
+pub fn upscaler_lack(code: u32) -> Option<crate::render::upscale::Lack> {
+    crate::render::upscale::lack(upscaler(code))
+}
+/// Upscaling's list: none, and each maker's that can run here (codes and names). DLSS stands there on every card that can do it, with NVIDIA's file for it or without, and so does one that didn't start: whoever
+/// chooses it then is told, and asked what to do about it (`crate::fetch`).
 pub fn upscalers() -> Vec<(u32, &'static str)> {
-    let l: Vec<(u32, &'static str)> = table::UPSCALERS.into_iter().filter(|(c, _)| runs(*c) || *c == DLSS && crate::render::upscale::lacks_the_file()).collect();
+    let l: Vec<(u32, &'static str)> = table::UPSCALERS.into_iter().filter(|(c, _)| runs(*c) || upscaler_lack(*c).is_some()).collect();
     if crate::render::gpu().is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::info!("pc settings: Upscaling offers {}", l.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", ")));

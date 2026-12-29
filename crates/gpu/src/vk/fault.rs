@@ -26,6 +26,8 @@ pub(crate) struct Fault {
 /// devices with `VK_AMD_buffer_marker`, NVIDIA's too). Set before the device is made. 0: none. 2: NVIDIA's checkpoints in their place, as until 2026-12-26: all six runs that were lost with a
 /// write to address 0 had them, in recordings that are sent more than once, and they told nothing afterwards (to try whether they are the cause).
 pub static MARKS: AtomicU32 = AtomicU32::new(0);
+/// Which object each address belongs to is written down by the driver's own word, set before `Gpu::new` (with `MARKS` always): it costs next to nothing, and a lost device's address has a name.
+pub static WHOSE: AtomicBool = AtomicBool::new(false);
 
 /// How far apart a queue's marks are.
 const APART: u64 = 64;
@@ -120,7 +122,7 @@ impl Gpu {
             let _ = get(self.dev.handle(), &mut n, &mut info);
             gpu_log!(2, "the device is lost: {}", std::ffi::CStr::from_ptr(info.description.as_ptr()).to_string_lossy());
             for a in at.iter().take(n.address_info_count as usize) {
-                gpu_log!(2, "  {:?} at {:#x} (to {:#x}): {}", a.address_type, a.reported_address, a.address_precision, self.fault.what(a.reported_address));
+                gpu_log!(2, "  {:?} at {:#x} (to {:#x}): {}{}", a.address_type, a.reported_address, a.address_precision, self.fault.what(a.reported_address), super::diary::whose(a.reported_address).map_or(String::new(), |w| format!("; the driver's {w}")));
             }
             for v in own.iter().take(n.vendor_info_count as usize) {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);

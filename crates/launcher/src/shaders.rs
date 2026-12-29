@@ -109,6 +109,8 @@ pub fn make(p: &Paths, far: &dyn Fn(f32), stop: &AtomicBool) -> Result<i32, Stri
             if since.elapsed() > PATIENCE {
                 let _ = child.kill();
                 let _ = child.wait();
+                // (What it was at just then isn't what ended it.)
+                p.trials().stopped();
                 break STOPPED;
             }
         }

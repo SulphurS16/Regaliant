@@ -9,6 +9,19 @@
   game started all the same and crashed later.
 - A frame rate limit counts the added frames on every screen now. In 0.3.0 a limit of 60 could show
   up to 120 with Frames In Between or Frame Generation.
+- The picture has its blue back on RX 5000 and 6000 cards. It was yellow, green or purple there,
+  because AMD's driver dropped a part of the game's last pass (issues #79 and #80). Not yet seen on
+  such a card.
+- DLSS has the room in memory again that it lacked in 0.3.0 on some PCs with an RTX 50 card (issue
+  #84). Not yet seen on such a PC.
+- FSR and XeSS stay when DLSS can't start. DLSS stays in the list too, the game and the launcher say
+  that it couldn't start, and choosing it again tries it again.
+- DLSS's file has a second way to download when the first one fails.
+- A limit of 60 gives 60 in the game's Visual Mode Cinematic too. It was 30 there.
+- A loading screen shows no more frames than your limit, and loading stays as quick.
+- Closing the game while it starts no longer counts as a crash, and neither does stopping the
+  preparation of the shaders.
+- Shaders you prepared for 0.3.0 stay good. RX 5000 and 6000 cards need them prepared once more.
 - When another program such as RivaTuner limits the frames, the game keeps to that limit and stays
   smooth. Before, it stuttered. Not yet tested with RivaTuner itself.
 - Frame Generation always comes on when you turn it on. Before, it sometimes stayed off until you

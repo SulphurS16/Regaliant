@@ -323,21 +323,23 @@ fn vblank_thread() {
         if loose.is_none() {
             seat = None;
         }
-        // The frame limit off the grid: the least time between flips (the title's flip rate
-        // and `tune frame_cap` count there as on the timer's grid).
+        // The frame limit off the grid: the least time between flips. The player's limit alone: the
+        // title's own wish for every second vblank, 30 frames a second, comes with its Visual Mode
+        // Cinematic, because the console can't do more in it (`Port::flip_rate`). Until 0.3.0 it
+        // counted beside a limit of 60, which gave 30 there (a player's log, 2026-12-29).
         // (The limit is what the player sees (the owner, 2026-12-28): the engine's frames have their share of it, with those between them and the generated ones. Until then those came on top: a limit of 60
         // showed 120.)
         let share = crate::render::between::shown_for_each();
-        let limit_gap = |flip_rate: u32| -> Duration {
+        let limit_gap = {
             let cap = crate::host::tune::frame_cap();
-            // (Sixty is the title's own rate, with no cap beside it.)
-            let least = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { base * share };
-            let own = if uncapped {
-                // (A limit above the title's own, 90 frames a second and more, the display's rate, or none. With none nothing is held back: until 2026-12-28 a generated picture beside each frame held
-                // them at half the display's rate, 30 a second on a display of 60 Hz.)
-                if cap > 0 { least } else { crate::render::between::least_apart() }
+            let own = if cap > 0 {
+                Duration::from_secs_f64(share as f64 / cap as f64)
+            } else if uncapped {
+                // (The display's rate, or no limit. With none nothing is held back: until 2026-12-28 a generated picture beside each frame held them at half the display's rate, 30 a second on a display of 60 Hz.)
+                crate::render::between::least_apart()
             } else {
-                (base * (flip_rate + 1)).max(least)
+                // (Sixty is the title's own rate, with no cap beside it.)
+                base * share
             };
             // (One from outside counts every picture, as the player's own does.)
             outside.map_or(own, |each| own.max(each * share))
@@ -370,8 +372,8 @@ fn vblank_thread() {
             // Off the grid: a flip that waits ready is shown at its place on the limit's line
             // (now, when that has passed); with none ready the thread sleeps to its next
             // vblank or until one becomes ready (`FLIP_READY`).
-            let (ready, gap) = PORT.lock().as_ref().map_or((false, Duration::ZERO), |p| (p.pending.front().is_some_and(|f| f.ready), limit_gap(p.flip_rate)));
-            let line = place(last_flip, gap);
+            let ready = PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
+            let line = place(last_flip, limit_gap);
             if ready {
                 let wake = next.min(line);
                 if wake > now {
@@ -419,14 +421,9 @@ fn vblank_thread() {
                 p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
             }
             let cap = crate::host::tune::frame_cap();
-            // The frame limit in frames a second (None: uncapped): the title's own flip rate
-            // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
-            let limit_fps: Option<f64> = if uncapped {
-                (cap > 0).then(|| cap as f64 / share as f64)
-            } else {
-                let hz = |frames: u32| 1.0 / (base * frames).as_secs_f64();
-                Some(hz(p.flip_rate + 1).min(if cap > 0 { cap as f64 / share as f64 } else { hz(share) }))
-            };
+            // The frame limit in frames a second (None: uncapped): `tune frame_cap`, or the title's
+            // own 59.94 where that is the limit.
+            let limit_fps: Option<f64> = if cap > 0 { Some(cap as f64 / share as f64) } else { (!uncapped).then(|| 1.0 / (base * share).as_secs_f64()) };
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
             let (interval, pace): (u64, Duration) = match locked {
                 Some(display) if grid => {
@@ -448,7 +445,7 @@ fn vblank_thread() {
                         }
                     }
                 }
-                _ if !grid => (1, limit_gap(p.flip_rate)),
+                _ if !grid => (1, limit_gap),
                 _ => {
                     // The thread's own timer: the title's flip rate in its vblanks, and under
                     // a frame cap the whole number of them that keeps under it.

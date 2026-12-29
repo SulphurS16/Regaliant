@@ -131,8 +131,37 @@ pub static V_SYNC: AtomicU32 = AtomicU32::new(0);
 /// A place loads, step by step with every frame: no frame waits for the window, those it has no image for aren't shown. The way the window's pictures are shown stays, though: until 2026-12-26 it went
 /// over to the newest at each refresh and back for every load, a new swapchain each time, and the game stood still for a fifth to a quarter of a second as the new place came into view.
 static HURRY: AtomicBool = AtomicBool::new(false);
-pub fn hurry(on: bool) {
+/// How many pictures a second the window gets at the most meanwhile: the player's limit, 0 the display's rate, `u32::MAX` none.
+static HURRIED: AtomicU32 = AtomicU32::new(u32::MAX);
+pub fn hurry(on: bool, limit: u32) {
+    HURRIED.store(limit, Relaxed);
     HURRY.store(on, Relaxed);
+}
+
+/// Whether the engine's next frame is to be seen while a place loads. The frames come as fast as they can then, for the loading goes on with each, but the player's limit still says how many are shown (the owner,
+/// 2026-12-29): the others aren't drawn into the window. On a line of exact steps, so that as many come as the limit allows whatever the frames' own pace is.
+fn seen_while_loading(now: Instant) -> bool {
+    static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+    if !HURRY.load(Relaxed) {
+        return true;
+    }
+    let rate = match HURRIED.load(Relaxed) {
+        u32::MAX => None,
+        0 => super::between::display(),
+        n => Some(n as f64),
+    };
+    let Some(rate) = rate else { return true };
+    next_of(&mut DUE.lock(), now, Duration::from_secs_f64(super::generate::share() as f64 / rate))
+}
+/// Whether something that may come every `step` at the most comes `now`; `due`: when it may next.
+fn next_of(due: &mut Option<Instant>, now: Instant, step: Duration) -> bool {
+    let d = due.unwrap_or(now);
+    if now < d {
+        return false;
+    }
+    // (One that came late has the next come sooner, but no more is made up for: frames that come unevenly would lose their turn otherwise, 42 of 59 seen where 60 may be.)
+    *due = Some((d + step).max(now));
+    true
 }
 
 /// How the frames are to be shown now; `hdr`: the game draws for an HDR10 display.
@@ -548,7 +577,7 @@ pub fn draw(index: i32) -> Option<(agc::build::Shown, u64)> {
 
 fn drawn(index: i32, between: bool) -> Option<(agc::build::Shown, u64)> {
     // (A test, `rendernull`: nothing is drawn, so the window stands still. It had shown the last pictures by turns for as long, which looks like a camera that jerks in one place.)
-    if agc::build::NULL.load(Relaxed) {
+    if agc::build::NULL.load(Relaxed) || !between && !seen_while_loading(Instant::now()) {
         return None;
     }
     let mut g = WINDOW.try_lock_for(Duration::from_millis(1))?;
@@ -1082,4 +1111,26 @@ pub fn status() -> String {
         COUNTS[0].load(Relaxed),
         COUNTS[1].load(Relaxed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of the frames that come every `each` for two seconds are seen at a limit of 60, and the most of them within any one second.
+    fn seen(each: f64) -> (usize, usize) {
+        let (from, mut due) = (Instant::now(), None);
+        let l: Vec<f64> = (0..(2.0 / each) as usize).map(|k| k as f64 * each).filter(|t| next_of(&mut due, from + Duration::from_secs_f64(*t), Duration::from_secs_f64(1.0 / 60.0))).collect();
+        (l.len(), l.iter().map(|a| l.iter().filter(|b| (*a..*a + 1.0).contains(*b)).count()).max().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_loading_screen_shows_as_many_as_the_limit_and_no_more() {
+        for each in [0.0011, 0.0043, 0.0077, 0.0109, 0.0151] {
+            let (all, most) = seen(each);
+            assert!((118..=121).contains(&all) && most <= 61, "{each}: {all}, {most} in a second");
+        }
+        // (Slower than the limit: every one of them.)
+        assert_eq!(seen(0.02).0, 100);
+    }
 }

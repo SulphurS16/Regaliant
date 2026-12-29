@@ -59,6 +59,21 @@ pub(crate) fn step(pool: vk::CommandPool, what: Step, n: u64) {
     }
 }
 
+/// Whose the address `a` is or was, by the driver's own word. None: it never said.
+pub(crate) fn whose(a: u64) -> Option<String> {
+    let ms = |t: u64| now().saturating_sub(t) as f64 / 1e3;
+    let of = |b: &Bound| format!("{:?} {:#x} of {} bytes{}, there since {:.0} ms before", vk::ObjectType::from_raw(b.kind), b.handle, b.size, if b.hidden { " (its own)" } else { "" }, ms(b.since));
+    let l = BOUND.lock();
+    if let Some((_, b)) = l.range(..=a).rev().take(64).find(|(from, b)| a < **from + b.size) {
+        return Some(of(b));
+    }
+    // (Else what lies nearest before it, and what lay there last.)
+    if let Some((_, b, to)) = UNBOUND.lock().iter().rev().find(|(from, b, _)| (*from..*from + b.size).contains(&a)) {
+        return Some(format!("{}, gone {:.0} ms before", of(b), ms(*to)));
+    }
+    (!l.is_empty()).then(|| format!("nothing: {} stretches are there, {}", l.len(), l.range(..=a).next_back().map_or("none before it".into(), |(from, b)| format!("the last before it ends {} bytes earlier, {}", a - from - b.size, of(b)))))
+}
+
 /// The driver says that a stretch of addresses is some object's from now on, or no more.
 pub(crate) unsafe extern "system" fn on_binding(_sev: vk::DebugUtilsMessageSeverityFlagsEXT, _ty: vk::DebugUtilsMessageTypeFlagsEXT, d: *const vk::DebugUtilsMessengerCallbackDataEXT, _u: *mut std::ffi::c_void) -> vk::Bool32 {
     // SAFETY: the driver's message, valid during the call; what hangs on it is told by its kind.

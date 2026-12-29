@@ -22,6 +22,8 @@ The launcher's first page offers all of the game's languages for its texts, its 
 
 DLSS needs a file from NVIDIA. When you choose DLSS, the port offers to download it, once you accept NVIDIA's license. Later versions of the port find it too.
 
+If DLSS can't start, FSR takes its place and DLSS stays in the list. Choose it again to try it once more.
+
 HDR, Motion Blur, Film Grain and the volumes are on the game's own pages.
 
 ## Saves

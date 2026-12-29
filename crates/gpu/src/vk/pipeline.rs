@@ -60,6 +60,26 @@ impl Pipeline {
         }
         out.join("; ")
     }
+
+    /// What the driver made of it as it tells it (`GPU_STATS=code`: AMD's its programs' instructions): each representation's name and text.
+    pub fn code(&self) -> Vec<(String, String)> {
+        let Some(d) = &self.gpu.stats else { return Vec::new() };
+        let mut out = Vec::new();
+        // SAFETY: a pipeline made with its representations kept; each is asked for its size, then for so many bytes.
+        unsafe {
+            for (i, x) in d.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(self.raw)).unwrap_or_default().iter().enumerate() {
+                let name = x.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                let of = vk::PipelineExecutableInfoKHR::default().pipeline(self.raw).executable_index(i as u32);
+                let mut l = d.get_pipeline_executable_internal_representations(&of).unwrap_or_default();
+                let mut data: Vec<Vec<u8>> = l.iter().map(|r| vec![0u8; r.data_size]).collect();
+                l.iter_mut().zip(&mut data).for_each(|(r, b)| r.p_data = b.as_mut_ptr() as *mut _);
+                let mut n = l.len() as u32;
+                let _ = (d.fp().get_pipeline_executable_internal_representations_khr)(d.device(), &of, &mut n, l.as_mut_ptr());
+                out.extend(l.iter().zip(data).map(|(r, b)| (format!("{name}: {}", r.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()), String::from_utf8_lossy(&b).trim_end_matches('\0').to_string())));
+            }
+        }
+        out
+    }
 }
 
 /// A part of pipelines, made before what it is joined with is known (`Caps::parts`).
@@ -189,7 +209,7 @@ impl Gpu {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
             if self.stats.is_some() {
-                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | if self.tells_code { vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR } else { vk::PipelineCreateFlags::empty() };
             }
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
             if extra != 0 {
@@ -382,7 +402,7 @@ impl Gpu {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
             if self.stats.is_some() {
-                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+                i.flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | if self.tells_code { vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR } else { vk::PipelineCreateFlags::empty() };
             }
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
             if extra != 0 {

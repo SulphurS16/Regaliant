@@ -334,6 +334,14 @@ fn readme_version(dir: &Path) -> Option<(u32, u32, u32)> {
 /// Downloads `url` (`size` bytes) into `part`, going on from what an earlier try left there when
 /// the server sends that range (and starting again when it sends the whole).
 pub(crate) fn download(url: &str, part: &Path, size: u64, far: &dyn Fn(f32)) -> Result<(), Failed> {
+    download_as(url, "application/octet-stream", part, size, far)
+}
+/// Whether a download failed on its way here, so that another try may go on.
+pub(crate) fn stopped(f: &Failed) -> bool {
+    f.0 == STOPPED
+}
+/// `accept`: what the server is asked to send it as.
+pub(crate) fn download_as(url: &str, accept: &str, part: &Path, size: u64, far: &dyn Fn(f32)) -> Result<(), Failed> {
     let io = |e: std::io::Error| format!("the download, {e}");
     // (Written nowhere: the disk's fault, not the line's.)
     let full = std::cell::Cell::new(false);
@@ -352,7 +360,7 @@ pub(crate) fn download(url: &str, part: &Path, size: u64, far: &dyn Fn(f32)) -> 
         let from = have;
         let mut first = true;
         let mut shown = -1.0f32;
-        let status = http::get(url, from, "application/octet-stream", &mut |a, b| {
+        let status = http::get(url, from, accept, &mut |a, b| {
             if first {
                 first = false;
                 if a.status == 200 && have > 0 {

@@ -13,8 +13,8 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     TELL_WAITS, WAITS, WINDOW_TRY,
-    IDLE_MS, KEEP_BEGUN, LOST_FILE, SHOWN_BY_FIRST, MARKS, PAGES_MOST,
-    BINARIES, SAID_IN_PLAY, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
+    IDLE_MS, KEEP_BEGUN, LOST_FILE, SHOWN_BY_FIRST, MARKS, WHOSE, PAGES_MOST,
+    BINARIES, VERSION, SAID_IN_PLAY, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
 /// How many threads the processor runs at once for this program: fewer than it has where the player, or a test, keeps the program to some of them.
@@ -90,6 +90,8 @@ pub struct Caps {
     /// The driver brings lanes together and treats those that are off, and NaNs, as the translated programs expect without being asked:
     /// seen on NVIDIA's from Turing to the RTX 40 series.
     pub lanes_seen: bool,
+    /// AMD's older compiler makes the programs, that of its Windows drivers for the RX 5000 and 6000 and the cards before: it loses one of two subtractions (`rdna::translate::Spec::one_step`).
+    pub one_step: bool,
     /// Bytes of group memory of a compute program.
     pub group_memory: u32,
     /// What the address and size of the process's own memory must be multiples of for `Gpu::import`; 0: it can't.

@@ -25,6 +25,13 @@ pub fn busy() -> bool {
     ON.load(Relaxed)
 }
 
+/// When the last place was there.
+static THERE: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+/// Whether the player has been in a place for so long.
+pub fn settled(long: std::time::Duration) -> bool {
+    !busy() && THERE.lock().is_some_and(|t| t.elapsed() >= long)
+}
+
 /// Looked at once a frame, by the game's own thread that steps it.
 pub fn frame() {
     static SINCE: parking_lot::Mutex<Option<(Instant, u32, [u64; 9])>> = parking_lot::Mutex::new(None);
@@ -50,6 +57,7 @@ pub fn frame() {
         *g = Some((Instant::now(), 0, files()));
     } else if let Some((since, n, was)) = g.take() {
         let ms = since.elapsed().as_millis() as u64;
+        *THERE.lock() = Some(Instant::now());
         DONE[0].fetch_add(1, Relaxed);
         DONE[1].fetch_add(ms, Relaxed);
         let now: [u64; 9] = files();

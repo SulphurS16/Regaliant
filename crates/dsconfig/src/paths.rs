@@ -312,6 +312,11 @@ impl Paths {
         self.upscaler_folders().into_iter().map(|d| d.join(name)).find(|p| p.is_file())
     }
 
+    /// What is known of the upscalers' starts, kept with the shaders made for this card (`trials`).
+    pub fn trials(&self) -> crate::trials::Trials {
+        crate::trials::Trials::at(self.shaders().join("made"))
+    }
+
     /// How far the preparation of the game's shaders is, while it runs (`regaliant.exe --prepare`); the same name ending in `.stop`
     /// asks it to stop.
     pub fn shader_progress(&self) -> PathBuf {

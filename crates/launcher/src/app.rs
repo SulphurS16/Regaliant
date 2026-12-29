@@ -153,6 +153,8 @@ pub struct App {
     stamps: Vec<Option<SystemTime>>,
     /// The settings are there and can't be read now: nothing is written over them.
     unread: bool,
+    /// DLSS couldn't start the last time (`dsconfig::trials`).
+    no_dlss: bool,
     monitors: Vec<Monitor>,
     choice: Choice,
     /// The chosen screen's resolutions and rates.
@@ -221,7 +223,7 @@ impl App {
     /// `carried`: what was taken over from the version before.
     pub fn new(paths: Paths, carried: Carried, own: PathBuf, work: Work) -> App {
         let mut a = App {
-            launch: Launch::load(&paths), own, settings: Settings::default(), stamps: Vec::new(), unread: false, monitors: Vec::new(), choice: Choice::default(), resolutions: Vec::new(), rates: Vec::new(),
+            launch: Launch::load(&paths), own, settings: Settings::default(), stamps: Vec::new(), unread: false, no_dlss: false, monitors: Vec::new(), choice: Choice::default(), resolutions: Vec::new(), rates: Vec::new(),
             sound: sys::audio_devices(), device: String::new(), layout: Layout::read(bindings::default_text()).expect("the default keys"), layout_text: String::new(), tab: GAME, turned: false, chosen: None, game: None,
             wrong: None, other: false, files: Files::Unknown, without: false, prepares: None, answer: None, card: Card::Unknown, preparing: None, since: (Instant::now(), 0.0), halt: None, tries: 0, pressed: None, languages: Default::default(), kept: [0; 3], running: false, job: None, closes: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), imported: String::new(), offer: None, ready: None,
             earlier: None, catching: None, work, acts: Vec::new(), paths,
@@ -385,6 +387,7 @@ impl App {
             self.stamps = stamps;
         }
         self.backups = saves::backups(&self.save_folder());
+        self.no_dlss = self.paths.trials().lacked("Dlss");
         self.kept = dsconfig::saves::languages(&self.save_folder()).map(|l| l.and_then(|c| table::language_called(&c)).map_or(0, |l| l.number));
         self.speak();
     }
@@ -555,6 +558,8 @@ impl App {
     /// All that play needs is there. That is only said, and answers the question whether to play without it: the game starts when the player presses Play, never by itself (the owner, 2026-12-28).
     fn is_prepared(&mut self, c: Card) {
         (self.card, self.preparing, self.halt) = (c, None, None);
+        // (The preparation opens the card as the game does.)
+        self.no_dlss = self.paths.trials().lacked("Dlss");
         if self.ask.as_ref().is_some_and(|a| a.then == Then::PlayAnyway) {
             self.ask = None;
         }
@@ -713,6 +718,8 @@ impl App {
                     // (Whoever fetched it had chosen it.)
                     Ok(()) => {
                         log(&self.paths, "DLSS: downloaded and checked");
+                        self.paths.trials().again("Dlss");
+                        self.no_dlss = false;
                         self.settings.set("Upscaling", dlss::CODE as f32);
                         self.write();
                         self.say("DLSS is ready.");
@@ -769,6 +776,10 @@ impl App {
         self.check();
         self.status = Default::default();
         log(&self.paths, &format!("the game ended, {code:#x}"));
+        // (Whatever it was at when somebody ended it isn't what ended it.)
+        if exit::outside(code) {
+            self.paths.trials().stopped();
+        }
         let Some(said) = exit::said(code) else {
             // (The version before this one is no longer needed.)
             update::played(&self.paths);
@@ -1127,6 +1138,14 @@ impl App {
             }
             // (NVIDIA's file for it isn't here: it is offered right away, and DLSS is chosen once it is.)
             Kind::Upscaling if value as u32 == dlss::CODE && self.lacks_dlss() => self.pressed("dlss"),
+            Kind::Upscaling if value as u32 == dlss::CODE && self.no_dlss => {
+                // (The next start tries it as if nothing had been.)
+                log(&self.paths, "DLSS: it is tried again at the next start");
+                self.paths.trials().again("Dlss");
+                self.no_dlss = false;
+                self.settings.set(id, value);
+                self.write();
+            }
             Kind::Language(_) => {
                 // (What the game had kept goes along: from here on these three say it.)
                 let now = table::FIRST.map(|f| self.language(f));
@@ -1470,7 +1489,12 @@ impl App {
     /// A setting: a tick, or its name and what it is set to. What does nothing as things are is grey, and says why.
     fn row(&mut self, ui: &mut Ui, y: f32, key: &'static str) {
         let Some(d) = table::def(key) else { return };
-        let (help, name) = (d.help(t), t(d.label));
+        let (mut help, name) = (d.help(t), t(d.label));
+        // (DLSS couldn't start lately: said here, and choosing it again is another try.)
+        ui.again = key == "Upscaling" && self.no_dlss && dlss::rtx();
+        if ui.again {
+            help = t("DLSS couldn't start. Choose it again to try it once more.");
+        }
         ui.off = self.idle(key);
         let Some(l) = self.list(key, d.kind) else {
             if let Some(on) = ui.check(id(key), (LEFT, y + 1.0, 540.0, 22.0), &name, self.settings.get(key) == 1, &help) {
@@ -1481,7 +1505,10 @@ impl App {
             return;
         };
         ui.label((LEFT, y, LIST.0 - LEFT - 8.0, 23.0), &name, TEXT);
-        if let Some(i) = ui.combo(id(key), (LIST.0, y, LIST.1, 26.0), &l.names, l.now, &help) {
+        let picked = ui.combo(id(key), (LIST.0, y, LIST.1, 26.0), &l.names, l.now, &help);
+        // (Another one chosen again is nothing new.)
+        let again = std::mem::take(&mut ui.again) && picked.is_some_and(|i| l.values[i] as u32 == dlss::CODE);
+        if let Some(i) = picked.filter(|i| *i != l.now || again) {
             self.custom_rate = key == LIMIT && l.values[i] as u32 == OWN_RATE;
             if !self.custom_rate {
                 self.pick(key, d.kind, i, l.values[i]);

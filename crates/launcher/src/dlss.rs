@@ -14,10 +14,18 @@ pub const FILE: &str = "nvngx_dlss.dll";
 /// Frame generation's.
 pub const FG_FILE: &str = "nvngx_dlssg.dll";
 
-/// One of NVIDIA's files: its name, its place in NVIDIA's repository on GitHub, its size and SHA-256.
+/// Where NVIDIA's repository on GitHub gives its files, before and behind their names, and what as: GitHub's servers for files, and its interface for programs. Some lines reach only one of them (a player's download
+/// failed, GitHub issue 84), and the files are checked wherever they come from.
+const PLACES: [(&str, &str, &str); 2] = [
+    ("https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/", "", "application/octet-stream"),
+    ("https://api.github.com/repos/NVIDIA/DLSS/contents/lib/Windows_x86_64/rel/", "?ref=v310.9.16", "application/vnd.github.raw+json"),
+];
+/// So often a file is tried at the most, by each way in turn, each time from where the last one stopped.
+const TRIES: usize = 4;
+
+/// One of NVIDIA's files: its name, its size and SHA-256.
 struct NvFile {
     name: &'static str,
-    url: &'static str,
     size: u64,
     sha256: &'static str,
 }
@@ -25,13 +33,11 @@ struct NvFile {
 const FILES: [NvFile; 2] = [
     NvFile {
         name: FILE,
-        url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll",
         size: 58_956_912,
         sha256: "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
     },
     NvFile {
         name: FG_FILE,
-        url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlssg.dll",
         size: 7_506_544,
         sha256: "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
     },
@@ -83,7 +89,23 @@ pub fn fetch(p: &Paths, far: &dyn Fn(f32)) -> Result<(), Failed> {
                 std::fs::copy(Path::new(&from).join(f.name), &part).map_err(|e| Failed(CANT, e.to_string()))?;
                 far(1.0);
             }
-            None => crate::update::download(f.url, &part, f.size, &far)?,
+            None => {
+                // (`DS_NVIDIA_PLACE=1`, for tests: the second way first.)
+                let first = std::env::var("DS_NVIDIA_PLACE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                let mut k = 0;
+                loop {
+                    let (before, behind, as_what) = PLACES[(first + k) % PLACES.len()];
+                    match crate::update::download_as(&format!("{before}{}{behind}", f.name), as_what, &part, f.size, &far) {
+                        Ok(()) => break,
+                        Err(e) if crate::update::stopped(&e) && k + 1 < TRIES => {
+                            crate::log::log(p, &format!("DLSS: {}, tried another way", e.1));
+                            k += 1;
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
         let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let sha = dsconfig::sha::file_sha256(&part).unwrap_or_default();

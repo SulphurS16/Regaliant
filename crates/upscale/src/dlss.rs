@@ -179,6 +179,10 @@ fn ngx() -> Result<&'static Ngx, String> {
 /// instance is made; empty without NGX).
 pub fn extensions() -> (Vec<CString>, Vec<CString>) {
     static EXT: OnceLock<(Vec<CString>, Vec<CString>)> = OnceLock::new();
+    // (Kept out since they were asked for: the device couldn't be made with them.)
+    if crate::refused(crate::Method::Dlss).is_some() {
+        return (Vec::new(), Vec::new());
+    }
     EXT.get_or_init(|| {
         let Ok(n) = ngx() else { return (Vec::new(), Vec::new()) };
         let (mut ni, mut nd) = (0u32, 0u32);

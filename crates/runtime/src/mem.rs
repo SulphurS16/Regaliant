@@ -588,6 +588,7 @@ pub fn reserve_guest_range_early() {
         }
         reserve_guest_range_once();
         if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+            sim_hook();
             cuda_guard_start();
             return;
         }
@@ -621,6 +622,52 @@ static CUDA_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static CUDA_AT_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// CUDA's block is there: the window is the process's like any other memory from then on.
 static CUDA_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `DS_SIM_HOOK=1` (tests): something where RivaTuner's DLL lies in every program it looks at, before anything of ours: `RTSSHooks64.dll` can only be loaded at 6 GiB, which cuts what is free below 8 GiB in two.
+fn sim_hook() {
+    if env_is("DS_SIM_HOOK", "1") {
+        // SAFETY: a reservation of its own; where something is already it changes nothing.
+        unsafe { VirtualAlloc(0x1_8000_0000u64 as _, 0x26_f000, MEM_RESERVE, PAGE_NOACCESS) };
+    }
+}
+
+/// What lies below the guest range and in the first 2 GiB of what is free above it, in pieces of 32 MiB or more, each with what it is; free stretches too.
+pub fn low_map() -> String {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut out = String::new();
+    let (mut a, mut free) = (0x1_0000u64, 0u64);
+    while a < GUEST_BASE {
+        // SAFETY: plain query.
+        let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut i, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, mut end) = (i.BaseAddress as u64, i.BaseAddress as u64 + i.RegionSize as u64);
+        if i.State == MEM_FREE {
+            free += end.min(GUEST_BASE) - start;
+        } else {
+            // (All of one allocation as one.)
+            loop {
+                let mut n: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { VirtualQuery(end as _, &mut n, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || n.State == MEM_FREE || n.AllocationBase != i.AllocationBase {
+                    break;
+                }
+                end = n.BaseAddress as u64 + n.RegionSize as u64;
+            }
+        }
+        if end - start >= 32 << 20 || i.State != MEM_FREE && i.Type == MEM_IMAGE {
+            let what = match (i.State == MEM_FREE, i.Type) {
+                (true, _) => "free".to_string(),
+                (_, MEM_IMAGE) => format!("module{}", file_there(start, i.Type)),
+                (_, MEM_MAPPED) => "mapped".to_string(),
+                _ => "taken".to_string(),
+            };
+            out += &format!(" {:.3}+{:.3} {what};", gib(start), gib(end - start));
+        }
+        a = end.max(a + 0x1000);
+    }
+    format!("{:.2} GiB free below 16;{out}", gib(free))
+}
 
 /// The guard, once, beside the guest range (`reserve_guest_range_early`). Allocates nothing.
 fn cuda_guard_start() {
@@ -727,8 +774,14 @@ pub fn with_cuda_window<R>(why: &str, f: impl FnOnce() -> R) -> R {
         let n = CUDA_GUARD_N.load(Relaxed);
         (0..n).map(|i| (CUDA_GUARD[2 * i].load(Relaxed), CUDA_GUARD[2 * i + 1].load(Relaxed))).find(|&(s, _)| s < CUDA_LO).map_or(0, |(_, len)| len)
     };
+    if env_is("DS_VA_MAP", "1") {
+        crate::info!("va: before: {}", low_map());
+    }
     cuda_guard_drop();
     let r = f();
+    if env_is("DS_VA_MAP", "1") {
+        crate::info!("va: after: {}", low_map());
+    }
     match cuda_block() {
         Some((b, n)) => {
             CUDA_DONE.store(true, Release);

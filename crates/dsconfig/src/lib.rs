@@ -14,6 +14,7 @@ pub mod self_file;
 pub mod settings;
 pub mod sha;
 pub mod table;
+pub mod trials;
 pub mod whole;
 pub mod words;
 pub mod zar;

@@ -303,7 +303,7 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     let _ = std::fs::create_dir_all(&cache);
     let stop = progress.with_extension("stop");
     let _ = std::fs::remove_file(&stop);
-    *gpulayer::BINARIES.lock() = Some(cache.join("pipelines.kept"));
+    super::keeps_here();
     // (The very device the game opens, with what the upscalers ask for: the driver gives a pipeline another name on one with other features, and what was made here would be made again at the first
     // start. Seen on 2026-12-27 as a card without anything beyond the weakest, where XeSS asks for some of it; with everything there the names are the same.)
     let made = super::device(false).and_then(|g| {

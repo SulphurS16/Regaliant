@@ -153,6 +153,9 @@ mod system {
                 return Err(failed("WinHttpOpen"));
             }
             WinHttpSetTimeouts(s.0, 15_000, 15_000, 30_000, 60_000);
+            // (Where the line's IPv6 leads nowhere, IPv4 at once and not after every address of the other kind. Windows before 2019 doesn't know the option.)
+            let yes = 1u32;
+            WinHttpSetOption(s.0, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &yes as *const u32 as *const _, 4);
             let c = H(WinHttpConnect(s.0, host_w.as_ptr(), uc.nPort, 0));
             if c.0.is_null() {
                 return Err(failed("connecting"));

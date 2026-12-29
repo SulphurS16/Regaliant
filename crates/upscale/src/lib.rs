@@ -104,7 +104,6 @@ pub(crate) fn device() -> &'static Device {
 }
 static GPU: OnceLock<&'static gpu::Gpu> = OnceLock::new();
 /// The renderer's side of it (`queues.rs`).
-#[cfg(windows)]
 pub(crate) fn gpu() -> Option<&'static gpu::Gpu> {
     GPU.get().copied()
 }
@@ -115,8 +114,17 @@ pub fn attach(g: &'static gpu::Gpu) {
     let _ = DEVICE.set(Device { instance: r.instance.clone(), pdev: r.physical, device: r.device.clone() });
 }
 
-/// What the libraries that are there want of the device before it is opened.
-pub struct Wishes;
+/// What the libraries that are there want of the device before it is opened, and what whoever opens it does around that.
+pub struct Wishes {
+    /// Around the call that makes the device; `with`: its extensions.
+    pub making: fn(with: &[&std::ffi::CStr], make: &mut dyn FnMut()),
+    /// It couldn't be made: whether one of them is kept out from now on (`refuse`), so that it is worth another try.
+    pub less: fn(why: &str) -> bool,
+}
+impl Wishes {
+    /// Nothing done about it (tools).
+    pub const PLAIN: Wishes = Wishes { making: |_, make| make(), less: |_| false };
+}
 impl gpu::Extras for Wishes {
     fn instance(&self) -> Vec<CString> {
         dlss::extensions().0.into_iter().chain(xess::instance_extensions()).collect()
@@ -127,6 +135,22 @@ impl gpu::Extras for Wishes {
     fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const c_void)> {
         xess::device_features(i, p)
     }
+    fn making(&self, with: &[&std::ffi::CStr], make: &mut dyn FnMut()) {
+        (self.making)(with, make);
+    }
+    fn less(&self, why: &str) -> bool {
+        (self.less)(why)
+    }
+}
+
+/// Whether `m` asks for something of the device that is opened next. (NVIDIA's driver says what DLSS needs, whether NVIDIA's own file for it is there or not. AMD's library asks for nothing.)
+pub fn asks(m: Method) -> bool {
+    refused(m).is_none()
+        && match m {
+            Method::Dlss => !dlss::extensions().1.is_empty(),
+            Method::Xess => folders().iter().any(|d| d.join("libxess.dll").is_file()),
+            _ => false,
+        }
 }
 
 /// Where the libraries lie, and a folder NVIDIA's may keep files in.
@@ -151,8 +175,12 @@ static REFUSED: std::sync::Mutex<Vec<(Method, String)>> = std::sync::Mutex::new(
 pub fn refuse(m: Method, why: &str) {
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).push((m, why.to_string()));
 }
-pub(crate) fn refused(m: Method) -> Option<String> {
+pub fn refused(m: Method) -> Option<String> {
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.0 == m).map(|r| r.1.clone())
+}
+/// Not any more.
+pub fn allow(m: Method) {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != m);
 }
 
 /// Whether `m` can run on this PC as far as can be told before its first

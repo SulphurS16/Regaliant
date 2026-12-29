@@ -500,6 +500,8 @@ pub struct Spec {
     pub heat: bool,
     /// With `heat`: this program tells which windows of the card's own buffers it comes to.
     pub tells: bool,
+    /// Two packed halves are rounded by one subtraction (`alu::pack_rtz`): for a compiler that loses the second of two.
+    pub one_step: bool,
 }
 
 /// One operand of one instruction whose value stands for a frame of the console's (`Spec::mends`).
@@ -4893,6 +4895,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two halves rounded toward zero in one subtraction (`Spec::one_step`): AMD's older compiler loses the second of two.
+    #[test]
+    fn packed_halves_are_rounded_in_one_step_where_asked() {
+        // v_cvt_pkrtz_f16_f32 v1, v0, v0; s_endpgm
+        let code = crate::decode_program(&[0x5E02_0100, 0xBF81_0000]).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_cvt_pkrtz_f16_f32"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let subtractions = |one_step: bool| {
+            let out = translate(&code, &plan, &Spec { one_step, ..cs_spec([64, 1, 1]) }).unwrap();
+            let (mut n, mut i) = (0, 5);
+            while i < out.spirv.len() {
+                n += (out.spirv[i] & 0xFFFF == 130) as u32; // OpISub
+                i += ((out.spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        assert_eq!(subtractions(false), subtractions(true) + 1);
+    }
+
     pub(super) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
@@ -4938,6 +4959,7 @@ pub(crate) mod tests {
             many: false,
             heat: false,
             tells: false,
+            one_step: false,
             numbers: false,
             quads: false,
         }

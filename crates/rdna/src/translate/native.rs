@@ -468,6 +468,8 @@ pub const HEAT_WINDOWS: u32 = 0x2_7000;
 pub const HEAT_TURNS: u32 = 64;
 /// Whether programs are made so (`Spec::heat`): said before the first is.
 pub static HEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether they are made for AMD's older compiler (`Spec::one_step`): said before the first is.
+pub static ONE_STEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
 /// left without the statistics as their tests run after them] (diagnosis).

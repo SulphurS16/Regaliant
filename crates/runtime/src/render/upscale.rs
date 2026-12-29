@@ -2,9 +2,13 @@
 //! evaluation is told (`resolve` does the step itself), and what the rest of the port asks about it.
 //!
 //! **A library that ends the game.** The makers' libraries are the player's own files, loaded into the game: one that isn't signed by its
-//! maker is left alone, and a step into one that a start did not come out of is noted (`upscaler-trial-*.txt`, there only while the step
-//! runs). One such start may have been ended by something else (the player, the power): the next tries again. After two in a row
-//! (`upscaler-ended-*.txt` counts them) the port goes on without that upscaler until its files or the driver change.
+//! maker is left alone, and a step into one that a start did not come out of is noted (`dsconfig::trials`: a note, there only while the step
+//! runs). One such start may have been ended by something else (the power): the next tries again. After two in a row the port goes on without
+//! that upscaler, until its files, the driver or the port are others, or the player chooses it again: it stays in the menu's list, which says
+//! that it didn't start, and so does the launcher.
+//!
+//! **A device that can't be made with what they ask for** is made with less, on the same card (`WISHES`): without DLSS first, then without
+//! XeSS. FSR asks for nothing and always stays. (Until 0.3.0 all three were gone then, and with another card in the PC that one was taken.)
 
 use crate::render::chosen::Kind;
 use parking_lot::Mutex;
@@ -23,108 +27,138 @@ fn method(k: Kind) -> Method {
     ALL.iter().find(|x| x.0 == k).map_or(Method::Off, |x| x.1)
 }
 
-/// Those that can't run here, or stopped (said once each).
+/// Those that can't run here, or stopped (said once each), and why, as far as somebody can do something about it.
 static OFF: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static LACK: Mutex<[Option<Lack>; 4]> = Mutex::new([None; 4]);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lack {
+    /// NVIDIA's own file for DLSS isn't there, on a card that can do it.
+    File,
+    /// It didn't start, now or in the starts before: chosen again it is tried again.
+    Start,
+}
+/// The device was made with what each of them asks for.
+static MADE_FOR: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 /// The device is open: what it takes is known.
 static KNOWN: AtomicBool = AtomicBool::new(false);
 
 // --- Trials -------------------------------------------------------------------------------------------------------------------
 
-fn notes() -> PathBuf {
-    crate::render::cache()
+fn trials() -> dsconfig::trials::Trials {
+    dsconfig::trials::Trials::at(crate::render::cache())
+}
+fn who(m: Method) -> String {
+    format!("{m:?}")
 }
 
 /// A step into a maker's library under way.
-struct Trial(PathBuf);
+struct Trial(Method);
 impl Drop for Trial {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        trials().over(&who(self.0));
     }
 }
 fn trial(m: Method, step: &str) -> Trial {
-    let p = note(m, "trial");
-    let _ = std::fs::write(&p, format!("{} {step}\n", std::process::id()));
-    Trial(p)
-}
-fn note(m: Method, what: &str) -> PathBuf {
-    notes().join(format!("upscaler-{what}-{m:?}.txt").to_lowercase())
+    trials().begin(&who(m), step);
+    Trial(m)
 }
 
 /// An orderly end: a step under way was not what ended the game.
 pub fn leaving() {
     super::generate::leaving();
     for (_, m, ..) in ALL {
-        let _ = std::fs::remove_file(note(m, "trial"));
+        trials().over(&who(m));
     }
 }
 
-/// How often in a row a start ended inside `m`, as it is `now`, and in which step last; one more where a start left its note.
-fn ended(m: Method, now: &str) -> (u32, String) {
-    let (mark, p) = (note(m, "trial"), note(m, "ended"));
-    let before = std::fs::read_to_string(&p).unwrap_or_default();
-    let mut l = before.lines();
-    let mut r = if l.next() == Some(now) { (l.next().and_then(|n| n.trim().parse().ok()).unwrap_or(0), l.next().unwrap_or("").trim().to_string()) } else { (0, String::new()) };
-    if let Ok(step) = std::fs::read_to_string(&mark) {
-        r = (r.0 + 1, step.trim().to_string());
-        let _ = std::fs::write(&p, format!("{now}\n{}\n{}\n", r.0, r.1));
-        let _ = std::fs::remove_file(&mark);
-    }
-    r
+/// `m` is kept out of the device that is made next, and stands in the lists as one that didn't start.
+fn leave_out(k: Kind, m: Method, why: &str) {
+    crate::warn!("render: {} is left out: {why}", m.vendor_name());
+    upscale::refuse(m, why);
+    LACK.lock()[k as usize] = Some(Lack::Start);
+    trials().lacks(&who(m), Some(why));
 }
 
-/// What decides whether a library behaves: its files and the driver.
+/// What decides whether a library behaves: its files, the driver, and how the port uses it.
 fn identity(files: &[&str]) -> String {
     let mut l: Vec<String> = files.iter().filter_map(|f| std::fs::metadata(crate::render::chosen::library(f)?).ok().map(|m| format!("{f} {}", m.len()))).collect();
     if let Some(s) = std::env::var_os("SystemRoot") {
         l.extend(crate::render::chosen::file_version(&PathBuf::from(s).join("System32").join("nvapi64.dll")));
     }
+    l.push(format!("Regaliant {}", env!("REGALIANT_VERSION")));
     l.join(", ")
 }
 
-/// Looks at the libraries before the device is made: those that may be asked what they need of it. None: none is there.
-pub fn wishes() -> Option<&'static upscale::Wishes> {
-    static WISHES: upscale::Wishes = upscale::Wishes;
+/// Looks at the libraries before the device is made: what those that are there ask of it. None: none is there.
+pub fn wishes() -> Option<&'static dyn gpulayer::Extras> {
+    static WISHES: upscale::Wishes = upscale::Wishes { making, less };
     let mut any = false;
-    for (_, m, maker, files) in ALL {
-        let Some(paths) = files.iter().map(|f| crate::render::chosen::library(f)).collect::<Option<Vec<_>>>() else { continue };
+    for (k, m, maker, files) in ALL {
+        let there = files.iter().map(|f| crate::render::chosen::library(f)).collect::<Option<Vec<_>>>();
+        // (NVIDIA's driver says what DLSS needs without NVIDIA's own file too, and whoever fetches that while the game runs has DLSS at once: so such starts are watched as well. Until 0.3.0 they weren't, and
+        // a PC whose driver ended there would have ended at every start.)
+        if there.is_none() && m != Method::Dlss {
+            continue;
+        }
         if std::env::var(format!("DS_NATIVE_{}", format!("{m:?}").to_uppercase())).is_ok_and(|v| v.trim() == "0") {
             upscale::refuse(m, "turned off for this run");
             continue;
         }
-        let (times, step) = ended(m, &identity(files));
-        let why = match times {
-            0 | 1 => paths.iter().find_map(|p| crate::render::chosen::check_signature(p, maker).err()),
-            _ => Some(format!("{times} starts in a row ended inside it ({step})")),
-        };
+        let (times, step) = trials().ended(&who(m), &identity(files));
+        if times >= 2 {
+            leave_out(k, m, &format!("{times} starts in a row ended inside it ({step})"));
+            continue;
+        }
         if times == 1 {
             crate::warn!("render: the last start ended inside {} ({step}): it is tried once more", m.vendor_name());
         }
-        match why {
+        match there.iter().flatten().find_map(|p| crate::render::chosen::check_signature(p, maker).err()) {
             Some(w) => {
                 crate::warn!("render: {} is left out: {w}", m.vendor_name());
                 upscale::refuse(m, &w);
             }
-            None => any = true,
+            None => any |= there.is_some(),
         }
     }
-    upscale::set_folders(crate::render::chosen::folders(), notes().join("ngx"));
+    upscale::set_folders(crate::render::chosen::folders(), crate::render::cache().join("ngx"));
     any.then_some(&WISHES)
 }
 
-/// `f` makes the device, which starts libraries of the makers' where they asked for something (NVIDIA's driver starts CUDA for DLSS and
-/// needs room for it below the game's memory, `mem::with_cuda_window`).
-pub fn opening<R>(f: impl FnOnce() -> R) -> R {
+/// Around the call that makes the device. NVIDIA's driver starts CUDA in it for DLSS and needs room for that below the game's memory (`mem::with_cuda_window`). **Around this one call and nothing else**: what
+/// comes before it, Vulkan's own start and the layers other programs put there (RivaTuner's), took that room in 0.3.0, and players with an RTX 50 had no DLSS (three logs, 2026-12-29).
+fn making(with: &[&std::ffi::CStr], make: &mut dyn FnMut()) {
+    if !with.contains(&c"VK_NVX_binary_import") {
+        return make();
+    }
     let _t = trial(Method::Dlss, "the device made with what DLSS asks for");
-    let (mut f, mut r) = (Some(f), None);
-    crate::mem::with_cuda_window("the new renderer's device with DLSS's extensions", || {
-        if let Some(f) = f.take() {
-            r = Some(f());
-        }
-    });
-    r.or_else(|| f.take().map(|f| f())).expect("made once")
+    // (`DS_SIM_DLSS_DEVICE`, tests: `refuse`, as if the driver said no; `crash`, as if it ended the program; `hold`, time to end it from outside.)
+    match std::env::var("DS_SIM_DLSS_DEVICE").unwrap_or_default().as_str() {
+        "refuse" => return,
+        "crash" => std::process::abort(),
+        "hold" => std::thread::sleep(std::time::Duration::from_secs(30)),
+        _ => {}
+    }
+    crate::mem::with_cuda_window("the device made with what DLSS asks for", make);
+}
+/// The device couldn't be made: the one that asks for the most is left out next, NVIDIA's, then Intel's.
+fn less(why: &str) -> bool {
+    let Some((k, m)) = [(Kind::Dlss, Method::Dlss), (Kind::Xess, Method::Xess)].into_iter().find(|x| upscale::asks(x.1)) else { return false };
+    crate::info!("render: the addresses then: {}", crate::mem::low_map());
+    leave_out(k, m, why);
+    true
 }
 
-/// The device is open: which of them it runs.
+/// The device is made. `asked`: with what those that weren't left out ask for.
+pub fn made(asked: bool) {
+    for (k, m, ..) in ALL {
+        let with = m == Method::Fsr || asked && upscale::refused(m).is_none();
+        MADE_FOR[k as usize].store(with, Relaxed);
+        if with {
+            trials().lacks(&who(m), None);
+        }
+    }
+}
+/// The game's device is open: which of them it runs.
 pub fn opened(g: &'static gpulayer::Gpu) {
     upscale::attach(g);
     let mut l = Vec::new();
@@ -133,6 +167,10 @@ pub fn opened(g: &'static gpulayer::Gpu) {
             Ok(()) => l.push(m.vendor_name().to_string()),
             Err(e) => {
                 OFF[k as usize].store(true, Relaxed);
+                let mut lack = LACK.lock();
+                if m == Method::Dlss && lack[k as usize].is_none() && upscale::lacks_only_the_file() {
+                    lack[k as usize] = Some(Lack::File);
+                }
                 l.push(format!("not {} ({e})", m.vendor_name()));
             }
         }
@@ -144,11 +182,14 @@ pub fn opened(g: &'static gpulayer::Gpu) {
     crate::pcsettings::apply();
 }
 
-/// No device could be made with what they ask for.
-pub fn none_here(why: &str) {
-    for (_, m, ..) in ALL {
-        upscale::refuse(m, why);
-    }
+/// The player is told that `k` can't be used, and what is in its place.
+fn told(k: Kind) {
+    let small = match k {
+        Kind::Dlss => "PC_NOTE_DLSS",
+        Kind::Fsr => "PC_NOTE_FSR",
+        _ => "PC_NOTE_XESS",
+    };
+    crate::pcsettings::popup::note(small, if k != Kind::Fsr && offers(Kind::Fsr) { "PC_NOTE_FSR_NAME" } else { "PC_NOTE_FG_OFF" });
 }
 
 // --- What the rest of the port asks -------------------------------------------------------------------------------------------
@@ -159,20 +200,38 @@ pub fn offers(k: Kind) -> bool {
     k != Kind::Off && !OFF[k as usize].load(Relaxed) && (KNOWN.load(Relaxed) || files())
 }
 
-/// A card that can do DLSS, without NVIDIA's own file for it.
-pub fn lacks_the_file() -> bool {
-    KNOWN.load(Relaxed) && upscale::lacks_only_the_file()
+/// Why one isn't to be had, where somebody can do something about it: it stands in the list all the same.
+pub fn lack(k: Kind) -> Option<Lack> {
+    let off = KNOWN.load(Relaxed) && OFF[k as usize].load(Relaxed);
+    LACK.lock()[k as usize].filter(|_| off)
 }
-/// NVIDIA's files have come while the game runs: DLSS can be had from now on. (The device was made with what it asks for already.)
-pub fn came() -> Result<(), String> {
-    let (_, m, maker, files) = ALL[0];
+/// Whether the device was made with what it asks for.
+pub fn ready_for(k: Kind) -> bool {
+    MADE_FOR[k as usize].load(Relaxed)
+}
+/// The player chose one that didn't start: what was counted against it is forgotten. Whether it can be tried at once: else the device has to be made with what it asks for, at the next start.
+pub fn again(k: Kind) -> bool {
+    let m = method(k);
+    trials().again(&who(m));
+    if !ready_for(k) {
+        crate::info!("render: {} is tried again at the next start", m.vendor_name());
+        return false;
+    }
+    upscale::allow(m);
+    let r = upscale::available(m);
+    crate::info!("render: {} is tried again{}", m.vendor_name(), r.as_ref().err().map_or(String::new(), |e| format!(", but {e}")));
+    LACK.lock()[k as usize] = r.is_err().then_some(Lack::Start);
+    OFF[k as usize].store(r.is_err(), Relaxed);
+    r.is_ok()
+}
+/// NVIDIA's files have come while the game runs. Whether DLSS can be had from now on: the device was made with what it asks for already, unless that didn't go. Then it is from the next start on.
+pub fn came() -> Result<bool, String> {
+    let (k, _, maker, files) = ALL[0];
     for f in files {
         crate::render::chosen::check_signature(&crate::render::chosen::library(f).ok_or_else(|| format!("no {f}"))?, maker)?;
     }
-    upscale::available(m)?;
-    OFF[Kind::Dlss as usize].store(false, Relaxed);
     super::generate::opened();
-    Ok(())
+    Ok(again(k))
 }
 
 /// Whether one makes the picture now.
@@ -235,6 +294,16 @@ fn sizes() -> ((u32, u32), (u32, u32)) {
 /// At each flip: the camera's jitter for the upscaler that runs (the points of a pixel it asks for, over the whole of it; the game's own
 /// otherwise), and its textures' levels.
 pub fn follow() {
+    if STOPPED.swap(false, Relaxed) {
+        crate::pcsettings::apply();
+    }
+    // (The one the player has set didn't start: told once, now that the settings are read.)
+    static LOOKED: AtomicBool = AtomicBool::new(false);
+    if !LOOKED.swap(true, Relaxed)
+        && let Some(k) = crate::pcsettings::upscaler_set().filter(|k| lack(*k) == Some(Lack::Start))
+    {
+        told(k);
+    }
     // (Turned off: what the last one held goes.)
     if !active()
         && LARGER.swap(false, Relaxed) | HELD.swap(false, Relaxed)
@@ -315,6 +384,9 @@ pub fn follows(program: u64) -> bool {
 pub fn wraps(pixel: u64) -> bool {
     (LARGER.load(Relaxed) || crate::pcsettings::ui_size() < 1.0 || super::generate::on()) && step(pixel).is_some()
 }
+
+/// One stopped: the settings are looked at again.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// The last picture was made larger than its scene was drawn; an upscaler holds something.
 static LARGER: AtomicBool = AtomicBool::new(false);
@@ -434,16 +506,15 @@ fn upscaled(g: &mut Option<State>, regs: &agc::regs::Regs, tag: u64, drawn: &[(u
             None
         }
         Err(e) => {
-            // (For the rest of the session: the menu still shows it chosen, so the player is told.)
+            // (The menu still shows it chosen, so the player is told.)
             COUNTS[1].fetch_add(1, Relaxed);
             if !OFF[k as usize].swap(true, Relaxed) {
-                crate::error!("render: {} stops for this session, the game's own anti-aliasing goes on: {e}", method(k).vendor_name());
-                let small = match k {
-                    Kind::Dlss => "PC_NOTE_DLSS",
-                    Kind::Fsr => "PC_NOTE_FSR",
-                    _ => "PC_NOTE_XESS",
-                };
-                crate::pcsettings::popup::note(small, "PC_NOTE_TAA");
+                crate::error!("render: {} stops until it is chosen again: {e}", method(k).vendor_name());
+                LACK.lock()[k as usize] = Some(Lack::Start);
+                trials().lacks(&who(method(k)), Some(&e));
+                told(k);
+                // (Another takes its place: `follow`.)
+                STOPPED.store(true, Relaxed);
             }
             if let (Some(s), Some(images)) = (g.as_mut(), super::images()) {
                 s.with.rest(images);
@@ -604,7 +675,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
     s.pictures = s.pictures.saturating_add(1);
     if s.pictures == 8 {
         s.trial = None;
-        let _ = std::fs::remove_file(note(m, "ended"));
+        trials().works(&who(m));
     }
     s.last = Some(now);
     s.made += 1;

@@ -4,6 +4,7 @@
 
 - Nobody has played the port from start to finish. Every area was reached by shortcuts and looked at for some minutes, and so were the bosses.
 - AMD and Intel graphics cards have not been tested with this version. On some AMD cards earlier versions drew a black sky or black shadows (issue #68).
+- The graphics driver of one player's RX 6750 XT stopped responding after a few minutes in 0.3.0. The cause isn't known yet.
 - Intel's built-in graphics from before Arc, such as UHD and Iris Xe, can't run the port yet. A newer driver doesn't help.
 - GTX 10 series cards have not been tested. Earlier versions could stop there at the start (issue #66).
 - With a 4 GB graphics card the game can stutter in large places, even at 1920x1080 with an upscaler.

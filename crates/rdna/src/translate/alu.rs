@@ -1571,6 +1571,10 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// rounded up to a power of two keeps the smaller half. A NaN, an infinity and a half that came
 /// out exact are left as they are; the step never borrows across the halves (a half larger in
 /// magnitude than its input is not zero).
+///
+/// With `Spec::one_step` both steps are taken at once, which comes to the same. AMD's older compiler (its Windows drivers for the RX 5000 and 6000, 26.10.2 and 26.12.1 alike) turns the two subtractions
+/// into one with a borrow, and where only the lower half is used, as at an export whose alpha isn't written, it leaves that one out: the register it exports has 0 in it, or the red and green of the
+/// register before. So the whole scene had no blue on those cards, or as much of it as red (GitHub issues 79 and 80; `agc`'s `drivercode` shows it without such a card, 2026-12-29).
 fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
     let f = tr.t.f32;
     let u = tr.t.u32;
@@ -1578,6 +1582,7 @@ fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
     let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, r)?;
     let zero = tr.u(0);
     let mut out = r;
+    let mut both = None;
     for (k, x) in [(0u32, a), (1, b)] {
         let h = e(tr.b.composite_extract(f, None, back, [k]))?;
         let ah = tr.glsl1(f, GLOp::FAbs, h)?;
@@ -1585,6 +1590,16 @@ fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
         let away = e(tr.b.f_ord_greater_than(bt, None, ah, ax))?;
         let step = tr.u(1 << (16 * k));
         let d = e(tr.b.select(u, None, away, step, zero))?;
+        if tr.spec.one_step {
+            both = match both {
+                Some(first) => Some(e(tr.b.bitwise_or(u, None, first, d))?),
+                None => Some(d),
+            };
+        } else {
+            out = e(tr.b.i_sub(u, None, out, d))?;
+        }
+    }
+    if let Some(d) = both {
         out = e(tr.b.i_sub(u, None, out, d))?;
     }
     Ok(out)

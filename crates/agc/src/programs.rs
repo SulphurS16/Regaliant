@@ -963,6 +963,7 @@ pub struct Programs {
 impl Programs {
     /// `windows`: programs find the game's addresses through the table of windows (`crate::space::Space::windows`).
     pub fn new(gpu: &'static Gpu, windows: bool, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
+        rdna::translate::native::ONE_STEP.store(gpu.caps.one_step, Relaxed);
         Programs {
             gpu,
             probed: Mutex::new(None),
@@ -2118,6 +2119,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         heat: rdna::translate::native::HEAT.load(Relaxed),
         // (Pixel programs can't without giving up their early depth test.)
         tells: rdna::translate::native::HEAT.load(Relaxed) && stage == Stage::Vertex,
+        one_step: rdna::translate::native::ONE_STEP.load(Relaxed),
         numbers: true,
     }
 }

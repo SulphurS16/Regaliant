@@ -22,15 +22,40 @@ pub fn offer() {
     });
 }
 
+/// The upscaler of this code didn't start, and the player chose it again. Whether it is tried at once: else the device has to be made anew for it, and the player is told so and asked, over the menu.
+pub fn again(code: u32) -> bool {
+    static WHICH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let kind = crate::pcsettings::upscaler(code);
+    if crate::render::upscale::ready_for(kind) {
+        return crate::render::upscale::again(kind);
+    }
+    let (title, name) = match code {
+        crate::pcsettings::DLSS => ("NVIDIA DLSS", "DLSS"),
+        crate::pcsettings::FSR => ("AMD FSR", "FSR"),
+        _ => ("Intel XeSS", "XeSS"),
+    };
+    WHICH.store(code, Relaxed);
+    let text = t(&format!("{name} couldn't start. Try it again at the next start?"));
+    crate::hle::libs::savedata::ask(title, text, vec![t("Try Again"), t("Not Now")], |answer| {
+        if answer == Some(0) {
+            let code = WHICH.load(Relaxed);
+            crate::render::upscale::again(crate::pcsettings::upscaler(code));
+            crate::pcsettings::store::set_value("Setting_PC_Upscaling", code);
+            crate::pcsettings::apply();
+        }
+    });
+    false
+}
+
 fn begin() {
     let r = fetch().and_then(|()| crate::render::upscale::came());
     GOES.store(false, Relaxed);
     match r {
-        Ok(()) => {
+        Ok(now) => {
             crate::info!("DLSS: NVIDIA's files are there");
             crate::pcsettings::store::set_value("Setting_PC_Upscaling", crate::pcsettings::DLSS);
             crate::pcsettings::apply();
-            crate::pcsettings::popup::note("PC_NOTE_DLSS_READY", "PC_NOTE_DLSS_NAME");
+            crate::pcsettings::popup::note("PC_NOTE_DLSS_READY", if now { "PC_NOTE_DLSS_NAME" } else { "PC_NOTE_RESTART" });
         }
         Err(e) => {
             crate::warn!("DLSS: {e}");

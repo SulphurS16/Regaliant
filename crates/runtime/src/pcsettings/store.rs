@@ -273,10 +273,14 @@ fn set(hash: u32, bits: u32, menu: bool) -> bool {
     if let (Some(Live::Offered(of)), true) = (d.live, menu) {
         drop(g);
         let bits = super::offered(of).get(bits as usize).map_or(d.default, |o| o.0);
-        if of.id == "Upscaling" && bits == super::DLSS && crate::render::upscale::lacks_the_file() {
-            // (Chosen once it can be: the list goes back to what it was at.)
-            crate::fetch::offer();
-            return true;
+        // (One that can't be had as it is: chosen once it can be, the list goes back to what it was at. One that stopped while the game ran is tried again at once.)
+        match super::upscaler_lack(bits).filter(|_| of.id == "Upscaling") {
+            Some(crate::render::upscale::Lack::File) => {
+                crate::fetch::offer();
+                return true;
+            }
+            Some(crate::render::upscale::Lack::Start) if !crate::fetch::again(bits) => return true,
+            _ => {}
         }
         return set(hash, bits, false);
     }

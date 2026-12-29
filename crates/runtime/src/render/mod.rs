@@ -543,6 +543,7 @@ pub static DEAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn init() {
     gpulayer::set_log(gpu_log);
     let _ = gpulayer::ON_LOST.set(|| {
+        let _ = std::fs::write(lost_before(), format!("{AFTER_A_LOSS}\n"));
         let _ = std::thread::Builder::new().name("render-lost".into()).spawn(|| {
             // (The builder's threads first have to say which work the card was in. Until 2026-12-26 the program was gone before they could.)
             let from = std::time::Instant::now();
@@ -571,7 +572,7 @@ pub fn init() {
     // device can't hand them out its whole cache, `keep_compiled`. NVIDIA's driver holds about a gigabyte for every
     // program of the PC together, and lets go of ours.)
     let _ = std::fs::create_dir_all(crate::render::cache());
-    *gpulayer::BINARIES.lock() = Some(crate::render::cache().join("pipelines.kept"));
+    keeps_here();
     // (`DS_RENDER_BETWEEN=<n>`: so many pictures between two frames; the control command `between` changes it.)
     if let Some(n) = std::env::var("DS_RENDER_BETWEEN").ok().and_then(|v| v.trim().parse().ok()) {
         between::set(n);
@@ -582,11 +583,22 @@ pub fn init() {
     if gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         room::listen();
     }
+    // (A session or some after the card was lost the driver says whose each of its addresses is, so that the next loss has a name in the log. Players' PCs have cards that nobody here can try.)
+    if let Some(n) = std::fs::read_to_string(lost_before()).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|n| *n > 0) {
+        crate::info!("render: the card was lost in one of the last sessions: whose its addresses are is kept in mind ({n} more)");
+        gpulayer::WHOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = if n > 1 { std::fs::write(lost_before(), format!("{}\n", n - 1)) } else { std::fs::remove_file(lost_before()) };
+    }
     // (And what each of its addresses and recordings went through, should it be lost: lost.txt in the run's folder.)
     *gpulayer::LOST_FILE.lock() = crate::RUN_DIR.get().map(|d| d.join("lost.txt"));
     let made = device(validate).and_then(|gpu| {
         gpu.stock(stocked());
         upscale::opened(gpu);
+        // (Tests: `DS_DEVICE_ONLY=1` ends here, with what is known of the device in the log.)
+        if std::env::var("DS_DEVICE_ONLY").is_ok_and(|v| v == "1") {
+            crate::mem::note_address_space();
+            crate::shutdown(0);
+        }
         gpu.leave_marks()?;
         default_samplers(gpu)?;
         // (`DS_RENDER_TABLE=1`: every access looked up in a table of 4 KiB pages, to compare with the windows.)
@@ -659,19 +671,23 @@ pub fn init() {
     }
 }
 
-/// The device, with what the upscalers' libraries ask of it where the player has them; without where it can't be made so (a laptop's
-/// driver refused such a device, and the game ended at its start: GitHub issue 63).
+/// How many sessions after the card was lost its addresses are kept in mind, and where that is noted.
+const AFTER_A_LOSS: u32 = 10;
+fn lost_before() -> std::path::PathBuf {
+    cache().join("card-lost.txt")
+}
+
+/// Where what the driver compiles is kept, said before the device is made.
+fn keeps_here() {
+    *gpulayer::BINARIES.lock() = Some(cache().join("pipelines.kept"));
+    *gpulayer::VERSION.lock() = env!("REGALIANT_VERSION").to_string();
+}
+
+/// The device, with what the upscalers' libraries ask of it where the player has them; with less of that where it can't be made so (a laptop's
+/// driver refused such a device, and the game ended at its start: GitHub issue 63), always on the same card before another one is taken.
 fn device(validate: bool) -> Result<&'static gpulayer::Gpu, String> {
-    if let Some(w) = upscale::wishes() {
-        match upscale::opening(|| gpulayer::Gpu::new(&[], validate, Some(w))) {
-            Ok(g) => return Ok(g),
-            Err(e) => {
-                crate::warn!("render: no device with what the upscalers ask for ({e}): made without, and they stay out this session");
-                upscale::none_here(&e);
-            }
-        }
-    }
-    gpulayer::Gpu::new(&[], validate, None)
+    let wishes = upscale::wishes();
+    gpulayer::Gpu::new(&[], validate, wishes).inspect(|_| upscale::made(wishes.is_some()))
 }
 
 /// How many blocks of 32 MiB of the PC's memory stay ready for what goes over to the card, by how much the PC has: 1-1 has up to 272 MiB of it in use at once while its parts come in.

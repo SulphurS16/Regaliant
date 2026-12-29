@@ -13,6 +13,13 @@ fn files(dir: &Path, l: &mut Vec<PathBuf>) {
     }
 }
 
+/// Sources whose programs are the very same as those of older ones, so what a player has of those stays good: checked by translating every program of the game's with both (`agc`'s `modsum`). What differs for
+/// some cards only is in their mark (`made::mark`).
+const SAME: &[(&str, &str)] = &[
+    // (0.3.1's are 0.3.0's: 15,642 modules, 2026-12-29.)
+    ("14ec8210b87296006b0a9849c61f600b", "9adaf3903361d6fb3cffc82241dda65a"),
+];
+
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let mut l: Vec<PathBuf> = ["../../Cargo.lock", "../gpu/src/declare.rs", "src/programs.rs", "src/known.rs", "src/draws.rs", "src/made.rs"].iter().map(|f| here.join(f)).collect();
@@ -23,12 +30,20 @@ fn main() {
     for f in &l {
         println!("cargo:rerun-if-changed={}", f.display());
         let whole = std::fs::read(f).unwrap_or_default();
-        // (What is only said about it makes no other program: lines that are a comment or empty don't count, nor do line ends, which Git writes as each system has them.)
-        let counts = |l: &&[u8]| f.extension().is_none_or(|x| x != "rs") || !(l.trim_ascii().is_empty() || l.trim_ascii().starts_with(b"//"));
+        // (What is only said about it makes no other program: lines that are a comment or empty don't count, nor do line ends, which Git writes as each system has them. Nor does the port's own version, which
+        // Cargo.lock names for each of its parts: until 0.3.1 every new version would have had everybody prepare all shaders again.)
+        let own = format!("version = \"{}\"", std::env::var("CARGO_PKG_VERSION").unwrap());
+        let counts = |l: &&[u8]| match f.extension() {
+            Some(x) if x == "rs" => !(l.trim_ascii().is_empty() || l.trim_ascii().starts_with(b"//")),
+            _ => l.trim_ascii() != own.as_bytes(),
+        };
         for b in whole.split_inclusive(|&b| b == b'\n').filter(counts).flatten().copied().filter(|&b| b != b'\r').chain([0]) {
             h[0] = (h[0] ^ b as u64).wrapping_mul(0x100_0000_01b3);
             h[1] = (h[1].rotate_left(5) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
     }
-    println!("cargo:rustc-env=AGC_SOURCES={:016x}{:016x}", h[0], h[1]);
+    let now = format!("{:016x}{:016x}", h[0], h[1]);
+    let same = SAME.iter().find(|x| x.0 == now).map_or(now.as_str(), |x| x.1);
+    println!("cargo:warning=the translator's sources: {now}{}", if same == now { String::new() } else { format!(", its programs those of {same}") });
+    println!("cargo:rustc-env=AGC_SOURCES={same}");
 }
