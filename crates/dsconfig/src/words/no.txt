@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	Oppdatering {} m
 {} is missing. Unzip the whole download again.	{} mangler. Pakk ut hele nedlastingen på nytt.
 {} is still encrypted. The port needs decrypted files.	{} er fortsatt kryptert. PC-porten trenger dekrypterte filer.
 {} can't be read. Copy it again.	{} kan ikke leses. Kopier filen på nytt.
+{} files are missing.	{} filer mangler.
+Copy the game again.	Kopier spillet på nytt.
+The folder's path is too long. Copy the game again to a short one, such as {}.	Banen til mappen er for lang. Kopier spillet på nytt til en kort bane, for eksempel {}.
+The logs list all of them.	Hele listen står i loggfilene.
+Checking the game's files, {} %	Sjekker spillfilene, {} %
 {} is untested but should work.	{} er ikke testet, men burde fungere.
 This is {}. The port needs Demon's Souls.	Dette er {}. PC-porten trenger Demon's Souls.
 The game's program is version {}, the launcher {}. Unzip the new version again.	Spillets program er versjon {}, launcheren {}. Pakk ut den nye versjonen på nytt.

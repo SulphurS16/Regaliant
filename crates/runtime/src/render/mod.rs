@@ -39,6 +39,7 @@ pub mod made;
 pub mod makers;
 pub mod memory;
 pub mod needs;
+pub mod outside;
 pub mod particles;
 pub mod pixelform;
 pub mod pixels;

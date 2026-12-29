@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	缺少更新 {}�
 {} is missing. Unzip the whole download again.	缺少 {}。請重新解壓縮整個下載檔。
 {} is still encrypted. The port needs decrypted files.	{} 尚未解密。移植版需要解密後的檔案。
 {} can't be read. Copy it again.	無法讀取 {}。請重新複製。
+{} files are missing.	缺少 {} 個檔案。
+Copy the game again.	請重新複製遊戲。
+The folder's path is too long. Copy the game again to a short one, such as {}.	資料夾的路徑太長。請將遊戲重新複製到較短的路徑，例如 {}。
+The logs list all of them.	完整清單請查看記錄檔。
+Checking the game's files, {} %	正在驗證遊戲檔案，{}%
 {} is untested but should work.	{} 未經測試，但應該可以正常執行。
 This is {}. The port needs Demon's Souls.	這是 {}。移植版需要 Demon's Souls。
 The game's program is version {}, the launcher {}. Unzip the new version again.	遊戲程式的版本是 {}，啟動器是 {}。請重新解壓縮新版本。

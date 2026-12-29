@@ -456,10 +456,24 @@ fn writable(a: u64, n: u64) -> bool {
     unsafe { VirtualProtect(a as _, n as usize, PAGE_WRITECOPY, &mut old) != 0 }
 }
 
-/// The system itself is about to write into [a, a + n) (a read of another file into it): no fault would come to us.
+/// The system itself is about to read or write [a, a + n) (a file read into it): no fault would come to us, so what `touch` does for everybody else is done before. Where nothing is yet the piece gets its memory
+/// (`sections::loose_here`, asked next, puts the pages there), and a view's pages may be written into.
+/// (Until 0.3.0 the first was left out. What is unpacked from an archive is written by the port and brought its memory page by page, but a block the archive keeps as it is goes from the disk straight to its
+/// place: error 998, a file of the game's not loaded, a black window at every start, GitHub issue 83.)
 pub fn system(a: u64, n: u64) {
     if n == 0 || !ours(a) {
         return;
+    }
+    let bare = PIECES.read().range(..=a).next_back().filter(|x| a < x.0 + x.1.size).is_some_and(|(&at, p)| match p.shows {
+        Shows::Nothing => true,
+        Shows::File { len, .. } => a + n > at + len && p.tail.is_none(),
+        Shows::Plain => false,
+    });
+    if bare
+        && let Some((&at, p)) = PIECES.write().range_mut(..=a).next_back().filter(|x| a < x.0 + x.1.size)
+        && let Err(e) = plain(at, p)
+    {
+        crate::error!("files: no memory at {at:#x}: {e}");
     }
     let g = PIECES.read();
     if let Some((&at, p)) = g.range(..=a).next_back().filter(|x| a < x.0 + x.1.size)
@@ -561,4 +575,42 @@ pub fn status() -> String {
         c(7),
         c(9)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::FileExt;
+
+    /// The system reads into a piece that has nothing behind it yet, and into one behind the file it shows: both arrive. (No handler of faults runs in tests, as none hears of the system's own.)
+    #[test]
+    fn what_the_system_reads_itself_has_a_place_to_go() {
+        crate::mem::reserve_guest_range().unwrap();
+        let path = std::env::temp_dir().join(format!("regaliant-filemap-{}", std::process::id()));
+        let what: Vec<u8> = (0..0x2_155cu32).map(|i| (i * 7 >> 3) as u8).collect();
+        std::fs::write(&path, &what).unwrap();
+        let f = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
+        // SAFETY: addresses of a piece just taken, as many as it has.
+        let into = |at: u64, n: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) };
+        let read = |at: u64, from: usize| {
+            let to = into(at, what.len() - from);
+            crate::mem::kernel_io(&|| "a test".into(), at, to.len() as u64, || f.seek_read(to, from as u64)).unwrap()
+        };
+        // (From the second 64 KiB on first, as in the report: none of it was touched before.)
+        let at = take(what.len() as u64).unwrap();
+        assert_eq!(read(at + GRAIN, GRAIN as usize), what.len() - GRAIN as usize);
+        assert_eq!(read(at, 0), what.len());
+        assert!(into(at, what.len()) == &what[..]);
+        // One that shows the file, with more asked for than that has.
+        let at = take(what.len() as u64 + 3 * GRAIN).unwrap();
+        let mut p = PIECES.write().remove(&at).unwrap();
+        p.asked = what.len() as u64;
+        let len = show(at, &mut p, &Section::of(&f).unwrap(), 0, what.len() as u64).unwrap();
+        p.shows = Shows::File { len, id: 7, size: what.len() as u64, from: 0, written: Written::new(), next: Instant::now() + AGAIN };
+        PIECES.write().insert(at, p);
+        assert!(into(at, what.len()) == &what[..]);
+        assert_eq!(read(at + len, 0x100), what.len() - 0x100);
+        assert!(into(at + len, what.len() - 0x100) == &what[0x100..]);
+        let _ = std::fs::remove_file(&path);
+    }
 }

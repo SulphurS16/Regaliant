@@ -10,7 +10,7 @@ The launcher's first page offers all of the game's languages for its texts, its 
 
 ## Speed
 
-- **Frame Rate Limit** is your screen's rate at first. Unlimited is there too. The limit counts every frame you see, those in between included.
+- **Frame Rate Limit** is your screen's rate at first. Unlimited is there too. The limit counts every frame you see, those in between included. If another program such as RivaTuner limits the frames, the game notices it and keeps to that limit. Setting it here is still better, because the game knows it from the start.
 - **Frames In Between** adds extra real frames drawn by the graphics card. They come from the game's own movement, not from guessing. Automatic adds as many as it can while the game still makes about 60 of its own, so the controls stay quick.
 - **Frame Generation** adds frames that NVIDIA DLSS or AMD FSR makes up. It works best from about 60 FPS on.
 - **V-Sync** is off at first, which reacts fastest. On stops tearing, and G-SYNC and FreeSync work best with it.

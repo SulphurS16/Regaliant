@@ -521,7 +521,7 @@ fn script(own: PathBuf, file: &Path) {
                 let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
                 while let Some(t) = app.work.wait(end.saturating_duration_since(Instant::now()).as_millis() as u64) {
                     let said = format!("{t:?}");
-                    if !matches!(t, Told::Far(..) | Told::Preparing(..)) {
+                    if !matches!(t, Told::Far(..) | Told::Preparing(..) | Told::Files(..)) {
                         out += &format!("told: {}\n", said.chars().take(200).collect::<String>());
                     }
                     app.told(t);

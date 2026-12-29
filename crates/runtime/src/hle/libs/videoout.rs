@@ -3,8 +3,7 @@
 //!
 //! A vblank thread executes queued flips: at each of the display's own vblanks where a
 //! window is on a fixed-refresh screen (the frame limit a whole number of them), as soon as
-//! the limit allows on a variable-refresh one, at 59.94 Hz on its own timer otherwise
-//! (`vblank_thread`, PACING.md).
+//! the limit allows everywhere else (`vblank_thread`, PACING.md).
 //! Until the GPU renders into display buffers, presentation shows black: the
 //! guest display memory is not produced by the title's GPU work yet, so
 //! nothing else would be truthful. Color settings are recorded, not applied.
@@ -231,12 +230,15 @@ fn vblank_thread() {
     //   presented at once and shown at the next refresh), and flips stay a whole number of
     //   them apart (`displayclock::refreshes_for` the frame limit; uncapped: one). A frame
     //   done late shows at the next refresh after its due one.
-    // - Off the grid (variable refresh, `vrr::active`; or `tune flip_grid` 0): a ready flip is
+    // - Off the grid (variable refresh, `vrr::active`; no steady second of the display's vblanks; a
+    //   limit from outside, `render::outside`; or `tune flip_grid` 0): a ready flip is
     //   shown as soon as the frame limit's time has passed since the last one, on a line of
     //   exact multiples of it while frames are on time; the title's vblanks keep the thread's
     //   own timer.
-    // - On the thread's own timer (no window, or no steady second of the display's vblanks
-    //   yet; a diagnosis rate): at its ticks, as the title's flip rate and `tune frame_cap` ask.
+    // - On the thread's own timer (a diagnosis rate, `DS_VBLANK_HZ`): at its ticks, as the title's
+    //   flip rate and `tune frame_cap` ask. (Until 0.3.0 wherever the display's vblanks weren't
+    //   known. The pictures between the engine's frames had no share in the limit there: 60 let 90
+    //   through for a player, 2026-12-29.)
     const LOCK_DELAY: Duration = Duration::from_micros(300);
     let mut next = Instant::now() + period;
     // The last flip's own time: its tick's on a grid, its place on the limit's line off it.
@@ -313,7 +315,9 @@ fn vblank_thread() {
         // (Without any limit a frame is shown when it is done: until 2026-12-25 at the next tick of the game's 240 a second, so that a frame of 8.4 ms took 12.5. A limit above the display's rate goes
         // by the clock too where V-Sync doesn't hold it to the display: until 2026-12-28 it was the display's rate whatever the player had chosen.)
         let above = crate::render::present::free() && uncapped && crate::render::between::display().is_some_and(|hz| crate::host::tune::frame_cap() as f64 > hz * 1.01);
-        let grid = crate::host::tune::flip_grid() != 0 && !vrr && !above && !(uncapped && crate::render::present::unlimited());
+        // (Nor is there a grid to keep where the display's refreshes aren't known, or somebody outside lets the pictures go at moments of their own.)
+        let outside = crate::render::outside::each();
+        let grid = crate::host::tune::flip_grid() != 0 && !vrr && !above && !(uncapped && crate::render::present::unlimited()) && outside.is_none() && (locked.is_some() || hz.is_some());
         // On the grid, but a frame that is late for its refresh doesn't wait for the next (`Seat`).
         let loose = locked.filter(|_| grid && crate::render::present::free());
         if loose.is_none() {
@@ -328,13 +332,19 @@ fn vblank_thread() {
             let cap = crate::host::tune::frame_cap();
             // (Sixty is the title's own rate, with no cap beside it.)
             let least = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { base * share };
-            if uncapped {
+            let own = if uncapped {
                 // (A limit above the title's own, 90 frames a second and more, the display's rate, or none. With none nothing is held back: until 2026-12-28 a generated picture beside each frame held
                 // them at half the display's rate, 30 a second on a display of 60 Hz.)
-                return if cap > 0 { least } else { crate::render::between::least_apart() };
-            }
-            (base * (flip_rate + 1)).max(least)
+                if cap > 0 { least } else { crate::render::between::least_apart() }
+            } else {
+                (base * (flip_rate + 1)).max(least)
+            };
+            // (One from outside counts every picture, as the player's own does.)
+            outside.map_or(own, |each| own.max(each * share))
         };
+        // The next flip's place off the grid: the limit's time after the last one, a moment sooner or later by how long the one outside held that.
+        let by = if grid { 0 } else { crate::render::outside::shift(share) };
+        let place = |last: Instant, gap: Duration| if by < 0 { last + gap.saturating_sub(Duration::from_nanos(-by as u64)) } else { last + gap + Duration::from_nanos(by as u64) };
         let now = Instant::now();
         if let Some(refresh) = loose {
             let (ready, vblanks) = PORT.lock().as_ref().map_or((false, 0), |p| (p.pending.front().is_some_and(|f| f.ready), p.vblanks));
@@ -361,7 +371,7 @@ fn vblank_thread() {
             // (now, when that has passed); with none ready the thread sleeps to its next
             // vblank or until one becomes ready (`FLIP_READY`).
             let (ready, gap) = PORT.lock().as_ref().map_or((false, Duration::ZERO), |p| (p.pending.front().is_some_and(|f| f.ready), limit_gap(p.flip_rate)));
-            let line = last_flip + gap;
+            let line = place(last_flip, gap);
             if ready {
                 let wake = next.min(line);
                 if wake > now {
@@ -442,8 +452,8 @@ fn vblank_thread() {
                 _ => {
                     // The thread's own timer: the title's flip rate in its vblanks, and under
                     // a frame cap the whole number of them that keeps under it.
-                    let mut interval = p.flip_rate as u64 + 1;
-                    let min_gap = if cap > 0 { Duration::from_secs_f64(1.0 / cap as f64) } else { Duration::ZERO };
+                    let mut interval = (p.flip_rate as u64 + 1).max(share as u64);
+                    let min_gap = if cap > 0 { Duration::from_secs_f64(share as f64 / cap as f64) } else { Duration::ZERO };
                     if cap > 0 {
                         interval = interval.max((min_gap.as_secs_f64() / period.as_secs_f64() - 0.01).ceil().max(1.0) as u64);
                     }
@@ -458,7 +468,11 @@ fn vblank_thread() {
                 logged = kind;
                 last_cap = cap;
                 crate::displayclock::FLIPS_APART.store(kind.1, std::sync::atomic::Ordering::Relaxed);
-                let limit = limit_fps.map_or("uncapped".to_string(), |f| format!("a limit of {f:.2} frames a second"));
+                let limit = match (limit_fps, crate::render::outside::rate()) {
+                    (own, Some(o)) if kind.0 == 3 && own.is_none_or(|f| o / share as f64 <= f) => format!("a limit of {o} pictures a second from outside, {share} for each frame"),
+                    (Some(f), _) => format!("a limit of {f:.2} frames a second"),
+                    _ => "uncapped".to_string(),
+                };
                 match (kind.0, locked) {
                     (2, Some(display)) => {
                         let rhz = 1.0 / display.as_secs_f64();
@@ -468,7 +482,14 @@ fn vblank_thread() {
                             crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
                         }
                     }
-                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
+                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", match () {
+                        _ if outside.is_some() => "somebody outside holds the pictures",
+                        _ if vrr => "variable refresh",
+                        _ if locked.is_none() => "the display's refreshes aren't known",
+                        _ if above => "a limit above the display's rate",
+                        _ if crate::host::tune::flip_grid() != 0 => "no limit",
+                        _ => "`tune flip_grid` 0",
+                    }, if pace.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
                     _ => crate::info!("pacing: the vblank thread's own {:.2} Hz timer: flips at least {interval} vblank(s) apart ({limit}{})", 1.0 / period.as_secs_f64(), if cap > 0 { format!(", `tune frame_cap` {cap}") } else { String::new() }),
                 }
             }
@@ -480,7 +501,7 @@ fn vblank_thread() {
                 (Some(r), Some(s)) => here + 5e-5 / r.as_secs_f64() * (!s.on) as u32 as f64 >= s.at,
                 (Some(_), None) => true,
                 _ if grid => tick && p.vblanks - p.last_flip_vblank >= interval,
-                _ => now + Duration::from_micros(50) >= last_flip + pace,
+                _ => now + Duration::from_micros(50) >= place(last_flip, pace),
             };
             if p.pending.front().is_some_and(|f| f.ready) && due {
                 let f = p.pending.pop_front().unwrap();
@@ -516,11 +537,12 @@ fn vblank_thread() {
                     tick_at
                 } else if loose.is_some() {
                     now
-                } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
-                    last_flip + pace
+                } else if !pace.is_zero() && now.saturating_duration_since(place(last_flip, pace)) < Duration::from_millis(1) {
+                    place(last_flip, pace)
                 } else {
                     now
                 };
+                crate::render::outside::flipped();
                 {
                     let mut t = FLIP_TIMES.lock();
                     t.push_back((p.count, last_flip));

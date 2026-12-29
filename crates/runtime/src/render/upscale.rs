@@ -416,9 +416,10 @@ pub fn behind(regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<
     made
 }
 
-/// What generated pictures are made from, as the frame's last steps left it.
-pub(super) fn for_generated<R>(f: impl FnOnce(&resolve::Resolve) -> Result<R, String>) -> Result<R, String> {
-    f(&STATE.lock().as_ref().ok_or("no step of the frame's was seen")?.with)
+/// What generated pictures are made from, as the frame's last steps left it. None: no frame's steps were seen yet, as where they were switched on in the middle of the first. (Until 0.3.0 that was held for a failure, and
+/// none came until the choice changed: 2 of 5 times in a test at 30 frames a second, 2026-12-29.)
+pub(super) fn for_generated<R>(f: impl FnOnce(&resolve::Resolve) -> Result<R, String>) -> Result<Option<R>, String> {
+    STATE.lock().as_ref().map(|s| f(&s.with)).transpose()
 }
 
 fn upscaled(g: &mut Option<State>, regs: &agc::regs::Regs, tag: u64, drawn: &[(u64, u64)]) -> Option<agc::build::Behind> {

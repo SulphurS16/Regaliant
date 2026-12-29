@@ -33,6 +33,8 @@ values! {
     flip_grid = "DS_FLIP_GRID", 1;
     /// The game's ticks this many microseconds before the refresh they are due at (0: 300 after it).
     tick_lead = "DS_TICK_LEAD", 0;
+    /// A limit on the frames from outside (RivaTuner's and the like, `render::outside`) is kept as the game's own; 0: it holds the pictures as it does.
+    outside = "DS_OUTSIDE", 1;
     /// Whether the display takes frames when they come (G-SYNC, FreeSync): 2 as the driver or the display's clock says (`vrr`), 1 always, 0 never.
     vrr = "DS_VRR", 2;
     /// The game's step a frame: 1 the port's, from the frames shown (`gamestep`), 0 the game's own (1/59.94 s at least, too fast above 60).

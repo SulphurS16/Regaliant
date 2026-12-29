@@ -284,7 +284,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         Ok(Vec::new())
     };
     let (from, size) = (f.tex.size(0), f.size);
-    super::upscale::for_generated(|with| {
+    let made = super::upscale::for_generated(|with| {
         let frame = scene.is_none_or(|s| s.part == 0.0);
         // (A frame whose last pass wasn't seen has the last one's picture there.)
         let whole = !frame || with.bare_drawn();
@@ -403,7 +403,15 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         }
         COUNTS[0].fetch_add(n as u64, Relaxed);
         Ok(m.out[..n].iter().map(|o| o.slots.first).chain([m.whole[0].slots.first]).collect())
-    })
+    })?;
+    made.map_or_else(
+        || {
+            *LAST.lock() = None;
+            COUNTS[1].fetch_add(1, Relaxed);
+            Ok(Vec::new())
+        },
+        Ok,
+    )
 }
 
 /// An orderly end: a generator being made was not what ended the game.

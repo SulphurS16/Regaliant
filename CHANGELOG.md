@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+- The game starts from a .zar archive again. In 0.3.0 the window stayed black at every start (issue
+  #83).
+- The launcher checks whether all of the game's files are there. It says how many are missing before
+  you prepare the shaders or press Play, and when the folder's path is too long for them. Before, the
+  game started all the same and crashed later.
+- A frame rate limit counts the added frames on every screen now. In 0.3.0 a limit of 60 could show
+  up to 120 with Frames In Between or Frame Generation.
+- When another program such as RivaTuner limits the frames, the game keeps to that limit and stays
+  smooth. Before, it stuttered. Not yet tested with RivaTuner itself.
+- Frame Generation always comes on when you turn it on. Before, it sometimes stayed off until you
+  chose it again.
+
 ## 0.3.0
 
 - The port is native now. A renderer of its own draws the whole game, made for PC graphics cards,

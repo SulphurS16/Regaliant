@@ -270,6 +270,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 render::between::set(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
                 Ok(())
             }
+            // `limiter <n>`: the pictures are held to so many a second from outside, as RivaTuner does it; 0: no more (`render::outside`).
+            "limiter" => {
+                render::outside::test(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+                Ok(())
+            }
             // `generate <n> [dlss|fsr]`: so many generated pictures between every two shown (`render::generate`).
             "generate" => {
                 render::generate::test(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), parts.next().unwrap_or(""));

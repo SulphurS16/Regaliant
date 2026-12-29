@@ -20,12 +20,14 @@ Every release of the game works in the same way.
 
 The update can be merged into the game's folder or lie beside it in a folder of its own, such as `PPSA01341-patch`.
 
+**Keep the game in a short folder**, for example `C:\Games\Demons Souls`. On Windows a file's whole path can have 259 characters. In a folder with a long name thousands of the game's files don't get there when you copy or unpack it, mostly without a word. The launcher tells you when files are missing. Moving the folder doesn't bring them back, so copy the game again then.
+
 ## Install
 
 1. Download `Regaliant-<version>.zip` from the [latest release](https://github.com/SulphurS16/Regaliant/releases/latest).
 2. Unzip it into a folder of its own, for example `C:\Games\Regaliant`.
 3. Start `regaliant-launcher.exe`. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. The programs are not signed.
-4. Choose your game folder. The launcher checks it and says what is missing.
+4. Choose your game folder. The launcher checks it and says how many files are missing.
 5. Click **Prepare Shaders** and wait until they are ready. The launcher says about how long that takes on your PC. It is needed once, and again after a new graphics driver. Without it the game may stutter.
 6. Click **Play**.
 

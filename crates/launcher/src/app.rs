@@ -16,6 +16,7 @@ use dsconfig::display::{self, Choice, Monitor};
 use dsconfig::paths::{Launch, Layout as Where, Paths};
 use dsconfig::settings::Settings;
 use dsconfig::table::{self, Kind, PAGES};
+use dsconfig::whole::{self, Missing};
 use dsconfig::words::{put, t};
 use dsconfig::{exit, game::Game};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ const STEP: f32 = 40.0;
 /// As long as Play waits for the word whether the shaders are prepared: the game's program is asked, which opens a device for it. (It is there in a second or so. A driver that doesn't answer keeps nobody from
 /// playing.)
 const A_MOMENT: Duration = Duration::from_millis(6000);
+/// And as long as Play and Prepare Shaders wait for the look at the game's files. (0.2 s on the owner's disk, and only once for each copy.)
+const A_WHILE: Duration = Duration::from_secs(90);
 /// So often the preparing is begun again where it ends before it is through. (What was made by then is kept, and a program the driver crashed over is left out the next time.)
 const TRIES: u32 = 8;
 
@@ -93,7 +96,22 @@ enum Then {
     Again,
     /// Play, though the shaders aren't made yet.
     PlayAnyway,
+    /// Play, or prepare the shaders, though files of the game are missing.
+    PlayWithout,
+    PrepareWithout,
 }
+
+/// Whether every file of the game is there (`dsconfig::whole`), and of which copy that is said.
+enum Files {
+    /// There is no game, or it can't be told.
+    Unknown,
+    /// They are being looked at: how far that is, and the word to stop.
+    Looking(String, f32, Arc<AtomicBool>),
+    Whole(String),
+    Gone(String, Missing),
+}
+/// All that are missing stand in this file beside the logs.
+const FILES_LIST: &str = "game-files.txt";
 
 /// What is known of the graphics card: whether all is made that the game needs of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +172,9 @@ pub struct App {
     wrong: Option<String>,
     /// Its own program isn't the one the port was made with.
     other: bool,
+    /// Whether all of its files are there, and whether the player goes on without those that aren't.
+    files: Files,
+    without: bool,
     answer: Option<Result<Answer, String>>,
     /// Whether the shaders are prepared for the graphics card.
     card: Card,
@@ -163,8 +184,9 @@ pub struct App {
     halt: Option<Arc<AtomicBool>>,
     /// How often that ended before it was through.
     tries: u32,
-    /// When Play was pressed before it was known whether they are.
+    /// When Play was pressed before it was known whether they are, or whether the game's files are; and when Prepare Shaders was.
     pressed: Option<Instant>,
+    prepares: Option<Instant>,
     /// The languages of the player's copy (texts, voices), and what the game itself has kept of them.
     languages: (Vec<u32>, Vec<u32>),
     kept: [u32; 3],
@@ -201,7 +223,7 @@ impl App {
         let mut a = App {
             launch: Launch::load(&paths), own, settings: Settings::default(), stamps: Vec::new(), unread: false, monitors: Vec::new(), choice: Choice::default(), resolutions: Vec::new(), rates: Vec::new(),
             sound: sys::audio_devices(), device: String::new(), layout: Layout::read(bindings::default_text()).expect("the default keys"), layout_text: String::new(), tab: GAME, turned: false, chosen: None, game: None,
-            wrong: None, other: false, answer: None, card: Card::Unknown, preparing: None, since: (Instant::now(), 0.0), halt: None, tries: 0, pressed: None, languages: Default::default(), kept: [0; 3], running: false, job: None, closes: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), imported: String::new(), offer: None, ready: None,
+            wrong: None, other: false, files: Files::Unknown, without: false, prepares: None, answer: None, card: Card::Unknown, preparing: None, since: (Instant::now(), 0.0), halt: None, tries: 0, pressed: None, languages: Default::default(), kept: [0; 3], running: false, job: None, closes: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), imported: String::new(), offer: None, ready: None,
             earlier: None, catching: None, work, acts: Vec::new(), paths,
         };
         let pc = game::this_pc().iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ");
@@ -408,6 +430,77 @@ impl App {
                 self.wrong = Some(t(&e.to_string()));
             }
         }
+        self.look_at_files();
+    }
+    /// Looks whether every one of the game's files is there, unless that is known of this copy.
+    fn look_at_files(&mut self) {
+        let mark = self.game.as_ref().map(whole::mark);
+        if let Files::Looking(of, ..) | Files::Whole(of) | Files::Gone(of, _) = &self.files
+            && mark.as_ref() == Some(of)
+        {
+            return;
+        }
+        self.leave_files();
+        let (Some(g), Some(mark)) = (self.game.clone(), mark) else { return };
+        if std::fs::read_to_string(self.paths.whole_file()).is_ok_and(|t| t == mark) {
+            self.files = Files::Whole(mark);
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.files = Files::Looking(mark.clone(), 0.0, stop.clone());
+        self.work.files(&g, mark, stop);
+    }
+    /// What was known of them doesn't count any more.
+    fn leave_files(&mut self) {
+        if let Files::Looking(_, _, stop) = std::mem::replace(&mut self.files, Files::Unknown) {
+            stop.store(true, Relaxed);
+        }
+        self.without = false;
+    }
+    /// The game's files were looked at.
+    fn looked(&mut self, of: String, r: Result<Missing, String>, took: f32) {
+        if !matches!(&self.files, Files::Looking(now, ..) if *now == of) {
+            return;
+        }
+        let list = self.paths.logs().join(FILES_LIST);
+        self.files = match r {
+            Ok(m) if m.files.is_empty() => {
+                log(&self.paths, &format!("the game's files: all there, looked at in {took:.1} s"));
+                let _ = std::fs::remove_file(list);
+                let _ = std::fs::create_dir_all(&self.paths.cache).and_then(|()| files::replace(&self.paths.whole_file(), of.as_bytes()));
+                Files::Whole(of)
+            }
+            Ok(m) => {
+                log(&self.paths, &format!("the game's files: {} missing, looked at in {took:.1} s{}, the first {}", m.files.len(), if m.too_long { ", the folder's path too long for them" } else { "" }, m.files[0]));
+                let _ = std::fs::remove_file(self.paths.whole_file());
+                let _ = std::fs::create_dir_all(self.paths.logs()).and_then(|()| files::replace(&list, (m.files.join("\r\n") + "\r\n").as_bytes()));
+                Files::Gone(of, m)
+            }
+            // (Nobody is kept from playing by that.)
+            Err(e) => {
+                log(&self.paths, &format!("the game's files can't be looked at, {e}"));
+                Files::Unknown
+            }
+        };
+    }
+    /// What there is to say of missing files: how many, and what to do about it.
+    fn missing(&self) -> Option<Vec<String>> {
+        let Files::Gone(_, m) = &self.files else { return None };
+        let how_many = match &m.files[..] {
+            [f] => put("{} is missing.", &[f]),
+            l => put("{} files are missing.", &[&l.len().to_string()]),
+        };
+        // (On the drive the game is on: "C:\Games".)
+        let drive = self.game.as_ref().and_then(|g| g.app.to_str()).filter(|p| p.as_bytes().get(1) == Some(&b':')).map_or("C", |p| &p[..1]).to_uppercase();
+        let short = format!("{drive}:\\Games");
+        Some(vec![how_many, if m.too_long { put("The folder's path is too long. Copy the game again to a short one, such as {}.", &[&short]) } else { t("Copy the game again.") }])
+    }
+    /// Files are missing, and the player wasn't asked yet whether to go on without them. Asks.
+    fn lacks(&mut self, then: Then) -> bool {
+        let Some(l) = self.missing().filter(|_| !self.without) else { return false };
+        (self.pressed, self.prepares) = (None, None);
+        self.ask = Some(Ask { text: l.join("\n\n"), buttons: vec![if then == Then::PlayWithout { "Play Anyway" } else { "Prepare Shaders" }, "Cancel"], tick: None, then });
+        true
     }
     fn title(&self) -> String {
         self.game.as_ref().map_or_else(|| dsconfig::game::TITLE_ID.to_string(), |g| g.id.clone())
@@ -432,6 +525,14 @@ impl App {
     /// The graphics card's driver makes all the game needs.
     fn prepare(&mut self) {
         if self.halt.is_none() && self.can_prepare() {
+            // (Whether the game's files are there comes first: it goes on by itself as soon as that is known.)
+            if matches!(self.files, Files::Looking(..)) && self.prepares.get_or_insert_with(Instant::now).elapsed() <= A_WHILE {
+                return;
+            }
+            self.prepares = None;
+            if self.lacks(Then::PrepareWithout) {
+                return;
+            }
             self.status = Default::default();
             self.tries = 0;
             self.go_on_preparing();
@@ -445,7 +546,7 @@ impl App {
     }
     /// Ends that, for whoever needs its files or the graphics card. (What is made by then is kept. `shaders::wait_check` waits for its end.)
     fn leave_it(&mut self) {
-        (self.preparing, self.pressed) = (None, None);
+        (self.preparing, self.pressed, self.prepares) = (None, None, None);
         if let Some(h) = self.halt.take() {
             h.store(true, Relaxed);
             self.card = Card::Bare;
@@ -562,6 +663,14 @@ impl App {
                     self.other = !same;
                 }
             }
+            Told::Files(of, k) => {
+                if let Files::Looking(now, far, _) = &mut self.files
+                    && *now == of
+                {
+                    *far = far.max(k);
+                }
+            }
+            Told::Looked(of, r, took) => self.looked(of, r, took.as_secs_f32()),
             Told::Far(k) => {
                 if let Some(j) = &mut self.job {
                     j.far = k;
@@ -666,6 +775,12 @@ impl App {
             self.earlier = update::earlier(&self.paths);
             return;
         };
+        // (It may have ended over a file that has gone since they were looked at.)
+        let _ = std::fs::remove_file(self.paths.whole_file());
+        if matches!(self.files, Files::Whole(_)) {
+            self.leave_files();
+            self.look_at_files();
+        }
         if code == exit::FILES {
             self.look_at_game();
             (self.tab, self.turned) = (GAME, true);
@@ -680,6 +795,13 @@ impl App {
     /// Play was pressed.
     pub fn play(&mut self) {
         if !self.can_play() {
+            return;
+        }
+        // (What is missing is said before the game starts.)
+        if matches!(self.files, Files::Looking(..)) && self.pressed.get_or_insert_with(Instant::now).elapsed() <= A_WHILE {
+            return;
+        }
+        if self.lacks(Then::PlayWithout) {
             return;
         }
         match self.card {
@@ -726,7 +848,7 @@ impl App {
     }
     /// Something moves by itself: another picture is wanted soon.
     pub fn busy(&self) -> bool {
-        self.pressed.is_some()
+        self.pressed.is_some() || self.prepares.is_some()
     }
     fn save_launch(&mut self) {
         if let Err(e) = self.launch.save(&self.paths) {
@@ -776,6 +898,10 @@ impl App {
         if let Err(e) = self.paths.set_game(&g.app) {
             log(&self.paths, &format!("game.txt, {e}"));
             return self.cant_save(&e);
+        }
+        // (Chosen again: what was missing may be there now.)
+        if !matches!(self.files, Files::Whole(_)) {
+            self.leave_files();
         }
         self.look_at_game();
         self.check();
@@ -1029,6 +1155,9 @@ impl App {
         if self.pressed.is_some() {
             if self.can_play() { self.play() } else if self.answer.is_some() || self.game.is_none() { self.pressed = None }
         }
+        if self.prepares.is_some() {
+            if self.can_prepare() { self.prepare() } else { self.prepares = None }
+        }
         ui.deaf = self.ask.is_some() || self.catching.is_some();
         let names: Vec<String> = TABS.iter().map(|n| t(n)).collect();
         if let Some(n) = ui.tabs((12.0, 10.0, 756.0, 30.0), &names, self.tab) {
@@ -1051,6 +1180,10 @@ impl App {
         ui.end()
     }
 
+    /// How far the look at the game's files is, in words.
+    fn looking(&self) -> Option<String> {
+        if let Files::Looking(_, far, _) = &self.files { Some(put("Checking the game's files, {} %", &[&((far * 100.0) as u32).min(99).to_string()])) } else { None }
+    }
     /// How far what is being done is, in words.
     fn far(&self) -> Option<String> {
         let j = self.job.as_ref()?;
@@ -1079,8 +1212,8 @@ impl App {
         // (The first page has a row for that.)
         } else if let Some(far) = self.how_far().filter(|_| !self.status.1 && self.tab != GAME) {
             (far, TEXT)
-        } else if self.pressed.is_some() {
-            (t("Please wait."), TEXT)
+        } else if self.busy() {
+            (self.looking().unwrap_or_else(|| t("Please wait.")), TEXT)
         } else if !self.status.0.is_empty() {
             (self.status.0.clone(), if self.status.1 { BAD } else { TEXT })
         } else if self.game.is_none() && self.tab != GAME {
@@ -1161,6 +1294,11 @@ impl App {
     }
     /// The newest session's folder, else the one for all of them.
     fn logs(&mut self) {
+        // (The list of what is missing lies beside the sessions' folders.)
+        if matches!(self.files, Files::Gone(..)) {
+            let all = self.paths.logs();
+            return self.open(&all);
+        }
         let dated = |p: &PathBuf| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
         let mut l: Vec<PathBuf> = std::fs::read_dir(self.paths.logs()).into_iter().flatten().flatten().map(|e| e.path()).filter(dated).collect();
         l.sort();
@@ -1192,7 +1330,7 @@ impl App {
         ui.sheet((x, y, wide, high), 46.0);
         let at = ui.paragraph(x + 20.0, y + 22.0, wide - 40.0, &text, TEXT) + 8.0;
         // (Enter does what was asked for, but for what can't be undone.)
-        let first = if a.then == Then::Remove { a.buttons.len() - 1 } else { 0 };
+        let first = if matches!(a.then, Then::Remove | Then::PlayWithout | Then::PrepareWithout) { a.buttons.len() - 1 } else { 0 };
         let mut ids: Vec<_> = (0..a.buttons.len()).map(|i| id(&format!("ask {i}"))).collect();
         ids.swap(0, first);
         ids.push(id("ask tick"));
@@ -1225,6 +1363,14 @@ impl App {
             // (Or they go on being prepared.)
             (Then::PlayAnyway, 0) => self.prepare(),
             (Then::PlayAnyway, 1) => self.start(true),
+            (Then::PlayWithout, 0) => {
+                self.without = true;
+                self.play();
+            }
+            (Then::PrepareWithout, 0) => {
+                self.without = true;
+                self.prepare();
+            }
             (Then::Again, 0) => self.acts.push(Act::StartAgain),
             (Then::Fault, 0) => self.logs(),
             (Then::Fault, 1) => self.acts.push(Act::Open(REPORTS.to_string())),
@@ -1446,9 +1592,16 @@ impl App {
             y = ui.paragraph(LEFT, y, WIDE, &w, BAD);
         } else if self.game.is_none() {
             y = ui.paragraph(LEFT, y, WIDE, &t("Choose the folder that holds the game and its update."), TEXT);
+        } else if let Some(l) = self.missing() {
+            for l in l {
+                y = ui.paragraph(LEFT, y, WIDE, &l, BAD);
+            }
+            if matches!(&self.files, Files::Gone(_, m) if m.files.len() > 1) {
+                y = ui.paragraph(LEFT, y, WIDE, &t("The logs list all of them."), TEXT);
+            }
         } else {
             let id = self.title();
-            y = ui.paragraph(LEFT, y, WIDE, &put("Game found, version {}", &[dsconfig::game::CALLED]), TEXT);
+            y = ui.paragraph(LEFT, y, WIDE, &self.looking().unwrap_or_else(|| put("Game found, version {}", &[dsconfig::game::CALLED])), TEXT);
             if !dsconfig::game::release_tested(&id) || self.other {
                 y = ui.paragraph(LEFT, y, WIDE, &put("{} is untested but should work.", &[&id]), TEXT);
             }

@@ -6,6 +6,7 @@ use crate::log::Failed;
 use crate::shaders::Answer;
 use crate::update::{self, Offer};
 use dsconfig::paths::Paths;
+use dsconfig::whole::{self, Missing};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -47,6 +48,9 @@ pub enum Told {
     Checked(Result<Answer, String>),
     /// Whether the game's own program is the one the port was made with.
     Tested(PathBuf, bool),
+    /// How far the game's files are looked at (of which copy, 0 to 1), and which aren't there.
+    Files(String, f32),
+    Looked(String, Result<Missing, String>, Duration),
     /// How far the work is, 0 to 1.
     Far(f32),
     /// How far the shaders are, and that they aren't made any further: how it ended.
@@ -129,6 +133,21 @@ impl Work {
         self.on(move |t| {
             if let Ok(same) = dsconfig::game::tested_executable(&g) {
                 t.tell(Told::Tested(g.app, same));
+            }
+        });
+    }
+    /// Looks whether every file of the game is there; `mark` says of which copy.
+    pub fn files(&self, g: &dsconfig::game::Game, mark: String, stop: Arc<AtomicBool>) {
+        let g = g.clone();
+        self.on(move |t| {
+            // (Many threads look at once: each tells by itself.)
+            let tell = std::sync::Mutex::new(t.clone());
+            let began = std::time::Instant::now();
+            let far = |k: f32| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Files(mark.clone(), k));
+            match whole::missing(&g, &far, &stop) {
+                Ok(None) => {}
+                Ok(Some(m)) => t.tell(Told::Looked(mark, Ok(m), began.elapsed())),
+                Err(e) => t.tell(Told::Looked(mark, Err(e.to_string()), began.elapsed())),
             }
         });
     }

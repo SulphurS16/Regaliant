@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	アップデー�
 {} is missing. Unzip the whole download again.	{}がありません。ダウンロードしたファイルをもう一度すべて展開してください。
 {} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。復号済みのファイルが必要です。
 {} can't be read. Copy it again.	{}を読み込めません。もう一度コピーしてください。
+{} files are missing.	{}個のファイルがありません。
+Copy the game again.	ゲームをコピーし直してください。
+The folder's path is too long. Copy the game again to a short one, such as {}.	フォルダーのパスが長すぎます。{}のような短いパスにゲームをコピーし直してください。
+The logs list all of them.	すべてのファイル名はログで確認できます。
+Checking the game's files, {} %	ゲームファイルを確認中 ({}%)
 {} is untested but should work.	{}は動作未確認ですが、問題なく動くはずです。
 This is {}. The port needs Demon's Souls.	これは{}です。Demon's Soulsが必要です。
 The game's program is version {}, the launcher {}. Unzip the new version again.	ゲームのプログラムは{}、ランチャーは{}です。新しい版をもう一度展開してください。

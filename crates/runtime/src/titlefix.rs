@@ -830,5 +830,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::jobidle::status() + &crate::fence::status() + &crate::attacks::status() + &crate::rates::status() + &crate::films::status() + &crate::gamestep::status() + &crate::loading::status() + &crate::filemap::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::jobidle::status() + &crate::fence::status() + &crate::attacks::status() + &crate::rates::status() + &crate::films::status() + &crate::gamestep::status() + &crate::loading::status() + &crate::filemap::status() + &crate::render::outside::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
 }

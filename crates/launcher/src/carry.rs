@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// What isn't taken along: what is made anew, what is only true of the copy it is in, and the shaders, which are taken by themselves.
-const ITS_OWN: [&str; 13] = [
-    "shaders", "logs", "runtime", "update", "running.txt", "shader-progress.txt", "shader-progress.stop", "safe-mode-display.txt", "save-folder.txt", "cache-folder.txt", "shortcuts.txt", STAGE, STARTED,
+const ITS_OWN: [&str; 14] = [
+    "shaders", "logs", "runtime", "update", "running.txt", "shader-progress.txt", "shader-progress.stop", "game-whole.txt", "safe-mode-display.txt", "save-folder.txt", "cache-folder.txt", "shortcuts.txt", STAGE, STARTED,
 ];
 /// What is half written, by the ends of the names.
 const HALF: [&str; 4] = [".new", ".part", ".tmp", ".stop"];

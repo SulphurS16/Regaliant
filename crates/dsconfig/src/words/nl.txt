@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	Update {} ontbre
 {} is missing. Unzip the whole download again.	{} ontbreekt. Pak de hele download opnieuw uit.
 {} is still encrypted. The port needs decrypted files.	{} is nog versleuteld. De pc-port heeft ontsleutelde bestanden nodig.
 {} can't be read. Copy it again.	{} kan niet worden gelezen. Kopieer het bestand opnieuw.
+{} files are missing.	{} bestanden ontbreken.
+Copy the game again.	Kopieer de game opnieuw.
+The folder's path is too long. Copy the game again to a short one, such as {}.	Het pad van de map is te lang. Kopieer de game opnieuw naar een kort pad, zoals {}.
+The logs list all of them.	De volledige lijst staat in de logs.
+Checking the game's files, {} %	Gamebestanden controleren, {} %
 {} is untested but should work.	{} is niet getest, maar zou moeten werken.
 This is {}. The port needs Demon's Souls.	Dit is {}. De pc-port heeft Demon's Souls nodig.
 The game's program is version {}, the launcher {}. Unzip the new version again.	Het programma van de game is versie {}, de launcher {}. Pak de nieuwe versie opnieuw uit.

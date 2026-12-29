@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	{} güncellemesi
 {} is missing. Unzip the whole download again.	{} eksik. İndirilen dosyanın tamamını yeniden çıkar.
 {} is still encrypted. The port needs decrypted files.	{} hâlâ şifreli. Port için şifresi çözülmüş dosyalar gerekiyor.
 {} can't be read. Copy it again.	{} okunamıyor. Yeniden kopyala.
+{} files are missing.	{} dosya eksik.
+Copy the game again.	Oyunu yeniden kopyala.
+The folder's path is too long. Copy the game again to a short one, such as {}.	Klasörün yolu çok uzun. Oyunu {} gibi kısa bir yola yeniden kopyala.
+The logs list all of them.	Tam liste loglarda.
+Checking the game's files, {} %	Oyun dosyaları doğrulanıyor, %{}
 {} is untested but should work.	{} test edilmedi ama çalışması gerekir.
 This is {}. The port needs Demon's Souls.	Bu oyun {}. Port için Demon's Souls gerekiyor.
 The game's program is version {}, the launcher {}. Unzip the new version again.	Oyunun programı {} sürümü, başlatıcı {}. Yeni sürümü yeniden çıkar.

@@ -318,6 +318,11 @@ impl Paths {
         self.cache.join("shader-progress.txt")
     }
 
+    /// The player's copy of the game that was looked through and found whole (`whole::mark`).
+    pub fn whole_file(&self) -> PathBuf {
+        self.cache.join("game-whole.txt")
+    }
+
     /// Marks a running game: one left behind means the last session did not end normally.
     pub fn running_marker(&self) -> PathBuf {
         self.cache.join("running.txt")

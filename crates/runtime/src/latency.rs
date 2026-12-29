@@ -218,6 +218,10 @@ struct Stand {
 const BACK: usize = 128;
 /// The card holds the game up while it works this much of the time.
 const BUSY: f64 = 0.87;
+/// By so much a flip comes later than its moment now and then, though its picture was there (ms): off the display's refreshes it goes by the system's timers, which wake every half millisecond. (Not counted until 0.3.0:
+/// a third of the frames at 60 a second are 17.02 ms apart then, the others 16.52, and with a limit from outside that was taken for one that isn't held. So nothing was held back for it, and what the player did reached
+/// the screen after 54 ms where 28 are possible.)
+const TICK: f64 = 0.55;
 
 /// The value a share `f` of them lie under.
 fn at(mut l: Vec<f64>, f: f64) -> f64 {
@@ -270,13 +274,13 @@ fn due(l: &[Past], n: u64, s: Stand) -> Option<f64> {
     // (Only frames that went by this very step say so. Until 2026-12-27 all did: another limit, or a picture in between more, was counted back over the last hundred, and frame after frame waited for 150 ms.)
     let held: Vec<&Past> = done.iter().copied().filter(|p| (p.pace - s.pace).abs() < 0.03 * s.pace).collect();
     let gaps: Vec<f64> = held[held.len().saturating_sub(16)..].windows(2).map(|w| w[1].shown - w[0].shown).collect();
-    let steps = gaps.iter().filter(|g| **g < s.pace * 1.02 + s.uneven).count();
+    let steps = gaps.iter().filter(|g| **g < s.pace * 1.02 + s.uneven + TICK).count();
     let moment = (s.pace > 0.0 && held.len() >= 9 && steps * 4 >= gaps.len() * 3).then(|| {
         let spare: Vec<(bool, f64)> = held
             .windows(2)
             .map(|w| {
                 let (b, f) = (w[0], w[1]);
-                let (late, card) = ((f.shown - b.shown - s.pace * 1.02 - s.uneven).max(0.0), (b.done - f.first).max(0.0));
+                let (late, card) = ((f.shown - b.shown - s.pace * 1.02 - s.uneven - TICK).max(0.0), (b.done - f.first).max(0.0));
                 // (Nor do those say much that were just being moved to a later moment, the most one is moved by at once below: part of what they waited for was the display's line, which nothing here
                 // counts. One of them kept every frame's way 13 ms too long for as long as it was among the last hundred.)
                 let steady = f.begun - b.begun < 1.55 * apart.max(s.pace);
@@ -692,6 +696,10 @@ mod tests {
 
     /// The frames themselves; `limit`: the limit's step for each.
     fn frames(ms: [f64; 3], limit: &dyn Fn(u64) -> f64, low: bool, between: Option<f64>, uneven: f64) -> Vec<Past> {
+        frames_by(0.0, ms, limit, low, between, uneven)
+    }
+    /// `tick`: the timer by which they are shown wakes that often (0: at any time).
+    fn frames_by(tick: f64, ms: [f64; 3], limit: &dyn Fn(u64) -> f64, low: bool, between: Option<f64>, uneven: f64) -> Vec<Past> {
         let mut l: Vec<Past> = Vec::new();
         let (mut main, mut render, mut card, mut line) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut seed = 0x2545_F491u32;
@@ -727,8 +735,10 @@ mod tests {
             render = (handed + ms[1]).max(start);
             let done = start.max(render - ms[2]) + ms[2];
             card = done;
-            let shown = done.max(line);
-            line = shown + limit;
+            let moment = done.max(line);
+            let shown = if tick > 0.0 { (moment / tick).ceil() * tick } else { moment };
+            // (The line goes on from the moment itself where it was kept.)
+            line = if done <= line { line } else { shown } + limit;
             main = handed + 0.1;
             l.push(Past { n, begun, through, handed, over: render, viewed: handed, first, flip: done - ms[2] / 2.0, done, shown, pace: limit });
         }
@@ -784,6 +794,17 @@ mod tests {
             assert!(is.each < was.each * 1.001 && is.way < was.way - 5.0 && is.in_time > 0.98);
             let (was, is) = both(ms, limit, Some(4.0), 0.3);
             assert!(is.each < was.each * 1.02 && is.way < was.way - 3.0 && is.in_time > was.in_time - 0.1);
+        }
+    }
+
+    #[test]
+    fn a_limit_kept_by_a_coarse_timer_is_a_limit() {
+        for (ms, limit) in [([2.0, 3.0, 4.0], 16.68), ([4.0, 4.0, 8.0], 16.645), ([2.0, 3.0, 4.0], 11.11), ([1.5, 2.0, 3.0], 8.333), ([4.0, 4.0, 8.0], 33.33)] {
+            let way = |l: Vec<Past>| l[600..].iter().map(|p| p.shown - p.begun).sum::<f64>() / (l.len() - 600) as f64;
+            let l = frames_by(0.5, ms, &|_| limit, true, None, 0.0);
+            let each = (l[1599].shown - l[600].shown) / 999.0;
+            let (is, was) = (way(l), way(frames_by(0.5, ms, &|_| limit, false, None, 0.0)));
+            assert!((each - limit).abs() < 0.01 && is < ms.iter().sum::<f64>() + 3.2 && was > is + limit, "{ms:?} at {limit}: {is:.2} ms, {was:.2} with nothing held back, a frame every {each:.3}");
         }
     }
 

@@ -1311,9 +1311,13 @@ static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic
 /// a few times.
 pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
-    crate::render::buffers::system(base, len);
-    crate::filemap::system(base, len);
-    crate::sections::loose_here(base, len);
+    // (What lies there by the port's own arrangement is put there first, and again before every other try: it may have been taken back meanwhile, as a buffer that is only lent is.)
+    let there = || {
+        crate::render::buffers::system(base, len);
+        crate::filemap::system(base, len);
+        crate::sections::loose_here(base, len);
+    };
+    there();
     const TRIES: u32 = 8;
     let mut tries = 0;
     loop {
@@ -1327,6 +1331,7 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, mut op: impl
                 KERNEL_IO[1].fetch_add(1, Relaxed);
                 crate::sections::wait_split_range(base, base.saturating_add(len));
                 std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
+                there();
                 continue;
             }
             Err(e) if tries > 0 => {

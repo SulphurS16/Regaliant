@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	Update {} fehlt.
 {} is missing. Unzip the whole download again.	{} fehlt. Entpacke den ganzen Download noch einmal.
 {} is still encrypted. The port needs decrypted files.	{} ist noch verschlüsselt. Der Port braucht entschlüsselte Dateien.
 {} can't be read. Copy it again.	{} ist nicht lesbar. Kopiere die Datei noch einmal.
+{} files are missing.	{} Dateien fehlen.
+Copy the game again.	Kopiere das Spiel noch einmal.
+The folder's path is too long. Copy the game again to a short one, such as {}.	Der Pfad des Ordners ist zu lang. Kopiere das Spiel noch einmal in einen kurzen, zum Beispiel {}.
+The logs list all of them.	Die vollständige Liste steht in den Logs.
+Checking the game's files, {} %	Spieldateien werden geprüft, {} %
 {} is untested but should work.	{} ist nicht getestet, sollte aber funktionieren.
 This is {}. The port needs Demon's Souls.	Das ist {}. Der Port braucht Demon's Souls.
 The game's program is version {}, the launcher {}. Unzip the new version again.	Das Programm des Spiels hat Version {}, der Launcher {}. Entpacke die neue Version noch einmal.

@@ -28,7 +28,10 @@ Your own copy of any release of the game with its newest update, with its files
 decrypted. It can be a folder or one .zar archive of that folder. The update can
 be merged into the game's folder or lie beside it in a folder of its own, and
 content you own is found in the same place. The launcher checks the files and
-says what is missing. The port decrypts nothing.
+says how many are missing. The port decrypts nothing.
+Keep the game in a short folder, such as C:\Games\Demons Souls. On Windows a
+file's whole path can have 259 characters. In a folder with a long name
+thousands of the game's files don't get there when you copy it.
 Only the European release PPSA01341 could be tried so far.
 
 

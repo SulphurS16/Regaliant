@@ -737,7 +737,12 @@ fn hand_over(number: u64) {
             super::eyes::shown(d.number);
             // (A test that looks when each is on the screen numbers them all.)
             let seen = super::seen::on();
+            let began = Instant::now();
+            super::outside::hold();
             let r = w.swap.present(d.image, if seen { d.number } else { id });
+            if r.is_ok() {
+                super::outside::handed(began, Instant::now(), !free());
+            }
             crate::latency::presenting(id, false);
             if seen && r.is_ok() {
                 super::seen::presented(w.swap.latency(), d.number, d.frame != 0);

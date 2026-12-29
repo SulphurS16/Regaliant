@@ -461,8 +461,8 @@ fn lost_time(lost: f64, busy: f64, each: f64) -> f64 {
     if busy < 0.7 * each { lost } else { lost * 0.9 + (each - busy).clamp(0.0, 1.5) * 0.1 }
 }
 
-/// The most pictures a second, the engine's and those between them: the limit that is set, and the display's own rate where V-Sync holds them to it or that is the limit. The generated ones have their
-/// share of it.
+/// The most pictures a second, the engine's and those between them: the limit that is set, one from outside (`outside`), and the display's own rate where V-Sync holds them to it or that is the limit. The
+/// generated ones have their share of it.
 fn limit() -> f64 {
     use crate::host::tune;
     let display = || display().unwrap_or(f64::MAX);
@@ -472,6 +472,7 @@ fn limit() -> f64 {
         _ if super::present::unlimited() => f64::MAX,
         _ => display(),
     };
+    let set = super::outside::rate().map_or(set, |o| set.min(o));
     (if super::present::free() { set } else { set.min(display()) }) / super::generate::share() as f64
 }
 
@@ -490,10 +491,11 @@ pub fn shown_for_each() -> u32 {
     share() * super::generate::share()
 }
 /// The least time from one of the engine's frames to the next where the display's rate is the limit: so long that the display can show all that comes for each. (None at all: nothing is held back.)
+/// (Until 0.3.0 only with something between them: a display that takes frames as they come, with V-Sync off, was shown more than its rate.)
 pub fn least_apart() -> Duration {
     match (shown_for_each(), display()) {
         _ if super::present::unlimited() => Duration::ZERO,
-        (n @ 2.., Some(hz)) => Duration::from_secs_f64(n as f64 / hz),
+        (n, Some(hz)) => Duration::from_secs_f64(n as f64 / hz),
         _ => Duration::ZERO,
     }
 }
@@ -3010,8 +3012,8 @@ pub fn done(ticket: u64) {
 
 /// The time from one picture shown to the next, those the engine's frames and the pictures between them alike.
 pub fn each_shown() -> Duration {
-    let each = TIMES.lock().as_ref().map_or(Duration::ZERO, |t| t.each);
-    each / match MODE.load(Relaxed) { 0 => 1, AUTO => share(), n => n + 1 }
+    // (As many as there are: a limit leaves room for fewer than the player asks for. Until 0.3.0 by what they asked for, and a generated one came too early then.)
+    TIMES.lock().as_ref().map_or(Duration::ZERO, |t| t.each) / share()
 }
 
 /// The engine's frame `number` was handed over: its pictures follow at their moments. (What was still to come before it went with it.)

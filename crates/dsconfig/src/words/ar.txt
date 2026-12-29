@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	التحديث {
 {} is missing. Unzip the whole download again.	الملف {} مفقود. فك ضغط التنزيل كله مرة أخرى.
 {} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
 {} can't be read. Copy it again.	تتعذر قراءة {}. انسخه مرة أخرى.
+{} files are missing.	عدد الملفات المفقودة {}.
+Copy the game again.	انسخ اللعبة مرة أخرى.
+The folder's path is too long. Copy the game again to a short one, such as {}.	مسار المجلد طويل جدًا. انسخ اللعبة مرة أخرى إلى مسار قصير مثل {}.
+The logs list all of them.	السجلات تذكرها كلها.
+Checking the game's files, {} %	جار فحص ملفات اللعبة، {} %
 {} is untested but should work.	لم يتم اختبار {} لكن يفترض أن يعمل.
 This is {}. The port needs Demon's Souls.	هذه {}. تحتاج نسخة الكمبيوتر إلى Demon's Souls.
 The game's program is version {}, the launcher {}. Unzip the new version again.	إصدار برنامج اللعبة هو {} والمشغل {}. فك ضغط الإصدار الجديد مرة أخرى.

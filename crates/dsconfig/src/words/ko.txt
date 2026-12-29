@@ -330,6 +330,11 @@ Update {} is missing. Put it in the game's folder or beside it.	{} 업데이트�
 {} is missing. Unzip the whole download again.	{} 파일이 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
 {} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 복호화된 파일이 필요합니다.
 {} can't be read. Copy it again.	{} 파일을 읽을 수 없습니다. 다시 복사하십시오.
+{} files are missing.	파일 {}개가 없습니다.
+Copy the game again.	게임을 다시 복사하십시오.
+The folder's path is too long. Copy the game again to a short one, such as {}.	폴더 경로가 너무 깁니다. {} 같은 짧은 경로에 게임을 다시 복사하십시오.
+The logs list all of them.	전체 목록은 로그에서 확인할 수 있습니다.
+Checking the game's files, {} %	게임 파일 검사 중 ({}%)
 {} is untested but should work.	테스트하지 않은 버전({})이지만 작동할 것입니다.
 This is {}. The port needs Demon's Souls.	이 게임은 {}입니다. Demon's Souls이 필요합니다.
 The game's program is version {}, the launcher {}. Unzip the new version again.	게임 프로그램은 버전 {}, 런처는 {}입니다. 새 버전의 압축을 다시 푸십시오.
