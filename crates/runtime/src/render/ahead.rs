@@ -396,9 +396,8 @@ pub fn prepare(code_dir: &str, progress: &std::path::Path) -> i32 {
     }
     let _ = std::fs::remove_file(progress);
     let _ = std::fs::remove_file(&stop);
-    let end = format!("prepare: {} after {:.1} s (`TIMED`: with {pace:.0} programs a second): {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
-    println!("{end}");
-    crate::info!("{end}");
+    crate::info!("prepare: {} after {:.1} s (`TIMED`: with {pace:.0} programs a second): {}", if stopping { "stopped" } else { "done" }, t.elapsed().as_secs_f64(), programs.line());
+    println!("{} after {:.0} s", if stopping { "Stopped" } else { "The shaders are ready" }, t.elapsed().as_secs_f64());
     if stopping { 4 } else { 0 }
 }
 
