@@ -2,6 +2,8 @@
 //! writes jobsample-<name>.txt to the run's folder: how often, whose work it was (the job's function, main, render, idle), where it stood, and the game's return addresses on its stack.
 //! local-data/scripts/newr/jobwhere.py reads it. (`sample` is the same for our own threads.)
 //! `jobsample <seconds> <name> times`: all of the game's threads and ours, each line with when it was: what each was at while a picture stood still (a line whenever that changed; stalls.py reads it).
+//! `jobsample <seconds> <name> times:<start of their names>`: only those, every look with how many cycles the thread had had by then, a word that begins with `c` (late.py reads it). A thread that waits for a processor
+//! holds up whoever looks at it, so all threads at once can't be looked at closely while the processor has too much to do.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -55,10 +57,16 @@ fn run(seconds: u64, name: &str, of: &str) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     crate::jobtrace::WHOSE.store(of.is_empty(), std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(300));
-    let times = of == "times";
+    let some = of.strip_prefix("times:");
+    let times = of == "times" || some.is_some();
     let mut names: Vec<(u32, String)> = crate::thread::THREADS.lock().iter().map(|t| (t.host_tid.load(std::sync::atomic::Ordering::Relaxed) as u32, t.name.lock().clone())).collect();
     if times {
         names.extend(crate::thread::own_threads().into_iter().filter(|t| t.1 != "job-sampler"));
+        if let Some(some) = some {
+            names.retain(|x| x.1.starts_with(some));
+            names.sort();
+            names.dedup();
+        }
     }
     let ids: Vec<u32> = if times {
         names.iter().map(|x| x.0).collect()
@@ -80,7 +88,7 @@ fn run(seconds: u64, name: &str, of: &str) {
         })
         .collect();
     // (What changed, and when: when the round began, whose, where it stood, who had called it.)
-    let mut steps: Vec<(u32, u16, u64, [u64; DEEP], [u64; OURS])> = Vec::with_capacity(if times { 300_000 } else { 0 });
+    let mut steps: Vec<(u32, u16, u64, [u64; DEEP], [u64; OURS], u64)> = Vec::with_capacity(if times { 300_000 } else { 0 });
     let mut last = vec![(0u64, [0u64; DEEP]); threads.len()];
     let began = crate::log::elapsed_ms();
     // (Whose return addresses are kept: the game's, or for our threads this program's.)
@@ -142,8 +150,13 @@ fn run(seconds: u64, name: &str, of: &str) {
                 }
             }
             if times {
-                if last[k] != (rip, l) && steps.len() < steps.capacity() {
+                if (some.is_some() || last[k] != (rip, l)) && steps.len() < steps.capacity() {
                     last[k] = (rip, l);
+                    let mut cycles = 0u64;
+                    if some.is_some() {
+                        // SAFETY: a thread of this program's, opened to be asked.
+                        unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(h, &mut cycles) };
+                    }
                     // (Our own callers too, where it isn't the game's code that stands there.)
                     let (mut mine, mut n) = ([0u64; OURS], 0);
                     if !(rip >= base && rip < base + code) {
@@ -161,7 +174,7 @@ fn run(seconds: u64, name: &str, of: &str) {
                             }
                         }
                     }
-                    steps.push((at, k as u16, rip, l, mine));
+                    steps.push((if some.is_some() { from.elapsed().as_micros() as u32 } else { at }, k as u16, rip, l, mine, cycles));
                 }
                 continue;
             }
@@ -180,10 +193,13 @@ fn run(seconds: u64, name: &str, of: &str) {
         let _ = writeln!(s, "# began {began:.3}");
         whom.iter().enumerate().for_each(|(k, n)| drop(writeln!(s, "# {k} {n}")));
         let mut known: HashMap<u64, String> = HashMap::new();
-        for (t, k, rip, c, mine) in &steps {
+        for (t, k, rip, c, mine, cycles) in &steps {
             let _ = write!(s, "{t} {k} {}", known.entry(*rip).or_insert_with(|| stands(*rip)));
             c.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " {x:x}")));
             mine.iter().take_while(|&&x| x != 0).for_each(|x| drop(write!(s, " p{x:x}")));
+            if *cycles != 0 {
+                let _ = write!(s, " c{cycles}");
+            }
             s.push('\n');
         }
     }

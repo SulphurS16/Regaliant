@@ -701,6 +701,9 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
     }
 }
 
+/// Every push that comes so many milliseconds after the last one is written into the log (`soundlate <ms>`; 0: none).
+pub static LATE_MS: AtomicU32 = AtomicU32::new(0);
+
 /// The PC's slack on a context's queue (`DS_AUDIO_SLACK_MS`, default 21; 0 none): grains of about
 /// that many milliseconds beyond the title's `queue_depth`, four of 256 samples, two of 512. The
 /// PS5's audio hardware drains the queue on time and nothing holds the title's job workers up;
@@ -789,6 +792,10 @@ sysv! {
                 let gap = now.duration_since(t).as_secs_f64() * 1000.0;
                 let k = [2.0, 6.0, 12.0, 25.0, 50.0, 100.0].iter().position(|&b| gap < b).unwrap_or(6);
                 c.gaps[k] += 1;
+                let from = LATE_MS.load(Ordering::Relaxed);
+                if from > 0 && gap >= from as f64 {
+                    crate::info!("AudioOut2: context {ctx} pushed {gap:.1} ms after its last push, {level} pieces still there");
+                }
                 if level == 0 && c.pushes > 100 {
                     static LATE: AtomicU32 = AtomicU32::new(0);
                     if LATE.fetch_add(1, Ordering::Relaxed) < 40 {

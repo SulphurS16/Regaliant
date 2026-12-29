@@ -835,6 +835,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 crate::jobsample::begin(s, &name, parts.next().unwrap_or(""));
                 Ok(())
             }
+            // `soundlate <ms>`: every piece of sound that comes so long after the last one is said in the log.
+            "soundlate" => {
+                crate::hle::libs::audio2::LATE_MS.store(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             // `uiscan <0|1>`: the menus' nodes are looked for in the game's memory or not (`uistate`), to compare.
             "uiscan" => {
                 crate::uistate::SCANS.store(parts.next() != Some("0"), std::sync::atomic::Ordering::Relaxed);

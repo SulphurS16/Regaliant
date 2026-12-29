@@ -22,8 +22,10 @@ fn main() {
     let mut h = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4];
     for f in &l {
         println!("cargo:rerun-if-changed={}", f.display());
-        // (Line ends aside: Git writes them as each system has them.)
-        for b in std::fs::read(f).unwrap_or_default().into_iter().filter(|&b| b != b'\r').chain([0]) {
+        let whole = std::fs::read(f).unwrap_or_default();
+        // (What is only said about it makes no other program: lines that are a comment or empty don't count, nor do line ends, which Git writes as each system has them.)
+        let counts = |l: &&[u8]| f.extension().is_none_or(|x| x != "rs") || !(l.trim_ascii().is_empty() || l.trim_ascii().starts_with(b"//"));
+        for b in whole.split_inclusive(|&b| b == b'\n').filter(counts).flatten().copied().filter(|&b| b != b'\r').chain([0]) {
             h[0] = (h[0] ^ b as u64).wrapping_mul(0x100_0000_01b3);
             h[1] = (h[1].rotate_left(5) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }

@@ -7,6 +7,11 @@
 //! in line again to go on, and Windows gives its thread no more time than any of the picture's. In 3-1's prison and in the Phalanx' fight that left the sound short for minutes: a tester's log says 13 of 79 minutes
 //! silent, a thousandth of a second here and there, heard as crackling (2026-12-28; the same with this program kept to eight threads of a Ryzen 9 5900X: 2,719 gaps in 165 s).
 //!
+//! What orders the next piece is a clock: `ncaPumpThread` (0x1ddbc00) wakes every few milliseconds, sees how much room there is and queues the first list of so many pieces, each piece queueing the next one's. It is the
+//! one thread to which the game gives the console's highest priority (256, all others have 700). In line with everybody else it woke 20 to 40 ms late, and so did the job that `QueueJob` asks for when nobody is at the
+//! queue (2026-12-29: 3-1 on 8 threads with eight other busy programs, 56 gaps in 98 s, the sound's thread waiting to be called before every one of them). So that thread goes first too (`thread::first`), and a list
+//! that comes to an idle queue calls ours at once (`queue`).
+//!
 //! So the lists are gone through by a thread of ours that goes before all of the picture's (`line`), another one helps with them (`Crew`), and nobody waits for one that hasn't begun. None of the tasks asks anything
 //! of the job system or of the thread it is on (read through, 73 functions). Two at once is what the engine is made for: a task that mixes takes a workspace from a list that holds two (0x1de41f0; a third finds none
 //! and writes to address 0). What the console's sound chip did beside them, the reverb, is beside them here too (`hle::libs::acm`).
@@ -17,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*
 
 crate::own::own! {
     sound_lists(also): 0x8ce740, fn(u64), lists;
+    sound_queue(also): 0x8c3c60, fn(u64, u32, u64, u32, f32), queue;
 }
 
 /// The functions for each kind of task.
@@ -70,6 +76,64 @@ extern "sysv64" fn lists(queue: u64) {
     }
     if let Some(f) = own::sound_lists() {
         f(queue);
+    }
+}
+
+/// In place of `QueueJob`: a list goes into the queue as the game puts it there, and where nobody was at the queue our thread is called.
+extern "sysv64" fn queue(q: u64, count: u32, tasks: u64, what: u32, weight: f32) {
+    if wanted()
+        && let Some(l) = line_of(q)
+    {
+        // SAFETY: the game's own queue.
+        let put = unsafe { put(q, count, tasks, what, weight) };
+        if put == Put::Idle {
+            *l.called.lock() = true;
+            l.calls.notify_one();
+        }
+        if put != Put::Full {
+            return;
+        }
+    }
+    if let Some(f) = own::sound_queue() {
+        f(q, count, tasks, what, weight);
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Put {
+    /// Somebody is at the queue and comes to it.
+    Busy,
+    /// Nobody was: it is in hand now, for whoever is called.
+    Idle,
+    /// Not put: the game makes room and puts it itself (its job calls us then).
+    Full,
+}
+
+/// One more list into a queue, its words changed under its lock as the game's own `QueueJob` changes them.
+unsafe fn put(q: u64, count: u32, tasks: u64, what: u32, weight: f32) -> Put {
+    // SAFETY: the caller's queue.
+    unsafe {
+        hold(q);
+        let end = rd::<u64>(q + COME + 8);
+        let r = if end >= rd::<u64>(q + COME + 0x10) {
+            Put::Full
+        } else {
+            std::ptr::write_volatile(end as *mut [u32; 2], [count, what]);
+            std::ptr::write_volatile((end + 8) as *mut f32, weight);
+            std::ptr::write_volatile((end + TASKS) as *mut u64, tasks);
+            std::ptr::write_volatile((q + COME + 8) as *mut u64, end + LIST);
+            if rd::<u8>(q) != 0 {
+                Put::Busy
+            } else {
+                let (hand, come) = (words(q + HAND), words(q + COME));
+                put_words(q + HAND, come);
+                put_words(q + COME, hand);
+                std::ptr::write_volatile(q as *mut u8, 1);
+                Put::Idle
+            }
+        };
+        cell(q + LOCK).store(0, Release);
+        r
     }
 }
 
@@ -138,6 +202,25 @@ fn cell(a: u64) -> &'static AtomicI64 {
     unsafe { &*(a as *const AtomicI64) }
 }
 
+/// A queue's lock, taken as the game takes it.
+fn hold(q: u64) {
+    let lock = cell(q + LOCK);
+    let mut tries = 0u32;
+    while lock.compare_exchange(0, -1, Acquire, Relaxed).is_err() {
+        // (Whoever holds it may be waiting for a processor.)
+        tries += 1;
+        if tries % 256 == 0 { crate::thread::short_sleep(std::time::Duration::from_micros(50)) } else { std::hint::spin_loop() }
+    }
+}
+unsafe fn words(a: u64) -> [u64; 5] {
+    // SAFETY: five words of a queue, which stays for as long as the game runs.
+    std::array::from_fn(|i| unsafe { rd::<u64>(a + 8 * i as u64) })
+}
+unsafe fn put_words(a: u64, w: [u64; 5]) {
+    // SAFETY: as above.
+    w.iter().enumerate().for_each(|(i, w)| unsafe { std::ptr::write_volatile((a + 8 * i as u64) as *mut u64, *w) });
+}
+
 /// All lists of a queue, those that come meanwhile too. (As the game's own job, 0x8ce740.)
 unsafe fn go_through(q: u64) {
     unsafe {
@@ -147,26 +230,18 @@ unsafe fn go_through(q: u64) {
                 go(rd::<u64>(at + TASKS), rd::<u32>(at));
                 at += LIST;
             }
-            let lock = cell(q + LOCK);
-            let mut tries = 0u32;
-            while lock.compare_exchange(0, -1, Acquire, Relaxed).is_err() {
-                // (Whoever holds it may be waiting for a processor.)
-                tries += 1;
-                if tries % 256 == 0 { crate::thread::short_sleep(std::time::Duration::from_micros(50)) } else { std::hint::spin_loop() }
-            }
-            let words = |a: u64| std::array::from_fn::<u64, 5, _>(|i| rd::<u64>(a + 8 * i as u64));
-            let put = |a: u64, w: [u64; 5]| w.iter().enumerate().for_each(|(i, w)| std::ptr::write_volatile((a + 8 * i as u64) as *mut u64, *w));
+            hold(q);
             let (mut hand, come) = (words(q + HAND), words(q + COME));
             hand[1] = hand[0];
             let more = come[0] != come[1];
             if more {
-                put(q + HAND, come);
-                put(q + COME, hand);
+                put_words(q + HAND, come);
+                put_words(q + COME, hand);
             } else {
-                put(q + HAND, hand);
+                put_words(q + HAND, hand);
                 std::ptr::write_volatile(q as *mut u8, 0);
             }
-            lock.store(0, Release);
+            cell(q + LOCK).store(0, Release);
             if !more {
                 return;
             }
@@ -322,6 +397,31 @@ unsafe fn go(tasks: u64, count: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A queue as the game has it: a list that comes to an idle one is in hand at once and the queue somebody's, the next one waits its turn, and one without room is left to the game with nothing changed.
+    #[test]
+    fn a_list_goes_into_the_queue_as_the_game_puts_it() {
+        let (come, hand) = ([0u64; 6], [0u64; 6]);
+        let (c, h) = (come.as_ptr() as u64, hand.as_ptr() as u64);
+        let mut q = [0u64; 13];
+        (q[3], q[4], q[5], q[6], q[7]) = (c, c, c + 2 * LIST, 11, 12);
+        (q[8], q[9], q[10], q[11], q[12]) = (h, h, h + LIST, 21, 22);
+        let at = q.as_mut_ptr() as u64;
+        // SAFETY: a queue of this test's own, laid out as the game's.
+        unsafe {
+            assert_eq!(put(at, 5, 0x1234, 7, 1.5), Put::Idle);
+            assert_eq!(words(at + HAND), [c, c + LIST, c + 2 * LIST, 11, 12]);
+            assert_eq!(words(at + COME), [h, h, h + LIST, 21, 22]);
+            assert_eq!((rd::<u8>(at), rd::<u64>(at + LOCK)), (1, 0));
+            assert_eq!((rd::<u32>(c), rd::<u32>(c + 4), rd::<f32>(c + 8), rd::<u64>(c + TASKS)), (5, 7, 1.5, 0x1234));
+            assert_eq!(put(at, 6, 0x5678, 8, 2.5), Put::Busy);
+            assert_eq!((words(at + HAND)[1], words(at + COME)[1]), (c + LIST, h + LIST));
+            assert_eq!((rd::<u32>(h), rd::<u32>(h + 4), rd::<f32>(h + 8), rd::<u64>(h + TASKS)), (6, 8, 2.5, 0x5678));
+            let before = (words(at + HAND), words(at + COME));
+            assert_eq!(put(at, 9, 1, 1, 1.0), Put::Full);
+            assert_eq!((before, rd::<u64>(at + LOCK)), ((words(at + HAND), words(at + COME)), 0));
+        }
+    }
 
     /// Lists of all lengths, one after another as quickly as it goes, with helpers that come early, late or never: every task once, and none left when the list is said to be done.
     #[test]

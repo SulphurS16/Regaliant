@@ -317,6 +317,22 @@ pub fn run_key_destructors(t: &'static GuestThread) {
     }
 }
 
+/// A thread of the game's that has little to do each time, but whose late work is heard, goes before the others: the one the game gives the console's highest priority (256, all others have 700), which orders the
+/// next pieces of sound (`sound`), and the two that make a film's sound (the console has a processor for each); those that read the sounds from the disk go before the picture's work.
+fn first(t: &GuestThread) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL};
+    let name = t.name();
+    let p = match name.as_str() {
+        _ if t.priority.load(Ordering::Relaxed) <= 256 => THREAD_PRIORITY_TIME_CRITICAL,
+        "Bink Snd" | "RADSS Thread" => THREAD_PRIORITY_TIME_CRITICAL,
+        "snd_stream_parsing_thread" | "snd_stream_reader_thread" => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => return,
+    };
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), p) };
+    crate::info!("thread '{name}' goes before the others ({p})");
+}
+
 /// How far the renderer's threads (`on_a_frame`) go before the others: 0 not at all, 1 above normal, 2 highest.
 pub static FRAME_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
@@ -470,6 +486,7 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
         host_stack,
         Box::new(move || {
             enter(t);
+            first(t);
             crate::debug!("thread '{}' start entry={:#x} arg={:#x}", t.name(), t.entry, t.arg);
             let v = run_entry(t, t.entry, t.arg, 0);
             run_key_destructors(t);

@@ -487,12 +487,13 @@ fn output_thread() {
     if std::env::var("DS_SILENT").is_ok_and(|v| v.trim() == "1") {
         SILENT.store(true, Ordering::Relaxed);
     }
+    // Little work per wake-up, but late work is heard: before all others (`sound`). (Without a device too: held up behind the picture's threads, a silent run took many pieces at once and counted gaps
+    // that no device would have had.)
+    crate::sound::urgent();
     if SILENT.load(Ordering::Relaxed) {
         crate::info!("audio: silent (no output device opened)");
         null_device();
     }
-    // Little work per wake-up, but late work is heard: before all others (`sound`).
-    crate::sound::urgent();
     match wasapi::run() {
         Ok(()) => {}
         Err(e) => {
