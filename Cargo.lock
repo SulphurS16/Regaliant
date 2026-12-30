@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agc"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "between",
  "files",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "between"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "bitflags"
@@ -145,7 +145,7 @@ checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "files"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "find-msvc-tools"
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "dsconfig",
@@ -329,7 +329,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "probe"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
 ]
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "resolve"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agc",
  "gpu",
@@ -411,7 +411,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screen"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "gpu",
 ]
@@ -555,7 +555,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "watch"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "gpu",
 ]
