@@ -302,6 +302,8 @@ This takes a few minutes the first time and again after a driver update.
 Play
 Open Logs
 Join the Discord
+Reshelve Launcher
+One launcher for all of SulphurS16's ports.
 Uninstall
 Uninstall...
 Update

@@ -302,6 +302,8 @@ This takes a few minutes the first time and again after a driver update.	Dit duu
 Play	Spelen
 Open Logs	Logs openen
 Join the Discord	Join de Discord
+Reshelve Launcher	Reshelve Launcher
+One launcher for all of SulphurS16's ports.	Eén launcher voor alle pc-ports van SulphurS16.
 Uninstall	De-installeren
 Uninstall...	De-installeren...
 Update	Updaten

@@ -302,6 +302,8 @@ This takes a few minutes the first time and again after a driver update.	Tämä 
 Play	Pelaa
 Open Logs	Avaa lokit
 Join the Discord	Liity Discordiin
+Reshelve Launcher	Reshelve Launcher
+One launcher for all of SulphurS16's ports.	Yksi käynnistysohjelma kaikille PC-versioille, jotka SulphurS16 on tehnyt.
 Uninstall	Poista asennus
 Uninstall...	Poista asennus...
 Update	Päivitä

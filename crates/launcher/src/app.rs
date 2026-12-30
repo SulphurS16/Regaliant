@@ -24,8 +24,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where the launcher leads.
-const LINKS: [(&str, &str); 1] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ")];
+/// Where the launcher leads, and what the line above says while the pointer is on it.
+const LINKS: [(&str, &str, &str); 2] = [
+    ("Join the Discord", "https://discord.gg/rSr5JhxxtZ", ""),
+    // (The owner's one launcher for all of their ports, 2026-12-30. Its button stays away until that one is out: `Launch::reshelve`.)
+    (RESHELVE, "https://github.com/SulphurS16/Reshelve-Launcher", "One launcher for all of SulphurS16's ports."),
+];
+const RESHELVE: &str = "Reshelve Launcher";
+/// How wide their buttons are, one alone and two.
+const LINK: [f32; 2] = [150.0, 120.0];
 /// Where players tell what went wrong.
 const REPORTS: &str = "https://github.com/SulphurS16/Regaliant/issues";
 
@@ -53,6 +60,30 @@ const A_MOMENT: Duration = Duration::from_millis(6000);
 const A_WHILE: Duration = Duration::from_secs(90);
 /// So often the preparing is begun again where it ends before it is through. (What was made by then is kept, and a program the driver crashed over is left out the next time.)
 const TRIES: u32 = 8;
+
+/// The row of buttons at the bottom: what stands on each and how wide it would like to be becomes how wide it is; how far they are from each other. A language's longer words make theirs wider, and where
+/// that is too much for the row all give the same part of what they have around their words. Not even then is there room for all of them: Discord goes by its name alone, and at the last they move together.
+fn bottom_row(l: &mut [(String, f32)], discord: usize, width: impl Fn(&str, bool) -> f32) -> f32 {
+    let mut ways = [(false, 8.0, 12.0), (true, 8.0, 12.0), (true, 4.0, 8.0)].into_iter().peekable();
+    while let Some((short, gap, around)) = ways.next() {
+        if short {
+            l[discord].0 = "Discord".into();
+        }
+        let words: Vec<f32> = l.iter().enumerate().map(|(i, b)| width(&b.0, i == 0)).collect();
+        let (room, least) = (WIDE - gap * (l.len() - 1) as f32, words.iter().sum::<f32>() + around * l.len() as f32);
+        if least > room && ways.peek().is_some() {
+            continue;
+        }
+        l.iter_mut().zip(&words).for_each(|(b, w)| b.1 = b.1.max(w + 24.0));
+        let all = l.iter().map(|b| b.1).sum::<f32>();
+        if all > room {
+            let part = ((room - least) / (all - least)).max(0.0);
+            l.iter_mut().zip(&words).for_each(|(b, w)| b.1 = w + around + (b.1 - w - around) * part);
+        }
+        return gap;
+    }
+    unreachable!()
+}
 
 /// What the window has to do for the launcher.
 #[derive(Debug, PartialEq)]
@@ -254,6 +285,9 @@ impl App {
             && let Some(address) = update::address(&a.paths)
         {
             a.work.release(address);
+            if let Some(address) = update::reshelve_address(&a.paths).filter(|_| !a.launch.reshelve) {
+                a.work.reshelve(address);
+            }
         }
         a.work.keep_dlss(&a.paths);
         // (Chosen, but NVIDIA's file for it isn't here: as in a new version's folder that another program emptied.)
@@ -740,6 +774,12 @@ impl App {
                 self.offer = o;
             }
             Told::Release(Err(e)) => log(&self.paths, &format!("update: no answer, {e}")),
+            Told::Reshelve => {
+                self.launch.reshelve = true;
+                if let Err(e) = self.launch.save(&self.paths) {
+                    log(&self.paths, &format!("launch.txt, {e}"));
+                }
+            }
             Told::Fetched(o, Ok(names)) => {
                 if self.end() {
                     return;
@@ -1218,13 +1258,13 @@ impl App {
         })
     }
 
-    /// What there is to say, or what the control under the pointer is for; and the buttons every page has.
-    fn bottom(&mut self, ui: &mut Ui) {
-        let (said, colour) = if let Some((pad, action)) = self.catching {
+    /// What there is to say, or what the control under the pointer is for.
+    fn line(&self, hint: &Option<String>) -> (String, letters::paper::Colour) {
+        if let Some((pad, action)) = self.catching {
             let name = t((if pad { PAD_ACTIONS } else { ACTIONS }).iter().find(|a| a.0 == action).map_or("", |a| a.1));
             let now = if pad { self.button(action) } else { bindings::label(self.layout.of(action), dsconfig::words::spoken()) };
             (put(if pad { "Press the new button for {}. Esc keeps {}." } else { "Press the new key for {}. Esc keeps {}." }, &[&name, &now]), TEXT)
-        } else if let Some(h) = &ui.hint {
+        } else if let Some(h) = hint {
             (h.clone(), DIM)
         } else if let Some(far) = self.far() {
             (far, TEXT)
@@ -1242,8 +1282,14 @@ impl App {
             (put("Version {} is out.", &[&o.version]), TEXT)
         } else {
             (String::new(), TEXT)
-        };
-        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
+        }
+    }
+    /// The links there are now.
+    fn links(&self) -> Vec<&'static (&'static str, &'static str, &'static str)> {
+        LINKS.iter().filter(|l| l.0 != RESHELVE || self.launch.reshelve).collect()
+    }
+    /// The buttons every page has, and the line above them.
+    fn bottom(&mut self, ui: &mut Ui) {
         let free = !self.running && self.job.is_none();
         let mut l: Vec<(&str, String, f32, bool)> = vec![("play", t("Play"), 120.0, self.can_play()), ("reset", t("Reset Settings..."), 130.0, !self.running), ("logs", t("Open Logs"), 100.0, true)];
         if self.package() {
@@ -1255,27 +1301,25 @@ impl App {
             l.push(("back", t("Undo Update"), 100.0, free));
         }
         // (At the row's right end.)
-        l.extend(LINKS.iter().map(|(n, _)| (*n, t(n), 150.0, true)));
-        // (Wider where a language's words are longer, narrower where they then don't fit in the row.)
-        let mut wide: Vec<f32> = l.iter().map(|(_, n, w, _)| w.max(ui.width(n) + 24.0)).collect();
-        let (room, all) = (WIDE - 8.0 * (l.len() - 1) as f32, wide.iter().sum::<f32>());
-        if all > room {
-            let words: Vec<f32> = l.iter().map(|(_, n, ..)| ui.width(n) + 12.0).collect();
-            let least = words.iter().sum::<f32>();
-            let part = ((room - least) / (all - least)).max(0.0);
-            wide = words.iter().zip(&wide).map(|(least, w)| least + (w - least) * part).collect();
-        }
+        let links = self.links();
+        let first = l.len();
+        l.extend(links.iter().map(|(n, ..)| (*n, t(n), LINK[links.len() - 1], true)));
+        let mut places: Vec<(String, f32)> = l.iter().map(|b| (b.1.clone(), b.2)).collect();
+        let gap = bottom_row(&mut places, first, |t, large| if large { ui.width_large(t) } else { ui.width(t) });
         let mut x = LEFT;
-        let links = l.len() - LINKS.len();
-        for (i, ((k, n, _, works), w)) in l.iter().zip(&wide).enumerate() {
-            if i == links {
-                x = x.max(LEFT + WIDE - wide[links..].iter().sum::<f32>() - 8.0 * (LINKS.len() - 1) as f32);
+        for (i, ((k, _, _, works), (n, w))) in l.iter().zip(&places).enumerate() {
+            if i == first {
+                x = x.max(LEFT + WIDE - places[first..].iter().map(|b| b.1).sum::<f32>() - gap * (links.len() - 1) as f32);
             }
-            if ui.button(id(k), (x, 548.0, *w, 36.0), n, i == 0, *works) {
+            let what = if i >= first && !links[i - first].2.is_empty() { t(links[i - first].2) } else { String::new() };
+            if ui.button_for(id(k), (x, 548.0, *w, 36.0), n, i == 0, *works, &what) {
                 self.pressed(k);
             }
-            x += w + 8.0;
+            x += w + gap;
         }
+        // (After them: it may be one of them that the pointer is on.)
+        let (said, colour) = self.line(&ui.hint);
+        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
     }
 
     fn pressed(&mut self, k: &str) {
@@ -1305,7 +1349,7 @@ impl App {
                 self.earlier = update::earlier(&self.paths);
             }
             _ => {
-                if let Some((_, to)) = LINKS.iter().find(|(n, _)| *n == k) {
+                if let Some((_, to, _)) = LINKS.iter().find(|(n, ..)| *n == k) {
                     self.acts.push(Act::Open(to.to_string()));
                 }
             }
@@ -1872,9 +1916,14 @@ mod tests {
             // The names above and below every page.
             fits("the tabs", TABS.iter().map(|t| of(t) + 3.0).sum::<f32>(), 750.0);
             let row = |l: &[&str], pad: f32, least: f32| l.iter().map(|t| (of(t) + pad).max(least) + 8.0).sum::<f32>() - 8.0;
-            for last in ["Update", "Undo Update"] {
-                fits(&format!("the buttons with {last}"), row(&["Play", "Reset Settings...", "Open Logs", "Uninstall...", last, "Join the Discord"], 12.0, 0.0), WIDE);
+            // (The fullest rows there are, with both links. Words that have less than that beside them end in dots.)
+            for (last, like) in [("Update", 88.0), ("Undo Update", 100.0)] {
+                let mut b = [("Play", 120.0), ("Reset Settings...", 130.0), ("Open Logs", 100.0), ("Uninstall...", 110.0), (last, like), (LINKS[0].0, LINK[1]), (LINKS[1].0, LINK[1])].map(|b| (say(l, b.0), b.1));
+                let gap = bottom_row(&mut b, 5, |t, large| fonts.width(t, 1.0, large));
+                fits(&format!("the buttons with {last}"), b.iter().map(|b| b.1).sum::<f32>() + 6.0 * gap, WIDE + 0.1);
+                b.iter().enumerate().for_each(|(i, b)| fits(&format!("{} beside {last}", b.0), fonts.width(&b.0, 1.0, i == 0) + 7.9, b.1));
             }
+            fits("what the second link is", of(LINKS[1].2), WIDE);
             fits("the saves' buttons", row(&["Restore", "Back Up Now", "Open"], 28.0, 100.0), WIDE);
             fits("the keys' buttons", row(&["Change Key...", "Change Button...", "No Key", "Reset Bindings"], 28.0, 100.0), WIDE);
             // The shaders' row: how they stand beside the button.

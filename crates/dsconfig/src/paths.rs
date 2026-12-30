@@ -370,20 +370,22 @@ pub struct Launch {
     /// Prepare the game's shaders before the first start (the launcher's job).
     /// Ask GitHub for a newer release at every start (the launcher's updates, docs/UPDATES.md).
     pub check_updates: bool,
+    /// The owner's launcher for all of their ports is out: its button is there, and nobody is asked any more.
+    pub reshelve: bool,
 }
 
 impl Launch {
     pub fn load(p: &Paths) -> Launch {
         let kv = read_kv(&p.launch_file());
         let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-        Launch { safe_mode: get("safe_mode") == Some("1"), check_updates: get("check_updates") != Some("0") }
+        Launch { safe_mode: get("safe_mode") == Some("1"), check_updates: get("check_updates") != Some("0"), reshelve: get("reshelve") == Some("1") }
     }
 
     pub fn save(&self, p: &Paths) -> std::io::Result<()> {
         std::fs::create_dir_all(&p.user)?;
         let t = format!(
-            "# The launcher's options for the next start; written by the launcher\nsafe_mode = {}\ncheck_updates = {}\n",
-            self.safe_mode as u8, self.check_updates as u8
+            "# The launcher's options for the next start; written by the launcher\nsafe_mode = {}\ncheck_updates = {}\n{}",
+            self.safe_mode as u8, self.check_updates as u8, if self.reshelve { "reshelve = 1\n" } else { "" }
         );
         std::fs::write(p.launch_file(), t)
     }
@@ -482,8 +484,8 @@ mod tests {
     fn launch_options() {
         let tmp = std::env::temp_dir().join(format!("dsconfig-launch-{}", std::process::id()));
         let p = Paths { layout: Layout::Portable, exe_dir: tmp.clone(), user: tmp.clone(), cache: tmp.clone(), root: None };
-        assert_eq!(Launch::load(&p), Launch { safe_mode: false, check_updates: true });
-        let l = Launch { safe_mode: true, check_updates: false };
+        assert_eq!(Launch::load(&p), Launch { safe_mode: false, check_updates: true, reshelve: false });
+        let l = Launch { safe_mode: true, check_updates: false, reshelve: true };
         l.save(&p).unwrap();
         assert_eq!(Launch::load(&p), l);
         let _ = std::fs::remove_dir_all(&tmp);

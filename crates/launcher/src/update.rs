@@ -10,6 +10,7 @@
 //!
 //! The check is one HTTPS request (GitHub sees the address it comes from, as with any download); the Game page's switch turns it off (`check_updates = 0` in launch.txt). A checkout's build
 //! checks nothing. `DS_UPDATE_URL` (tests) names another release document on this PC's own address (plain HTTP allowed there only).
+//! With it goes a second one, whether the owner's launcher for all of their ports has a release, until it has one (`reshelve = 1` in launch.txt); `DS_RESHELVE_URL` is a test's.
 
 use crate::log::{Failed, log};
 use crate::{VERSION, http, sys, zip};
@@ -20,6 +21,8 @@ use std::time::Duration;
 
 /// The newest release's document on GitHub.
 const LATEST: &str = "https://api.github.com/repos/SulphurS16/Regaliant/releases/latest";
+/// The same of the owner's launcher for all of their ports: GitHub says 404 as long as it has none.
+const RESHELVE: &str = "https://api.github.com/repos/SulphurS16/Reshelve-Launcher/releases/latest";
 /// The releases' page, where a version can be downloaded by hand.
 pub const PAGE: &str = "https://github.com/SulphurS16/Regaliant/releases/latest";
 /// The public half of the key the release zips are signed with (`build.rs`: a test's own in a launcher built for a test).
@@ -189,8 +192,28 @@ pub fn address(paths: &Paths) -> Option<String> {
     }
 }
 
+/// The one that says whether the owner's launcher for all of their ports is out. None: nobody is asked (a checkout, and a test without one of its own).
+pub fn reshelve_address(paths: &Paths) -> Option<String> {
+    let own = |k: &str| std::env::var(k).ok().filter(|u| !u.is_empty());
+    match own("DS_RESHELVE_URL") {
+        Some(u) => http::local(&u).then_some(u),
+        None => (own("DS_UPDATE_URL").is_none() && paths.layout != Layout::Dev).then(|| RESHELVE.to_string()),
+    }
+}
+/// Whether it is. (No answer is no.)
+pub fn reshelve(url: &str) -> bool {
+    document(url).is_ok_and(|v| out(&v))
+}
+/// (Whatever else answers in GitHub's place, such as a hotel's sign-in page, names no release.)
+fn out(v: &serde_json::Value) -> bool {
+    v["tag_name"].as_str().is_some_and(|t| !t.is_empty())
+}
+
 /// Asks for it. (Without an answer nothing is said: a PC may be without the internet.)
 pub fn check(url: &str) -> Result<Option<Offer>, String> {
+    offer_from(&document(url)?, VERSION)
+}
+fn document(url: &str) -> Result<serde_json::Value, String> {
     let mut body = Vec::new();
     let status = http::get(url, 0, "application/vnd.github+json", &mut |_, b| {
         if body.len() + b.len() > 4 << 20 {
@@ -202,8 +225,7 @@ pub fn check(url: &str) -> Result<Option<Offer>, String> {
     if status != 200 {
         return Err(format!("GitHub answered {status}"));
     }
-    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("the release document, {e}"))?;
-    offer_from(&v, VERSION)
+    serde_json::from_slice(&body).map_err(|e| format!("the release document, {e}"))
 }
 
 /// The release GitHub's document `v` describes, when it is newer than `current` and carries its

@@ -22,6 +22,7 @@ mod dispmode;
 mod effects;
 mod ehframe;
 mod exception;
+mod first_settings;
 mod game;
 mod fence;
 mod fetch;
@@ -108,6 +109,8 @@ pub struct Config {
     pub lenient: bool,
     pub debug: bool,
     pub headless: bool,
+    /// Only the settings a first start begins with are picked (`first_settings`).
+    first_settings: bool,
 }
 
 static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -364,6 +367,7 @@ fn parse_args() -> Config {
     let mut check = false;
     let mut progress = None;
     let mut safe_mode = false;
+    let mut first_settings = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -382,6 +386,7 @@ fn parse_args() -> Config {
             "--app" => app = Some(PathBuf::from(args.next().expect("--app needs a path"))),
             "--progress" => progress = Some(PathBuf::from(args.next().expect("--progress needs a file"))),
             "--safe-mode" => safe_mode = true,
+            "--first-settings" => first_settings = true,
             "--at-once" => render::ahead::AT_ONCE.store(true, std::sync::atomic::Ordering::Relaxed),
             // (The second names are those older launchers call them by: an update may be tried with one still open.)
             "--check" | "--translation-fingerprint" => check = true,
@@ -425,13 +430,14 @@ fn parse_args() -> Config {
         lenient,
         debug,
         // (Neither shows a window or a message box: the launcher speaks for them.)
-        headless: headless || check || prepare,
+        headless: headless || check || prepare || first_settings,
         // (`DS_CONTROL=<file>`: the same for a game the launcher starts, in tests of a package.)
         control: control.or_else(|| std::env::var_os("DS_CONTROL").filter(|v| !v.is_empty()).map(PathBuf::from)),
         prepare,
         check,
         progress,
         safe_mode,
+        first_settings,
     }
 }
 
@@ -1103,7 +1109,7 @@ fn main() {
     // can fail: no message box (`player_error`) and none of Windows' own error popups, which a hidden run would leave waiting for a
     // click (the review of 2026-11-20). The preparation keeps the PC from sleeping while it lasts.
     let named = |l: &[&str]| std::env::args().skip(1).any(|a| l.contains(&a.as_str()));
-    if named(&["--headless", "--check", "--translation-fingerprint", "--prepare", "--native-prepare"]) {
+    if named(&["--headless", "--check", "--translation-fingerprint", "--prepare", "--native-prepare", "--first-settings"]) {
         HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -1139,6 +1145,10 @@ fn main() {
         }
     };
     let cfg = parse_args();
+    // (Before its log and everything else the game needs: the one that waits for it has a log.)
+    if cfg.first_settings {
+        std::process::exit(first_settings::pick(&cfg.paths) as i32);
+    }
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.
@@ -1181,6 +1191,11 @@ fn main() {
     info!("start: {}", system_line());
     if no_devices {
         info!("input: a test run (DS_NO_DEVICES, DS_WINDOW_BEHIND): no controller, keyboard or mouse of the system is read or sent anything, the window takes no cursor; the control channel's input reaches the game");
+    }
+    // No settings yet, a first start without the launcher: those that suit this PC, before the renderer reads them and in a process of their own (why: `first_settings`). (Without a game the launcher opens, and
+    // picks them itself.)
+    if !cfg.headless && !cfg.safe_mode && cfg.game_problem.is_none() && !cfg.paths.settings_file().exists() {
+        first_settings::ask(&cfg.paths);
     }
     // The renderer's device and address space, before the game's first mapping of GPU memory. (The launcher's check and preparation open
     // a device of their own, `render::ahead`.)
@@ -1328,15 +1343,6 @@ fn main() {
     }
     if !cfg.headless {
         display::apply_test_mode();
-    }
-    // No settings yet, a first start without the launcher: those that suit this PC.
-    if !cfg.headless && !cfg.safe_mode && !cfg.paths.settings_file().exists() {
-        let c = probe::card().unwrap_or_default();
-        let h = dsconfig::auto::Hardware::of(&cfg.paths, c.name, c.vendor, c.discrete, c.vram_mib, c.step_ms);
-        match dsconfig::auto::begin(&cfg.paths, &h, false) {
-            Ok(l) => l.iter().for_each(|l| info!("pc settings: chosen for this PC: {l}")),
-            Err(e) => warn!("pc settings: the first ones can't be written: {e}"),
-        }
     }
     pcsettings::init(cfg.paths.settings_file(), cfg.safe_mode);
     // The saves: the PC tab's Save Folder (the port's own by default), a PS5 import asked for.

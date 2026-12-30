@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3
+
+- The very first start works without the launcher too while RivaTuner or MSI Afterburner is
+  running. The game closed by itself after about 20 seconds there. Starts from the launcher were
+  never affected.
+
 ## 0.3.2
 
 - The game no longer stops with "The graphics driver stopped responding" on RX 5000 and 6000 cards

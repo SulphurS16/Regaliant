@@ -63,6 +63,8 @@ pub enum Told {
     /// The first settings are there, chosen for this PC: what they are.
     Chosen(std::io::Result<Option<String>>),
     Release(Result<Option<Offer>, String>),
+    /// The owner's launcher for all of their ports is out.
+    Reshelve,
     Fetched(Offer, Result<Vec<String>, Failed>),
     Installed(Result<(), Failed>),
 }
@@ -200,6 +202,14 @@ impl Work {
     }
     pub fn release(&self, address: String) {
         self.on(move |t| t.tell(Told::Release(update::check(&address))));
+    }
+    /// Asks whether the owner's launcher for all of their ports is out. Nothing is told as long as it isn't.
+    pub fn reshelve(&self, address: String) {
+        self.on(move |t| {
+            if update::reshelve(&address) {
+                t.tell(Told::Reshelve);
+            }
+        });
     }
     pub fn fetch(&self, p: &Paths, o: &Offer) {
         let (p, o) = (p.clone(), o.clone());

@@ -16,6 +16,8 @@ pub struct Card {
 }
 
 /// As the renderer chooses (`gpu::Gpu::new`): a discrete card first, then the larger memory. None: no Vulkan, or no card.
+///
+/// Never in a process that draws: an overlay there takes the last device made for the one the pictures come from, and this one is gone right away (the runtime's `first_settings`).
 pub fn card() -> Option<Card> {
     // SAFETY: plain questions to the driver, and work of our own on a device made for it and given back.
     unsafe {
