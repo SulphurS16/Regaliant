@@ -698,12 +698,35 @@ pub fn stored_drawing(path: &std::path::Path) -> (HashMap<u64, Drawing>, Vec<Gfx
     (l, p)
 }
 
+/// A translated module as a device takes it (`gpu::declare`).
+pub fn declared(c: &gpu::Caps, spirv: Vec<u32>) -> Vec<u32> {
+    if c.lanes_seen {
+        return spirv;
+    }
+    let m = if c.reconverge { gpu::declare::meets(&spirv) } else { None }.unwrap_or(spirv);
+    gpu::declare::nan_rules(&m, c.nan_widths).unwrap_or(m)
+}
+
 /// A drawing program in the renderer's form (a pixel program with its facts, a vertex program with its start instance's SGPR; `corners`, `quads`: what the device gives
 /// pixel programs of their neighbourhood, `gpu::Caps`): its module, its decoded words, what they reach.
 pub fn drawing_module(p: &Drawing, windows: bool, corners: Corners, quads: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
+    drawing_module_for(p, 0xFF, windows, corners, quads)
+}
+
+/// The colours the targets of a pipeline take, a bit each.
+pub fn taken(key: &GfxKey) -> u8 {
+    (0..8).filter(|&m| key.colors[m] != 0 && key.blend[m].mask != 0).fold(0, |t, m| t | 1 << m)
+}
+
+/// The same for a pixel program in a pass that takes these of its colours (`taken`).
+pub fn drawing_module_for(p: &Drawing, taken: u8, windows: bool, corners: Corners, quads: bool) -> Result<(rdna::translate::Output, Vec<rdna::Inst>, Plan), String> {
     let Drawing { code, rsrc2, pixel, start, formats } = p;
     let (rsrc2, pixel, start) = (*rsrc2, pixel.as_ref(), *start);
-    let insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    let mut insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    // (Where AMD's older compiler finds by itself what nobody needs, it leaves half of it behind, and the card is lost with that: `rdna::spare`.)
+    if let Some(l) = pixel.filter(|_| rdna::translate::native::ONE_STEP.load(Relaxed)).and_then(|f| rdna::spare::spare(&insts, f.wave64, taken)) {
+        insts = l;
+    }
     let user = crate::draws::Stage { address: 0, rsrc2, user: [0; 32] }.user_sgprs();
     let user_base = if pixel.is_some() { 0 } else { 8 };
     let plan = rdna::analysis::analyze(&insts, user, user_base);
@@ -1580,14 +1603,8 @@ impl Programs {
         p
     }
 
-    /// A translated module as this device takes it (`gpu::declare`).
     fn declared(&self, spirv: Vec<u32>) -> Vec<u32> {
-        let c = &self.gpu.caps;
-        if c.lanes_seen {
-            return spirv;
-        }
-        let m = if c.reconverge { gpu::declare::meets(&spirv) } else { None }.unwrap_or(spirv);
-        gpu::declare::nan_rules(&m, c.nan_widths).unwrap_or(m)
+        declared(&self.gpu.caps, spirv)
     }
 
     /// What the translator could not do in a program, said once for each kind of it (the addresses and
@@ -1875,6 +1892,18 @@ impl Programs {
         sh.module.get_or_init(made).as_ref()
     }
 
+    /// `sh`, a pixel program, for a pipeline whose targets don't take all the colours it writes: a module of its own, where AMD's older compiler makes it (`rdna::spare`). None: the one it has.
+    fn module_for(&self, sh: &Shader, key: &GfxKey) -> Option<Module> {
+        let taken = taken(key);
+        if !self.gpu.caps.one_step || sh.mrt_mask & !(taken as u32) == 0 {
+            return None;
+        }
+        let mut i = In(&sh.of);
+        i.u32()?;
+        let (out, ..) = drawing_module_for(&read_shader(&mut i)?, taken, self.windows, Corners::of(&self.gpu.caps), self.gpu.caps.quads).ok()?;
+        self.gpu.module(&self.declared(out.spirv)).ok()
+    }
+
     /// The graphics pipeline of `vs` and `ps` with the fixed state `key` (made the first time; None:
     /// the device refused it, said once).
     pub fn pipeline(&self, key: &GfxKey, vs: &Shader, ps: Option<&Shader>) -> Result<Arc<Pipeline>, String> {
@@ -1975,7 +2004,8 @@ impl Programs {
                 _ => None,
             },
         };
-        let d = gpu::PipelineDesc { vertex: self.module(vs), geometry: gs.as_deref(), pixel: ps.and_then(|p| self.module(p)), ..d };
+        let own = ps.and_then(|p| self.module_for(p, key));
+        let d = gpu::PipelineDesc { vertex: self.module(vs), geometry: gs.as_deref(), pixel: own.as_ref().or_else(|| self.module(ps?)), ..d };
         if d.vertex.is_none() || d.pixel.is_none() != ps.is_none() {
             return Err("a program of its can't be made again".into());
         }

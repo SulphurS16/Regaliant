@@ -18,6 +18,8 @@ fn files(dir: &Path, l: &mut Vec<PathBuf>) {
 const SAME: &[(&str, &str)] = &[
     // (0.3.1's are 0.3.0's: 15,642 modules, 2026-12-29.)
     ("14ec8210b87296006b0a9849c61f600b", "9adaf3903361d6fb3cffc82241dda65a"),
+    // (Behind 0.3.1 only what AMD's older compiler gets is new, and that is in the mark: the 15,642 modules are the same without it, 2026-12-30.)
+    ("5994c5e01a66ed4a3400858ead366b8d", "9adaf3903361d6fb3cffc82241dda65a"),
 ];
 
 fn main() {

@@ -48,7 +48,7 @@ pub struct Entry {
 pub fn mark(c: &gpu::Caps, windows: bool) -> [u8; 16] {
     let s = format!("{} {:?} {:?}", env!("AGC_SOURCES"), (c.lanes, c.usual_lanes, c.lanes_seen, c.reconverge, c.nan_widths), (c.barycentric, c.quads, c.geometry, c.flush_denormals, c.group_memory, windows));
     let s = if rdna::translate::native::HEAT.load(std::sync::atomic::Ordering::Relaxed) { s + " heat" } else { s };
-    let s = if c.one_step { s + " one step" } else { s };
+    let s = if c.one_step { s + " one step, spare" } else { s };
     crate::programs::digest(s.as_bytes()).to_le_bytes()
 }
 

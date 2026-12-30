@@ -217,6 +217,13 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, exact: bool, sg: &Appends,
                     set(st, d, slo.not());
                     set(st, d + 1, shi.not());
                 }
+                // (A pixel that is on stays on where its whole block of four is switched on: asked for by `spare` alone, the modules made before stay as they were.)
+                "s_wqm_b32" | "s_wqm_b64" if exact => {
+                    set(st, d, V { b0: if slo.b0 == Tri::O { Tri::O } else { Tri::U }, rest: Tri::U });
+                    if wide {
+                        set(st, d + 1, if shi == ZERO { ZERO } else { UNKNOWN });
+                    }
+                }
                 "s_cmov_b32" => set(st, d, st[d.min(127) as usize].join(slo)),
                 "s_cmov_b64" => {
                     let (olo, ohi) = (st[d.min(127) as usize], st[(d + 1).min(127) as usize]);

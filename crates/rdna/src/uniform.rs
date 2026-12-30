@@ -269,6 +269,50 @@ impl Cfg {
     pub fn exit(&self) -> usize {
         self.starts.len()
     }
+
+    /// Of each block (and the exit) the next one every way from it comes to: its immediate post-dominator.
+    pub fn behind(&self) -> Vec<Option<usize>> {
+        let (nb, exit) = (self.starts.len(), self.exit());
+        // Post-dominators (bit sets over blocks + exit).
+        let words = (nb + 1).div_ceil(64);
+        let full = vec![u64::MAX; words];
+        let mut pdom: Vec<Vec<u64>> = vec![full.clone(); nb + 1];
+        pdom[exit] = vec![0; words];
+        pdom[exit][exit / 64] |= 1 << (exit % 64);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..nb).rev() {
+                let mut acc = full.clone();
+                for &s in &self.succ[b] {
+                    for (a, x) in acc.iter_mut().zip(&pdom[s]) {
+                        *a &= x;
+                    }
+                }
+                acc[b / 64] |= 1 << (b % 64);
+                if acc != pdom[b] {
+                    pdom[b] = acc;
+                    changed = true;
+                }
+            }
+        }
+        let count = |s: &Vec<u64>| s.iter().map(|w| w.count_ones()).sum::<u32>();
+        // The strict post-dominator with the largest set.
+        (0..=nb)
+            .map(|b| {
+                let mut best: Option<(u32, usize)> = None;
+                for d in 0..=nb {
+                    if d != b && pdom[b][d / 64] >> (d % 64) & 1 != 0 {
+                        let c = count(&pdom[d]);
+                        if best.is_none_or(|(bc, _)| c > bc) {
+                            best = Some((c, d));
+                        }
+                    }
+                }
+                best.map(|x| x.1)
+            })
+            .collect()
+    }
 }
 
 pub fn analyze(code: &[Inst]) -> Uniformity {
@@ -320,45 +364,7 @@ pub fn analyze(code: &[Inst]) -> Uniformity {
             }
         }
     }
-    // Post-dominators (bit sets over blocks + exit).
-    let words = (nb + 1).div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = vec![full.clone(); nb + 1];
-    pdom[exit] = vec![0; words];
-    pdom[exit][exit / 64] |= 1 << (exit % 64);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..nb).rev() {
-            let mut acc = full.clone();
-            for &s in &succ[b] {
-                for (a, x) in acc.iter_mut().zip(&pdom[s]) {
-                    *a &= x;
-                }
-            }
-            acc[b / 64] |= 1 << (b % 64);
-            if acc != pdom[b] {
-                pdom[b] = acc;
-                changed = true;
-            }
-        }
-    }
-    let count = |s: &Vec<u64>| s.iter().map(|w| w.count_ones()).sum::<u32>();
-    // Immediate post-dominator: the strict post-dominator with the largest set.
-    let ipdom: Vec<Option<usize>> = (0..=nb)
-        .map(|b| {
-            let mut best: Option<(u32, usize)> = None;
-            for d in 0..=nb {
-                if d != b && pdom[b][d / 64] >> (d % 64) & 1 != 0 {
-                    let c = count(&pdom[d]);
-                    if best.is_none_or(|(bc, _)| c > bc) {
-                        best = Some((c, d));
-                    }
-                }
-            }
-            best.map(|x| x.1)
-        })
-        .collect();
+    let ipdom = cfg.behind();
     // Blocks control dependent on divergent branches (transitively).
     let mut divergent = vec![false; nb];
     let mut changed = true;

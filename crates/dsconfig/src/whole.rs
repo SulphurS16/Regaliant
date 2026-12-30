@@ -18,6 +18,20 @@ const VOICES: &str = "sound/streams/02_dialogue/";
 /// As long as a file's whole path can be on Windows for most programs that copy or unpack. One that would be longer never gets there, and hardly any of them says so.
 const LONGEST: usize = 259;
 
+/// The mesh one with a mark of its own at its name's end is made of ("wall_d97b4a9f.cmsh" of "wall.cmsh"): the marked one holds colours alone, and names the other, whose shape they are painted on. Each of the
+/// 19,542 in Europe's 1.07 has its plain one beside it. Where a copy lacks the marked one the port hands out the plain one: the same shape, without that paint.
+pub fn plain(name: &str) -> Option<String> {
+    let (stem, mark) = name.strip_suffix(".cmsh")?.rsplit_once('_')?;
+    (mark.len() == 8 && mark.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| format!("{stem}.cmsh"))
+}
+
+/// Whether a missing file is missed by nobody: a marked mesh that only casts a shadow, which has no colours, with its plain one there. (The file with the longest path in the game is one,
+/// levels/m04_tower_of_latria/.../..._inner_wall_instalodshadow_d97b4a9f.cmsh, a wall of Upper Latria's towers from afar. A dump many players have lost it: thirteen logs since 0.1.10, and 0.3.1 told them all to copy
+/// the game again, which brings nothing back, 2026-12-30.)
+fn missed_by_nobody(name: &str, there: &dyn Fn(&str) -> bool) -> bool {
+    name.contains("_instalodshadow_") && plain(name).is_some_and(|p| there(&p))
+}
+
 /// The files that aren't there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Missing {
@@ -111,6 +125,14 @@ pub fn missing(g: &Game, far: &(dyn Fn(f32) + Sync), stop: &AtomicBool) -> io::R
     if stop.load(Relaxed) {
         return Ok(None);
     }
+    // (Only what the game can't do without.)
+    let gone = {
+        let l: HashSet<&str> = gone.iter().map(|n| n.as_str()).collect();
+        let there = |n: &str| names.contains(n) && !l.contains(n);
+        let keep: Vec<bool> = gone.iter().map(|n| !missed_by_nobody(n, &there)).collect();
+        let mut keep = keep.into_iter();
+        gone.into_iter().filter(|_| keep.next() == Some(true)).collect::<Vec<String>>()
+    };
     let at: Vec<usize> = folders.iter().map(|f| f.as_os_str().to_string_lossy().encode_utf16().count() + 1).collect();
     let long = gone.iter().filter(|n| at.iter().any(|a| a + n.len() > LONGEST)).count();
     let too_long = cfg!(windows) && long * 2 > gone.len();
@@ -230,6 +252,26 @@ mod tests {
         // Without any voices something is wrong.
         std::fs::remove_dir_all(d.join("sound")).unwrap();
         assert_eq!(look(&g).files.len(), 9);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_shadow_nobody_misses_isnt_missing() {
+        assert_eq!(plain("a/b_wall_instalodshadow_d97b4a9f.cmsh").as_deref(), Some("a/b_wall_instalodshadow.cmsh"));
+        assert_eq!([plain("a/b_wall_instalodshadow.cmsh"), plain("a/wall_d97b4a9f.cmdl"), plain("a/wall_D97B4A9F.cmsh"), plain("a/wall_basement.cmsh")], [None, None, None, None]);
+        let d = folder("shadow");
+        let (shadow, near) = ("levels/m04/wall_instalodshadow_d97b4a9f.cmsh", "levels/m04/wall_instalod0_950cdca5.cmsh");
+        let plains = [shadow, near].map(|n| plain(n).unwrap());
+        std::fs::create_dir_all(d.join("workspaces/_ps5")).unwrap();
+        std::fs::write(d.join(INDEX), index(&[shadow, near, &plains[0], &plains[1]])).unwrap();
+        put(&d, &[near, &plains[0], &plains[1]]);
+        let g = game(Source::Dir(d.clone()));
+        assert_eq!(look(&g), Missing::default());
+        // One that is seen has lost its colours, and without the plain one there is nothing in its place.
+        std::fs::remove_file(d.join(near)).unwrap();
+        assert_eq!(look(&g).files, [near]);
+        std::fs::remove_file(d.join(&plains[0])).unwrap();
+        assert_eq!(look(&g).files, [near.to_string(), plains[0].clone(), shadow.to_string()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

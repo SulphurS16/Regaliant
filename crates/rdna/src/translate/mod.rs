@@ -63,7 +63,7 @@
 //! mask bits 0, lane reads of them 0). Subgroup ballots complete the masks,
 //! and no workgroup barrier is needed.
 
-mod active;
+pub(crate) mod active;
 mod alu;
 pub mod aside;
 pub mod gs;
@@ -2158,7 +2158,15 @@ impl<'a> T<'a> {
         let sg = self.u(spirv::Scope::Subgroup as u32);
         let wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
-        ok(self.b.control_barrier(sg, wg, sem))?;
+        // (AMD's older compiler makes a barrier for all waves of the group out of one among a wave's lanes, and even out of an order for the memory where that is said to be the group's: seen in its instructions,
+        // 2026-12-30. A wave that leaves a part out, as it has no lane there, passes fewer of them than the others then, and is out of step with them from there on: the game's films were whole up to the 64th
+        // column of blocks on an RX 6600 and an RX 6800 XT, where the second wave begins that takes the first one's values, and broken from there. A wave's lanes go in step there: an order for the memory is
+        // all it takes, and said to be the wave's it stays one.)
+        if native::ONE_STEP.load(std::sync::atomic::Ordering::Relaxed) {
+            ok(self.b.memory_barrier(sg, sem))?;
+        } else {
+            ok(self.b.control_barrier(sg, wg, sem))?;
+        }
         self.lds_state = 0;
         Ok(())
     }
@@ -3862,7 +3870,7 @@ fn by_neighbours(i: &Inst) -> bool {
 }
 
 /// Whether the pixels of a block have to go the same way at the branch `i`: something it leaves out, or goes to instead, needs all four.
-fn held_together(code: &[Inst], i: &Inst) -> bool {
+pub(crate) fn held_together(code: &[Inst], i: &Inst) -> bool {
     let Some(to) = i.branch_target().filter(|_| i.name() != Some("s_branch")) else { return false };
     let from = |pc: u32| code.partition_point(|x| x.pc < pc);
     let any = |lo: u32, hi: u32| code[from(lo)..from(hi)].iter().any(by_neighbours);

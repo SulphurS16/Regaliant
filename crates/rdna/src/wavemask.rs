@@ -404,6 +404,16 @@ fn effects_opts(ins: &Inst, wave64: bool, partial: bool) -> Fx {
     fx
 }
 
+/// The scalar registers (and SCC, 128) an instruction reads, lane masks among them; those it writes whole.
+pub(crate) fn taken(ins: &Inst, wave64: bool) -> Vec<usize> {
+    let fx = effects_opts(ins, wave64, false);
+    let masks = lane_mask_reads(ins).into_iter().filter(|&r| sgpr(r)).flat_map(|r| [r as usize, r as usize + 1]);
+    fx.whole.iter().copied().chain(fx.prop.iter().map(|p| p.0)).chain(masks).collect()
+}
+pub(crate) fn given(ins: &Inst, wave64: bool) -> Vec<usize> {
+    effects_opts(ins, wave64, false).defs
+}
+
 /// The effects as far as reads of mask *values* go: branches, EXEC updates
 /// (saveexec) and SCC tests of masks are left out (lane-by-lane emulation
 /// keeps them right: each invocation follows its own lane).

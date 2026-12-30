@@ -88,9 +88,32 @@ pub struct Resolved {
     pub zar: Option<(Arc<Archive>, String)>,
 }
 
+/// For test runs: whether a file of the game's isn't there, as in copies that lost it on their way (`DS_FILES_WITHOUT=<path within the game>[;...]`).
+fn lost(comps: &[String]) -> bool {
+    static LOST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let l = LOST.get_or_init(|| std::env::var("DS_FILES_WITHOUT").map_or(Vec::new(), |v| v.split(';').map(|p| format!("app0/{}", p.trim().trim_start_matches('/')).to_lowercase()).collect()));
+    !l.is_empty() && l.contains(&comps.join("/").to_lowercase())
+}
+
+/// Where a guest path's file is looked for. A mesh the player's copy lacks is the one it was made of, where that is there (`dsconfig::whole::plain`).
 pub fn resolve(guest: &str) -> Option<Resolved> {
+    let r = place(guest)?;
+    if !r.writable && let Some(p) = dsconfig::whole::plain(guest) && locate_in(&r).is_none() && let Some(of) = place(&p) && locate_in(&of).is_some() {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::info!("game files: '{guest}' isn't there, the mesh it was made of stands in for it");
+        }
+        return Some(of);
+    }
+    Some(r)
+}
+
+fn place(guest: &str) -> Option<Resolved> {
     let abs = if guest.starts_with('/') { guest.to_string() } else { format!("/app0/{guest}") };
     let comps = normalize(&abs)?;
+    if lost(&comps) {
+        return Some(Resolved { candidates: vec![PathBuf::from("a file that is not there")], writable: false, zar: None });
+    }
     let mounts = MOUNTS.read();
     for m in mounts.iter() {
         let pre = normalize(&m.prefix)?;

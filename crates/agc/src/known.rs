@@ -110,7 +110,7 @@ pub(crate) fn frame_words() -> [u32; rdna::translate::MEND_WORDS as usize] {
 pub fn is_mended(code: &[u32]) -> bool {
     !mends(code).is_empty()
 }
-pub(crate) fn mends(code: &[u32]) -> Vec<Mend> {
+pub fn mends(code: &[u32]) -> Vec<Mend> {
     let n = id(code);
     MENDS.iter().find(|x| x.0 == n).map_or(Vec::new(), |x| x.1.to_vec())
 }

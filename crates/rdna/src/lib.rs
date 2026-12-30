@@ -17,6 +17,7 @@ pub mod emu;
 pub mod format;
 pub mod kernels;
 pub mod reroll;
+pub mod spare;
 pub mod translate;
 pub mod tables;
 pub mod uniform;
