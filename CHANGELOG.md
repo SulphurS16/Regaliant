@@ -5,6 +5,7 @@
 - The very first start works without the launcher too while RivaTuner or MSI Afterburner is
   running. The game closed by itself after about 20 seconds there. Starts from the launcher were
   never affected.
+- The launcher has a button to the Reshelve Launcher, one launcher for all my ports.
 
 ## 0.3.2
 
