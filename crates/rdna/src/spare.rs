@@ -131,6 +131,10 @@ fn effects(ins: &Inst, wave64: bool, taken: u8) -> Option<Fx> {
     if name.starts_with("s_cmov") {
         (0..2).for_each(|k| fx.gives.add(ins.sdst() as usize + k));
     }
+    // (All four words of a buffer: `wavemask` looks at pairs alone.)
+    if name.starts_with("s_buffer_load") {
+        (0..4).for_each(|k| fx.takes.add(ins.smem_sbase() as usize + k));
+    }
     let vector = !matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem);
     if vector {
         fx.takes.add(OP_EXEC_LO as usize);

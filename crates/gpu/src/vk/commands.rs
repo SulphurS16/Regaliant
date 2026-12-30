@@ -486,7 +486,9 @@ impl Gpu {
         let mut belongs = vk::LatencySubmissionPresentIdNV::default().present_id(frame);
         let info = [if self.caps.reflex && frame != 0 { info.push_next(&mut belongs) } else { info }];
         // SAFETY: the queue is held; the recordings are finished, and submitted once but for those begun for more.
-        l.iter().for_each(|s| self.table.used(s.0.r.as_ref().unwrap().copy, n));
+        // (Those that are kept for good read entries of their own alone, or none, and stay with the copy of the table they were made with: were they counted, that copy would never be out of use while they are
+        // sent with every frame and the card is behind. Then nothing that is let go of would leave the table, and none of its memory come back, with Low Latency off on a slow card.)
+        l.iter().filter(|s| !s.0.alone.load(Acquire)).for_each(|s| self.table.used(s.0.r.as_ref().unwrap().copy, n));
         self.work[queue as usize].fetch_add(1, Relaxed);
         l.iter().for_each(|s| diary::step(s.0.r.as_ref().unwrap().pool, Step::Sent, n));
         let mut r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };

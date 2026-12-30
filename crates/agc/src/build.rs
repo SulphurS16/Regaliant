@@ -343,6 +343,7 @@ pub struct Counts {
     pub indirect: AtomicU64,
     /// Copies the first queue made of counts for its draws (`record::Recorder::fetched`).
     pub fetched: AtomicU64,
+    pub fetched_bytes: AtomicU64,
     pub draws: AtomicU64,
     pub drawn: AtomicU64,
     pub labels: AtomicU64,
@@ -545,7 +546,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect; small ones as {} together), {} draws ({} drawn; {} times a state for them worked out), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor, {} labels known late), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one, {} copies of draws' counts), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect; small ones as {} together), {} draws ({} drawn; {} times a state for them worked out), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor, {} labels known late), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one, {} copies of draws' counts, {} KiB), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.held),
@@ -567,6 +568,7 @@ impl Builder {
             l(&c.shown),
             l(&c.again),
             l(&c.fetched),
+            l(&c.fetched_bytes) >> 10,
             l(&c.copies),
             l(&c.clears),
             l(&c.reports),

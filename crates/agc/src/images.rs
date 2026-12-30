@@ -456,7 +456,8 @@ impl Tex {
         while k < to {
             let end = (k..to).find(|&j| g.there[j as usize]).unwrap_or(to);
             if end > k {
-                // (Step by step, as they go again: `leave`.)
+                // (Step by step, as they go again: `leave`. What programs fill bit by bit never does, and comes at once: the card stands still for each time.)
+                let step = if self.storage && !self.image.desc.format.is_block() { end - k } else { step };
                 for a in (k..end).step_by(step as usize) {
                     let b = (a + step).min(end);
                     let p = self.image.gpu().fill_image(&self.image, 0..self.levels, a..b)?;

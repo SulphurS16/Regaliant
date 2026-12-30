@@ -153,22 +153,34 @@ const MAX_SAMPLERS: u32 = 2048;
 /// Entries of the table's upper end, for rows a program knows by their numbers (`Gpu::slots_high`).
 pub const HIGH_ENTRIES: u32 = 4096;
 
-/// Free runs of entries by size, those that were freed first in front, and the end of those ever used.
+/// Free runs of entries by size, those that were freed first in front, where all of them begin, and the end of those ever used.
 struct Places {
+    from: u32,
     next: u32,
     max: u32,
     free: HashMap<u32, VecDeque<u32>>,
 }
 
 impl Places {
-    /// One never used yet, as long as there are any, then the one that is free the longest: a descriptor may name a texture for a while after the engine gave it up, and finds nothing at its number, not
-    /// another texture that is being written there. (The one freed last until 2026-12-30.)
+    /// One never used yet, as long as three quarters of them last, then the one that is free the longest: a descriptor may name a texture for a while after the engine gave it up, and finds nothing at its
+    /// number, not another texture that is being written there. (The one freed last until 2026-12-30.) The last quarter is for lengths nobody had so many of before, and after that a longer one is cut:
+    /// after hours of play every number has been given out once, and no texture may go without one while there are free ones.
     fn take(&mut self, count: u32) -> Option<u32> {
-        if self.next + count <= self.max {
-            self.next += count;
-            return Some(self.next - count);
+        let new = |p: &mut Places, max: u32| {
+            let fits = p.next + count <= max;
+            p.next += if fits { count } else { 0 };
+            fits.then(|| p.next - count)
+        };
+        if let Some(x) = new(self, self.from + (self.max - self.from) / 4 * 3) {
+            return Some(x);
         }
-        self.free.get_mut(&count).and_then(|l| l.pop_front())
+        if let Some(x) = self.free.get_mut(&count).and_then(|l| l.pop_front()).or_else(|| new(self, self.max)) {
+            return Some(x);
+        }
+        let longer = self.free.iter().filter(|x| *x.0 > count && !x.1.is_empty()).map(|x| *x.0).min()?;
+        let x = self.free.get_mut(&longer)?.pop_front()?;
+        self.free.entry(longer - count).or_default().push_back(x + count);
+        Some(x)
     }
 }
 
@@ -189,7 +201,7 @@ struct Change {
     puts: Vec<(u32, vk::ImageView, u32)>,
     /// What holds those views, and what they replace.
     _new: Option<Arc<dyn Any + Send + Sync>>,
-    old: Option<Arc<dyn Any + Send + Sync>>,
+    _old: Option<Arc<dyn Any + Send + Sync>>,
     /// Rows (first, count) that name nothing from then on, and are free after that; the images, views and pages that go with them.
     empty: Vec<(u32, u32)>,
     gone: Vec<Garbage>,
@@ -263,7 +275,7 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(copies).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = vec![layout; copies as usize];
             let sets = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?;
-            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default(), later: Mutex::default() })
+            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { from: 0, next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { from: n - HIGH_ENTRIES.min(n / 2), next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default(), later: Mutex::default() })
         }
     }
 
@@ -734,7 +746,7 @@ impl Gpu {
         if self.table.sets.len() < 2 {
             return false;
         }
-        self.table.writes.lock().waiting.push(Change { puts: told(l), _new: Some(new), old: Some(old), ..Default::default() });
+        self.table.writes.lock().waiting.push(Change { puts: told(l), _new: Some(new), _old: Some(old), ..Default::default() });
         true
     }
 
@@ -1090,14 +1102,24 @@ mod tests {
 
     #[test]
     fn a_freed_row_rests_as_long_as_it_can() {
-        let mut p = Places { next: 0, max: 10, free: HashMap::new() };
-        assert_eq!([p.take(3), p.take(3)], [Some(0), Some(3)]);
-        p.free.entry(3).or_default().push_back(3);
-        // (There are some nobody has had yet.)
-        assert_eq!(p.take(3), Some(6));
-        p.free.entry(3).or_default().push_back(0);
-        // The one that went first comes first, and there are no others.
-        assert_eq!([p.take(3), p.take(3), p.take(3)], [Some(3), Some(0), None]);
-        assert_eq!([p.take(1), p.take(1)], [Some(9), None]);
+        let mut p = Places { from: 100, next: 100, max: 116, free: HashMap::new() };
+        assert_eq!([p.take(3), p.take(3)], [Some(100), Some(103)]);
+        p.free.entry(3).or_default().push_back(103);
+        // (There are some nobody has had yet, three quarters of them for everybody.)
+        assert_eq!([p.take(3), p.take(3)], [Some(106), Some(109)]);
+        p.free.entry(3).or_default().push_back(100);
+        // The one that went first comes first, then what was kept back.
+        assert_eq!([p.take(3), p.take(3), p.take(3)], [Some(103), Some(100), Some(112)]);
+        assert_eq!([p.take(1), p.take(1)], [Some(115), None]);
+    }
+
+    /// Hours into a session: every number was given out once, and a length that was rare until then is still to be had.
+    #[test]
+    fn no_texture_goes_without_a_number_while_there_are_free_ones() {
+        let mut p = Places { from: 0, next: 0, max: 64, free: HashMap::new() };
+        let l: Vec<u32> = (0..8).map(|_| p.take(8).unwrap()).collect();
+        assert_eq!((l[7], p.take(8), p.take(1)), (56, None, None));
+        l[2..4].iter().for_each(|&x| p.free.entry(8).or_default().push_back(x));
+        assert_eq!([p.take(5), p.take(3), p.take(2), p.take(6), p.take(1)], [Some(16), Some(21), Some(24), Some(26), None]);
     }
 }

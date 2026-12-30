@@ -455,8 +455,9 @@ struct Indirect {
     own: Option<u64>,
 }
 
-/// Bytes of the copies of counts (`Recorder::fetched`), used in turn: some 80 frames' worth.
-const FETCHED: u64 = 1 << 20;
+/// Bytes of the copies of counts (`Recorder::fetched`), used in turn: some 90 frames' worth. (The largest list, the effects' models', takes 84 KiB of the 88 a frame. No frame may still draw from what a later one
+/// writes over.)
+const FETCHED: u64 = 8 << 20;
 
 /// The targets of the pass under way: each slot's texture, level and slice.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1350,6 +1351,7 @@ struct Tally {
     shown: u64,
     again: u64,
     fetched: u64,
+    fetched_bytes: u64,
     copies: u64,
     jobs: u64,
     /// States of draws worked out, those known already not counted.
@@ -1664,6 +1666,7 @@ impl Recorder {
             (&c.told, t.told),
             (&c.again, t.again),
             (&c.fetched, t.fetched),
+            (&c.fetched_bytes, t.fetched_bytes),
             (&c.copies, t.copies),
             (&c.jobs, t.jobs),
             (&c.states, t.states),
@@ -2844,7 +2847,7 @@ impl Recorder {
         if self.gpu.caps.across || self.side != Queue::Main {
             return None;
         }
-        let (base, size) = self.host.counts(args).filter(|x| args + bytes <= x.0 + x.1 && x.1 <= FETCHED / 4)?;
+        let (base, size) = self.host.counts(args).filter(|x| args + bytes <= x.0 + x.1 && x.1 <= FETCHED / 16)?;
         let now = (self.recording, self.waits);
         if self.fetched.0 != now {
             self.fetched = (now, Vec::new());
@@ -2871,6 +2874,7 @@ impl Recorder {
         c.buffers(Access::CopyTo, Access::Arguments);
         c.barriers();
         self.tally.fetched += 1;
+        self.tally.fetched_bytes += step;
         self.fetched.1.push((base, at));
         Some(at + (args - base))
     }
