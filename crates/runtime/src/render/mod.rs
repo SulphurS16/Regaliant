@@ -271,6 +271,9 @@ impl agc::build::Host for GameHost {
     fn wraps(&self, pixel: u64) -> bool {
         upscale::wraps(pixel)
     }
+    fn counts(&self, addr: u64) -> Option<(u64, u64)> {
+        buffers::counts(addr)
+    }
     fn around(&self, regs: &agc::regs::Regs, op: agc::tape::Op, words: &[u32]) -> Option<agc::build::Around> {
         upscale::around(regs, op, words)
     }
@@ -552,7 +555,7 @@ pub fn init() {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
             #[cfg(windows)]
-            if gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed) != 0
+            if matches!(gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed), 1 | 2)
                 && let Some(d) = crate::RUN_DIR.get()
             {
                 lost::look(d);
@@ -583,10 +586,14 @@ pub fn init() {
     if gpulayer::MARKS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         room::listen();
     }
-    // (A session or some after the card was lost the driver says whose each of its addresses is, so that the next loss has a name in the log. Players' PCs have cards that nobody here can try.)
+    // (A session or some after the card was lost the driver says whose each of its addresses is, so that the next loss has a name in the log. Players' PCs have cards that nobody here can try. In the first
+    // two of them the card also notes which command it is at, which takes a fifth of its time.)
     if let Some(n) = std::fs::read_to_string(lost_before()).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|n| *n > 0) {
         crate::info!("render: the card was lost in one of the last sessions: whose its addresses are is kept in mind ({n} more)");
         gpulayer::WHOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+        if n + 2 > AFTER_A_LOSS {
+            let _ = gpulayer::MARKS.compare_exchange(0, 3, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+        }
         let _ = if n > 1 { std::fs::write(lost_before(), format!("{}\n", n - 1)) } else { std::fs::remove_file(lost_before()) };
     }
     // (And what each of its addresses and recordings went through, should it be lost: lost.txt in the run's folder.)
@@ -640,8 +647,10 @@ pub fn init() {
             if c.name.is_empty() || p.gpu.table_size() < rdna::translate::native::NUMBERS_IMAGE_ENTRIES || p.gpu.samplers_size() < rdna::translate::native::NUMBERS_SAMPLER_ENTRIES {
                 crate::error!("render: the device's table holds {} images and {} samplers, fewer than the programs' {} and {}", p.gpu.table_size(), p.gpu.samplers_size(), rdna::translate::native::NUMBERS_IMAGE_ENTRIES, rdna::translate::native::NUMBERS_SAMPLER_ENTRIES);
             }
-            // (Where the card has little memory for us its large arrays have memory for the slices that hold something, whatever small pages cost there: most of the lamps' shadows, the effects' pictures and
-            // the light probes, 1.2 GiB in all, are never filled. A card with more has them whole: read in small pages 8-1's scenery took longer, AGC.md 34.)
+            // (A card below 12 GB has memory for the slices of its large arrays that hold something, whatever small pages cost there: most of the lamps' shadows, the effects' pictures and, with 4 and 6 GB, the
+            // light probes are never filled. Whole they'd take 700 MiB from the textures of a card with 8 GB, and the walls of the Nexus and 3-1 were a blur there, runs 20261230-080833 and -081126. All others
+            // have them whole: small pages come and go while programs may look at the array, so the card has to stand still for each, `gpu::pages`, and read in small pages 8-1's scenery took longer, AGC.md 34.
+            // Until 2026-12-30 larger cards had 400 MiB of them.)
             if std::env::var_os("GPU_PAGES_MOST").is_none() && little(p.gpu) {
                 gpulayer::PAGES_MOST.store(2 << 30, std::sync::atomic::Ordering::Relaxed);
             }
@@ -729,6 +738,11 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
 /// limit so did the programs' form, `heat`: what was prepared for the one is worth nothing for the other.)
 pub fn little(g: &gpulayer::Gpu) -> bool {
     g.memory_whole() < 11520 << 20
+}
+
+/// Whether it has little memory and none of it in pages (`gpu::Gpu::has_pages`), as NVIDIA's RTX 50 cards below 12 GB: what most slices of its arrays take for nothing has to come from elsewhere.
+pub fn little_and_whole() -> bool {
+    gpu().is_some_and(|g| little(g) && !g.has_pages())
 }
 
 /// Whether it has less than 6.5 GiB, as those with 4 and 6 GB: what a larger one hardly notices is worth saving there.

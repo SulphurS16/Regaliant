@@ -6,7 +6,7 @@ use crate::{Compare, Filter, Format, FormatClass, ImageDesc, ImageKind, SamplerD
 use ash::vk;
 use parking_lot::Mutex;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -153,23 +153,22 @@ const MAX_SAMPLERS: u32 = 2048;
 /// Entries of the table's upper end, for rows a program knows by their numbers (`Gpu::slots_high`).
 pub const HIGH_ENTRIES: u32 = 4096;
 
-/// Free runs of entries by size, and the end of those ever used.
+/// Free runs of entries by size, those that were freed first in front, and the end of those ever used.
 struct Places {
     next: u32,
     max: u32,
-    free: HashMap<u32, Vec<u32>>,
+    free: HashMap<u32, VecDeque<u32>>,
 }
 
 impl Places {
+    /// One never used yet, as long as there are any, then the one that is free the longest: a descriptor may name a texture for a while after the engine gave it up, and finds nothing at its number, not
+    /// another texture that is being written there. (The one freed last until 2026-12-30.)
     fn take(&mut self, count: u32) -> Option<u32> {
-        match self.free.get_mut(&count).and_then(|l| l.pop()) {
-            Some(f) => Some(f),
-            None if self.next + count <= self.max => {
-                self.next += count;
-                Some(self.next - count)
-            }
-            None => None,
+        if self.next + count <= self.max {
+            self.next += count;
+            return Some(self.next - count);
         }
+        self.free.get_mut(&count).and_then(|l| l.pop_front())
     }
 }
 
@@ -183,13 +182,17 @@ fn told(l: &[(u32, &View, bool)]) -> Vec<(u32, vk::ImageView, u32)> {
         .collect()
 }
 
-/// Entries that get other views while programs may be reading them (`Gpu::replace`).
+/// Entries that get other views while programs may be reading them (`Gpu::replace`), or none any more (`Gpu::goes`).
+#[derive(Default)]
 struct Change {
     /// (Entry, view, binding.)
     puts: Vec<(u32, vk::ImageView, u32)>,
     /// What holds those views, and what they replace.
-    _new: Arc<dyn Any + Send + Sync>,
-    old: Arc<dyn Any + Send + Sync>,
+    _new: Option<Arc<dyn Any + Send + Sync>>,
+    old: Option<Arc<dyn Any + Send + Sync>>,
+    /// Rows (first, count) that name nothing from then on, and are free after that; the images, views and pages that go with them.
+    empty: Vec<(u32, u32)>,
+    gone: Vec<Garbage>,
 }
 
 /// What `Gpu::replace` was asked for: in neither copy of the table yet; in the one now bound, not in the other.
@@ -225,6 +228,8 @@ pub(crate) struct Table {
     /// Held while the table's entries are written: a set is one object, written from several
     /// threads (textures made on the game's, entries emptied on the cleaner's).
     writes: Mutex<Changes>,
+    /// What went where there is one copy only, by the submission it stays for (`Gpu::goes`).
+    later: Mutex<VecDeque<(u64, Change)>>,
 }
 
 impl Table {
@@ -258,12 +263,18 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(copies).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = vec![layout; copies as usize];
             let sets = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?;
-            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default() })
+            Ok(Table { layout, sets, now: AtomicUsize::new(0), last: Default::default(), images: Mutex::new(Places { next: 0, max: n - HIGH_ENTRIES.min(n / 2), free: HashMap::new() }), high: Mutex::new(Places { next: n - HIGH_ENTRIES.min(n / 2), max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n, writes: Mutex::default(), later: Mutex::default() })
         }
     }
 
     pub fn free(&self, first: u32, count: u32) {
-        self.of(first).lock().free.entry(count).or_default().push(first);
+        self.of(first).lock().free.entry(count).or_default().push_back(first);
+    }
+
+    /// Whether anything is on its way out of the table (`Gpu::goes`).
+    pub fn goes(&self) -> bool {
+        let w = self.writes.lock();
+        w.waiting.iter().chain(&w.half).any(|c| !c.empty.is_empty() || !c.gone.is_empty()) || !self.later.lock().is_empty()
     }
 
     fn of(&self, first: u32) -> &Mutex<Places> {
@@ -287,7 +298,114 @@ impl Table {
     }
 }
 
+/// Which view each entry of the table names, in each of its copies, and which image each view is of (test runs, `GPU_NAMES=1`): what is destroyed while an entry still names it is said, whether a program
+/// reads it or not. A late read of memory let go of shows nothing on one card and stops the next (`graves` sees late writes only).
+pub(crate) mod names {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    /// Entries stay as they are when their images go (`GPU_STALE=1`, with `GPU_ALONE=1`): a program that still reads one, through a number a descriptor kept, stops the card at once.
+    pub static STALE: AtomicBool = AtomicBool::new(false);
+    #[derive(Default)]
+    struct All {
+        /// (Copy, entry, binding) and the view there; the other way round.
+        at: HashMap<(u64, u32, u32), u64>,
+        of: HashMap<u64, HashSet<(u64, u32, u32)>>,
+        /// The views of each image, and what it is.
+        views: HashMap<u64, (String, HashSet<u64>)>,
+        /// The image of each view. (A view's handle is given out again as soon as it is destroyed.)
+        whose: HashMap<u64, u64>,
+        said: u32,
+        looked: u64,
+    }
+    static ALL: Mutex<Option<All>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+    fn with<R>(f: impl FnOnce(&mut All) -> R) -> R {
+        f(ALL.lock().get_or_insert_with(All::default))
+    }
+    pub fn view(image: &Image, view: vk::ImageView) {
+        use vk::Handle;
+        with(|a| {
+            let x = a.views.entry(image.raw.as_raw()).or_insert_with(|| (format!("{:?}, {:#x}", image.desc, image.raw.as_raw()), HashSet::new()));
+            x.1.insert(view.as_raw());
+            a.whose.insert(view.as_raw(), image.raw.as_raw());
+        });
+    }
+    pub fn put(set: vk::DescriptorSet, l: &[(u32, vk::ImageView, u32)]) {
+        use vk::Handle;
+        with(|a| {
+            for x in l {
+                let k = (set.as_raw(), x.0, x.2);
+                if let Some(v) = a.at.insert(k, x.1.as_raw()) && let Some(s) = a.of.get_mut(&v) {
+                    s.remove(&k);
+                }
+                a.of.entry(x.1.as_raw()).or_default().insert(k);
+            }
+        })
+    }
+    pub fn empty(sets: &[vk::DescriptorSet], first: u32, count: u32) {
+        use vk::Handle;
+        with(|a| {
+            for s in sets {
+                for e in first..first + count {
+                    for b in [IMAGES, STORAGE, IMAGES_ARRAYS, STORAGE_ARRAYS] {
+                        let k = (s.as_raw(), e, b);
+                        if let Some(v) = a.at.remove(&k) && let Some(s) = a.of.get_mut(&v) {
+                            s.remove(&k);
+                        }
+                    }
+                }
+            }
+        })
+    }
+    fn say(a: &mut All, view: u64, what: &str) {
+        if let Some(s) = a.of.get(&view).filter(|s| !s.is_empty()) {
+            a.said += 1;
+            if a.said <= 40 {
+                let mut l: Vec<_> = s.iter().map(|k| format!("{}.{} of copy {:x}", k.1, k.2, k.0)).collect();
+                l.sort();
+                crate::gpu_log!(2, "names: {what} is destroyed while the table names it: entries {}", l.join(", "));
+            }
+        }
+    }
+    pub fn view_gone(view: vk::ImageView) {
+        use vk::Handle;
+        with(|a| {
+            a.looked += 1;
+            say(a, view.as_raw(), "a view");
+            a.of.remove(&view.as_raw());
+            if let Some(i) = a.whose.remove(&view.as_raw()) && let Some(x) = a.views.get_mut(&i) {
+                x.1.remove(&view.as_raw());
+            }
+        })
+    }
+    pub fn image_gone(image: vk::Image) {
+        use vk::Handle;
+        with(|a| {
+            a.looked += 1;
+            let (what, l) = a.views.remove(&image.as_raw()).unwrap_or_default();
+            for v in l {
+                say(a, v, &format!("an image ({what}) with its view {v:x}"));
+            }
+        })
+    }
+    /// How many views and images went so far, and how many of them were still named.
+    pub fn told() -> (u64, u32) {
+        with(|a| (a.looked, a.said))
+    }
+}
+
 impl Gpu {
+    /// What `GPU_NAMES=1` saw so far: views and images destroyed, those the table still named then.
+    pub fn names_told(&self) -> Option<(u64, u32)> {
+        names::on().then(names::told)
+    }
+
     /// A row of `count` entries of the table of images, empty.
     pub fn slots(&'static self, count: u32) -> Result<Slots, String> {
         crate::entered("places in the table");
@@ -319,20 +437,26 @@ impl Gpu {
     /// when the device is made, and again when its image's entries are freed: an entry that names nothing, or a destroyed
     /// view, is undefined for a program that reads it anyway, through a number a descriptor kept (a device lost).
     pub fn empty_slots(&self, first: u32, count: u32) {
-        if !self.caps.robust {
-            return;
-        }
         let mut w = self.table.writes.lock();
         w.over(|e, _| (first..first + count).contains(&e));
+        self.empty_in(&self.table.sets, first, count);
+    }
+
+    /// The same in these copies of the table. (With `writes` held.)
+    fn empty_in(&self, sets: &[vk::DescriptorSet], first: u32, count: u32) {
+        if !self.caps.robust || names::STALE.load(Ordering::Relaxed) {
+            return;
+        }
+        if names::on() {
+            names::empty(sets, first, count);
+        }
         let none = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL };
         let infos = vec![none; count.min(4096) as usize];
         let mut at = first;
         while at < first + count {
             let n = (first + count - at).min(4096) as usize;
             let kinds = [(IMAGES, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE, vk::DescriptorType::STORAGE_IMAGE), (IMAGES_ARRAYS, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE_ARRAYS, vk::DescriptorType::STORAGE_IMAGE)];
-            let w: Vec<_> = self
-                .table
-                .sets
+            let w: Vec<_> = sets
                 .iter()
                 .flat_map(|&s| kinds.map(|k| (s, k)))
                 .map(|(s, (b, t))| vk::WriteDescriptorSet::default().dst_set(s).dst_binding(b).dst_array_element(at).descriptor_type(t).image_info(&infos[..n]))
@@ -587,6 +711,9 @@ impl Gpu {
         // SAFETY: plain object creation; the table's free place belongs to this view until it is freed.
         unsafe {
             let raw = self.dev.create_image_view(&info, None).map_err(|e| format!("view {d:?} of {:?}: {e}", i.desc))?;
+            if names::on() {
+                names::view(i, raw);
+            }
             Ok(View { gpu: self, raw, desc: *d })
         }
     }
@@ -607,8 +734,32 @@ impl Gpu {
         if self.table.sets.len() < 2 {
             return false;
         }
-        self.table.writes.lock().waiting.push(Change { puts: told(l), _new: new, old });
+        self.table.writes.lock().waiting.push(Change { puts: told(l), _new: Some(new), old: Some(old), ..Default::default() });
         true
+    }
+
+    /// These rows of entries name nothing from some later moment on, and what went with them (`gone`: images, views, pages) is destroyed once no work can have found it there. Nothing recorded before names
+    /// any of it any more, but programs do come to a texture the engine gave up, through a number a descriptor kept. So it is taken out of the table as one is that another replaces: out of the copy no
+    /// work under way has bound, then out of the other once the last with that is over.
+    ///
+    /// (Until 2026-12-30 the entries were emptied under whatever was being drawn, and the images were destroyed at once, now and then before their entries. On a roomy card nobody noticed, since memory rests
+    /// for a while. One that is 70 hundredths full gives it back to the system at once, and a program that read there stopped the card: an RTX 5060 Ti with 8 GB at every arrival in 1-1.)
+    pub(crate) fn goes(&'static self, rows: Vec<(u32, u32)>, gone: Vec<Garbage>) {
+        if self.table.sets.len() < 2 {
+            // (One copy: emptied as it is, and what went stays until all work so far is over.)
+            rows.iter().for_each(|&(first, count)| self.empty_slots(first, count));
+            self.table.later.lock().push_back((self.submitted.load(Ordering::Acquire), Change { empty: rows, gone, ..Default::default() }));
+            return;
+        }
+        let mut w = self.table.writes.lock();
+        w.over(|e, _| rows.iter().any(|&(first, count)| (first..first + count).contains(&e)));
+        w.waiting.push(Change { empty: rows, gone, ..Default::default() });
+    }
+
+    /// Nothing reads what this change took out of the table any more.
+    fn left(&'static self, c: Change) {
+        c.gone.into_iter().for_each(|g| self.destroy(g));
+        c.empty.iter().for_each(|&(first, count)| self.table.free(first, count));
     }
 
     /// Whether `replace` works here.
@@ -617,8 +768,18 @@ impl Gpu {
     }
 
     /// Carries out what `replace` was asked for, as far as the device allows now (the cleaner, once a frame). True: recordings bind the other copy from now on.
-    pub(crate) fn turn(&self) -> bool {
-        if self.table.sets.len() < 2 || { let w = self.table.writes.lock(); w.waiting.is_empty() && w.half.is_empty() } {
+    pub(crate) fn turn(&'static self) -> bool {
+        if self.table.sets.len() < 2 {
+            let done = self.finished();
+            let l: Vec<Change> = {
+                let mut g = self.table.later.lock();
+                let n = g.iter().take_while(|x| x.0 <= done).count();
+                g.drain(..n).map(|x| x.1).collect()
+            };
+            l.into_iter().for_each(|c| self.left(c));
+            return false;
+        }
+        if { let w = self.table.writes.lock(); w.waiting.is_empty() && w.half.is_empty() } {
             return false;
         }
         let mut let_go = Vec::new();
@@ -631,25 +792,32 @@ impl Gpu {
                 return false;
             }
             let set = self.table.sets[other];
-            for c in std::mem::take(&mut w.half) {
+            let change = |c: &Change| {
                 self.write(set, &c.puts);
-                let_go.push(c.old);
+                c.empty.iter().for_each(|&(first, count)| self.empty_in(&[set], first, count));
+            };
+            for c in std::mem::take(&mut w.half) {
+                change(&c);
+                let_go.push(c);
             }
             let turned = !w.waiting.is_empty();
             if turned {
                 w.half = std::mem::take(&mut w.waiting);
-                w.half.iter().for_each(|c| self.write(set, &c.puts));
+                w.half.iter().for_each(change);
                 self.table.now.store(other, Ordering::Release);
             }
             turned
         };
-        // (What nothing reads any more, freed with nothing held.)
-        drop(let_go);
+        // (What nothing reads any more, freed with nothing held. What one texture's place was taken by another for goes the way of all that is dropped.)
+        let_go.into_iter().for_each(|c| self.left(c));
         turned
     }
 
     /// Writes entries of one copy of the table. (With `writes` held.)
     fn write(&self, set: vk::DescriptorSet, l: &[(u32, vk::ImageView, u32)]) {
+        if names::on() {
+            names::put(set, l);
+        }
         for l in l.chunks(64) {
             let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1, image_layout: vk::ImageLayout::GENERAL }]).collect();
             let w: Vec<_> = l
@@ -914,4 +1082,22 @@ impl Gpu {
 
 pub(crate) fn compare(c: Compare) -> vk::CompareOp {
     vk::CompareOp::from_raw(c as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_freed_row_rests_as_long_as_it_can() {
+        let mut p = Places { next: 0, max: 10, free: HashMap::new() };
+        assert_eq!([p.take(3), p.take(3)], [Some(0), Some(3)]);
+        p.free.entry(3).or_default().push_back(3);
+        // (There are some nobody has had yet.)
+        assert_eq!(p.take(3), Some(6));
+        p.free.entry(3).or_default().push_back(0);
+        // The one that went first comes first, and there are no others.
+        assert_eq!([p.take(3), p.take(3), p.take(3)], [Some(3), Some(0), None]);
+        assert_eq!([p.take(1), p.take(1)], [Some(9), None]);
+    }
 }

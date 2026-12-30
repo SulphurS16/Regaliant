@@ -24,7 +24,7 @@ pub(crate) struct Fault {
 
 /// Every command leaves two marks the device writes itself, when it comes to it and when it is through with it: to find the one it stands still in or was lost in (`Gpu::came_to`;
 /// devices with `VK_AMD_buffer_marker`, NVIDIA's too). Set before the device is made. 0: none. 2: NVIDIA's checkpoints in their place, as until 2026-12-26: all six runs that were lost with a
-/// write to address 0 had them, in recordings that are sent more than once, and they told nothing afterwards (to try whether they are the cause).
+/// write to address 0 had them, in recordings that are sent more than once, and they told nothing afterwards (to try whether they are the cause). 3: the marks alone, without the diary of a test run.
 pub static MARKS: AtomicU32 = AtomicU32::new(0);
 /// Which object each address belongs to is written down by the driver's own word, set before `Gpu::new` (with `MARKS` always): it costs next to nothing, and a lost device's address has a name.
 pub static WHOSE: AtomicBool = AtomicBool::new(false);
@@ -114,13 +114,37 @@ impl Gpu {
         let mut n = vk::DeviceFaultCountsEXT::default();
         // SAFETY: the extension's two-step question, with room for as much as it says.
         unsafe {
-            let _ = get(self.dev.handle(), &mut n, std::ptr::null_mut());
+            // (Asked again for a second where it has nothing to say: it may not know yet.)
+            let from = std::time::Instant::now();
+            let mut first = get(self.dev.handle(), &mut n, std::ptr::null_mut());
+            while n.address_info_count == 0 && n.vendor_info_count == 0 && from.elapsed() < std::time::Duration::from_secs(1) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                n = vk::DeviceFaultCountsEXT::default();
+                first = get(self.dev.handle(), &mut n, std::ptr::null_mut());
+            }
             let mut at = vec![vk::DeviceFaultAddressInfoEXT::default(); n.address_info_count as usize];
             let mut own = vec![vk::DeviceFaultVendorInfoEXT::default(); n.vendor_info_count as usize];
-            n.vendor_binary_size = 0;
-            let mut info = vk::DeviceFaultInfoEXT { p_address_infos: at.as_mut_ptr(), p_vendor_infos: own.as_mut_ptr(), ..Default::default() };
-            let _ = get(self.dev.handle(), &mut n, &mut info);
-            gpu_log!(2, "the device is lost: {}", std::ffi::CStr::from_ptr(info.description.as_ptr()).to_string_lossy());
+            // (The driver's own report is only taken in test runs: lost.nv-gpudmp beside `LOST_FILE`, which NVIDIA's `nv-aftermath-format` reads.)
+            let report = super::diary::LOST_FILE.lock().as_ref().filter(|_| matches!(MARKS.load(Relaxed), 1 | 2)).map(|f| f.with_extension("nv-gpudmp"));
+            let binary = n.vendor_binary_size;
+            if report.is_none() {
+                n.vendor_binary_size = 0;
+            }
+            let mut raw = vec![0u64; n.vendor_binary_size.div_ceil(8) as usize];
+            let mut info = vk::DeviceFaultInfoEXT { p_address_infos: at.as_mut_ptr(), p_vendor_infos: own.as_mut_ptr(), p_vendor_binary_data: if raw.is_empty() { std::ptr::null_mut() } else { raw.as_mut_ptr().cast() }, ..Default::default() };
+            let second = get(self.dev.handle(), &mut n, &mut info);
+            if let Some(f) = report.filter(|_| !raw.is_empty()) {
+                let b = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), (n.vendor_binary_size as usize).min(raw.len() * 8));
+                let _ = std::fs::write(f, b);
+            }
+            let took = from.elapsed().as_millis();
+            gpu_log!(
+                2,
+                "the device is lost: {} ({} addresses, {} notes and {binary} bytes of the driver's own; it answered {first:?} and {second:?} after {took} ms)",
+                std::ffi::CStr::from_ptr(info.description.as_ptr()).to_string_lossy(),
+                n.address_info_count,
+                n.vendor_info_count
+            );
             for a in at.iter().take(n.address_info_count as usize) {
                 gpu_log!(2, "  {:?} at {:#x} (to {:#x}): {}{}", a.address_type, a.reported_address, a.address_precision, self.fault.what(a.reported_address), super::diary::whose(a.reported_address).map_or(String::new(), |w| format!("; the driver's {w}")));
             }
@@ -142,9 +166,11 @@ impl Gpu {
         }
     }
 
-    /// (Tests: the diary as it stands now, into `LOST_FILE`.)
-    pub fn write_diary(&self) {
+    /// (Tests: the diary as it stands now, into `LOST_FILE`, and our own buffers by their addresses into `buffers`.)
+    pub fn write_diary(&self, buffers: &std::path::Path) {
         super::diary::write();
+        let l: Vec<String> = self.fault.there.lock().iter().map(|(a, (n, w, s))| format!("there {a:x} {n:x} {w} {s}")).collect();
+        let _ = std::fs::write(buffers, l.join("\n"));
     }
 
     /// From now on recordings leave marks (`MARKS`).

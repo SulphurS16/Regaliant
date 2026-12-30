@@ -881,6 +881,13 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 }
                 Ok(())
             }
+            // `diary`: whose every address of the card's is just now, by the driver's word (lost.txt; `DS_RENDER_MARKS=1`), and our own buffers (buffers.txt).
+            "diary" => {
+                if let (Some(d), Some(g)) = (RUN_DIR.get(), render::gpu()) {
+                    g.write_diary(&d.join("buffers.txt"));
+                }
+                Ok(())
+            }
             // `slices`: which slices of the large arrays hold anything (`render::present::slices`).
             "slices" => {
                 let _ = std::thread::Builder::new().name("slices".into()).spawn(|| render::present::slices().inspect_err(|e| crate::warn!("render: slices: {e}")));

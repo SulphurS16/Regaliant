@@ -90,6 +90,8 @@ pub struct Gpu {
     finished: AtomicU64,
     /// By `Queue`: the last submission there that work in every other one may need (`submit`'s: uploads, the tables).
     common: [AtomicU64; 3],
+    /// For each queue, how far of each of the others its work has waited for.
+    seen: [[AtomicU64; 3]; 3],
     /// The last submission whose garbage has been freed (`freed_through`).
     freed: AtomicU64,
     /// What to free once nothing names it.
@@ -269,6 +271,10 @@ unsafe extern "system" fn on_message(sev: vk::DebugUtilsMessageSeverityFlagsEXT,
 /// Extras this run does without (`GPU_WITHOUT=geometry,robust,...`), to try the fallbacks on a device that has them.
 fn without(what: &str) -> bool {
     std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split([',', '+']).any(|x| x.trim() == what))
+}
+
+fn with(what: &str) -> bool {
+    std::env::var("GPU_WITH").is_ok_and(|v| v.split([',', '+']).any(|x| x.trim() == what))
 }
 
 impl Gpu {
@@ -504,7 +510,11 @@ impl Gpu {
             let p = &p2.properties;
             let identity = [&p.vendor_id.to_le_bytes()[..], &p.device_id.to_le_bytes(), &p.driver_version.to_le_bytes(), &p.pipeline_cache_uuid].concat();
             let (vendor, device) = (p.vendor_id, p.device_id);
-            let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
+            // Memory in pages (`pages`): **not on NVIDIA's RTX 50 cards** (device numbers from 0x2B80 on). The one RTX 5060 Ti with 8 GB we have a log of was lost at every arrival in 1-1 (GitHub issue 85), while other
+            // RTX 50 cards with 16 GB and more play there, and so does an RTX 3070 Ti with 8 GB. Only cards with little memory had their large arrays and longest lists in pages. It isn't proven that these
+            // were it: no such card is here.
+            let newest = vendor == 0x10DE && device >= 0x2B80;
+            let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !newest && !without("sparse");
             // (Images whose memory comes in pages: read where there is none, they give zeros as well.)
             let pages_on = sparse && f.sparse_residency_image2_d != 0 && !offline && !without("pages");
             // (`GPU_PAGES_MOST=<MiB>`: another bound for all of them, to compare.)
@@ -573,8 +583,11 @@ impl Gpu {
                 reconverge: f_meet.on != 0,
                 nan_widths: p_float.shader_signed_zero_inf_nan_preserve_float16 | p_float.shader_signed_zero_inf_nan_preserve_float32 << 1 | p_float.shader_signed_zero_inf_nan_preserve_float64 << 2,
                 lanes_seen: vendor == 0x10DE && (0x1E00..0x2B80).contains(&device) && !without("lanes"),
-                // (Its newer drivers, for the RX 7000 and later, say LLPC there. `GPU_WITH=one_step`: tried on another card.)
-                one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || std::env::var("GPU_WITH").is_ok_and(|v| v.split(',').any(|w| w == "one_step")),
+                // (`GPU_WITH=<name>[+<name>...]`: tried on another card.)
+                passes_clear: vendor == 0x1002 || with("passes_clear"),
+                across: vendor == 0x10de && !without("across"),
+                // (Its newer drivers, for the RX 7000 and later, say LLPC there.)
+                one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || with("one_step"),
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
@@ -779,6 +792,19 @@ impl Gpu {
             // (Why it was lost, should it be.)
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+            if faults && diary && matches!(fault::MARKS.load(Relaxed), 1 | 2) && diary::LOST_FILE.lock().is_some() {
+                // (Test runs: with the driver's own report, where it has one.)
+                let mut has = vk::PhysicalDeviceFaultFeaturesEXT::default();
+                instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut has));
+                w_fault = w_fault.device_fault_vendor_binary(has.device_fault_vendor_binary != 0);
+            }
+            // (`GPU_DIAGNOSTICS=1`: NVIDIA's report with names and more about the program that failed. Programs may be made anew for it.)
+            let mut w_diagnostics = vk::DeviceDiagnosticsConfigCreateInfoNV::default().flags(vk::DeviceDiagnosticsConfigFlagsNV::from_raw(std::env::var("GPU_DIAGNOSTICS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)));
+            let mut w_diagnose = vk::PhysicalDeviceDiagnosticsConfigFeaturesNV::default().diagnostics_config(true);
+            if !w_diagnostics.flags.is_empty() && dhas(ash::nv::device_diagnostics_config::NAME) {
+                names.push(ash::nv::device_diagnostics_config::NAME.as_ptr());
+                info = info.push_next(&mut w_diagnose).push_next(&mut w_diagnostics);
+            }
             if faults {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
@@ -789,7 +815,7 @@ impl Gpu {
                 names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
                 info = info.push_next(&mut w_binding);
             }
-            diary::ON.store(diary && fault::MARKS.load(Relaxed) != 0, Relaxed);
+            diary::ON.store(diary && matches!(fault::MARKS.load(Relaxed), 1 | 2), Relaxed);
             let mark = match fault::MARKS.load(Relaxed) {
                 0 => None,
                 2 => Some((2, ash::nv::device_diagnostic_checkpoints::NAME)),
@@ -897,6 +923,7 @@ impl Gpu {
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
                 common: Default::default(),
+                seen: Default::default(),
                 freed: AtomicU64::new(0),
                 garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
@@ -932,12 +959,32 @@ impl Gpu {
             if let Some(n) = std::env::var("GPU_IDLE_MS").ok().and_then(|v| v.trim().parse().ok()) {
                 IDLE_MS.store(n, Relaxed);
             }
+            // (`GPU_NAMES=1`: what is destroyed while the table still names it is said. `GPU_ALONE=1`: memory goes back the moment it is let go of. Both before the first image is made.)
+            let set = |v: &str| std::env::var(v).is_ok_and(|x| x.trim() == "1");
+            resources::names::ON.store(set("GPU_NAMES"), Relaxed);
+            resources::names::STALE.store(set("GPU_STALE"), Relaxed);
+            memory::ALONE.store(set("GPU_ALONE"), Relaxed);
             // (`GPU_GRAVES=<MiB>`: what is let go of is looked at before anything else gets it.)
             if let Some(n) = std::env::var("GPU_GRAVES").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) {
                 graves::MOST.store(n << 20, Relaxed);
                 std::thread::Builder::new().name("graves".into()).spawn(move || g.keep_graves()).map_err(|e| e.to_string())?;
             }
+            g.room();
             Ok(Some(g))
+        }
+    }
+
+    /// NVIDIA's driver sets memory aside on the card for what programs keep out of the registers: for every lane the card can run as much as the greediest program made so far keeps, and it takes a new,
+    /// larger room, with work running, as soon as a greedier one is made. Programs that keep much there have cost players of other games their device (NVIDIA's bug 6822663). So a small program that keeps as
+    /// much as the greediest of the game's (768 bytes a lane, 154 MiB on an RTX 4090) is made here, before there is any work, and stays: the room is taken once. (`GPU_ROOM=0`: not.)
+    fn room(&'static self) {
+        if self.caps.vendor != 0x10de || std::env::var("GPU_ROOM").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let words: Vec<u32> = include_bytes!("../../shaders/room.comp.spv").chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        match self.module(&words).and_then(|m| self.compute(&m, 0)) {
+            Ok(p) => std::mem::forget(p),
+            Err(e) => gpu_log!(1, "no room was made ahead for what programs keep out of the registers: {e}"),
         }
     }
 
@@ -1025,6 +1072,11 @@ impl Gpu {
         // SAFETY: the device's own semaphore.
         let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timelines[self.there(queue) as usize]]).values(&[n]), ms * 1_000_000) };
         r != Err(vk::Result::TIMEOUT)
+    }
+
+    /// Whether the device is through with submission `n`, which went to `queue`, by that queue's own count as it stands now. (False where it is lost.)
+    pub fn is_through(&self, queue: Queue, n: u64) -> bool {
+        n <= self.finished.load(Acquire) || self.through(self.there(queue) as usize).is_some_and(|v| v >= n)
     }
 
     /// The queue asked for, or the first in its place.
@@ -1190,52 +1242,77 @@ impl Gpu {
         self.freed.load(Acquire)
     }
 
+    /// Something nothing names or reads any more goes back to the device.
+    fn destroy(&'static self, g: Garbage) {
+        // SAFETY: no submission names it any more, nor does the table.
+        unsafe {
+            match g {
+                Garbage::Image(i, m) => {
+                    if resources::names::on() {
+                        resources::names::image_gone(i);
+                    }
+                    self.dev.destroy_image(i, None);
+                    let what = if graves::on() { self.graves.named(vk::Handle::as_raw(i)) } else { String::new() };
+                    if !self.to_grave(&m, || what) {
+                        self.memory.free(&self.dev, m);
+                    }
+                }
+                Garbage::View(v) => {
+                    if resources::names::on() {
+                        resources::names::view_gone(v);
+                    }
+                    self.dev.destroy_image_view(v, None)
+                }
+                Garbage::Slots(first, count) => self.table.free(first, count),
+                Garbage::Buffer(b, m, address) => {
+                    let what = if graves::on() { self.fault.of(address) } else { String::new() };
+                    self.fault.freed(address);
+                    self.dev.destroy_buffer(b, None);
+                    if address == graves::HERE || !self.to_grave(&m, || what) {
+                        self.memory.free(&self.dev, m);
+                    }
+                }
+                Garbage::Pages(l) if graves::on() => self.pages_to_graves(l),
+                Garbage::Pages(l) => self.pool.give(&l),
+                Garbage::Pipeline(p, parts) => {
+                    self.dev.destroy_pipeline(p, None);
+                    drop(parts);
+                }
+                Garbage::Other(x) => drop(x),
+            }
+        }
+    }
+
     fn free_garbage(&'static self) {
         let done = self.finished();
-        let rest::Due { over: mut due, through, lost } = self.garbage.due(&self.submitted, done, std::time::Instant::now());
+        let rest::Due { over: due, through, lost } = self.garbage.due(&self.submitted, done, std::time::Instant::now());
         if let Some(n) = lost {
             gpu_log!(1, "recording {n} wasn't sent for half a minute: what was let go since doesn't wait for it any longer");
         }
-        // (Entries of the table first, emptied before the views they name are destroyed: work submitted since, which
-        // reads one anyway through a number a descriptor kept, finds nothing rather than a destroyed view.)
-        due.sort_by_key(|g| !matches!(g, Garbage::Slots(..)));
+        // (Entries of the table and what they named leave it together, step by step: `goes`. Everything else is gone at once. Whoever drops a texture lets go of its entries first, so they are never due after it.)
+        let (mut rows, mut gone) = (Vec::new(), Vec::new());
         for g in due {
-            let kind = match g { Garbage::Image(..) => 7, Garbage::View(..) => 8, Garbage::Slots(..) => 9, Garbage::Buffer(..) => 10, Garbage::Pages(..) => 11, Garbage::Pipeline(..) => 12, Garbage::Other(..) => 8 };
+            let kind = match g { Garbage::Image(..) => 7, Garbage::View(..) => 8, Garbage::Slots(..) => 9, Garbage::Buffer(..) => 10, Garbage::Pages(..) => 11, Garbage::Pipeline(..) => 12, Garbage::Other(..) => 12 };
             self.work[kind].fetch_add(1, Relaxed);
-            // SAFETY: no submission names these any more.
-            unsafe {
-                match g {
-                    Garbage::Image(i, m) => {
-                        self.dev.destroy_image(i, None);
-                        let what = if graves::on() { self.graves.named(vk::Handle::as_raw(i)) } else { String::new() };
-                        if !self.to_grave(&m, || what) {
-                            self.memory.free(&self.dev, m);
-                        }
-                    }
-                    Garbage::View(v) => self.dev.destroy_image_view(v, None),
-                    Garbage::Slots(first, count) => {
-                        self.empty_slots(first, count);
-                        self.table.free(first, count)
-                    }
-                    Garbage::Buffer(b, m, address) => {
-                        let what = if graves::on() { self.fault.of(address) } else { String::new() };
-                        self.fault.freed(address);
-                        self.dev.destroy_buffer(b, None);
-                        if address == graves::HERE || !self.to_grave(&m, || what) {
-                            self.memory.free(&self.dev, m);
-                        }
-                    }
-                    Garbage::Pages(l) if graves::on() => self.pages_to_graves(l),
-                    Garbage::Pages(l) => self.pool.give(&l),
-                    Garbage::Pipeline(p, parts) => {
-                        self.dev.destroy_pipeline(p, None);
-                        drop(parts);
-                    }
-                    Garbage::Other(x) => drop(x),
-                }
+            match g {
+                Garbage::Slots(first, count) => rows.push((first, count)),
+                Garbage::Image(..) | Garbage::View(..) | Garbage::Pages(..) => gone.push(g),
+                g => self.destroy(g),
             }
         }
+        if !rows.is_empty() || !gone.is_empty() && self.table.goes() {
+            self.goes(rows, gone);
+        } else {
+            gone.into_iter().for_each(|g| self.destroy(g));
+        }
         self.freed.fetch_max(through, AcqRel);
+        if resources::names::on() {
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let (looked, said) = resources::names::told();
+            if looked / 4000 > LAST.swap(looked / 4000, Relaxed) {
+                gpu_log!(0, "names: {looked} views and images destroyed so far, {said} of them while the table named them");
+            }
+        }
     }
 
     /// Video memory in use by this layer and reserved from the device, in bytes.

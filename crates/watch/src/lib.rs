@@ -29,9 +29,10 @@ fn words(b: &[u8]) -> Vec<u32> {
 
 /// An image of the watch's own with its place in the table.
 struct Own {
-    image: Image,
-    _view: View,
+    // (Let go of in this order.)
     slot: Slots,
+    _view: View,
+    image: Image,
 }
 
 impl Own {

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.2
+
+- The game no longer stops with "The graphics driver stopped responding" on RX 5000 and 6000 cards
+  (issue #89). AMD's driver left a piece of some shaders behind that read memory at random. Not yet
+  seen on such a card.
+- The logo, the title and the opening film are whole again on RX 5000 and 6000 cards. In 0.3.1 their
+  right side was full of green and purple blocks. Not yet seen on such a card either.
+- Circles no longer glow in the water, and squares no longer flicker over the messages on the
+  ground. An RX 6750 XT showed them, because effects were drawn by the numbers of an earlier moment.
+- The launcher no longer says that a file of the Tower of Latria is missing. Many copies never had
+  it, and the game plays the same without it.
+- The crashes in 1-1 on an RTX 5060 Ti with 8 GB (issue #85) and on RX 9070 cards (issue #88) should
+  be gone. Everything found that could cause them is changed, but it couldn't be tried on such a
+  card. If it happens again, the log now says more.
+- The launcher asks you to prepare the shaders once after this update. Nearly all of them stay good,
+  so it only takes a moment. RX 5000 and 6000 cards need all of them once more.
+
 ## 0.3.1
 
 - The game starts from a .zar archive again. In 0.3.0 the window stayed black at every start (issue

@@ -454,11 +454,18 @@ impl Gpu {
         for (k, l) in self.open.lock().iter().enumerate().filter(|x| x.0 != queue as usize) {
             // (What all work may need, and what it was told to come after.)
             let v = l.iter().rev().find(|&&x| x <= after).copied().unwrap_or(0).max(self.common[k].load(Acquire));
-            // (Not what is done by now, asked of the queue itself.)
-            // SAFETY: the device's own semaphore.
-            if v > done && !unsafe { self.dev.get_semaphore_counter_value(self.timelines[k]) }.is_ok_and(|n| n >= v) {
-                waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[k]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+            // (Not what is done by now, asked of the queue itself: NVIDIA's cards show one queue what another wrote without being told. **For all others the wait stays, once for whatever is newly done there**: by
+            // Vulkan's rules nothing else shows it to this queue. Until 2026-12-30 it was left out on them too.)
+            let lenient = self.caps.across;
+            if lenient && v <= done {
+                continue;
             }
+            // SAFETY: the device's own semaphore.
+            let now = unsafe { self.dev.get_semaphore_counter_value(self.timelines[k]) }.unwrap_or(0);
+            let seen = &self.seen[queue as usize][k];
+            let v = if v > now { v } else if lenient || now == u64::MAX || now <= seen.load(Acquire) { continue } else { now };
+            seen.fetch_max(v, AcqRel);
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[k]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[queue as usize]).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         for s in signal {
@@ -530,13 +537,21 @@ impl Gpu {
         f(q[0])
     }
 
-    /// The queue that puts pages behind images.
-    pub(crate) fn binding<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
+    /// `f` while the device stands still: all that was submitted is over, and nothing more is until `f` returns. For what no work may see half done: other memory behind a part of an image or a buffer
+    /// (`pages`). It is given the queue for that.
+    pub(crate) fn still<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let t = Instant::now();
+        let held = self.queue.lock();
+        let (s, v): (Vec<_>, Vec<_>) = self.timelines.iter().zip(self.open.lock().each_ref().map(|l| l.back().copied())).filter_map(|(&s, v)| Some((s, v?))).unzip();
+        if !s.is_empty() {
+            // SAFETY: the device's own semaphores. (A device that is lost or hangs: `f` finds out.)
+            let _ = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), 10_000_000_000) };
+        }
         let r = match &self.binds {
             Some(q) => f(*q.lock()),
-            None => self.with_queue(f),
+            None => f(held[0]),
         };
+        drop(held);
         self.work[5].fetch_add(1, Relaxed);
         self.work[6].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         r
@@ -1035,8 +1050,35 @@ impl Commands {
         unsafe { self.gpu.dev.cmd_clear_color_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
     }
 
-    /// The same for depth, stencil or both.
+    /// The same for depth, stencil or both. Not within a pass.
+    ///
+    /// **On AMD's cards a pass of its own clears them** (`Caps::passes_clear`): behind the command for it (`vkCmdClearDepthStencilImage`) an RX 9070 XT stops in a pass that draws depth, time and again, and its driver
+    /// (26.12.1) tells no address. Another project traced that on such a card on 2026-12-19: 0 of 4 runs stopped with this, all of them with the command, whatever else was changed. We have no such card: two of
+    /// them were lost in 1-1 with 0.3.0, with no address either.
     pub fn clear_depth(&mut self, i: &Image, mip: u32, layer: u32, layers: u32, depth: Option<f32>, stencil: Option<u8>) {
+        let size = |n: u32| (n >> mip).max(1);
+        let look = crate::ViewDesc {
+            kind: if layers > 1 { crate::ViewKind::D2Array } else { crate::ViewKind::D2 },
+            format: i.desc.format,
+            mip,
+            mips: 1,
+            layer,
+            layers: layers.max(1),
+            stencil: false,
+            swizzle: crate::IDENTITY,
+            usage: crate::usage::DEPTH,
+        };
+        let view = if self.gpu.caps.passes_clear && i.desc.usage & crate::usage::DEPTH != 0 { self.gpu.view(i, &look).ok() } else { None };
+        if let Some(v) = view {
+            // (Around it whoever records this waits as for a copy, and is waited for as one.)
+            self.buffers(Access::CopyTo, Access::Depth);
+            let load = |asked: bool| if asked { Load::Clear([depth.unwrap_or(0.0), stencil.unwrap_or(0) as f32, 0.0, 0.0]) } else { Load::Keep };
+            self.begin(&Pass { colors: [None; 8], depth: Some((&v, load(depth.is_some()), load(stencil.is_some()), false)), width: size(i.desc.width), height: size(i.desc.height), layers: layers.max(1) });
+            self.end();
+            self.buffers(Access::Depth, Access::CopyTo);
+            self.barriers();
+            return;
+        }
         let mut aspect = vk::ImageAspectFlags::empty();
         if depth.is_some() {
             aspect |= vk::ImageAspectFlags::DEPTH;

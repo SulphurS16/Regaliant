@@ -90,6 +90,10 @@ pub struct Caps {
     /// The driver brings lanes together and treats those that are off, and NaNs, as the translated programs expect without being asked:
     /// seen on NVIDIA's from Turing to the RTX 40 series.
     pub lanes_seen: bool,
+    /// Depth is cleared as a pass begins, not by the command for it: on AMD's cards (`Commands::clear_depth`).
+    pub passes_clear: bool,
+    /// One queue sees what another wrote once that is done, without a wait that says so (NVIDIA's cards, whose memory has one cache for all): `Gpu::sent_to`.
+    pub across: bool,
     /// AMD's older compiler makes the programs, that of its Windows drivers for the RX 5000 and 6000 and the cards before: it loses one of two subtractions (`rdna::translate::Spec::one_step`).
     pub one_step: bool,
     /// Bytes of group memory of a compute program.

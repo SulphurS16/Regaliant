@@ -699,25 +699,45 @@ impl Reader {
         type Parts = Vec<(u32, bool, Vec<(u64, u32, u32)>)>;
         let mut f = std::io::BufReader::with_capacity(1 << 16, open()?);
         let e = |e: std::io::Error| e.to_string();
-        let mut at = 0u64;
+        let mut chunks: Vec<(u64, u32, u32)> = Vec::new();
+        let (mut at, whole) = (0u64, std::fs::metadata(&path).map_err(e)?.len());
+        while at + 8 <= whole {
+            let mut h = [0u8; 8];
+            f.read_exact(&mut h).map_err(e)?;
+            let (raw, packed) = (u32::from_le_bytes(h[..4].try_into().unwrap()), u32::from_le_bytes(h[4..].try_into().unwrap()));
+            chunks.push((at + 8, raw, packed));
+            at += 8 + packed as u64;
+            f.seek_relative(packed as i64).map_err(e)?;
+        }
+        // The next `n` bytes, as `write_image` cuts them.
+        let mut next = 0;
+        let mut take = |n: u64| -> Option<Vec<(u64, u32, u32)>> {
+            let k = n.div_ceil(8 << 20) as usize;
+            let l = chunks.get(next..next + k)?;
+            l.iter().enumerate().all(|(j, c)| c.1 as u64 == (n - ((j as u64) << 23)).min(8 << 20)).then(|| {
+                next += k;
+                l.to_vec()
+            })
+        };
         let mut work: Vec<(Arc<Tex>, Parts)> = Vec::new();
         for (x, k) in made.iter().zip(&self.kept.images) {
             let Some(x) = x else { return Err("an image could not be made again".into()) };
             let mut parts = Parts::new();
             for m in k.drop.min(x.levels)..x.levels {
                 let s = level_bytes(x, m);
-                for (n, stencil) in [(s.0, false), (s.1, true)] {
-                    let (mut left, mut l) = (n, Vec::new());
-                    while left > 0 {
-                        let mut h = [0u8; 8];
-                        f.read_exact(&mut h).map_err(e)?;
-                        let (raw, packed) = (u32::from_le_bytes(h[..4].try_into().unwrap()), u32::from_le_bytes(h[4..].try_into().unwrap()));
-                        left = left.checked_sub(raw as u64).ok_or_else(|| format!("images.bin does not hold what frame.bin says: {raw} bytes where {left} are left, level {m} of image {} at {:#x}, {}x{}x{} {:?}, {} levels, {} left out", work.len(), x.t.base, x.t.width, x.t.height, x.t.depth, x.image.desc.format, x.levels, k.drop))?;
-                        l.push((at + 8, raw, packed));
-                        at += 8 + packed as u64;
-                        f.seek_relative(packed as i64).map_err(e)?;
-                    }
-                    if n > 0 && m >= x.drop {
+                for (n, stencil) in [(s.0, false), (s.1, true)].into_iter().filter(|p| p.0 > 0) {
+                    let l = match take(n) {
+                        Some(l) => l,
+                        // (The game's run had it in blocks, a quarter as large: made whole here, it stays empty.)
+                        None => {
+                            let (w, h) = x.size(m);
+                            take(w.div_ceil(4) as u64 * h.div_ceil(4) as u64 * 16 * x.layers.max(1) as u64).ok_or_else(|| {
+                                format!("images.bin does not hold what frame.bin says: {n} bytes for level {m} of image {} at {:#x}, {}x{}x{} {:?}, {} levels, {} left out", work.len(), x.t.base, x.t.width, x.t.height, x.t.depth, x.image.desc.format, x.levels, k.drop)
+                            })?;
+                            continue;
+                        }
+                    };
+                    if m >= x.drop {
                         parts.push((m, stencil, l));
                     }
                 }

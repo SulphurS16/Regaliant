@@ -21,6 +21,7 @@ pub mod spare;
 pub mod translate;
 pub mod tables;
 pub mod uniform;
+pub mod votes;
 pub mod wavemask;
 
 use std::fmt::Write;

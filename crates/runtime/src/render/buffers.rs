@@ -6,6 +6,7 @@
 //! (eboot+0x909460), whose flags say who uses it:
 //! - 4 and not 1: programs of the card write it and programs of the card read it (what culling leaves, skinned
 //!   vertices, particles, lists of lights, counters, arguments);
+//! - 0x10 alone, without data: arguments of launches and draws, which the card's programs write and the card itself reads (352 of them, 175 KiB in all: the particles', nobody else's);
 //! - none, with starting data: fixed, copied by the maker;
 //! - 0x800 (the memory comes along) from the meshes' maker (`MESHES`): a mesh's streams, over the block its file was read
 //!   into just before. The processor keeps that; the card gets a copy.
@@ -65,6 +66,10 @@ const ADDRESSES: u64 = 256 << 20;
 /// The maker's flags: written by the card's programs; those that change nothing here (0x10 an alignment, 0x100 a V# in
 /// bytes, 0x2000 aligned to 64 KiB); the memory comes along.
 const CARD_WRITES: u32 = 4;
+/// Arguments, where nothing else is said and no data come with it. **Until 2026-12-30 they stayed in the PC's memory**, the one thing of the particles' that did: how many cards of each kind the sorted list
+/// has, written across the bus by the card's second queue and read there by the first one's command processor. On an RX 6750 XT the draws of coloured cards took some of the next kind along, as many as the last
+/// frame had more: heat haze over a message as green and orange squares, ripples on water as glowing discs (docs/native/AGC.md 57).
+const ARGUMENTS: u32 = 0x10;
 const PLAIN: u32 = 0x10 | 0x100 | 0x2000;
 const COMES_ALONG: u32 = 0x800;
 
@@ -1086,18 +1091,58 @@ extern "sysv64" fn make(object: u64, format: u32, stride: u32, count: u32, flags
             return made(game, object, format, stride, count, flags, at);
         }
     }
-    if on() && bytes != 0 && (fixed || kind == CARD_WRITES) {
+    let arguments = kind == 0 && data == 0 && flags & ARGUMENTS != 0;
+    if on() && bytes != 0 && (fixed || kind == CARD_WRITES || arguments) {
         let maker = caller().filter(|&m| kind != COMES_ALONG || m == MESHES);
         if let Some(at) = maker.and_then(|m| with_room(|| take(m, bytes, false, fixed && kind & CARD_WRITES == 0))) {
             if fixed {
                 with_room(|| put(at, data, bytes, kind == COMES_ALONG));
+            }
+            if arguments {
+                // (Nothing to draw and nothing to launch until a program says so: what lay there before may be anything.)
+                if let Some(Err(e)) = with_room(|| super::space().map(|s| s.clear(at, bytes.next_multiple_of(4)))) {
+                    crate::warn!("render: buffers: {bytes} bytes of arguments at {at:#x} could not be cleared: {e}");
+                }
+            }
+            if arguments {
+                counts_at(at, bytes);
             }
             return made(game, object, format, stride, count, flags, at);
         }
     }
     // (Out of a file shown in the game's memory, `filemap`, which the card doesn't see: a copy of the buffer's own, as the engine makes one of any other data.)
     let flags = if flags & COMES_ALONG != 0 && crate::filemap::is_ours(data) { flags & !COMES_ALONG } else { flags };
-    game(object, format, stride, count, flags, data)
+    let r = game(object, format, stride, count, flags, data);
+    if arguments {
+        // SAFETY: the object the engine's function has just filled in.
+        counts_at(unsafe { std::ptr::read_unaligned((object + 0x10) as *const u64) }, bytes);
+    }
+    if says() && flags & 2 == 0 {
+        // SAFETY: the object the engine's function has just filled in.
+        let at = unsafe { std::ptr::read_unaligned((object + 0x10) as *const u64) };
+        crate::info!("render: buffers: the engine's own at {at:#x}, {bytes} bytes: format {format:#x}, {count} of {stride} bytes, flags {flags:#x}, starting data {}, made by {:x?}", data != 0, caller());
+    }
+    r
+}
+
+/// Buffers with counts for draws (`ARGUMENTS`), where they lie and how long they are: the few that hold more than one launch's (20 bytes). They stay as long as the engine does.
+static COUNTS: parking_lot::RwLock<Vec<(u64, u64)>> = parking_lot::RwLock::new(Vec::new());
+fn counts_at(at: u64, bytes: u64) {
+    if at != 0 && bytes > 32 {
+        let mut g = COUNTS.write();
+        g.retain(|x| x.0 != at);
+        g.push((at, bytes));
+    }
+}
+/// The one `addr` lies in (from, bytes).
+pub fn counts(addr: u64) -> Option<(u64, u64)> {
+    COUNTS.read().iter().find(|x| (x.0..x.0 + x.1).contains(&addr)).copied()
+}
+
+/// `DS_BUFFERS_SAY=1` (tests): the buffers that stay where the engine puts them are told, but those that get memory anew each frame.
+fn says() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_BUFFERS_SAY").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The engine's object for a buffer whose memory is at `at`.
@@ -1306,6 +1351,7 @@ fn given_up(memory: u64) -> bool {
     }
     BYTES.fetch_sub(b.size, Relaxed);
     noted(|t| format!("{t} - {memory:x}"));
+    COUNTS.write().retain(|x| x.0 != memory);
     if checked() {
         FROM_MESH.lock().get_or_insert_default().remove(&memory);
     }

@@ -31,6 +31,9 @@ pub trait Env {
     fn sampled(&mut self, _t: &[u32; 8], _at: &[u32]) -> Option<[u32; 4]> {
         None
     }
+    /// A lane reads image `t` (`name`: the instruction): the coordinates its quad's four lanes hold then, whether they are on or not. Where the
+    /// hardware works the level out itself, they decide it.
+    fn quad(&mut self, _t: &[u32; 8], _name: &str, _lane: usize, _at: &[[u32; 4]]) {}
     /// A dword of a lane's own memory (what a driver's compiler puts aside when registers run out): read, or written. None: there is none.
     fn private(&mut self, _wave: u32, _lane: usize, _at: u32, _write: Option<u32>) -> Option<u32> {
         None
@@ -130,6 +133,8 @@ pub struct Group<'a, E: Env> {
     pub steps: u64,
     /// The waves one after the other, each up to its next barrier or its end, not in turns of an instruction: what a wave of 64 lanes takes from a counter in one go, two of 32 take in the same order then.
     pub one_by_one: bool,
+    /// Not 0: the waves run in an order by chance (this is where the chance begins), some instructions of one, then of another: what isn't held together by a barrier shows as another result.
+    pub by_chance: u64,
     /// Optional per-instruction trace callback input: (wave, pc).
     pub trace: Option<Box<dyn FnMut(u32, &Inst, &[u32; 128], &[[u32; 64]]) + 'a>>,
 }
@@ -442,7 +447,7 @@ impl<'a, E: Env> Group<'a, E> {
             waves.push(wave);
         }
         let lds = vec![0u8; launch.lds_bytes.max(4) as usize];
-        Group { code, index, env, lds, waves, lanes, launch, steps: 0, one_by_one: false, trace: None }
+        Group { code, index, env, lds, waves, lanes, launch, steps: 0, one_by_one: false, by_chance: 0, trace: None }
     }
 
     /// The registers of wave `w` before it runs, for whoever starts one otherwise than a dispatch does (what a driver made of a program: `agc/examples/drvrun.rs`).
@@ -456,6 +461,27 @@ impl<'a, E: Env> Group<'a, E> {
     pub fn run(&mut self, max_steps: u64) -> R<()> {
         loop {
             let mut progressed = false;
+            while self.by_chance != 0 {
+                let l: Vec<usize> = (0..self.waves.len()).filter(|&w| !self.waves[w].done && !self.waves[w].at_barrier).collect();
+                if l.is_empty() {
+                    break;
+                }
+                self.by_chance = self.by_chance.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F) | 1;
+                let r = (self.by_chance >> 33) as usize;
+                let w = l[r % l.len()];
+                // (Now a few, now all up to its next barrier.)
+                let n = [1, 3, 9, 40, 200, usize::MAX][r / l.len() % 6];
+                for _ in 0..n {
+                    if self.waves[w].done || self.waves[w].at_barrier || self.steps > max_steps {
+                        break;
+                    }
+                    self.step(w)?;
+                    progressed = true;
+                }
+                if self.steps > max_steps {
+                    return Err(format!("step limit {max_steps} reached"));
+                }
+            }
             loop {
                 let mut any = false;
                 for w in 0..self.waves.len() {
@@ -2325,6 +2351,13 @@ impl<'a, E: Env> Group<'a, E> {
             _ => 2,
         };
         let ncomp = (dmask.count_ones() as usize).max(1);
+        // (Before any lane's result is there: it may take the coordinates' place.)
+        if name.starts_with("image_sample") {
+            for l in (0..lanes).filter(|l| exec >> l & 1 != 0) {
+                let quad: Vec<[u32; 4]> = (0..coords).map(|k| std::array::from_fn(|q| self.waves[w].v[addr_reg(k)][l & !3 | q])).collect();
+                self.env.quad(&tw, name, l, &quad);
+            }
+        }
         for l in 0..lanes {
             if exec >> l & 1 == 0 {
                 continue;

@@ -177,8 +177,9 @@ pub fn created(t: u64, usage: u32, name: &str) {
     // which a place uses some ten.)
     let probes = super::probes::is_ours(name);
     let by_slices = probes || name.strip_prefix("ETextureArrayID::").is_some_and(|n| n.starts_with("Particle") || n.starts_with("LightGobo") || n.starts_with("BakedShadow"));
-    // (Where the card has little memory the effects' largest pictures do without their largest level: some 140 of 1024 texels are in use in 1-1, 1.4 MiB each.)
-    let missing = u32::from(by_slices && kind == Kind::Sampled && super::small_card() && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| TDesc::decode(&w).width >= 1024));
+    // (Where the card has little memory the effects' largest pictures do without their largest level: some 140 of 1024 texels are in use in 1-1, 1.4 MiB each. So they do on an RTX 50 with 8 GB, which has the
+    // arrays whole: 352 MiB for the textures of all else.)
+    let missing = u32::from(by_slices && kind == Kind::Sampled && (super::small_card() || super::little_and_whole()) && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| TDesc::decode(&w).width >= 1024));
     // (What is as large as the game's output and isn't one of the scene's, which are kRTT_ too: the frames for the display and the interface's own, `shown`.)
     let mut real = None;
     if kind == Kind::Color && (!name.starts_with("kRTT") || name.starts_with(INTERFACE)) && rd::<[u32; 8]>(t + DESCRIPTOR).is_some_and(|w| is_output(&TDesc::decode(&w))) {

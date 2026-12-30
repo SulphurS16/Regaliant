@@ -148,6 +148,10 @@ pub trait Host: Send + Sync {
     fn behind(&self, _regs: &Regs, _tag: u64, _drawn: &[(u64, u64)]) -> Option<Behind> {
         None
     }
+    /// The stretch of counts for draws that `addr` lies in (from, bytes), where the card's second queue writes them. (On cards without `gpu::Caps::across` the first makes a copy for itself.)
+    fn counts(&self, _addr: u64) -> Option<(u64, u64)> {
+        None
+    }
     /// Whether the port has something to put around draws of four corners with the pixel program at `pixel`.
     fn wraps(&self, _pixel: u64) -> bool {
         false
@@ -337,6 +341,8 @@ pub struct Counts {
     pub commands: AtomicU64,
     pub dispatches: AtomicU64,
     pub indirect: AtomicU64,
+    /// Copies the first queue made of counts for its draws (`record::Recorder::fetched`).
+    pub fetched: AtomicU64,
     pub draws: AtomicU64,
     pub drawn: AtomicU64,
     pub labels: AtomicU64,
@@ -346,6 +352,8 @@ pub struct Counts {
     pub held: AtomicU64,
     /// Waits met by a label the processor wrote.
     pub waits_ours: AtomicU64,
+    /// Labels asked for whose piece the card was through with before that was noted.
+    pub stale: [AtomicU64; 1],
     /// Waits of one of the card's queues for work of the other.
     pub across: AtomicU64,
     pub barriers: AtomicU64,
@@ -442,6 +450,17 @@ impl Builder {
                     h.say(2, &s);
                 };
                 let (mut told, mut stood) = (0, 0);
+                let later = std::env::var("AGC_LATE").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|us| {
+                    let (tx, rx) = mpsc::channel::<(std::time::Instant, Vec<u64>)>();
+                    let share = share.clone();
+                    std::thread::spawn(move || {
+                        while let Ok((t, l)) = rx.recv() {
+                            std::thread::sleep((t + std::time::Duration::from_micros(us)).saturating_duration_since(std::time::Instant::now()));
+                            share.ended(&l);
+                        }
+                    });
+                    tx
+                });
                 while let Ok(d) = done_rx.recv() {
                     // (**A card that stands still says where before the system takes it away**, which it does after two seconds or ten and then nobody can ask it any more: 2026-12-26.)
                     if stood < 4 && !gpu.done_within(d.queue, d.submission, STANDS) {
@@ -453,7 +472,11 @@ impl Builder {
                         tell(&d, "stopped answering");
                         LOSS_TOLD.store(true, Relaxed);
                     }
-                    share.ended(&d.pieces);
+                    // (`AGC_LATE=<us>`, tests: the second queue's ends are noted that much later, as on a PC with no time for it.)
+                    match &later {
+                        Some(l) if d.queue == Side::Beside => drop(l.send((std::time::Instant::now(), d.pieces.clone()))),
+                        _ => share.ended(&d.pieces),
+                    }
                     let stamps: Vec<_> = {
                         let mut g = share.stamps.lock();
                         let (here, rest) = g.drain(..).partition(|s| d.pieces.contains(&s.0));
@@ -522,7 +545,7 @@ impl Builder {
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Relaxed);
         let mut s = format!(
-            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect; small ones as {} together), {} draws ({} drawn; {} times a state for them worked out), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
+            "{} submissions ({} on the card, {} held for pictures in between), {} commands: {} dispatches ({} indirect; small ones as {} together), {} draws ({} drawn; {} times a state for them worked out), {} label writes, {} waits ({} parked, {} across the card's queues, {} met by the processor, {} labels known late), {} barriers ({} of them for the processor, {} more for arguments, {} passes begun again for one, {} copies of draws' counts), {} copies, {} clears, {} LOD reports, {} flips, {} commands left out, {} dwords of command buffers without kept commands; {}",
             l(&c.submissions),
             l(&c.card_submissions),
             l(&c.held),
@@ -538,10 +561,12 @@ impl Builder {
             l(&c.waits_parked),
             l(&c.across),
             l(&c.waits_ours),
+            l(&c.stale[0]),
             l(&c.barriers),
             l(&c.told),
             l(&c.shown),
             l(&c.again),
+            l(&c.fetched),
             l(&c.copies),
             l(&c.clears),
             l(&c.reports),
@@ -1100,7 +1125,7 @@ impl Walker {
     /// The last piece of the other queue that writes the label at `addr`, where the card isn't done with it: what comes next in the
     /// card's queue `k` comes after it.
     fn comes_after(&self, k: usize, addr: u64, wide: bool) -> Option<u64> {
-        [addr, addr + 4][..1 + wide as usize].iter().filter_map(|a| self.labels.get(a)).filter(|x| x.2 != k && !self.shared.over(x.1)).map(|x| x.1).max()
+        [addr, addr + 4][..1 + wide as usize].iter().filter_map(|a| self.labels.get(a)).filter(|x| x.2 != k && !self.shared.through(x.1, x.2)).map(|x| x.1).max()
     }
 
     /// The card done with everything submitted; false: it stopped answering.
@@ -1400,12 +1425,18 @@ impl Walker {
     fn label(&self, addr: u64, wide: bool) -> Option<u64> {
         let dword = |a: u64| -> Option<u32> {
             // (Not in the memory yet, though all it stands for is done.)
-            if let Some(l) = self.late.iter().find(|l| l.0 == a && !self.shared.over(l.2)) {
+            if let Some(l) = self.late.iter().rev().find(|l| l.0 == a && !self.shared.through(l.2, 0)) {
                 return Some(l.1);
             }
-            if let Some(&(v, n, _)) = self.labels.get(&a) {
-                if !self.shared.over(n) {
+            if let Some(&(v, n, k)) = self.labels.get(&a) {
+                // (**By the card's own count, not by what was noted of it**: the engine uses its labels again every second frame and sets them back to 0 itself, once the frame that wrote them is over. Where
+                // the note comes later than that, on a PC with no time for it, the old 1 counted still, and what waits for this frame's work didn't. Noted 12 ms late, 13,900 of 2.2 million waits took an
+                // old one, 2026-12-30: `AGC_LATE`.)
+                if !self.shared.through(n, k) {
                     return v;
+                }
+                if !self.shared.over(n) {
+                    up(&self.counts.stale[0], 1);
                 }
             }
             let mut w = [0u32];
@@ -1943,7 +1974,7 @@ impl Walker {
                     self.writes(k, a, &some(&v));
                     if k == 0 && self.between && self.host.ends_frame(a) {
                         self.say_end();
-                        self.late.retain(|l| !self.shared.over(l.2));
+                        self.late.retain(|l| !self.shared.through(l.2, 0));
                         self.late.extend(v.iter().enumerate().map(|(j, &x)| (a + 4 * j as u64, x, u64::MAX)));
                         self.ended = Some((i, a, v));
                         return Do::Held;
@@ -2062,7 +2093,7 @@ impl Walker {
 }
 
 /// How long a submission may take, in ms, before what it holds is told.
-const STANDS: u64 = 2500;
+const STANDS: u64 = 1500;
 
 /// What was to say about a lost device is said: the program may end.
 pub static LOSS_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

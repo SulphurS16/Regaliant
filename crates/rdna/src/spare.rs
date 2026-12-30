@@ -62,6 +62,42 @@ struct Fx {
     counts: bool,
 }
 
+/// For a program that picks vector registers by a number of its own (`v_movrel*`): the first it may pick, and the one behind the last it names anywhere. Data comes into a register by its name, so
+/// there is nothing beyond to pick. None: it picks none, or scalar ones as well, or holds something that isn't followed here.
+pub fn picked(code: &[Inst], wave64: bool) -> Option<(u32, u32)> {
+    let name = |i: &Inst| i.base_name().unwrap_or("");
+    if !code.iter().any(|i| name(i).starts_with("v_movrel")) || code.iter().any(|i| name(i).starts_with("s_movrel") || name(i).contains("swaprel")) {
+        return None;
+    }
+    let (mut low, mut all) = (256, Set::default());
+    for i in code {
+        if !name(i).starts_with("v_movrel") {
+            let fx = effects(i, wave64, 0xFF)?;
+            all.join(&fx.takes);
+            all.join(&fx.gives);
+            continue;
+        }
+        if !matches!(i.ext, Ext::None) {
+            return None;
+        }
+        // (`_s`: where the value comes from is picked, `_d`: where it goes, `_sd`: both.)
+        let (from, to) = (i.src(0), i.vdst() as u32);
+        let (s, d) = (name(i).contains("movrels"), name(i).contains("movreld") || name(i).contains("movrelsd"));
+        if from >= OP_VGPR0 {
+            all.source(from, 1);
+            if s {
+                low = low.min((from - OP_VGPR0) as u32);
+            }
+        }
+        all.vectors(to as u16, 1);
+        if d {
+            low = low.min(to);
+        }
+    }
+    let high = (0..256).rev().find(|&r| all.0[(FIRST + r) / 64] >> ((FIRST + r) % 64) & 1 != 0)? as u32 + 1;
+    (low < high).then_some((low, high))
+}
+
 /// Whether nothing comes of it but what stands in registers.
 fn quiet(ins: &Inst, name: &str) -> bool {
     match ins.enc {
@@ -200,6 +236,18 @@ fn effects(ins: &Inst, wave64: bool, taken: u8) -> Option<Fx> {
         _ => {}
     }
     Some(fx)
+}
+
+/// Whether an instruction takes something from vector register `v`, and whether it writes there. None: that can't be said.
+pub(crate) fn touches(ins: &Inst, wave64: bool, v: u16) -> Option<(bool, bool)> {
+    // (A register put aside in a lane's own place, or taken from there: one, and no address.)
+    if let Some(n) = ins.base_name().filter(|n| ins.enc == Enc::Ds && n.ends_with("_addtid_b32")) {
+        let write = n.starts_with("ds_write");
+        return Some((write && ins.ds_data0() == v, !write && ins.vdst() == v));
+    }
+    let fx = effects(ins, wave64, 0xFF)?;
+    let has = |s: &Set| s.0[(FIRST + v as usize) / 64] >> ((FIRST + v as usize) % 64) & 1 != 0;
+    Some((has(&fx.takes), has(&fx.gives)))
 }
 
 /// The registers an export hands on, by their place in it (halves two in one).
@@ -368,6 +416,25 @@ mod tests {
         // Two in one register (exp mrt1 v5, v5 compr).
         let halves = [&head[..], &[0xF800_041F, 0x0000_0505], &STENCIL, &[0xBF81_0000]].concat();
         assert_eq!((left_for(&halves, 0b10), left_for(&halves, 0).unwrap().len()), (None, 8));
+    }
+
+    #[test]
+    fn what_a_program_can_pick_ends_with_the_last_register_it_names() {
+        // v_movrels_b32 v[r], v[at]; v_movreld_b32 v[at], v[r]; v_mov_b32 v[r], v[of]; s_mov_b32 m0, s8; s_movrels_b32 s4, s6.
+        let from = |r: u32, at: u32| 0x7E00_8700 | r << 17 | at;
+        let to = |at: u32, r: u32| 0x7E00_8500 | at << 17 | r;
+        let mov = |r: u32, of: u32| 0x7E00_0300 | r << 17 | of;
+        const M0: u32 = 0xBEFC_0308;
+        const SCALAR: u32 = 0xBE84_2E06;
+        let of = |words: &[u32]| picked(&crate::decode_program(&[words, &[0xBF81_0000]].concat()).unwrap(), true);
+        assert_eq!(crate::decode_program(&[from(4, 8), to(6, 5), SCALAR]).unwrap().iter().map(|i| i.base_name().unwrap()).collect::<Vec<_>>(), ["v_movrels_b32", "v_movreld_b32", "s_movrels_b32"]);
+        assert_eq!(of(&[mov(20, 2), M0, from(4, 8)]), Some((8, 21)));
+        // One it puts there itself, below: from there on.
+        assert_eq!(of(&[mov(20, 2), M0, from(4, 8), to(6, 5)]), Some((6, 21)));
+        // The register a value is picked into counts too, and so does one it only reads.
+        assert_eq!((of(&[M0, from(30, 8)]), of(&[mov(3, 40), M0, from(4, 8)])), (Some((8, 31)), Some((8, 41))));
+        // It picks none, or scalar ones as well.
+        assert_eq!((of(&[mov(20, 2)]), of(&[M0, from(4, 8), SCALAR])), (None, None));
     }
 
     #[test]

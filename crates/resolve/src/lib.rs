@@ -179,11 +179,11 @@ pub struct Ask {
     pub fov_y: f32,
 }
 
-/// An image of the port's own, readable and writable by programs under one number.
+/// An image of the port's own, readable and writable by programs under one number. (Let go of in this order: `gpu::Gpu::goes`.)
 struct Own {
-    image: Image,
-    view: View,
     slots: Slots,
+    view: View,
+    image: Image,
 }
 
 impl Own {
@@ -529,11 +529,13 @@ impl Resolve {
         }
         c.barriers();
         let groups = |s: (u32, u32)| (s.0.div_ceil(8), s.1.div_ceil(8));
-        let e = [exposure as u32, (exposure >> 32) as u32];
+        // (The program always gets an address it can read: zeros where the game keeps no exposure.)
+        let at = if exposure == 0 { space.zero().address } else { exposure };
+        let (e, how) = ([at as u32, (at >> 32) as u32], m.fresh as u32 | ((exposure == 0) as u32) << 1);
         let g = groups(n.size);
         let w = [wrong.address as u32, (wrong.address >> 32) as u32];
         let to_ = [&m.color, &m.depth, &m.motion, &m.mask, &m.exposure].map(|o| o.slots.first);
-        c.compute(&self.inputs, &[n.size.0, n.size.1, e[0], e[1], w[0], w[1], n.numbers[0], n.numbers[1], n.numbers[2], n.numbers[3], to_[0], to_[1], to_[2], to_[3], to_[4], m.fresh as u32], g.0, g.1, 1);
+        c.compute(&self.inputs, &[n.size.0, n.size.1, e[0], e[1], w[0], w[1], n.numbers[0], n.numbers[1], n.numbers[2], n.numbers[3], to_[0], to_[1], to_[2], to_[3], to_[4], how], g.0, g.1, 1);
         c.buffers(Access::Compute, Access::Work);
         c.buffers(Access::Work, Access::CopyFrom);
         c.barriers();

@@ -219,6 +219,10 @@ pub const ASIDE_OFF: u32 = 1 << 13;
 pub const REROLL_OFF: u32 = 1 << 14;
 /// `X`: `Spec::exact_loads` is not heeded, as until then.
 pub const WIDE_LOADS: u32 = 1 << 16;
+/// The upper half of a group isn't heard in its votes (`T::voted`), as on AMD's cards until 2026-12-30.
+pub const UNHEARD: u32 = 1 << 17;
+/// `X`: votes are carried out step by step (`crate::votes`), as until then.
+pub const VOTES_OFF: u32 = 1 << 18;
 
 /// An entry of [`format_table`]: bits 0-6 where the component's bits begin in the element, 8-13 how many
 /// they are, then what they are:
@@ -496,6 +500,9 @@ pub struct Spec {
     /// Compute (`Spec::numbers`): one dispatch does many of the game's (`mem::many`). The address in the push constants is that of a table with a row of four dwords for each group: the address of its
     /// command's SGPR data, the group's number in x and y (16 bits each) and in z. With its lowest bit set it is one command's SGPR data, as without this.
     pub many: bool,
+    /// The vector registers the program picks by a number of its own (`v_movrel*`), where that is known: the first, and the one behind the last. Else all it names from the first it picks on
+    /// (`spare::picked`).
+    pub picks: Option<(u32, u32)>,
     /// The table's entries may have their lowest bit set (`native::HEAT_AT`).
     pub heat: bool,
     /// With `heat`: this program tells which windows of the card's own buffers it comes to.
@@ -852,6 +859,8 @@ pub(crate) struct T<'a> {
     /// the arrays made about a third of the translated modules' words).
     pub sregs: Vec<Word>,
     pub vregs: Vec<Word>,
+    /// Of the vector registers only these are an array: from which on, how many in each half (`spare::picked`). The others are variables, 0 in `vregs` stands for those that aren't.
+    pub picked: (u32, u32),
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
@@ -965,6 +974,8 @@ pub(crate) struct T<'a> {
     /// Lane reads that take the invocation's own value (see
     /// [`atomic_result_reads`]).
     pub own_lane_reads: BTreeSet<u32>,
+    /// What belongs to a vote of all lanes (`crate::votes`), in programs that draw.
+    pub votes: crate::votes::Votes,
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
@@ -1162,22 +1173,21 @@ impl<'a> T<'a> {
     }
     fn vreg_ptr(&mut self, idx: u32) -> R<Word> {
         // (The wave as one subgroup: the half's own file.)
-        let idx = idx + 256 * self.half;
-        match self.vregs.get(idx as usize) {
-            Some(&v) => Ok(v),
-            None => self.reg_ptr(self.vgpr, idx),
+        match self.vregs.get((idx + 256 * self.half) as usize) {
+            Some(&v) if v != 0 => Ok(v),
+            _ => self.reg_ptr(self.vgpr, idx - self.picked.0 + self.vgpr_base()),
         }
     }
     /// The first element of the half's VGPR file in the register array (relative addressing).
     pub fn vgpr_base(&self) -> u32 {
-        256 * self.half
+        self.picked.1 * self.half
     }
     /// VGPR `idx` of half `h` (the wave as one subgroup: a lane read of another half's lanes).
     pub fn vreg_of(&mut self, idx: u32, h: u32) -> R<Word> {
-        let i = (idx & 255) + 256 * h;
-        let p = match self.vregs.get(i as usize) {
-            Some(&v) => v,
-            None => self.reg_ptr(self.vgpr, i)?,
+        let idx = idx & 255;
+        let p = match self.vregs.get((idx + 256 * h) as usize) {
+            Some(&v) if v != 0 => v,
+            _ => self.reg_ptr(self.vgpr, idx - self.picked.0 + self.picked.1 * h)?,
         };
         e(self.b.load(self.t.u32, None, p, None, []))
     }
@@ -1926,6 +1936,31 @@ impl<'a> T<'a> {
             }
         };
         e(self.b.load(self.t.u32, None, var, None, []))
+    }
+
+    /// `ins` belongs to a vote (`crate::votes`): the group's own OR is its first step, whoever has a pixel in it, however many lanes it has. The other steps have nothing left to do.
+    pub fn voted(&mut self, ins: &Inst) -> R<bool> {
+        if self.votes.rest.contains(&ins.pc) {
+            return Ok(true);
+        }
+        if !self.votes.first.contains(&ins.pc) {
+            return Ok(false);
+        }
+        let v = ins.vdst() as u32;
+        let mut mine = self.vreg(v)?;
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformArithmetic);
+        if x(UNHEARD) {
+            let (u, k, z) = (self.t.u32, self.u(16), self.u(0));
+            let lane = self.subgroup_lane()?;
+            let upper = e(self.b.bitwise_and(u, None, lane, k))?;
+            let upper = e(self.b.i_not_equal(self.t.bool_, None, upper, z))?;
+            mine = e(self.b.select(u, None, upper, z, mine))?;
+        }
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let all = e(self.b.group_non_uniform_bitwise_or(self.t.u32, None, sg, spirv::GroupOperation::Reduce, mine, None))?;
+        self.set_vreg_raw(v, all)?;
+        Ok(true)
     }
 
     /// Hardware lane index of this invocation within its wave.
@@ -3052,6 +3087,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         vgpr: 0,
         sregs: Vec::new(),
         vregs: Vec::new(),
+        picked: (0, 256),
         active_cache: None,
         scc: 0,
         consts: HashMap::default(),
@@ -3115,6 +3151,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
+        votes: if spec.stage == Stage::Compute || x(VOTES_OFF) { Default::default() } else { crate::votes::votes(code, spec.wave64) },
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         mask_consts: if wave_masks { HashMap::default() } else { native::mask_constants(code, spec.wave64) },
@@ -3376,8 +3413,14 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         let n = tr.u(128);
         tr.b.type_array(tr.t.u32, n)
     };
+    // (Of a program that picks vector registers by a number only those it can pick: with all 256 of them in memory NVIDIA's driver kept 2 KiB for every lane the card can run, for two programs of the game,
+    // some 400 MiB on an RTX 4090. 2026-12-30, docs/native/AGC.md 56.)
+    let few = if spec.reg_vars { crate::spare::picked(code, spec.wave64).map(|all| spec.picks.unwrap_or(all)) } else { None };
+    if let Some((low, high)) = few {
+        tr.picked = (low, high - low);
+    }
     let arr_v = {
-        let n = tr.u(256 * tr.halves);
+        let n = tr.u(tr.picked.1 * tr.halves);
         tr.b.type_array(tr.t.u32, n)
     };
     let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
@@ -3385,7 +3428,12 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // Relative register addressing needs the files as arrays; otherwise
     // one variable per register (zero).
     let relative = code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("s_movrel") || n.starts_with("v_movrel")));
-    if relative || !spec.reg_vars {
+    if few.is_some() {
+        let (z, (low, n)) = (tr.u(0), tr.picked);
+        tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
+        tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+        tr.vregs = (0..256 * tr.halves).map(|r| if (low..low + n).contains(&(r % 256)) { 0 } else { tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)) }).collect();
+    } else if relative || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
@@ -3509,6 +3557,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if tr.sregs.is_empty() {
         let zs = tr.b.constant_null(arr_s);
         ok(tr.b.store(tr.sgpr, zs, None, []))?;
+    }
+    if tr.vgpr != 0 {
         let zv = tr.b.constant_null(arr_v);
         ok(tr.b.store(tr.vgpr, zv, None, []))?;
     }
@@ -4965,6 +5015,7 @@ pub(crate) mod tests {
             fixed: Vec::new(),
             mends: Vec::new(),
             many: false,
+            picks: None,
             heat: false,
             tells: false,
             one_step: false,
@@ -5391,6 +5442,28 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), (1, true, false), (2, true, false)]);
+    }
+
+    /// A vote of all lanes is one OR of the whole group, whatever lanes the group has, and nobody asks another lane for it (`crate::votes`; the words are `votes::tests::vote_of`'s).
+    #[test]
+    fn a_vote_is_one_or_of_the_group() {
+        let step = |by: u32| [0x3822_22FA, 0xFF00_0011 | (0x110 + by) << 8];
+        // (... v_cvt_f32_u32 v2, s6; exp mrt0 v2, v2, v2, v2 done vm; s_endpgm)
+        let words = [&[0xBEEA_287E, 0xD501_0011, 0x0012_2080][..], &step(1), &step(2), &step(4), &step(8), &[0xD778_1010, 0x0305_8311, 0x3822_2111, 0xBEFE_046A, 0xD760_0004, 0x0001_3F11, 0xD760_0005, 0x0001_7F11, 0x8806_0504, 0x7E04_0C06, 0xF800_180F, 0x0202_0202, 0xBF81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        let mut spec = ps_spec(&[]);
+        spec.wave64 = true;
+        let out = translate(&code, &crate::analysis::analyze(&code, 0, 0), &spec).unwrap();
+        let (mut ors, mut asked, mut i) = (0, 0, 5);
+        while i < out.spirv.len() {
+            match out.spirv[i] & 0xFFFF {
+                360 => ors += 1,       // OpGroupNonUniformBitwiseOr
+                345 | 337 => asked += 1, // OpGroupNonUniformShuffle, OpGroupNonUniformBroadcast
+                _ => {}
+            }
+            i += ((out.spirv[i] >> 16) as usize).max(1);
+        }
+        assert_eq!((ors, asked), (1, 0));
     }
 
     /// The same program without fragment barycentrics (`Spec::bary_gs`): each

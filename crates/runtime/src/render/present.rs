@@ -40,8 +40,8 @@ struct Window {
     lost: bool,
     /// The figures and the text box as last drawn.
     small: [Option<screen::Small>; 2],
-    /// The display buffers' images, a view and a place in the table for each.
-    seen: Vec<(Arc<agc::images::Tex>, gpulayer::View, gpulayer::Slots)>,
+    /// The display buffers' images, a place in the table and a view for each. (Let go of in this order.)
+    seen: Vec<(gpulayer::Slots, gpulayer::View, Arc<agc::images::Tex>)>,
     trouble: Trouble,
     said: (u32, u32, u32, u32),
 }
@@ -303,7 +303,7 @@ impl Window {
 
     /// Which of `seen` is a display buffer's image.
     fn place(&mut self, tex: &Arc<agc::images::Tex>) -> Result<usize, String> {
-        if let Some(k) = self.seen.iter().position(|s| Arc::ptr_eq(&s.0, tex)) {
+        if let Some(k) = self.seen.iter().position(|s| Arc::ptr_eq(&s.2, tex)) {
             return Ok(k);
         }
         let gpu = super::gpu().ok_or("no device")?;
@@ -320,7 +320,7 @@ impl Window {
             self.seen.remove(0);
         }
         crate::info!("render: the window: a display buffer at {:#x}, {}x{} in format {}", tex.t.base, tex.size(0).0, tex.size(0).1, format.0);
-        self.seen.push((tex.clone(), view, slots));
+        self.seen.push((slots, view, tex.clone()));
         Ok(self.seen.len() - 1)
     }
 
@@ -349,7 +349,7 @@ impl Window {
         };
         note(&mut c);
         // (With generated ones before it, it comes as large as it is shown.)
-        let slot = self.seen[seen].2.first;
+        let slot = self.seen[seen].0.first;
         let finished = super::generate::Finished { tex: &tex, slot, format: self.seen[seen].1.desc.format, hdr: hdr10, between, size: (at.width, at.height) };
         let mut from = super::generate::before(&mut c, &mut self.screen, &finished, self.hand.len().saturating_sub(1));
         let size = if from.is_empty() { size } else { (at.width, at.height) };

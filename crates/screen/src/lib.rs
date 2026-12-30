@@ -33,9 +33,10 @@ pub struct Screen {
 
 /// A small picture of the port's own (a box of figures, a text field), with alpha.
 pub struct Small {
-    image: Image,
-    _view: View,
+    // (Let go of in this order: its place in the table first.)
     slot: Slots,
+    _view: View,
+    image: Image,
     pub size: (u32, u32),
     /// The caller's mark of what it holds.
     pub key: u64,

@@ -1610,6 +1610,9 @@ fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
 
 pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.base_name().unwrap_or("");
+    if tr.voted(ins)? {
+        return Ok(());
+    }
     let v = prep(tr, ins)?;
     let f = tr.t.f32;
     let u = tr.t.u32;
@@ -1698,38 +1701,48 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => (Some(m0), Some(m0)),
             };
             let pt = tr.t.fn_u32;
-            let k255 = tr.u(255);
+            // (All 256 stand in the array, or only those that can be picked, `T::picked`: what lies beyond holds nothing.)
+            let (low, n) = tr.picked;
+            let last = tr.u(n - 1);
+            let place = |tr: &mut T, named: u32, off: Word| -> R<(Word, Option<Word>)> {
+                let base = tr.u(named - low);
+                let idx = e(tr.b.i_add(u, None, base, off))?;
+                let (idx, inside) = if n == 256 {
+                    (e(tr.b.bitwise_and(u, None, idx, last))?, None)
+                } else {
+                    let c = e(tr.b.u_less_than_equal(tr.t.bool_, None, idx, last))?;
+                    (tr.glsl2(u, GLOp::UMin, idx, last)?, Some(c))
+                };
+                let hb = tr.vgpr_base();
+                let idx = if hb != 0 {
+                    let kb = tr.u(hb);
+                    e(tr.b.i_add(u, None, idx, kb))?
+                } else {
+                    idx
+                };
+                Ok((e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?, inside))
+            };
             let val = match (soff, v.src[0]) {
                 (Some(off), sv) if sv >= 256 => {
-                    let base = tr.u((sv - 256) as u32);
-                    let idx = e(tr.b.i_add(u, None, base, off))?;
-                    let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
-                    let hb = tr.vgpr_base();
-                    let idx = if hb != 0 {
-                        let kb = tr.u(hb);
-                        e(tr.b.i_add(u, None, idx, kb))?
-                    } else {
-                        idx
-                    };
-                    let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
-                    e(tr.b.load(u, None, p, None, []))?
+                    let (p, inside) = place(tr, (sv - 256) as u32, off)?;
+                    let x = e(tr.b.load(u, None, p, None, []))?;
+                    match inside {
+                        Some(c) => {
+                            let z = tr.u(0);
+                            e(tr.b.select(u, None, c, x, z))?
+                        }
+                        None => x,
+                    }
                 }
                 _ => bsrc(tr, ins, &v, 0)?,
             };
             match doff {
                 Some(off) => {
-                    let base = tr.u(v.dst as u32);
-                    let idx = e(tr.b.i_add(u, None, base, off))?;
-                    let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
-                    let hb = tr.vgpr_base();
-                    let idx = if hb != 0 {
-                        let kb = tr.u(hb);
-                        e(tr.b.i_add(u, None, idx, kb))?
-                    } else {
-                        idx
-                    };
-                    let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
-                    let act = tr.active()?;
+                    let (p, inside) = place(tr, v.dst as u32, off)?;
+                    let mut act = tr.active()?;
+                    if let Some(c) = inside {
+                        act = e(tr.b.logical_and(tr.t.bool_, None, act, c))?;
+                    }
                     let old = e(tr.b.load(u, None, p, None, []))?;
                     let nv = e(tr.b.select(u, None, act, val, old))?;
                     ok(tr.b.store(p, nv, None, []))?;
@@ -1779,7 +1792,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let x = tr.operand(ins, v.src[0])?;
                     tr.leader_read(x)?
                 }
-                None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
+                None if tr.own_lane_reads.contains(&ins.pc) || tr.votes.reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
                 None if tr.w2 => {
                     let l = tr.operand(ins, v.src[1])?;
                     tr.wave_read_w2(ins, v.src[0], l)?

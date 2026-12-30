@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 /// and go when they are given up, small ones leave small holes. After two other ports of the owner's, which do it so on small cards, and found by trying it on what a run asked
 /// for: local-data/scripts/newr/memsim.py on `GPU_MEMORY_LOG`.)
 fn shares(linear: bool, card: bool, written: bool) -> (u64, u64) {
+    if ALONE.load(std::sync::atomic::Ordering::Relaxed) && card {
+        return (32 << 20, 0);
+    }
     match (linear, card, written) {
         (true, true, _) => (32 << 20, 8 << 20),
         // (What the processor fills for the card to copy: whole blocks for the largest only. Those of 16 MiB and more had one each until 2026-12-28, asked of the driver in the middle of play.)
@@ -25,6 +28,10 @@ fn shares(linear: bool, card: bool, written: bool) -> (u64, u64) {
         (false, _, true) => (16 << 20, 2 << 20),
     }
 }
+/// Test runs (`GPU_ALONE=1`): each image and each of the card's buffers has memory of its own, and that goes back to the system the moment it is let go of for good. So whatever still reads there stops the
+/// card at once, where else it would find what lay there before (`graves` sees late writes, `resources::names` what the table still names).
+pub(crate) static ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What shares a block: data; images of about one size, and those the device writes apart from those it only reads.
 fn class(size: u64, linear: bool, written: bool) -> u8 {
     let size = match size {
@@ -425,6 +432,11 @@ impl Allocator {
         if b.holes == [(0, b.size)] {
             b.empty = Some(Instant::now());
             b.closing = false;
+            if b.whole && ALONE.load(std::sync::atomic::Ordering::Relaxed) {
+                let b = blocks[m.block as usize].take().unwrap();
+                drop(blocks);
+                self.drop_block(dev, b);
+            }
         }
     }
 

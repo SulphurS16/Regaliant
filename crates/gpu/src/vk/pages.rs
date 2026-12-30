@@ -1,9 +1,14 @@
 //! Images whose memory comes in pages of 64 KiB, level by level and slice by slice, as a console's textures get theirs: one image for life, nothing copied when a larger level comes, nothing left
 //! behind when one goes, a slice nobody fills takes nothing, and no holes between images (Vulkan's sparse residency, an extra of some devices: `Gpu::image_in_pages` says so where it can't).
 //!
-//! The driver is told of new pages by a call of its own (`fill_image`), which takes a fraction of a millisecond: on a queue nobody else uses where the device has one, and waited for by the
-//! caller, a thread that loads. What a page holds comes after, as for any image. Pages an image no longer needs stay named by it until others take their place there: nobody reads them any more,
-//! as the caller promises when it drops `Pages`, and they go to another image once the device is done with all that was recorded before (`Garbage::Pages`).
+//! The driver is told of new pages by a call of its own (`fill_image`): on a queue nobody else uses where the device has one, and waited for by the caller. What a page holds comes after, as for any
+//! image. Pages an image no longer needs stay named by it until others take their place there: nobody reads them any more, as the caller promises when it drops `Pages`, and they go to another image
+//! once the device is done with all that was recorded before (`Garbage::Pages`).
+//!
+//! **What lies behind a part of an image or a buffer changes only while the device stands still** (`Gpu::still`). Vulkan forbids work to come to such a part meanwhile, whatever it makes of what it finds,
+//! and programs may look at any slice of an array at any time. Until 2026-12-30 pages came and went under the frame's work. An RTX 4090 doesn't mind (`examples/pagerace.rs`), others stop with a read
+//! where nothing is: NVIDIA says so of an RTX A4000 in its forum, and an RTX 5060 Ti with 8 GB was lost at every arrival in 1-1, where such an array gets most of its pictures. So it costs a frame each
+//! time, and only cards that can't do without have images in pages at all (`MOST`).
 
 use super::{Buffer, Garbage, Gpu, Memory, err};
 use crate::{Image, ImageDesc, ImageKind, gpu_log, usage};
@@ -17,9 +22,9 @@ const PAGE: u64 = 64 << 10;
 /// Pages of a block of the device's memory: 8 MiB, as the other images' blocks are (`memory::shares`). With 64 MiB a few slices of a place left long ago held a block each: 589 MiB in 832 in the
 /// Nexus after nine other places (run 20261226-172856).
 const BLOCK: u32 = 128;
-/// How much the images in pages may come to in all, by their whole size: a card reads some 400 MiB of small pages as fast as any other memory, and 1 GiB 17 times slower (`examples/pagetime.rs`, an
-/// RTX 4090). What comes after that gets ordinary memory for all of it.
-pub static MOST: AtomicU64 = AtomicU64::new(400 << 20);
+/// How much the images in pages may come to in all, by their whole size: none, unless whoever makes the device says so before the first image. What comes after that gets ordinary memory for all of it.
+/// (400 MiB on every card until 2026-12-30: a card reads so much of small pages as fast as any other memory, and 1 GiB 17 times slower. `examples/pagetime.rs`, an RTX 4090.)
+pub static MOST: AtomicU64 = AtomicU64::new(0);
 /// How long a block without a page in use rests before the system gets it back.
 const REST: Duration = Duration::from_secs(10);
 
@@ -39,7 +44,7 @@ pub(crate) struct Paged {
     ty: u32,
     aspect: vk::ImageAspectFlags,
     /// Counted among all of them (`MOST`).
-    whole: Counted,
+    _whole: Counted,
 }
 
 /// So many bytes of the images in pages there are, as long as this is.
@@ -215,9 +220,9 @@ fn rectangles(cols: u32, mut from: u32, mut count: u32) -> Vec<[u32; 4]> {
 }
 
 impl Gpu {
-    /// Whether images can have their memory in pages at all.
+    /// Whether images can have their memory in pages at all, and may (`MOST`).
     pub fn has_pages(&self) -> bool {
-        self.pages_on
+        self.pages_on && MOST.load(Relaxed) > 0
     }
 
     /// An image like `image` makes, without memory: `fill_image` brings it, for the levels and slices named. What has none reads as zeros. Err: not for such an image, or not on this device.
@@ -225,7 +230,7 @@ impl Gpu {
         crate::entered("an image in pages");
         // (Depths as well, but without a stencil plane, which would have pages of its own.)
         let depth = d.usage & usage::DEPTH != 0;
-        if !self.pages_on || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & usage::COLOR != 0 || depth && !matches!(d.format.depth().0, 40 | 55) {
+        if !self.has_pages() || d.kind != ImageKind::D2 || d.samples > 1 || d.usage & usage::COLOR != 0 || depth && !matches!(d.format.depth().0, 40 | 55) {
             return Err("no memory in pages for such an image".into());
         }
         let mut i = self.made_image(d, true)?;
@@ -256,7 +261,7 @@ impl Gpu {
             tails: Mutex::new(vec![false; if once { 1 } else { d.layers.max(1) as usize }]),
             ty,
             aspect,
-            whole,
+            _whole: whole,
         }));
         Ok(i)
     }
@@ -380,7 +385,7 @@ impl Gpu {
         // SAFETY: a buffer made for it, whole pages inside it, memory of ours; the call waited for.
         unsafe {
             let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
-            let r = self.binding(|q| self.dev.queue_bind_sparse(q, &[vk::BindSparseInfo::default().buffer_binds(&buffers)], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+            let r = self.still(|q| self.dev.queue_bind_sparse(q, &[vk::BindSparseInfo::default().buffer_binds(&buffers)], fence).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000)));
             self.dev.destroy_fence(fence, None);
             if r == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.lost();
@@ -479,7 +484,7 @@ impl Gpu {
         // SAFETY: an image made for it, whole pages inside it, memory of ours that nothing uses, or none; the call waited for.
         unsafe {
             let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
-            let r = self.binding(|q| self.dev.queue_bind_sparse(q, &[info], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+            let r = self.still(|q| self.dev.queue_bind_sparse(q, &[info], fence).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000)));
             self.dev.destroy_fence(fence, None);
             if r == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.lost();

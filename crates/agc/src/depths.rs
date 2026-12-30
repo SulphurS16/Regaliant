@@ -42,7 +42,7 @@ struct Twin {
 #[allow(dead_code)]
 enum Needs {
     Buffer(gpu::Buffer),
-    Views([View; 2], gpu::Slots),
+    Views(gpu::Slots, [View; 2]),
 }
 
 /// The pass that draws a twin into its depth image. (Until 2026-12-25 it went through a buffer, 136 us of every frame on an RTX 4090 for half the scene's size: the card gives up what it knows of a
@@ -300,7 +300,7 @@ impl Twin {
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
-        self.of.with(Arc::new(Needs::Views([from, to], slot)));
+        self.of.with(Arc::new(Needs::Views(slot, [from, to])));
         Ok(c.finish().alone())
     }
 }

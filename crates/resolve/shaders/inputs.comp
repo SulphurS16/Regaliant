@@ -15,11 +15,11 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Val
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Wrong { uint points, exposures, frames; };
 layout(push_constant) uniform Constants {
     uvec2 size;
-    uvec2 exposure;      // where the game keeps it; 0: nowhere
+    uvec2 exposure;      // where the game keeps it; of nothing but zeros where it keeps none (`first`)
     uvec2 wrong;
     uint color, depth, motion, mask;
     uint color_to, depth_to, motion_to, mask_to, exposure_to;
-    uint first;          // 1: the pictures it goes into hold nothing yet
+    uint first;          // 1: the pictures it goes into hold nothing yet; 2: the game keeps no exposure
 };
 // (By the bits: a compiler may take it for granted that there is none.)
 bool number(float x) {
@@ -32,13 +32,15 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p == ivec2(0)) {
         atomicAdd(Wrong(wrong).frames, 1u);
-        float e = (exposure.x | exposure.y) != 0 ? Value(exposure).v : 1.0;
+        // (Its address is always one that can be read: a driver may read ahead of a question.)
+        float e = 1.0;
+        if ((first & 2u) == 0u) e = Value(exposure).v;
         // (Else the last one stays.)
         if (number(e) && e > 0.0) {
             imageStore(stores[exposure_to], ivec2(0), vec4(e));
         } else {
             atomicAdd(Wrong(wrong).exposures, 1u);
-            if (first != 0u) imageStore(stores[exposure_to], ivec2(0), vec4(1.0));
+            if ((first & 1u) != 0u) imageStore(stores[exposure_to], ivec2(0), vec4(1.0));
         }
     }
     if (any(greaterThanEqual(p, ivec2(size)))) return;

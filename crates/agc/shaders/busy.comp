@@ -1,0 +1,12 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Keeps the card at it for so many rounds and leaves nothing (tests, `AGC_SLOW`: `Shared::busy`).
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint v; };
+layout(push_constant) uniform Constants { uvec2 to; uint rounds; };
+void main() {
+    uint x = gl_GlobalInvocationID.x + 1u;
+    for (uint i = 0u; i < rounds; ++i) x = x * 1664525u + (x >> 7) + i;
+    if (x == 0x12345678u) Out(to).v = x;
+}

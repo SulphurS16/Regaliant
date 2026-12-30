@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Keeps 768 bytes aside for every lane and is never run (`Gpu::room`): NVIDIA's driver makes as much room for all lanes the card can run as the greediest program needs that was made so far.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint v; };
+layout(push_constant) uniform Constants { uvec2 to; uint times; };
+uint aside[192];
+void main() {
+    uint me = gl_GlobalInvocationID.x;
+    for (uint k = 0; k < 192u; k++) aside[k] = me * k;
+    uint at = me % 192u;
+    for (uint k = 0; k < times; k++) at = (aside[at] + k) % 192u;
+    atomicAdd(Out(to).v, at);
+}

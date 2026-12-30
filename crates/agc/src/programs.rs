@@ -472,6 +472,11 @@ pub(crate) const PIPELINE: u32 = 3;
 /// The store's first bytes (its form's number last).
 pub(crate) const STORE: &[u8; 8] = b"AGCPRG01";
 
+/// What `made` knows a compute program by, whose record's digest is `d`: that, or another where what was made of it before isn't good enough any more (`known::again`).
+fn made_of(d: u128, code: &[u32]) -> u128 {
+    if crate::known::again(code) { !d } else { d }
+}
+
 pub(crate) fn compute_record(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
     let mut o = Out::default();
     o.u32(COMPUTE);
@@ -723,19 +728,21 @@ pub fn drawing_module_for(p: &Drawing, taken: u8, windows: bool, corners: Corner
     let Drawing { code, rsrc2, pixel, start, formats } = p;
     let (rsrc2, pixel, start) = (*rsrc2, pixel.as_ref(), *start);
     let mut insts = rdna::decode_program(code).map_err(|e| format!("decoding: {}", e.0))?;
+    let user = crate::draws::Stage { address: 0, rsrc2, user: [0; 32] }.user_sgprs();
+    let user_base = if pixel.is_some() { 0 } else { 8 };
+    // (Of the whole program, whatever is left out below: how its data lie comes from this, and whoever draws fills them in the same way whichever of its modules a pipeline has. With a plan of what was left,
+    // 101 of 8,268 pipelines took the program's own address for that of the empty page, and the card was lost with the first count of a texture's levels written there, 2026-12-30.)
+    let plan = rdna::analysis::analyze(&insts, user, user_base);
+    let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
+    spec.resources = resources_for(&insts, &plan);
     // (Where AMD's older compiler finds by itself what nobody needs, it leaves half of it behind, and the card is lost with that: `rdna::spare`.)
     if let Some(l) = pixel.filter(|_| rdna::translate::native::ONE_STEP.load(Relaxed)).and_then(|f| rdna::spare::spare(&insts, f.wave64, taken)) {
         insts = l;
     }
-    let user = crate::draws::Stage { address: 0, rsrc2, user: [0; 32] }.user_sgprs();
-    let user_base = if pixel.is_some() { 0 } else { 8 };
-    let plan = rdna::analysis::analyze(&insts, user, user_base);
-    let mut spec = plain_spec(if pixel.is_some() { Stage::Fragment } else { Stage::Vertex });
     spec.pt_linear = windows;
     spec.user_sgprs = user;
     spec.user_base = user_base;
     spec.wave64 = wave64(&insts);
-    spec.resources = resources_for(&insts, &plan);
     (spec.barycentric, spec.bary_gs) = (corners == Corners::Device, corners == Corners::Stage);
     spec.quads = quads;
     if formats.any() {
@@ -790,6 +797,7 @@ pub fn compute_module(code: &[u32], threads: [u32; 3], rsrc2: u32, windows: bool
     }
     spec.mends = mends;
     spec.many = crate::known::many(code);
+    spec.picks = crate::known::picks(code);
     // (The large ones light, gather and sort: none of what may leave the card is read there, and the driver took 40 to 80 s for the largest with a branch at each of their many looks.)
     spec.tells = spec.heat && code.len() <= 3000;
     // (Experiments, `rdna::translate::X`.)
@@ -954,6 +962,8 @@ pub struct Programs {
     /// it has been looked at. How many things were made so, how many of them were used then, microseconds they took.
     cases: Mutex<Bundles>,
     index: Mutex<Index>,
+    /// The numbers of the pixel programs `known::asks` names, of all records there were.
+    asking: Mutex<std::collections::HashSet<u64>>,
     /// Pipelines of a general vertex program where one made for the draws' formats is known: hardly ever drawn with (`covered`).
     covered: Mutex<std::collections::HashSet<GfxKey>>,
     /// How many were taken from the disk before anybody asked (`wake`).
@@ -1016,6 +1026,7 @@ impl Programs {
             took: Mutex::default(),
             cases: Mutex::default(),
             index: Mutex::default(),
+            asking: Mutex::default(),
             covered: Mutex::default(),
             early: Default::default(),
             more_cases: Condvar::new(),
@@ -1129,6 +1140,7 @@ impl Programs {
             let mut g = self.index.lock();
             records.iter().for_each(|r| g.add(r));
         }
+        records.iter().for_each(|r| self.heed(r));
         self.warmed[1].fetch_add(n, Relaxed);
         self.weights[1].fetch_add(records.iter().map(|r| weight(r)).sum(), Relaxed);
         if n == 0 {
@@ -1145,10 +1157,10 @@ impl Programs {
             self.covered.lock().extend(covered(&programs, &pipelines));
         }
         // (Those that are kept first: the driver refuses them beside a compile of one of their programs, `Compiling`.)
-        pipelines.sort_by_cached_key(|r| !self.made.get(digest(r)).is_some_and(|e| self.gpu.keeps(&e.name)));
+        pipelines.sort_by_cached_key(|r| !self.made.get(self.made_as(r)).is_some_and(|e| self.gpu.keeps(&e.name)));
         // (What is finished on the disk waits there: `rests`.)
         let mut programs = programs;
-        let mut rest = |l: &mut Vec<Vec<u8>>| l.retain(|r| {
+        let rest = |l: &mut Vec<Vec<u8>>| l.retain(|r| {
             let there = self.on_disk(r);
             if there {
                 self.warmed[0].fetch_add(1, Relaxed);
@@ -1163,7 +1175,7 @@ impl Programs {
         let (shaders, compute): (Vec<_>, Vec<_>) = programs.into_iter().partition(|r| r.first() == Some(&(SHADER as u8)));
         // (Those whose compiling needs much memory by themselves: each begins when there is room for it, the others go on meanwhile.)
         let nvidia = self.gpu.caps.vendor == 0x10DE;
-        let (large, mut compute): (Vec<_>, Vec<_>) = compute.into_iter().partition(|r| need(r, nvidia) > 0 && self.made.get(digest(r)).is_none());
+        let (large, mut compute): (Vec<_>, Vec<_>) = compute.into_iter().partition(|r| need(r, nvidia) > 0 && self.made.get(self.made_as(r)).is_none());
         let by_length = |l: &mut Vec<Vec<u8>>| l.sort_by_key(|r| std::cmp::Reverse(weight(r)));
         let mut large = large;
         by_length(&mut large);
@@ -1256,7 +1268,29 @@ impl Programs {
     /// Whether a compute program or a pipeline is finished on the disk, and is to stay there until it is wanted. (NVIDIA's driver keeps some 350 KB of the PC's memory for each one it has: 3 GB for the
     /// 8,758 of all places, of which one place draws with a tenth, 2026-12-26. After another port of the owner's.)
     fn on_disk(&self, r: &[u8]) -> bool {
-        self.rests && r.first() != Some(&(SHADER as u8)) && self.made_before(Some(digest(r))).is_some_and(|e| self.gpu.keeps(&e.name))
+        self.rests && r.first() != Some(&(SHADER as u8)) && self.made_before(Some(self.made_as(r))).is_some_and(|e| self.gpu.keeps(&e.name))
+    }
+
+    /// Whether a record is a pixel program's `known::asks` names: its pipelines go by another number from here on. (Before any of them is looked for.)
+    fn heed(&self, r: &[u8]) {
+        let mut i = In(r);
+        if i.u32() == Some(SHADER) && read_shader(&mut i).is_some_and(|p| p.pixel.is_some() && crate::known::asks(&p.code)) {
+            self.asking.lock().insert(number(r));
+        }
+    }
+
+    /// What `made` knows a record by: its digest, or another number where what was made of it before isn't good enough any more.
+    fn made_as(&self, r: &[u8]) -> u128 {
+        let d = digest(r);
+        let mut i = In(r);
+        match i.u32() {
+            Some(COMPUTE) if (0..4).all(|_| i.u32().is_some()) => i.words().map_or(d, |code| made_of(d, &code)),
+            Some(PIPELINE) if i.u64().is_some() => i.u64().map_or(d, |ps| self.pipeline_as(d, ps)),
+            _ => d,
+        }
+    }
+    fn pipeline_as(&self, d: u128, ps: u64) -> u128 {
+        if self.asking.lock().contains(&ps) { !d } else { d }
     }
 
     /// One just made ahead goes again, now that it is on the disk, unless somebody draws with it already.
@@ -1433,6 +1467,7 @@ impl Programs {
     /// What is to be made of one bundle: the drawing programs its pipelines are of, and those with its compute programs. None: nothing.
     pub fn cases_of(&self, bundle: &[crate::bundles::Program]) -> Option<Cases> {
         let l = crate::guess::records(bundle, self.rules.get().map_or(&[], |r| &r[..]));
+        l.iter().for_each(|r| self.heed(r));
         let new: Vec<bool> = {
             let (stored, g, listed) = (self.stored.lock(), self.guessed.lock(), self.listed.lock());
             l.iter().map(|r| { let d = digest(r); !stored.contains(&d) && !g.contains(&d) && !listed.contains(&d) }).collect()
@@ -1494,6 +1529,7 @@ impl Programs {
             self.guesses[1].fetch_add(1, Relaxed);
         }
         self.index.lock().add(r);
+        self.heed(r);
         if let Some(f) = self.store.lock().as_mut() {
             let mut o = Out::default();
             o.bytes(r);
@@ -1656,7 +1692,7 @@ impl Programs {
     fn make_compute(&self, address: u64, code: &[u32], threads: [u32; 3], rsrc2: u32, of: Option<u128>) -> Program {
         let t0 = std::time::Instant::now();
         // (One of an experiment is neither looked for nor kept.)
-        let of = of.filter(|_| experiments(code) == 0);
+        let of = of.filter(|_| experiments(code) == 0).map(|d| made_of(d, code));
         let failed = |e: String| Program { pipeline: None, sgpr_dwords: 0, code_at: 0, header_at: 0, error: Some(e), times: (t0.elapsed().as_micros() as u64, 0), res: Vec::new(), copies: false, notes: false, mended: false, many: false };
         if threads.contains(&0) {
             return failed(format!("its groups have no threads ({threads:?})"));
@@ -1818,6 +1854,7 @@ impl Programs {
     }
 
     fn make_shader(&self, d: u128, record: &[u8], address: u64, p: &Drawing) -> Shader {
+        self.heed(record);
         let (pixel, code) = (p.pixel.as_ref(), &p.code[..]);
         let t0 = std::time::Instant::now();
         let id = d as u64 | 1;
@@ -1951,7 +1988,7 @@ impl Programs {
         };
         let corners = ps.filter(|_| key.rect.is_none() && matches!(topology, gpu::Topology::Triangles | gpu::Topology::TriangleStrip | gpu::Topology::TriangleFan)).and_then(|p| p.corners.as_ref());
         let stages = [true, key.rect.is_some() || corners.is_some(), ps.is_some()];
-        let of = digest(&pipeline_record(key));
+        let of = self.pipeline_as(digest(&pipeline_record(key)), key.ps);
         let t = std::time::Instant::now();
         let took = |t: std::time::Instant| {
             let us = t.elapsed().as_micros() as u64;
@@ -2146,6 +2183,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         fixed: Vec::new(),
         mends: Vec::new(),
         many: false,
+        picks: None,
         heat: rdna::translate::native::HEAT.load(Relaxed),
         // (Pixel programs can't without giving up their early depth test.)
         tells: rdna::translate::native::HEAT.load(Relaxed) && stage == Stage::Vertex,
@@ -2157,6 +2195,26 @@ pub fn plain_spec(stage: Stage) -> Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whichever of a pixel program's colours a pass takes, its data lie where whoever draws puts them (`drawing_module_for`). s_load_dwordx8 s[8:15], s[0:1], 0x40; s_load_dwordx4 s[16:19], s[0:1], 0x60;
+    /// image_sample v4, v[0:1], s[8:15], s[16:19]; exp mrt1 v4; exp mrt0 v0, v1 done vm; s_endpgm: for the first colour alone nobody needs the texture, nor what tells of it.
+    #[test]
+    fn a_program_has_one_layout_whatever_a_pass_takes() {
+        let code = vec![0xF40C_0200, 0xFA00_0040, 0xF408_0400, 0xFA00_0060, 0xF080_0108, 0x0082_0400, 0xF800_0011, 0x0000_0004, 0xF800_1803, 0x0000_0100, 0xBF81_0000];
+        let names: Vec<_> = rdna::decode_program(&code).unwrap().iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_load_dwordx8", "s_load_dwordx4", "image_sample", "exp", "exp", "s_endpgm"]);
+        let pixel = crate::draws::PixelFacts { input_addr: 2, placed: false, inputs: Default::default(), mrt: Default::default(), wave64: true, early_tests: false, early_ok: false };
+        let p = Drawing { code, rsrc2: 2 << 1, pixel: Some(pixel), start: None, formats: Formats::default() };
+        let before = rdna::translate::native::ONE_STEP.swap(true, Relaxed);
+        let made = [0xFF, 0b01].map(|taken| drawing_module_for(&p, taken, true, Corners::Device, true));
+        rdna::translate::native::ONE_STEP.store(before, Relaxed);
+        let [whole, less] = made.map(|m| m.unwrap());
+        let looks = |l: &[rdna::Inst]| l.iter().filter(|i| i.name() == Some("image_sample")).count();
+        assert_eq!((looks(&whole.1), looks(&less.1)), (1, 0));
+        let lies = |p: &Plan| (rdna::translate::sgpr_data_dwords(p), rdna::translate::code_base_offset(p), rdna::translate::addr_info_offset(p));
+        assert_eq!(lies(&whole.2), lies(&less.2));
+        assert!(whole.2.loads.len() + whole.2.resources.len() > 0);
+    }
 
     /// A file's drawing programs name the pipelines that were made of two of them, whatever formats the vertex program was made for.
     #[test]

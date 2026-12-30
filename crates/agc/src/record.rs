@@ -451,7 +451,12 @@ struct Indirect {
     count: Option<Spot>,
     /// The user SGPR the command names for the start instance.
     instance: Option<u32>,
+    /// Read out of `Shared::fetched` instead, there.
+    own: Option<u64>,
 }
+
+/// Bytes of the copies of counts (`Recorder::fetched`), used in turn: some 80 frames' worth.
+const FETCHED: u64 = 1 << 20;
 
 /// The targets of the pass under way: each slot's texture, level and slice.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -881,6 +886,8 @@ pub(crate) struct Shared {
     /// refused).
     lod_report: std::sync::OnceLock<Option<gpu::Pipeline>>,
     copier: std::sync::OnceLock<Option<gpu::Pipeline>>,
+    /// Where the first queue's copies of what the second counted for its draws go, one behind the other, and how far that is (`Recorder::fetched`; made at the first).
+    fetched: std::sync::OnceLock<Option<(gpu::Buffer, AtomicU64)>>,
     data: gpu::Buffer,
     blocks: Arc<Blocks>,
     /// The pieces that can be done again, in the order they went to the card (`Shared::repeat`), and a barrier between two of them.
@@ -936,6 +943,7 @@ impl Shared {
             starts: Mutex::default(),
             lod_report: Default::default(),
             copier: Default::default(),
+            fetched: Default::default(),
             data: gpu.upload_buffer(BLOCK * BLOCKS)?,
             blocks: Arc::new(Blocks { free: Mutex::new((0..BLOCKS).map(|k| k * BLOCK).collect()), back: Condvar::new() }),
             kept: Mutex::default(),
@@ -1079,6 +1087,11 @@ impl Shared {
         n <= self.finished.load(Acquire) || self.over[(n % PIECES) as usize].load(Acquire) == n
     }
 
+    /// The same by the card's own count, for a piece of queue `queue`: `over` hears of it a little later.
+    pub fn through(&self, n: u64, queue: usize) -> bool {
+        self.over(n) || self.out.lock().went(n).is_some_and(|s| self.gpu.is_through([Queue::Main, Queue::Beside][queue], s))
+    }
+
     /// All pieces up to this one are done.
     pub fn finished(&self) -> u64 {
         self.finished.load(Acquire)
@@ -1150,6 +1163,9 @@ impl Shared {
                 self.kept.lock().push(k);
             }
         }
+        if let Some(s) = self.busy(queue).filter(|_| !work.is_empty()) {
+            work.insert(0, s);
+        }
         let mut failed = None;
         let signals = l.last().map(|f| f.signals.clone()).unwrap_or_default();
         let sent = self.space.submit_to(queue, after, work, &mut follow, signals, &mut |e| failed = Some(e));
@@ -1188,6 +1204,33 @@ impl Shared {
         let n = d.submission;
         let _ = self.done[queue as usize].lock().send(d);
         n
+    }
+
+    /// (Tests, `AGC_SLOW=<rounds>,<rounds>`, thousands of them for the first queue and the second.) Work that keeps `queue` busy before all else a submission holds: with one queue much slower than the
+    /// other whatever doesn't wait for it as it should can be seen.
+    fn busy(&self, queue: Queue) -> Option<gpu::Submission> {
+        static SLOW: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+        static PIPE: std::sync::OnceLock<Option<(gpu::Pipeline, gpu::Buffer)>> = std::sync::OnceLock::new();
+        let slow = SLOW.get_or_init(|| {
+            let v = std::env::var("AGC_SLOW").unwrap_or_default();
+            let mut l = v.split([',', '+']).map(|x| x.trim().parse::<u32>().unwrap_or(0) * 1000);
+            [l.next().unwrap_or(0), l.next().unwrap_or(0)]
+        });
+        let rounds = slow[queue as usize % 2];
+        if rounds == 0 {
+            return None;
+        }
+        let (p, b) = PIPE
+            .get_or_init(|| {
+                let words: Vec<u32> = include_bytes!("../shaders/busy.comp.spv").chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                Some((self.gpu.module(&words).and_then(|m| self.gpu.compute(&m, 0)).ok()?, self.gpu.buffer(256).ok()?))
+            })
+            .as_ref()?;
+        let mut c = self.gpu.commands_on(queue).ok()?;
+        c.compute(p, &[b.address as u32, (b.address >> 32) as u32, rounds], 1, 1, 1);
+        c.buffers(Access::All, Access::All);
+        c.barriers();
+        Some(c.finish())
     }
 
     fn block(&self) -> Arc<Block> {
@@ -1306,6 +1349,7 @@ struct Tally {
     told: u64,
     shown: u64,
     again: u64,
+    fetched: u64,
     copies: u64,
     jobs: u64,
     /// States of draws worked out, those known already not counted.
@@ -1379,6 +1423,9 @@ pub(crate) struct Recorder {
     /// Passes begun so far; those whose draws read arguments.
     pass_no: u64,
     indirect_passes: Set<PassNow>,
+    /// This queue's copies of counts the other one wrote: the recording they were made in and how many waits it had come to, and for each where it was and is (`Recorder::fetched`).
+    fetched: ((u64, u64), Vec<(u64, u64)>),
+    waits: u64,
     /// The targets of the pass under way, and sets known to be drawn into with more (`Wide`), right for this version of the images.
     wide: Option<Wide>,
     wider: Map<PassNow, Wide>,
@@ -1476,6 +1523,8 @@ impl Recorder {
             states_of: (0, 0),
             pass_no: 0,
             indirect_passes: Set::default(),
+            fetched: Default::default(),
+            waits: 0,
             wide: None,
             wider: Map::default(),
             wider_for: 0,
@@ -1614,6 +1663,7 @@ impl Recorder {
             (&c.shown, t.shown),
             (&c.told, t.told),
             (&c.again, t.again),
+            (&c.fetched, t.fetched),
             (&c.copies, t.copies),
             (&c.jobs, t.jobs),
             (&c.states, t.states),
@@ -2228,6 +2278,8 @@ impl Recorder {
     /// barrier came since, one has to. (Those written in a piece before this one lie behind a barrier of its: `finish`.)
     fn waited(&mut self, addr: u64) {
         let s = &mut self.sync;
+        // (A label this recording wrote itself says nothing new of the other queue.)
+        self.waits += !s.open.contains_key(&addr) as u64;
         if let Some(k) = s.early.iter().position(|w| w.addr == addr) {
             let w = s.early.remove(k);
             s.late.push(w);
@@ -2781,7 +2833,46 @@ impl Recorder {
         } else {
             None
         };
-        Some(Indirect { args, at, indexed, most, stride, count, instance: (instance >= crate::draws::sh::NGG_USER_DATA_0).then(|| instance - crate::draws::sh::NGG_USER_DATA_0) })
+        let own = if count.is_none() { self.fetched(args, bytes) } else { None };
+        Some(Indirect { args, at, indexed, most, stride, count, instance: (instance >= crate::draws::sh::NGG_USER_DATA_0).then(|| instance - crate::draws::sh::NGG_USER_DATA_0), own })
+    }
+
+    /// Where the counts of a draw at `args` lie in a copy this queue made for itself, where the card's other queue writes them (`Host::counts`): behind the wait for that queue, by the same queue that draws.
+    /// The one thing the front end of the card reads by itself, ahead of the programs: on an RX 6750 XT the draws of the effects' cards took those of an earlier frame, while the list they count was this
+    /// frame's (docs/native/AGC.md 57). None: read where they lie.
+    fn fetched(&mut self, args: u64, bytes: u64) -> Option<u64> {
+        if self.gpu.caps.across || self.side != Queue::Main {
+            return None;
+        }
+        let (base, size) = self.host.counts(args).filter(|x| args + bytes <= x.0 + x.1 && x.1 <= FETCHED / 4)?;
+        let now = (self.recording, self.waits);
+        if self.fetched.0 != now {
+            self.fetched = (now, Vec::new());
+        }
+        if let Some(x) = self.fetched.1.iter().find(|x| x.0 == base) {
+            return Some(x.1 + (args - base));
+        }
+        let from = self.near(base).filter(|x| size <= x.left && base % 4 == 0)?;
+        let shared = self.shared.clone();
+        let (room, next) = shared.fetched.get_or_init(|| shared.gpu.buffer(FETCHED).map_err(|e| shared.host.say(1, &format!("render: no memory for copies of the draws' counts: {e}"))).ok().map(|b| (b, AtomicU64::new(0)))).as_ref()?;
+        let step = size.next_multiple_of(256);
+        let at = loop {
+            let at = next.fetch_add(step, Relaxed) % FETCHED;
+            if at + step <= FETCHED {
+                break at;
+            }
+        };
+        self.end_pass();
+        let c = self.cmd();
+        c.buffers(Access::Work, Access::CopyFrom);
+        c.buffers(Access::Arguments, Access::CopyTo);
+        c.barriers();
+        c.copy_buffer(from.buffer(), from.at, room, at, size);
+        c.buffers(Access::CopyTo, Access::Arguments);
+        c.barriers();
+        self.tally.fetched += 1;
+        self.fetched.1.push((base, at));
+        Some(at + (args - base))
     }
 
     /// Whether `until` was reached: what comes after isn't recorded.
@@ -3255,9 +3346,9 @@ impl Recorder {
             return self.leave("indexed draw whose indices no imported mapping shows");
         }
         let vs_at = self.sgpr_block(r.vs.0.sgpr_dwords, &vs.user[..vs.user_sgprs() as usize], r.vs.0.code_at, r.vs.0.header_at, r.vs.1, &[]);
-        // (None for a program that does nothing, as many a depth pass's draws have it.)
+        // (None for a program that does nothing, as many a depth pass's draws have it: zeros. Its module still says that it reads its data, and it is the driver's to see that nobody needs that.)
         let ps_at = match &r.ps {
-            Some((p, _)) if p.nothing => 0,
+            Some((p, _)) if p.nothing => self.space.zero().address,
             Some((p, told)) => self.sgpr_block(p.sgpr_dwords, &ps.user[..ps.user_sgprs() as usize], p.code_at, p.header_at, *told, &[]),
             None => 0,
         };
@@ -3309,7 +3400,10 @@ impl Recorder {
                 }
                 match &x.count {
                     Some(n) => c.draw_counted(x.at.buffer(), x.at.at, n.buffer(), n.at, x.indexed, x.most, x.stride),
-                    None => c.draw_indirect(x.at.buffer(), x.at.at, x.indexed, x.most, x.stride),
+                    None => match (x.own, self.shared.fetched.get()) {
+                        (Some(at), Some(Some((room, _)))) => c.draw_indirect(room, at, x.indexed, x.most, x.stride),
+                        _ => c.draw_indirect(x.at.buffer(), x.at.at, x.indexed, x.most, x.stride),
+                    },
                 }
                 x.most
             }

@@ -18,14 +18,17 @@ fn files(dir: &Path, l: &mut Vec<PathBuf>) {
 const SAME: &[(&str, &str)] = &[
     // (0.3.1's are 0.3.0's: 15,642 modules, 2026-12-29.)
     ("14ec8210b87296006b0a9849c61f600b", "9adaf3903361d6fb3cffc82241dda65a"),
-    // (Behind 0.3.1 only what AMD's older compiler gets is new, and that is in the mark: the 15,642 modules are the same without it, 2026-12-30.)
-    ("5994c5e01a66ed4a3400858ead366b8d", "9adaf3903361d6fb3cffc82241dda65a"),
+    // (Behind 0.3.1: 2 compute programs and 38 for pixels are new, and those are looked for by another number (`known::again`, `asks`); the other 15,561 of 15,641 modules are the same in both forms, for cards
+    // with much and with little memory, and all the renderer is told of them. What AMD's older compiler gets is new too, and that is in the mark. 2026-12-30.)
+    ("72ee8812807bd649ecf0f0db555e7ed5", "9adaf3903361d6fb3cffc82241dda65a"),
 ];
 
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let mut l: Vec<PathBuf> = ["../../Cargo.lock", "../gpu/src/declare.rs", "src/programs.rs", "src/known.rs", "src/draws.rs", "src/made.rs"].iter().map(|f| here.join(f)).collect();
     files(&here.join("../rdna/src"), &mut l);
+    // (The reference interpreter makes no program: only tools and tests use it.)
+    l.retain(|f| f.file_name().is_none_or(|n| n != "emu.rs"));
     l.sort();
     println!("cargo:rerun-if-changed={}", here.join("../rdna/src").display());
     let mut h = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4];

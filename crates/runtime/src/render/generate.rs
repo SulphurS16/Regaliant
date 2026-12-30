@@ -169,11 +169,11 @@ fn went(last: f32, now: f32) -> f32 {
     if now > 0.0 { ((now - last) / now).clamp(0.0, 1.0) } else { (1.0 - last).clamp(0.0, 1.0) }
 }
 
-/// An image of ours the generators write, or a pass draws to, and programs read.
+/// An image of ours the generators write, or a pass draws to, and programs read. (Let go of in this order: its place in the table first.)
 struct Own {
-    image: Image,
-    view: View,
     slots: Slots,
+    view: View,
+    image: Image,
 }
 
 impl Own {
@@ -217,7 +217,7 @@ struct State {
     /// The picture given last: its camera, how far on its way it was (`Scene::part`), when.
     last: Option<(Cam, f32, Instant)>,
     /// A view of the picture without the interface, and its number.
-    bare: Option<(Arc<agc::images::Tex>, View, Slots)>,
+    bare: Option<(Slots, View, Arc<agc::images::Tex>)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -339,11 +339,11 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
             s.made = Some(Made { maker, key, by, whole: [Own::new(gpu, f.format, size, true)?, Own::new(gpu, f.format, size, true)?], out, fresh: true, pictures: 0 });
         }
         let m = s.made.as_mut().unwrap();
-        if s.bare.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.0, bare)) {
+        if s.bare.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.2, bare)) {
             let v = gpu.view(&bare.image, &ViewDesc { kind: ViewKind::D2, format: f.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpulayer::IDENTITY, usage: usage::SAMPLED })?;
             let slots = gpu.slots(1)?;
             gpu.put(&[(slots.first, &v, false)]);
-            s.bare = Some((bare.clone(), v, slots));
+            s.bare = Some((slots, v, bare.clone()));
         }
         let now = Instant::now();
         let last = s.last.replace((scene.camera, scene.part, now)).filter(|l| now - l.2 < std::time::Duration::from_millis(250));
@@ -360,7 +360,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         // (As they are, in the picture's own terms; the window's come when they are drawn there.)
-        for (slot, o) in [f.slot, s.bare.as_ref().unwrap().2.first].into_iter().zip(&m.whole) {
+        for (slot, o) in [f.slot, s.bare.as_ref().unwrap().0.first].into_iter().zip(&m.whole) {
             screen.draw(c, slot, from, &o.view, size, gpulayer::Rect { x: 0, y: 0, width: size.0, height: size.1 }, 0.0, 1.0, None)?;
             c.end();
         }

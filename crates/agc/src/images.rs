@@ -334,13 +334,13 @@ impl Look {
     }
 }
 
-/// A look's entries of the table, one a level from level 0 on, and the views of one image that stand in them.
+/// A look's entries of the table, one a level from level 0 on, and the views of one image that stand in them. (**The entries first**: what is let go of last goes last, `gpu::Gpu::goes`.)
 struct Entries {
+    slots: Arc<Slots>,
     first: u32,
     views: Vec<View>,
     /// (Entry, its view, to be written.)
     put: Vec<(u32, usize, bool)>,
-    slots: Arc<Slots>,
 }
 
 impl Entries {
@@ -358,8 +358,13 @@ struct Looks {
     moved: Option<Arc<Tex>>,
 }
 
-/// A texture as an image, its views and its entries of the table.
+/// A texture as an image, its views and its entries of the table. (**Its entries first, its image last**: as `Entries`.)
 pub struct Tex {
+    own: Entries,
+    /// Its other looks, by what a descriptor asked for, with the first such descriptor.
+    looks: Mutex<Looks>,
+    /// Views to draw into, by (level, slice, format), made when a draw first asks.
+    targets: Mutex<HashMap<(u32, u32, Format), Arc<View>>>,
     pub image: Image,
     pub t: TDesc,
     /// Its own number: the one its maker's descriptor carries.
@@ -391,11 +396,6 @@ pub struct Tex {
     /// Its maker's descriptor (its number's place empty).
     words: [u32; 8],
     look: Look,
-    own: Entries,
-    /// Its other looks, by what a descriptor asked for, with the first such descriptor.
-    looks: Mutex<Looks>,
-    /// Views to draw into, by (level, slice, format), made when a draw first asks.
-    targets: Mutex<HashMap<(u32, u32, Format), Arc<View>>>,
     /// What goes along with it as long as anybody has it (`with`).
     beside: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     /// The memory of each of the engine's textures this is the image of: one as a rule, more where the engine made the same one again before it gave the last one up (`Images::same`, `Images::also`).
@@ -1247,8 +1247,8 @@ impl Images {
         let by_slices = how.by_slices && (how.kind == Kind::Sampled || depth && stencil.is_none()) && layers > SLICES && t.width.min(t.height) >> drop >= if levels == 1 { 256 } else { 512 };
         let less = |e| if depth { Err(e) } else { self.gpu.image_in_pages(&ImageDesc { usage: usage::SAMPLED, recast: false, ..d }) };
         let in_pages = by_slices.then(|| self.gpu.image_in_pages(&d).or_else(less)).and_then(|r| {
-            // (Not on this device: all slices at once.)
-            r.inspect_err(|e| gpu::say(0, &format!("images: an array of {layers} slices whole: {e}"))).ok()
+            // (Not on this device, or not wanted on it: all slices at once.)
+            r.inspect_err(|e| if self.gpu.has_pages() { gpu::say(0, &format!("images: an array of {layers} slices whole: {e}")) }).ok()
         });
         if by_slices && in_pages.is_none() && !depth {
             // (And where the card has little memory without the largest levels of so many pictures.)

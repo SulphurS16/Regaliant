@@ -78,11 +78,15 @@ fn have() -> (String, String, bool) {
     (l.next().unwrap_or_default(), l.next().unwrap_or_default(), l.next().is_some_and(|l| l == "all"))
 }
 
+/// Which programs are made anew though the translator's mark stayed, so that a player keeps all others (`agc::known::again`, `asks`): the preparation makes them, not the first minutes of play. Behind 0.3.1 those are
+/// 2 compute programs and the pipelines of 37 for pixels: ".2".
+const ROUND: &str = ".2";
+
 /// The card, its driver and the translator, in one name.
 fn made_for(g: &gpulayer::Gpu, windows: bool) -> String {
     let c = &g.caps;
     let mark = u128::from_le_bytes(agc::made::mark(c, windows));
-    format!("{mark:032x} {} {}", c.name, c.driver).replace(['\r', '\n'], " ")
+    format!("{mark:032x}{ROUND} {} {}", c.name, c.driver).replace(['\r', '\n'], " ")
 }
 
 /// Whether this list has been worked through into the store at hand.
@@ -256,7 +260,9 @@ fn pace(g: &'static gpulayer::Gpu, threads: usize) -> Option<f64> {
 
 /// About how many minutes the preparation still takes on this PC, and how many programs a second it compiles.
 fn minutes(g: &'static gpulayer::Gpu, whom: &str) -> Option<(u32, f64)> {
-    let (left, pace) = (1.0 - part(whom), pace(g, threads())?);
+    // (Where all was made in an earlier round, only its few are left.)
+    let few = have() == (name(), whom.replacen(ROUND, "", 1), true);
+    let (left, pace) = (1.0 - if few { 0.95 } else { part(whom) }, pace(g, threads())?);
     Some(((TIMED.0 * left * TIMED.1 / pace / 60.0).round().max(1.0) as u32, pace))
 }
 

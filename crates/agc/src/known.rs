@@ -106,6 +106,29 @@ pub(crate) fn frame_words() -> [u32; rdna::translate::MEND_WORDS as usize] {
     [FRAME.load(Relaxed), FRAMES.load(Relaxed)]
 }
 
+/// Registers a program picks by a number of its own, by [`id`]: the first, and the one behind the last. They lie in the driver's own memory, as many for every lane the card can run, and the driver keeps
+/// room for the greediest program there is: 2 KiB a lane, 387 MiB on an RTX 4090, when all 256 lay there, for the two programs of the game that pick any. The other one names 21 registers.
+///
+/// The texture compressor (`compressed`, BC7) picks among its 16 texels' four values (0 to 63, by a texel's number times four or by its channel), its end points (64 to 79 by up to 3 times four, 80 to 87 by
+/// up to 3) and a row of four sums (88 to 91). It names 183.
+const PICKS: [(u64, (u32, u32)); 1] = [(0xa8aa_ef81_01f8_eee1, (0, 92))];
+pub fn picks(code: &[u32]) -> Option<(u32, u32)> {
+    let n = id(code);
+    PICKS.iter().find(|x| x.0 == n).map(|x| x.1)
+}
+
+/// Compute programs whose translation got better since 0.3.1, by their words and [`id`]: what a player's store has of them is made anew, and nothing else (`programs::made_as`). Both for `picks`.
+const AGAIN: [(usize, u64); 2] = [(7438, 0xa8aa_ef81_01f8_eee1), (165, 0x8495_5f56_d700_54eb)];
+pub fn again(code: &[u32]) -> bool {
+    AGAIN.iter().any(|x| x.0 == code.len()) && AGAIN.iter().any(|x| *x == (code.len(), id(code)))
+}
+
+/// Pixel programs whose translation got better since 0.3.1: the 37 with votes of all lanes (`rdna::votes`), by the words of a vote's first step. What a player's store has of their pipelines is made anew, and
+/// nothing else (`programs::Programs::made_as`).
+pub fn asks(code: &[u32]) -> bool {
+    code.windows(2).any(|w| w[0] & 0xFE00_01FF == 0x3800_00FA && w[1] >> 8 & 0x1FF == 0x111)
+}
+
 /// Whether a program has such numbers.
 pub fn is_mended(code: &[u32]) -> bool {
     !mends(code).is_empty()
