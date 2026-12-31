@@ -147,7 +147,7 @@ function Get-Imports([string]$path) {
     }
   }
 }
-$windows = '^(api-ms-win-.*|ext-ms-.*|advapi32|bcrypt|bcryptprimitives|cfgmgr32|combase|comctl32|comdlg32|crypt32|d3d12|dbghelp|dwmapi|dxgi|gdi32|hid|imm32|kernel32|ntdll|ole32|oleaut32|pdh|propsys|psapi|rpcrt4|setupapi|shell32|shlwapi|user32|version|winhttp|winmm|wintrust|ws2_32|xinput1_4)\.dll$'
+$windows = '^(api-ms-win-.*|ext-ms-.*|advapi32|bcrypt|bcryptprimitives|cfgmgr32|combase|comctl32|comdlg32|crypt32|d3d12|dbghelp|dwmapi|dxgi|gdi32|hid|imm32|kernel32|ntdll|ole32|oleaut32|pdh|propsys|psapi|rpcrt4|setupapi|shell32|shlwapi|user32|version|wevtapi|winhttp|winmm|wintrust|ws2_32|xinput1_4)\.dll$'
 $makers = '^(msvcp140|vcruntime140|vcruntime140_1|vulkan-1)\.dll$'
 foreach ($f in @(Get-ChildItem -Recurse -File $out | Where-Object { $_.Extension -in '.exe', '.dll' })) {
   $own = $f.DirectoryName -eq $out

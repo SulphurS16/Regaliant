@@ -11,19 +11,20 @@
   clearer with an upscaler too.
 - DLSS stays on when NVIDIA's driver says no once. The game asks it again before FSR takes over
   (issue #90).
-- RX 9070 cards may still crash in 1-1 (issue #88). The cause isn't found yet. This version avoids
-  something that AMD's driver for Linux avoids on these cards as well. It couldn't be tried on such
-  a card. If it happens again, the log says much more.
+- RX 9070 cards may still crash in 1-1 (issue #88). The cause isn't found yet. This version tries
+  something new against it that couldn't be tested on such a card. If it happens again, the log
+  shows much closer where.
 - At 16:10 no strip of the last picture flashes along the bottom any more when the screen turns
   black, such as between two menus or before a talk (issue #88). On wide screens the same strip
   could show on the right.
-- Shadows from lamps are smooth again with Shadow Quality on Max. They had visible steps (issue
+- Shadows from lamps are smooth with Shadow Quality on Max too. They had visible steps there (issue
   #91).
-- Lights no longer flicker with Detail Distance above 100 % (issue #91).
+- Lights should no longer flicker with Detail Distance above 100 % (issue #91). They took the
+  shadows from each other there.
 - With Shadow Distance above 100 % small things keep their shadows farther away. Some lost them even
   sooner than on the PS5 (issue #91).
-- Texture Quality on Original (PS5) only uses what your graphics card has. It could fill the card
-  far beyond that, and then the game crawled, most of all in the menus.
+- Texture Quality on Original (PS5) only uses what your graphics card has. It asked for 8 GB on
+  every card, and a card that is too full gets very slow.
 - DLC is found in the game's own folder too, not only in the folder Add-ons (issue #92).
 - Update installs with one click. The launcher sometimes took its own work for the game and asked
   you to close it.
