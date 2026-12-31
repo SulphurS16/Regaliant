@@ -2,37 +2,27 @@
 
 ## 0.3.3
 
-- Your saves can be in any folder on any drive. Save Folder in the launcher lets you pick one and
-  takes your saves along. None is deleted, and a folder with other saves in it is only used after
-  asking you. If the folder isn't there, such as on a drive that isn't connected, the game says so
-  and never starts anew.
-- DLSS and XeSS are about as sharp as the game's own anti-aliasing. They looked blurry beside it,
-  because the game sharpens its own picture and they had to do without. Frames In Between are
-  clearer with an upscaler too.
-- DLSS stays on when NVIDIA's driver says no once. The game asks it again before FSR takes over
-  (issue #90).
-- RX 9070 cards may still crash in 1-1 (issue #88). The cause isn't found yet. This version tries
-  something new against it that couldn't be tested on such a card. If it happens again, the log
-  shows much closer where.
-- At 16:10 no strip of the last picture flashes along the bottom any more when the screen turns
-  black, such as between two menus or before a talk (issue #88). On wide screens the same strip
-  could show on the right.
-- Shadows from lamps are smooth with Shadow Quality on Max too. They had visible steps there (issue
-  #91).
-- Lights should no longer flicker with Detail Distance above 100 % (issue #91). They took the
-  shadows from each other there.
-- With Shadow Distance above 100 % small things keep their shadows farther away. Some lost them even
-  sooner than on the PS5 (issue #91).
-- Texture Quality on Original (PS5) only uses what your graphics card has. It asked for 8 GB on
-  every card, and a card that is too full gets very slow.
-- DLC is found in the game's own folder too, not only in the folder Add-ons (issue #92).
-- Update installs with one click. The launcher sometimes took its own work for the game and asked
-  you to close it.
-- When the game ends without a word, the launcher writes into the log what Windows knows about it.
-- The very first start works without the launcher too while RivaTuner or MSI Afterburner is
-  running. The game closed by itself after about 20 seconds there. Starts from the launcher were
-  never affected.
+- Save Folder can be any folder on any drive. Your saves go along when you pick one, and none is
+  deleted.
 - The launcher has a button to the Reshelve Launcher, one launcher for all my ports.
+- DLSS and XeSS no longer look blurry beside the game's own picture. Frames In Between are clearer
+  with them too.
+- DLSS no longer gives way to FSR when NVIDIA's driver says no once (issue #90).
+- RX 9070 cards may still crash in 1-1 (issue #88). The cause isn't found yet, but this version
+  tries something new that couldn't be tested on such a card.
+- No strip flashes along the bottom of 16:10 screens any more when the picture turns black (issue
+  #88).
+- Shadows from lamps are smooth with Shadow Quality on Max too (issue #91).
+- Lights should no longer flicker with Detail Distance above 100 % (issue #91).
+- With Shadow Distance above 100 % small things keep their shadows farther away (issue #91).
+- Texture Quality on Original (PS5) only uses what your graphics card has. It asked for 8 GB on
+  every card.
+- DLC is found in the game's own folder too (issue #92).
+- Update installs with one click. The launcher sometimes asked you to close a game that wasn't
+  running.
+- The very first start works without the launcher too while RivaTuner or MSI Afterburner is
+  running. The game closed by itself there.
+- When the game ends without a word, the launcher writes into the log what Windows knows about it.
 
 ## 0.3.2
 
