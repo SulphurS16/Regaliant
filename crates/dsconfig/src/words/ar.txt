@@ -199,6 +199,7 @@ While Playing	أثناء اللعب
 By Hand	يدويا
 Before an Import	قبل الاستيراد
 Before a Restore	قبل الاستعادة
+Before a Move	قبل النقل
 Restore	استعادة
 Back Up Now	نسخ احتياطي الآن
 All saves are backed up.	تم نسخ كل ملفات الحفظ احتياطيا.
@@ -212,6 +213,10 @@ The saves are there already.	ملفات الحفظ موجودة هناك بال�
 The saves were copied there.	تم نسخ ملفات الحفظ إلى هناك.
 The saves in that folder are used from now on.	سيتم استخدام ملفات الحفظ الموجودة في ذلك المجلد من الآن فصاعدا.
 The saves can't be copied there.	يتعذر نسخ ملفات الحفظ إلى هناك.
+That folder has other saves already. Which ones do you want to use?	يحتوي هذا المجلد على ملفات حفظ أخرى. أيها تريد أن تستخدم؟
+The others aren't deleted.	لن تحذف الملفات الأخرى.
+Those in the Folder	الموجودة في المجلد
+My Current Saves	ملفات حفظي الحالية
 
 # Trophies, leaving the game
 The trophies you have and those to come.	الجوائز التي ربحتها والتي لم تربحها بعد.
@@ -402,6 +407,8 @@ Not Now	ليس الآن
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	يحتاج DLSS إلى ملف من NVIDIA. هل تريد تنزيله الآن؟ بذلك تقبل ترخيص NVIDIA.
 Downloading DLSS, {} %	جار تنزيل DLSS، اكتمل {} %
 DLSS is ready.	أصبحت DLSS جاهزة.
+The save folder isn't there.	مجلد الحفظ غير موجود.
+Connect its drive.	وصل قرصه.
 {} couldn't start. Try it again at the next start?	تعذر تشغيل {}. هل تريد المحاولة مجددا عند التشغيل القادم؟
 DLSS couldn't start. Choose it again to try it once more.	تعذر تشغيل DLSS. اختره مجددا لإعادة المحاولة.
 The file can't be saved. {}	يتعذر حفظ الملف. {}

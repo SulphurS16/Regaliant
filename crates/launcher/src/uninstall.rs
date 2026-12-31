@@ -44,21 +44,16 @@ pub(crate) const PACKAGE_FILES: &[&str] = &[
 /// Names in the settings folder kept with the saves (unless the player deletes them), as name
 /// prefixes: the PS5 import folder is renamed "PS5 Saves (imported <time>)" after an import and
 /// holds the player's own decrypted PS5 saves (the review of 2026-11-25 night).
-const SAVE_ENTRIES: &[&str] = &["saves", "save-backups", "PS5 Saves", "achievements.txt", "save-folder.txt"];
+const SAVE_ENTRIES: &[&str] = &["saves", "save-backups", "PS5 Saves", "achievements.txt", "save-folder", "own-save-folder.txt"];
 /// Of those, the ones that hold saves (the question is asked only when one of them has any).
 const SAVE_HOLDERS: &[&str] = &["saves", "save-backups", "PS5 Saves"];
 /// Add-on packages: the player's own, always kept.
 const ADDONS: &str = "Add-ons";
 
-/// The saves folders of the Save Folder's other two choices (Documents, Saved Games) that this
-/// install used: the one its save-folder.txt names. Another install may keep its saves in the
-/// other one, and a folder this install never used is never touched.
+/// The saves folder outside the port's own that this install used: the one its save-folder.txt names. Another install may keep its saves in the
+/// others, and a folder this install never used is never touched. (Of one the player picked, only the saves in it are the port's: `perform`.)
 pub fn other_save_folders(paths: &Paths) -> Vec<PathBuf> {
-    let used = std::fs::read_to_string(paths.save_folder_record()).unwrap_or_default();
-    let used = used.trim().trim_end_matches(['\\', '/']).to_lowercase();
-    let mut v: Vec<PathBuf> = [1, 2].iter().filter_map(|k| crate::saves::chosen_folder(*k)).collect();
-    v.retain(|f| !used.is_empty() && f.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == used);
-    v
+    dsconfig::savefolder::used(paths).into_iter().filter(|f| !dsconfig::savefolder::same(f, &paths.saves())).collect()
 }
 
 /// Removes `p` (a file or a folder with all it holds); what stays is named.
@@ -184,17 +179,9 @@ pub fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool) -> Vec<Str
     }
     if delete_saves {
         for f in others {
+            // (The saves and the backups beside them alone, and the "Demon's Souls" folder above them when nothing else is in it: the player may have picked a folder with other things.)
             if f.is_dir() && !protected(f, game) {
-                remove(f, &mut failed);
-                // (The backups the game keeps beside them, then their "Demon's Souls" folder
-                // when nothing else is in it.)
-                if let Some(parent) = f.parent() {
-                    let backups = parent.join("save-backups");
-                    if backups.is_dir() && !protected(&backups, game) {
-                        remove(&backups, &mut failed);
-                    }
-                    let _ = std::fs::remove_dir(parent);
-                }
+                failed.extend(dsconfig::savefolder::clear(f).iter().map(|p| p.display().to_string()));
             }
         }
     }
@@ -260,8 +247,8 @@ mod tests {
         assert_eq!(paths.layout, Layout::Portable);
         // (A Save Folder choice stands in for Documents' inside the test's own folder: the PC's own
         // folders are never touched by a test. Its backups beside it go with it.)
-        put("docs/My Games/Demon's Souls/saves/u/SAVEDATA0PlayerProfile0/USR-DATA");
-        put("docs/My Games/Demon's Souls/save-backups/b");
+        put("docs/My Games/Demon's Souls/saves/1/PPSA01341/SAVEDATA0PlayerProfile0/USR-DATA");
+        put("docs/My Games/Demon's Souls/save-backups/1/PPSA01341/SAVEDATA0PlayerProfile0/20260101-101010/USR-DATA");
         let others = vec![root.join("docs/My Games/Demon's Souls/saves")];
         assert!(saves_found(&save_places(&paths, &others)));
         let failed = perform(&paths, &others, false);
@@ -274,7 +261,7 @@ mod tests {
             assert!(root.join(stays).exists(), "{stays} removed");
         }
         // Then the saves too; add-ons, archives and the game's files still stay.
-        assert!(root.join("docs/My Games/Demon's Souls/saves/u/SAVEDATA0PlayerProfile0/USR-DATA").exists());
+        assert!(root.join("docs/My Games/Demon's Souls/saves/1/PPSA01341/SAVEDATA0PlayerProfile0/USR-DATA").exists());
         // (Portable: its marker went with the programs, so its folders are told apart from here on.)
         let failed = perform(&paths, &others, true);
         assert!(failed.is_empty(), "{failed:?}");

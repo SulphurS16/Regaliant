@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// What isn't taken along: what is made anew, what is only true of the copy it is in, and the shaders, which are taken by themselves.
-const ITS_OWN: [&str; 14] = [
-    "shaders", "logs", "runtime", "update", "running.txt", "shader-progress.txt", "shader-progress.stop", "game-whole.txt", "safe-mode-display.txt", "save-folder.txt", "cache-folder.txt", "shortcuts.txt", STAGE, STARTED,
+const ITS_OWN: [&str; 15] = [
+    "shaders", "logs", "runtime", "update", "running.txt", "shader-progress.txt", "shader-progress.stop", "game-whole.txt", "safe-mode-display.txt", "save-folder.txt", "save-folders.txt", "cache-folder.txt", "shortcuts.txt", STAGE, STARTED,
 ];
 /// What is half written, by the ends of the names.
 const HALF: [&str; 4] = [".new", ".part", ".tmp", ".stop"];
@@ -166,6 +166,9 @@ fn take(e: &Earlier, p: &Paths) -> Result<Paths, String> {
                 names.push(name);
             }
         }
+        // Where the saves are, if that is a folder of the player's choice, and where they were before.
+        dsconfig::savefolder::taken_over(&e.paths, &to, &stage)?;
+        names.extend(["save-folder.txt", "save-folders.txt"].map(String::from).into_iter().filter(|n| stage.join(n).is_file()));
         // What is the player's beside the programs: add-ons, and NVIDIA's files. (Only what this copy hasn't got.)
         let beside = [ADDONS.to_string()].into_iter().chain([dlss::FILE, dlss::FG_FILE].map(|f| format!("upscalers/{f}")));
         for n in beside.filter(|n| e.paths.exe_dir != to.exe_dir && e.paths.exe_dir.join(n).exists() && !to.exe_dir.join(n).exists()) {
@@ -260,7 +263,7 @@ mod tests {
         }
         let save = "saves/1/PPSA01341/SAVEDATA0PlayerProfile0/USR-DATA";
         for (n, what) in [
-            ("game.txt", "D:\\Game"), (save, "save"), ("save-backups/1/x/USR-DATA", "backup"), ("achievements.txt", "3"), ("controls.txt", "keys"), ("save-folder.txt", "there"), ("running.txt", "pid 1"), ("Add-ons/a.pkg", "addon"),
+            ("game.txt", "D:\\Game"), (save, "save"), ("save-backups/1/x/USR-DATA", "backup"), ("achievements.txt", "3"), ("controls.txt", "keys"), ("save-folder.txt", &old.join("user/saves").display().to_string()), ("save-folders.txt", &format!("a print\t{}\n", old.join("user/saves").display())), ("own-save-folder.txt", "E:\\Cloud\\saves\n"), ("running.txt", "pid 1"), ("Add-ons/a.pkg", "addon"),
             ("shaders/made/pipelines.kept", "made"), ("shaders/native-store/x", "of no use"), ("controls.txt.new", "half"), ("mine.zar", "a game"), ("games/PPSA01341-app0/eboot.bin", "a game"),
         ] {
             put(&old.join("user").join(n), what);
@@ -287,7 +290,10 @@ mod tests {
         assert_eq!((q.layout, q.user.clone()), (Layout::Portable, new.join("user")));
         let has = |n: &str| read(new.join("user").join(n));
         assert_eq!(["pcsettings.txt", "game.txt", save, "save-backups/1/x/USR-DATA", "achievements.txt", "Add-ons/a.pkg", "controls.txt"].map(|n| has(n).unwrap()), ["20301201-100000", "D:\\Game", "save", "backup", "3", "addon", "its own"]);
-        for n in ["save-folder.txt", "running.txt", "logs", "shaders", "controls.txt.new", "mine.zar", "games", STAGE] {
+        // Where its saves are is its own folder now, and the one the player picked before is known here too.
+        let mine = new.join("user/saves").display().to_string();
+        assert_eq!(["save-folder.txt", "save-folders.txt", "own-save-folder.txt"].map(|n| has(n).unwrap().replace('\\', "/")), [format!("{mine}\n"), format!("a print\t{mine}\n"), "E:/Cloud/saves\n".to_string()].map(|t| t.replace('\\', "/")));
+        for n in ["running.txt", "logs", "shaders", "controls.txt.new", "mine.zar", "games", STAGE] {
             assert!(!new.join("user").join(n).exists(), "{n}");
         }
         assert!(new.join(PORTABLE_MARKER).is_file() && read(new.join("upscalers").join(dlss::FILE)).as_deref() == Some("dlss"));

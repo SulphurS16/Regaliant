@@ -199,6 +199,7 @@ While Playing	游戏进行中
 By Hand	手动
 Before an Import	导入前
 Before a Restore	还原前
+Before a Move	移动前
 Restore	恢复
 Back Up Now	立即备份
 All saves are backed up.	所有存档已备份。
@@ -212,6 +213,10 @@ The saves are there already.	存档已在该文件夹中。
 The saves were copied there.	存档已复制到该文件夹。
 The saves in that folder are used from now on.	今后将使用该文件夹中的存档。
 The saves can't be copied there.	无法将存档复制到该文件夹。
+That folder has other saves already. Which ones do you want to use?	该文件夹中已有其他存档。要使用哪一份？
+The others aren't deleted.	另一份不会被删除。
+Those in the Folder	文件夹中的存档
+My Current Saves	我当前的存档
 
 # Trophies, leaving the game
 The trophies you have and those to come.	已获得和尚未获得的奖杯。
@@ -402,6 +407,8 @@ Not Now	以后再说
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS 需要 NVIDIA 提供的文件。现在下载吗？下载即表示你接受 NVIDIA 的许可协议。
 Downloading DLSS, {} %	正在下载 DLSS，{}%
 DLSS is ready.	DLSS 已就绪。
+The save folder isn't there.	找不到存档文件夹。
+Connect its drive.	请连接其驱动器。
 {} couldn't start. Try it again at the next start?	{} 无法启动。下次启动游戏时再试一次吗？
 DLSS couldn't start. Choose it again to try it once more.	DLSS 无法启动。再次选择它即可重试。
 The file can't be saved. {}	无法保存文件。{}

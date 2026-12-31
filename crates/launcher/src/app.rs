@@ -14,6 +14,7 @@ use crate::{VERSION, cachemove, dlss, game, sys, uninstall};
 use dsconfig::bindings::{self, ACTIONS, Layout, PAD_ACTIONS};
 use dsconfig::display::{self, Choice, Monitor};
 use dsconfig::paths::{Launch, Layout as Where, Paths};
+use dsconfig::savefolder::{self, There};
 use dsconfig::settings::Settings;
 use dsconfig::table::{self, Kind, PAGES};
 use dsconfig::whole::{self, Missing};
@@ -123,6 +124,10 @@ enum Then {
     Page,
     /// The folder for shaders and logs isn't there.
     Lost,
+    /// The folder of the saves isn't.
+    SavesLost,
+    /// This folder has other saves: those, or the player's?
+    Saves(PathBuf),
     /// The copy before this one still runs, and has things to take over.
     Again,
     /// Play, though the shaders aren't made yet.
@@ -397,6 +402,84 @@ impl App {
     fn save_folder(&self) -> PathBuf {
         saves::folder(&self.paths, self.settings.get("SaveFolder"))
     }
+    /// The backups of the saves, wherever they were before.
+    fn all_backups(&self) -> Vec<Backup> {
+        let now = self.save_folder();
+        let others = savefolder::all(&self.paths).into_iter().filter(|d| !savefolder::same(d, &now));
+        saves::backups(&std::iter::once(now.clone()).chain(others).collect::<Vec<_>>())
+    }
+    /// The folder the saves are in isn't there: its drive is unplugged. The player is asked, and nothing is played without them.
+    fn saves_gone(&mut self) -> bool {
+        let at = self.save_folder();
+        if at.is_dir() || savefolder::same(&at, &self.paths.saves()) || savefolder::used(&self.paths).is_none() {
+            return false;
+        }
+        self.pressed = None;
+        let text = put("The folder {} isn't there. Connect its drive, or choose another one in the launcher.", &[&at.display().to_string()]);
+        self.ask = Some(Ask { text, buttons: vec!["Try Again", "Choose...", "Default"], tick: None, then: Then::SavesLost });
+        true
+    }
+    /// Whether a place lies in a game's folder: the one chosen here, whether it is known to be right yet or not, or any other there is. (The place itself needn't be there: until it was asked this way, a folder that
+    /// was to be made in the game's own passed for one outside, and a test of 2026-12-31 wrote into it.)
+    fn in_a_game(&self, to: &Path) -> bool {
+        let chosen = self.game.iter().flat_map(|g| g.source.folders()).chain(self.paths.chosen_game()).chain(self.chosen.clone());
+        chosen.filter(|d| d.is_dir()).any(|d| savefolder::within(to, &d)) || to.ancestors().any(|d| d.join("eboot.bin").is_file() || d.join("sce_sys").join("param.json").is_file())
+    }
+    /// The player pointed at a folder for the saves.
+    fn saves_picked(&mut self, picked: &Path) {
+        if self.running {
+            return self.fail("Close the game first.");
+        }
+        let (now, to) = (self.save_folder(), savefolder::place(picked));
+        if savefolder::same(&now, &to) || savefolder::within(&to, &now) {
+            return self.say("The saves are there already.");
+        }
+        // (Not among the game's files, nor where the port's own things come and go with an update, a move or its removal.)
+        let port = [&self.paths.exe_dir, &self.paths.cache].into_iter().any(|d| savefolder::within(&to, d));
+        if (port || self.in_a_game(&to)) && !savefolder::same(&to, &self.paths.saves()) {
+            return self.fail("That folder can't be used. Choose one apart from the game and the port.");
+        }
+        let _ = self.saves_to(to, None);
+    }
+    /// The saves go to that folder. `along`: the player's word on whether theirs or those there are used; without one they are asked where it matters. Whether they are there.
+    fn saves_to(&mut self, to: PathBuf, along: Option<bool>) -> bool {
+        let now = self.save_folder();
+        let along = match (along, savefolder::there(&self.paths, &now, &to)) {
+            (Some(a), _) => a,
+            (None, Ok(There::Nothing | There::Older)) => true,
+            (None, Ok(There::Same)) => false,
+            // (Without saves of their own there is nothing to choose between.)
+            (None, Ok(There::Others)) if !savefolder::has(&now) => false,
+            (None, Ok(There::Others)) => {
+                let text = format!("{}\n\n{}", t("That folder has other saves already. Which ones do you want to use?"), t("The others aren't deleted."));
+                self.ask = Some(Ask { text, buttons: vec!["Those in the Folder", "My Current Saves", "Cancel"], tick: None, then: Then::Saves(to) });
+                return false;
+            }
+            (None, Err(e)) => {
+                log(&self.paths, &format!("saves: another folder, {e}"));
+                self.fail("The saves can't be copied there.");
+                return false;
+            }
+        };
+        let option = saves::option_of(&self.paths, &to);
+        // (The folder is the one in use first, then the setting says so: a launcher that ends in between leaves the game to bring the saves back to where the setting says.)
+        let went = if option == savefolder::OWN { savefolder::go_own(&self.paths, &now, &to, along) } else { savefolder::go(&self.paths, &now, &to, along) };
+        let there = went.is_ok();
+        match went {
+            Ok(went) => {
+                log(&self.paths, &format!("saves: in {} from now on, before in {}, {}", to.display(), now.display(), if went { "the saves went along" } else { "none went along" }));
+                self.settings.set("SaveFolder", option as f32);
+                self.write();
+                self.say(if went { "The saves were copied there." } else { "The saves in that folder are used from now on." });
+            }
+            Err(e) => {
+                log(&self.paths, &format!("saves: they can't go to {}, {e}", to.display()));
+                self.fail("The saves can't be copied there.");
+            }
+        }
+        self.backups = self.all_backups();
+        there
+    }
     fn written(&self) -> Vec<Option<SystemTime>> {
         setting_files(&self.paths).iter().map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()).collect()
     }
@@ -420,7 +503,7 @@ impl App {
             self.layout = Layout::read(&self.layout_text).or_else(|| Layout::read(bindings::default_text())).expect("the default keys");
             self.stamps = stamps;
         }
-        self.backups = saves::backups(&self.save_folder());
+        self.backups = self.all_backups();
         self.no_dlss = self.paths.trials().lacked("Dlss");
         self.kept = dsconfig::saves::languages(&self.save_folder()).map(|l| l.and_then(|c| table::language_called(&c)).map_or(0, |l| l.number));
         self.speak();
@@ -656,6 +739,7 @@ impl App {
             Told::Picked(For::Game | For::Archive, Some(p)) => self.choose(&p),
             Told::Picked(For::Compress, Some(p)) => self.compress(p),
             Told::Picked(For::Import, Some(p)) => self.import(&p),
+            Told::Picked(For::Saves, Some(p)) => self.saves_picked(&p),
             Told::Picked(For::Cache, Some(p)) if self.job.is_none() && !self.running => {
                 let stop = self.begin(Doing::Move);
                 self.work.move_cache(&self.paths, &p, stop);
@@ -781,11 +865,16 @@ impl App {
                 }
             }
             Told::Fetched(o, Ok(names)) => {
-                if self.end() {
-                    return;
+                // (Not by `end`: it asks the game's program about the shaders, the one that is replaced now.)
+                self.job = None;
+                if self.closes {
+                    return self.acts.push(Act::Close);
                 }
                 self.ready = Some((o, names));
                 self.install();
+                if self.job.is_none() {
+                    self.check();
+                }
             }
             Told::Fetched(o, Err(e)) => {
                 let refused = e.0 == update::REFUSED;
@@ -852,7 +941,7 @@ impl App {
         if matches!(self.files, Files::Looking(..)) && self.pressed.get_or_insert_with(Instant::now).elapsed() <= A_WHILE {
             return;
         }
-        if self.lacks(Then::PlayWithout) {
+        if self.lacks(Then::PlayWithout) || self.saves_gone() {
             return;
         }
         match self.card {
@@ -974,7 +1063,7 @@ impl App {
         }
         let r = dsconfig::saves::import(from, &self.save_folder(), &self.title(), &dsconfig::utc_stamp());
         log(&self.paths, &format!("saves: {} imported, {} kept as backups, {} left out", r.imported.len(), r.kept.len(), r.notes.len()));
-        self.backups = saves::backups(&self.save_folder());
+        self.backups = self.all_backups();
         match (r.imported.len(), r.notes.first()) {
             (0, _) => self.fail("There is no PS5 save in that folder."),
             (_, Some(why)) => self.status = (put("The save can't be imported. {}", &[why]), true),
@@ -1340,6 +1429,11 @@ impl App {
                 if sys::game_in(&self.paths.exe_dir) {
                     return self.fail("Close the game first.");
                 }
+                // (The versions before 0.3.3 only know the folders of the setting's own: the player's saves come home first, or that one would go on with what they had left there.)
+                let knows = self.earlier.as_deref().and_then(update::parse_version).is_some_and(|v| v >= (0, 3, 3));
+                if !knows && self.settings.get("SaveFolder") == savefolder::OWN && (self.saves_gone() || !self.saves_to(self.paths.saves(), Some(true))) {
+                    return;
+                }
                 self.leave_it();
                 shaders::wait_check();
                 match update::go_back(&self.paths) {
@@ -1462,7 +1556,7 @@ impl App {
                         self.status = (put("The backup can't be restored. Nothing was changed. {}", &[&e.to_string()]), true);
                     }
                 }
-                self.backups = saves::backups(&self.save_folder());
+                self.backups = self.all_backups();
             }
             (Then::Stop, 0) => {
                 if let Some(j) = &self.job {
@@ -1487,6 +1581,11 @@ impl App {
                     self.check();
                 }
             },
+            (Then::SavesLost, 0) => drop(self.saves_gone()),
+            (Then::SavesLost, 1) => self.acts.push(Act::Pick(For::Saves, None)),
+            // (Those that were there last: what lies on the drive stays there, and is chosen again once it is back.)
+            (Then::SavesLost, _) => drop(self.saves_to(self.paths.saves(), Some(false))),
+            (Then::Saves(to), i @ (0 | 1)) => drop(self.saves_to(to, Some(i == 1))),
             (Then::Reset, 0) => self.reset(),
             (Then::Remove, 0) => {
                 self.leave_it();
@@ -1777,34 +1876,20 @@ impl App {
 
     fn saves_page(&mut self, ui: &mut Ui) {
         let free = !self.running;
-        // Where they are: one of the folders the game's own setting has, and its place.
-        let d = table::def("SaveFolder").unwrap();
+        // Where they are, as in the owner's other ports: any folder the player picks, or the port's own again.
         let folder = self.save_folder();
-        ui.label((LEFT, 64.0, LIST.0 - LEFT - 8.0, 24.0), &t(d.label), TEXT);
-        ui.off = (!free).then(|| t("Close the game first."));
-        if let Some(l) = self.list("SaveFolder", d.kind)
-            && let Some(i) = ui.combo(id("SaveFolder"), (LIST.0, 64.0, 170.0, 26.0), &l.names, l.now, &t(d.help))
-        {
-            match saves::move_to(&self.paths, &folder, i as u32) {
-                Ok(said) => {
-                    self.settings.set("SaveFolder", i as f32);
-                    self.write();
-                    self.say(said);
-                }
-                Err(e) => {
-                    log(&self.paths, &format!("saves: another folder, {e}"));
-                    self.fail("The saves can't be copied there.");
-                }
+        let own = savefolder::same(&folder, &self.paths.saves());
+        let buttons: &[(&'static str, bool)] = if own { &[("Choose...", free), ("Open", true)] } else { &[("Default", free), ("Choose...", free), ("Open", true)] };
+        match self.folder(ui, 64.0, "Save Folder", &folder.display().to_string(), buttons) {
+            // (One that isn't there any more is asked about. Made anew it would pass for the saves' folder, with nothing in it.)
+            Some("Open") if self.saves_gone() => {}
+            Some("Open") => {
+                let _ = std::fs::create_dir_all(&folder);
+                self.open(&folder);
             }
-            self.backups = saves::backups(&self.save_folder());
-        }
-        ui.off = None;
-        let open = t("Open");
-        let w = (ui.width(&open) + 20.0).max(96.0);
-        ui.shown((LIST.0 + 178.0, 64.0, LEFT + WIDE - w - 8.0 - LIST.0 - 178.0, 24.0), &folder.display().to_string());
-        if ui.button(id("saves folder"), (LEFT + WIDE - w, 63.0, w, 26.0), &open, false, true) {
-            let _ = std::fs::create_dir_all(&folder);
-            self.open(&folder);
+            Some("Default") => drop(self.saves_to(self.paths.saves(), None)),
+            Some(_) => self.acts.push(Act::Pick(For::Saves, Some(folder.clone()).filter(|f| f.is_dir()))),
+            None => {}
         }
         let imported = self.imported.clone();
         if self.folder(ui, 100.0, "Import PS5 Save", &imported, &[("Choose...", free)]).is_some() {
@@ -1827,7 +1912,7 @@ impl App {
                         self.fail("The saves can't be backed up. The disk may be full.");
                     }
                 }
-                self.backups = saves::backups(&folder);
+                self.backups = self.all_backups();
             }
             Some(_) => {
                 let p = saves::backups_root(&folder);

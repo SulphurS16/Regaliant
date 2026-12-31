@@ -63,6 +63,23 @@ pub fn init(root: PathBuf) {
     ROOT.set(root).ok();
 }
 
+/// Whether the saves' folder is there: its drive may be unplugged while the game runs. Then the game is told that it went wrong, never that there is no save, so nothing is begun anew, and it saves again later. The
+/// player reads it, each time anew. (A folder that lies on another drive of the player's: since 0.3.3.)
+fn folder_there() -> bool {
+    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(root) = ROOT.get() else { return true };
+    let there = root.is_dir();
+    if there {
+        if GONE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("savedata: the save folder {} is back", root.display());
+        }
+    } else if !GONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::error!("savedata: the save folder {} isn't there any more: its drive may be unplugged", root.display());
+        crate::pcsettings::popup::note("PC_NOTE_SAVES_GONE", "PC_NOTE_SAVES_DRIVE");
+    }
+    there
+}
+
 pub fn title_id() -> String {
     if let Some(t) = super::app::param_json().get("titleId").and_then(|v| v.as_str()) {
         return t.to_string();
@@ -369,6 +386,7 @@ sysv! {
         if !valid_dir_name(&name) { return ERR_PARAMETER; }
         let path = user_root(user, title).join(&name);
         if is_mounted(&MOUNTS.lock(), &path) { return ERR_BUSY; }
+        if !folder_there() { return ERR_INTERNAL; }
         recover(&path);
         let exists = path.join("sce_sys").exists() || path.exists();
         let mut created = false;
@@ -402,6 +420,7 @@ sysv! {
         let title = *(cond.add(8) as *const u64) as *const u8;
         let pattern = *(cond.add(16) as *const u64) as *const u8;
         let pat = if pattern.is_null() { String::new() } else { cstr(pattern).to_string() };
+        if !folder_there() { return ERR_INTERNAL; }
         let root = user_root(user, title);
         let mut names: Vec<String> = std::fs::read_dir(&root)
             .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -530,6 +549,7 @@ sysv! {
         if !valid_dir_name(&name) { return ERR_PARAMETER; }
         let path = user_root(user, std::ptr::null()).join(&name);
         if is_mounted(&MOUNTS.lock(), &path) { return ERR_BUSY; }
+        if !folder_there() { return ERR_INTERNAL; }
         recover(&path);
         let exists = path.join("sce_sys").exists();
         let mut created = false;

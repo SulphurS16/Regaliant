@@ -199,6 +199,7 @@ While Playing	Under spilling
 By Hand	Manuelt
 Before an Import	Før import
 Before a Restore	Før gjenoppretting
+Before a Move	Før flytting
 Restore	Gjenopprett
 Back Up Now	Sikkerhetskopier nå
 All saves are backed up.	Alle lagringer er sikkerhetskopiert.
@@ -212,6 +213,10 @@ The saves are there already.	Lagringene ligger der allerede.
 The saves were copied there.	Lagringene ble kopiert dit.
 The saves in that folder are used from now on.	Lagringene i den mappen brukes fra nå av.
 The saves can't be copied there.	Lagringene kan ikke kopieres dit.
+That folder has other saves already. Which ones do you want to use?	Det ligger allerede andre lagringer i mappen. Hvilke vil du bruke?
+The others aren't deleted.	De andre blir ikke slettet.
+Those in the Folder	De i mappen
+My Current Saves	Mine nåværende
 
 # Trophies, leaving the game
 The trophies you have and those to come.	Trofeene du har, og de som gjenstår.
@@ -402,6 +407,8 @@ Not Now	Ikke nå
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS trenger en fil fra NVIDIA. Vil du laste den ned nå? Da godtar du lisensen til NVIDIA.
 Downloading DLSS, {} %	Laster ned DLSS, {} %
 DLSS is ready.	DLSS er klar.
+The save folder isn't there.	Lagringsmappen finnes ikke.
+Connect its drive.	Koble til disken.
 {} couldn't start. Try it again at the next start?	{} kunne ikke starte. Vil du prøve igjen ved neste start?
 DLSS couldn't start. Choose it again to try it once more.	DLSS kunne ikke starte. Velg det igjen for å prøve en gang til.
 The file can't be saved. {}	Filen kan ikke lagres. {}

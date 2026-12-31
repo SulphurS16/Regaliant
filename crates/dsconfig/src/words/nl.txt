@@ -199,6 +199,7 @@ While Playing	Tijdens het spelen
 By Hand	Handmatig
 Before an Import	Vóór het importeren
 Before a Restore	Vóór het terugzetten
+Before a Move	Vóór het verplaatsen
 Restore	Terugzetten
 Back Up Now	Nu een back-up maken
 All saves are backed up.	Van alle opslag is een back-up gemaakt.
@@ -212,6 +213,10 @@ The saves are there already.	De opslag staat daar al.
 The saves were copied there.	De opslag is daarheen gekopieerd.
 The saves in that folder are used from now on.	De opslag in die map wordt vanaf nu gebruikt.
 The saves can't be copied there.	De opslag kan niet daarheen worden gekopieerd.
+That folder has other saves already. Which ones do you want to use?	Er staan al andere saves in die map. Welke wil je gebruiken?
+The others aren't deleted.	De andere worden niet verwijderd.
+Those in the Folder	Die in de map
+My Current Saves	Mijn huidige saves
 
 # Trophies, leaving the game
 The trophies you have and those to come.	De trofeeën die je hebt en die nog komen.
@@ -402,6 +407,8 @@ Not Now	Niet nu
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS heeft een bestand van NVIDIA nodig. Nu downloaden? Daarmee accepteer je NVIDIA's licentie.
 Downloading DLSS, {} %	DLSS downloaden, {} %
 DLSS is ready.	DLSS is klaar.
+The save folder isn't there.	De opslagmap is er niet.
+Connect its drive.	Sluit het station aan.
 {} couldn't start. Try it again at the next start?	{} kon niet starten. Bij de volgende start opnieuw proberen?
 DLSS couldn't start. Choose it again to try it once more.	DLSS kon niet starten. Kies het opnieuw om het nog eens te proberen.
 The file can't be saved. {}	Het bestand kan niet worden opgeslagen. {}

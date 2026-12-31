@@ -25,6 +25,8 @@ pub enum For {
     Import,
     /// Where shaders and logs are kept.
     Cache,
+    /// Where the saves are.
+    Saves,
 }
 
 /// The work of which only one is done at a time, as each of them needs the others to leave its files alone.
@@ -109,9 +111,15 @@ impl Work {
         c.current_dir(&p.exe_dir).args(safe.then_some("--safe-mode")).args(at_once.then_some("--at-once")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // (Tests hand the game more.)
         c.args(std::env::var("DS_LAUNCHER_ARGS").unwrap_or_default().split_whitespace());
+        let from = std::time::SystemTime::now();
         let mut child = c.spawn().map_err(|e| e.to_string())?;
         crate::sys::let_in_front(child.id());
-        self.on(move |t| t.tell(Told::Ended(child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32)));
+        let p = p.clone();
+        self.on(move |t| {
+            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+            t.tell(Told::Ended(code));
+            crate::ended::note(&p, child.id(), code, from);
+        });
         Ok(())
     }
     /// The game runs already: `Ended` comes when it has.

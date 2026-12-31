@@ -5,12 +5,9 @@ use crate::sys;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// Another place than inside the game's folder for an archive of it: the folders resolved, compared as the system names them, the letters' case aside.
+/// Another place than inside the game's folder for an archive of it: the folders resolved, compared as the system names them, the letters' case aside, whether the place is there already or not.
 pub fn outside(from: &Path, to: &Path) -> bool {
-    let whole = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
-    let (into, game) = (whole(to.parent().unwrap_or(to)), whole(from));
-    let game = game.trim_end_matches(['\\', '/']);
-    into != game && !into.strip_prefix(game).is_some_and(|r| r.starts_with(['\\', '/']))
+    !dsconfig::savefolder::within(to.parent().unwrap_or(to), from)
 }
 /// The bytes the game's folder holds, with its update's where that has one of its own, and about how many its archive will. (The tested copy's is 66.0% of it, 2026-11-23: a little more is counted with.)
 pub fn sizes(from: &[PathBuf]) -> Option<(u64, u64)> {

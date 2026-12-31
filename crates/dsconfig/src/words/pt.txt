@@ -199,6 +199,7 @@ While Playing	Durante o jogo
 By Hand	Manual
 Before an Import	Antes de importar
 Before a Restore	Antes de repor
+Before a Move	Antes de mover
 Restore	Restaurar
 Back Up Now	Fazer cópia agora
 All saves are backed up.	Foi feita uma cópia de todas as gravações.
@@ -212,6 +213,10 @@ The saves are there already.	As gravações já estão lá.
 The saves were copied there.	As gravações foram copiadas para lá.
 The saves in that folder are used from now on.	As gravações dessa pasta são usadas a partir de agora.
 The saves can't be copied there.	Não é possível copiar as gravações para lá.
+That folder has other saves already. Which ones do you want to use?	Essa pasta já tem outras gravações. Quais queres usar?
+The others aren't deleted.	As outras não são apagadas.
+Those in the Folder	As da pasta
+My Current Saves	As minhas atuais
 
 # Trophies, leaving the game
 The trophies you have and those to come.	Os troféus obtidos e os que faltam.
@@ -402,6 +407,8 @@ Not Now	Agora não
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	O DLSS precisa de um ficheiro da NVIDIA. Transferir agora? Ao fazê-lo, aceitas a licença da NVIDIA.
 Downloading DLSS, {} %	A transferir o DLSS, {} %
 DLSS is ready.	O DLSS está pronto.
+The save folder isn't there.	A pasta dos saves não existe.
+Connect its drive.	Ligar a unidade.
 {} couldn't start. Try it again at the next start?	{} não arrancou. Tentar de novo no próximo arranque do jogo?
 DLSS couldn't start. Choose it again to try it once more.	O DLSS não arrancou. Escolhe-o de novo para tentar outra vez.
 The file can't be saved. {}	Não foi possível guardar o ficheiro. {}

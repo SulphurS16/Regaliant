@@ -199,6 +199,7 @@ While Playing	Under spillet
 By Hand	Manuelt
 Before an Import	Før import
 Before a Restore	Før gendannelse
+Before a Move	Før flytning
 Restore	Gendan
 Back Up Now	Sikkerhedskopiér nu
 All saves are backed up.	Alle gemte data er sikkerhedskopieret.
@@ -212,6 +213,10 @@ The saves are there already.	De gemte data ligger der allerede.
 The saves were copied there.	De gemte data blev kopieret dertil.
 The saves in that folder are used from now on.	De gemte data i den mappe bruges fra nu af.
 The saves can't be copied there.	De gemte data kan ikke kopieres dertil.
+That folder has other saves already. Which ones do you want to use?	Der er allerede andre gemte spil i mappen. Hvilke vil du bruge?
+The others aren't deleted.	De andre bliver ikke slettet.
+Those in the Folder	Dem i mappen
+My Current Saves	Mine nuværende
 
 # Trophies, leaving the game
 The trophies you have and those to come.	De trofæer, du har opnået, og dem, du mangler.
@@ -402,6 +407,8 @@ Not Now	Ikke nu
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS kræver en fil fra NVIDIA. Vil du hente den nu? Dermed accepterer du NVIDIAs licens.
 Downloading DLSS, {} %	Henter DLSS, {} %
 DLSS is ready.	DLSS er klar.
+The save folder isn't there.	Mappen til gemte spil er der ikke.
+Connect its drive.	Tilslut dens drev.
 {} couldn't start. Try it again at the next start?	{} kunne ikke starte. Skal det prøves igen ved næste start?
 DLSS couldn't start. Choose it again to try it once more.	DLSS kunne ikke starte. Vælg det igen for at prøve en gang til.
 The file can't be saved. {}	Filen kan ikke gemmes. {}

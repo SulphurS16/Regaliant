@@ -1,15 +1,14 @@
 //! The save folder (Controls, Sound & Saves: Save Folder) and the import of saves made elsewhere, both
 //! applied when the port starts: the title keeps its saves open while it runs.
 //!
-//! A changed folder that holds no saves of the game gets a copy of those in the folder used
-//! before (save-folder.txt in the settings' folder names it), so the progress moves along; the
-//! old folder is left as it was. Then the saves a player copied into the save folder in another
+//! What becomes of the saves when the folder changes, and why none of them gets lost, stands in `dsconfig::savefolder`. Then the saves a player copied into the save folder in another
 //! layout (another program's `_SaveData`, a title's folder without the user folder above it:
 //! `dsconfig::saves::misplaced`) are imported and their folder renamed "<name> (imported
 //! <time>)". Import PS5 Saves takes the saves in the folder "PS5 Saves" (`import_dir`): a
 //! decrypted PS5 save or another program's save folder (`dsconfig::saves`), keeps the saves it
 //! replaces in save-backups, and renames the folder when done.
 
+use dsconfig::savefolder::{self, Begin, OWN};
 use std::path::{Path, PathBuf};
 
 /// The folder the import reads (`import_dir`).
@@ -31,58 +30,54 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 }
 
 /// The saves' folder of a Save Folder option (0, or a known folder Windows does not give: the
-/// port's own, `port`).
-pub fn folder(option: u32, port: &Path) -> PathBuf {
+/// port's own).
+pub fn folder(option: u32, paths: &dsconfig::paths::Paths) -> PathBuf {
     use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_SavedGames};
-    let port = port.to_path_buf();
+    let port = paths.saves();
     match option {
         1 => known_folder(&FOLDERID_Documents).map(|d| d.join("My Games").join("Demon's Souls").join("saves")).unwrap_or(port),
         2 => known_folder(&FOLDERID_SavedGames).map(|d| d.join("Demon's Souls").join("saves")).unwrap_or(port),
+        OWN => savefolder::own(paths).unwrap_or(port),
         _ => port,
     }
 }
 
-fn has_saves(saves: &Path) -> bool {
-    !dsconfig::saves::find(saves).is_empty()
+/// What the game's page offers: the folder the player picked stands there by its path, as long as there is one.
+pub fn offered(l: &'static [dsconfig::table::One]) -> Vec<(u32, String)> {
+    let own = savefolder::own(crate::paths());
+    let own = own.map(|p| {
+        // (What the port put into it says nothing of where it is; and the end of a long one says more than its beginning.)
+        let shown = p.parent().filter(|_| p.ends_with("Demon's Souls/saves")).and_then(|p| p.parent()).unwrap_or(&p).display().to_string();
+        let n = shown.chars().count();
+        if n > 26 { format!("...{}", shown.chars().skip(n - 23).collect::<String>()) } else { shown }
+    });
+    l.iter().filter(|o| o.0 != OWN || own.is_some()).map(|o| (o.0, if o.0 == OWN { own.clone().unwrap_or_default() } else { o.1.to_string() })).collect()
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
-    std::fs::create_dir_all(to)?;
-    let mut n = 0;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let target = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            n += copy_dir(&e.path(), &target)?;
-        } else {
-            std::fs::copy(e.path(), &target)?;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
-/// The saves' folder for this start (after `super::init`): the Save Folder setting's, with
-/// the saves of the folder used before copied in when it has none; then a pending import.
+/// The saves' folder for this start (after `super::init`): the Save Folder setting's, the saves with them; then a pending import.
 pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
     let option = super::store::value("Setting_PC_SaveFolder").unwrap_or(0);
-    let dir = folder(option, &paths.saves());
-    let record = paths.save_folder_record();
-    let before = files::read_text(&record).ok().flatten().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
-    if let Some(prev) = before.filter(|p| *p != dir) {
-        if !has_saves(&dir) && has_saves(&prev) {
-            match copy_dir(&prev, &dir) {
-                Ok(n) => crate::info!("saves: the save folder is now {}: {n} files of the saves copied from {}", dir.display(), prev.display()),
-                Err(e) => crate::warn!("saves: copying the saves from {} to {} failed: {e}", prev.display(), dir.display()),
-            }
-        } else {
-            crate::info!("saves: the save folder is now {} (was {})", dir.display(), prev.display());
+    // (Safe mode has every setting as it comes, but the saves are the player's: they stay where they are. Until 0.3.2 such a start took the port's own folder, with whatever state the saves had been left in there.)
+    let dir = if super::safe() { savefolder::used(paths).unwrap_or_else(|| paths.saves()) } else { folder(option, paths) };
+    let dir = match savefolder::begin(paths, &dir) {
+        Begin::Here(said) => {
+            said.iter().for_each(|s| crate::info!("saves: {s}"));
+            dir
         }
-    }
+        Begin::Stays(was, why) => {
+            crate::warn!("saves: {why}; they stay in {}", was.display());
+            was
+        }
+        Begin::Gone(at) => {
+            crate::error!("saves: the save folder {} isn't there: the game doesn't start without its saves", at.display());
+            crate::player_error(&format!("The folder {} isn't there. Connect its drive, or choose another one in the launcher.", at.display()));
+            crate::log::flush();
+            std::process::exit(crate::EXIT_EARLY as i32);
+        }
+    };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         crate::warn!("saves: cannot make the save folder {}: {e}", dir.display());
     }
-    let _ = std::fs::write(&record, format!("{}\n", dir.display()));
     // Saves a player copied into the save folder in another layout (2026-11-26 evening: saves
     // from another program put there by hand were not seen: the port reads
     // `<saves>\<user>\<title>\<save>`).

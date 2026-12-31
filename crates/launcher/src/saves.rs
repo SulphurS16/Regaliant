@@ -4,12 +4,14 @@
 
 use crate::sys::{Known, known};
 use dsconfig::paths::Paths;
+use dsconfig::savefolder;
 use dsconfig::saves::USER;
 use std::path::{Path, PathBuf};
 
 /// The folder of a Save Folder choice (the runtime's `pcsettings::saves::folder`). None: the port's own, or one the system doesn't have.
-pub fn chosen_folder(option: u32) -> Option<PathBuf> {
+pub fn chosen_folder(paths: &Paths, option: u32) -> Option<PathBuf> {
     match option {
+        savefolder::OWN => savefolder::own(paths),
         1 => known(Known::Documents).map(|d| d.join("My Games").join("Demon's Souls").join("saves")),
         2 => known(Known::SavedGames).map(|d| d.join("Demon's Souls").join("saves")),
         _ => None,
@@ -17,30 +19,18 @@ pub fn chosen_folder(option: u32) -> Option<PathBuf> {
 }
 /// The folder the saves are in now: the one the game last used, else that of the Save Folder choice.
 pub fn folder(paths: &Paths, option: u32) -> PathBuf {
-    let used = files::read_text(&paths.save_folder_record()).ok().flatten().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
-    used.or_else(|| chosen_folder(option)).unwrap_or_else(|| paths.saves())
+    savefolder::used(paths).or_else(|| chosen_folder(paths, option)).unwrap_or_else(|| paths.saves())
 }
-/// Another choice counts at once: as the game would at its next start, a folder without saves gets a copy of those there are, and it is written down as the one in use. The old folder is left as
-/// it was. What the player is told.
-pub fn move_to(paths: &Paths, from: &Path, option: u32) -> Result<&'static str, String> {
-    let to = chosen_folder(option).unwrap_or_else(|| paths.saves());
-    if from == to {
-        return Ok("The saves are there already.");
+/// The setting's number for a folder: one of its own three where it is that.
+pub fn option_of(paths: &Paths, to: &Path) -> u32 {
+    if savefolder::same(to, &paths.saves()) {
+        return 0;
     }
-    let has = |d: &Path| !dsconfig::saves::find(d).is_empty();
-    let copied = !has(&to) && has(from);
-    if copied {
-        copy_dir(from, &to).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-    std::fs::write(paths.save_folder_record(), format!("{}\n", to.display())).map_err(|e| e.to_string())?;
-    Ok(if copied { "The saves were copied there." } else { "The saves in that folder are used from now on." })
+    [1, 2].into_iter().find(|k| chosen_folder(paths, *k).is_some_and(|f| savefolder::same(to, &f))).unwrap_or(savefolder::OWN)
 }
 
 /// The folder all backups of the saves in a folder are in.
-pub fn backups_root(saves: &Path) -> PathBuf {
-    saves.parent().unwrap_or(saves).join("save-backups")
-}
+pub use dsconfig::savefolder::backups_root;
 
 /// Why a backup was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +39,8 @@ pub enum Why {
     ByHand,
     Import,
     Restore,
+    /// Other saves took its place as the player's went to that folder.
+    Move,
 }
 impl Why {
     pub fn said(self) -> &'static str {
@@ -57,6 +49,7 @@ impl Why {
             Why::ByHand => "By Hand",
             Why::Import => "Before an Import",
             Why::Restore => "Before a Restore",
+            Why::Move => "Before a Move",
         }
     }
 }
@@ -87,16 +80,19 @@ fn folders(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The backups of the saves in `saves`, the newest first.
-pub fn backups(saves: &Path) -> Vec<Backup> {
-    let root = backups_root(saves);
+/// The backups of the saves in the first of `all`, the newest first: those beside it, and those beside every folder they were in before. (Until 0.3.2 only the first ones, so whoever took another folder found none of
+/// the backups they had.)
+pub fn backups(all: &[PathBuf]) -> Vec<Backup> {
+    let Some(saves) = all.first() else { return Vec::new() };
     let mut l: Vec<Backup> = Vec::new();
-    for save in folders(&root).iter().flat_map(|user| folders(user)).flat_map(|title| folders(&title)) {
-        let Ok(rel) = save.strip_prefix(&root) else { continue };
+    let mut roots: Vec<PathBuf> = all.iter().map(|d| backups_root(d)).collect();
+    roots.dedup();
+    for (root, save) in roots.iter().flat_map(|r| folders(r).into_iter().flat_map(|user| folders(&user)).flat_map(|title| folders(&title)).map(move |s| (r, s))) {
+        let Ok(rel) = save.strip_prefix(root) else { continue };
         let name = save.file_name().unwrap_or_default().to_string_lossy();
         for from in folders(&save) {
             let stamp = from.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let why = if stamp.contains("-before-import") { Why::Import } else if stamp.contains("-before-restore") { Why::Restore } else if stamp.contains("-by-hand") { Why::ByHand } else { Why::Playing };
+            let why = if stamp.contains("-before-move") { Why::Move } else if stamp.contains("-before-import") { Why::Import } else if stamp.contains("-before-restore") { Why::Restore } else if stamp.contains("-by-hand") { Why::ByHand } else { Why::Playing };
             l.push(Backup { save: label(&name), stamp: stamp.chars().take(15).collect(), why, dir: saves.join(rel), from });
         }
     }
@@ -178,23 +174,23 @@ mod tests {
         std::fs::create_dir_all(save.join("sce_sys")).unwrap();
         std::fs::write(save.join("USR-DATA"), "one").unwrap();
         std::fs::write(save.join("sce_sys").join("param.bin"), "p").unwrap();
-        assert_eq!((back_up(&saves).unwrap(), backups(&saves).len()), (1, 1));
+        assert_eq!((back_up(&saves).unwrap(), backups(std::slice::from_ref(&saves)).len()), (1, 1));
         std::fs::write(save.join("USR-DATA"), "two").unwrap();
         std::fs::write(save.join("later"), "x").unwrap();
-        let l = backups(&saves);
+        let l = backups(std::slice::from_ref(&saves));
         assert_eq!((l[0].save.as_str(), l[0].why, l[0].stamp.len()), ("Characters", Why::ByHand, 15));
         restore(&l[0]).unwrap();
         // Whole as it was: nothing of the later state stays beside it, and that is a backup now.
         assert_eq!(std::fs::read_to_string(save.join("USR-DATA")).unwrap(), "one");
         assert!(!save.join("later").exists() && save.join("sce_sys").join("param.bin").is_file());
-        let l = backups(&saves);
+        let l = backups(std::slice::from_ref(&saves));
         let kept = l.iter().find(|b| b.why == Why::Restore).unwrap();
         assert_eq!((l.len(), std::fs::read_to_string(kept.from.join("USR-DATA")).unwrap().as_str(), kept.from.join("later").is_file()), (2, "two", true));
         assert_eq!(folders(save.parent().unwrap()), [save.clone()]);
         // One the game made as it ran, and one before an import.
         std::fs::create_dir_all(backups_root(&saves).join("1/PPSA01341/SAVEDATA0OptionsProfile0/20260101-101010-before-import-2")).unwrap();
         std::fs::create_dir_all(backups_root(&saves).join("1/PPSA01341/SAVEDATA0OptionsProfile0/20260101-101011")).unwrap();
-        let l = backups(&saves);
+        let l = backups(std::slice::from_ref(&saves));
         assert_eq!(l[2..].iter().map(|b| (b.save.as_str(), b.why)).collect::<Vec<_>>(), [("Options", Why::Playing), ("Options", Why::Import)]);
         std::fs::remove_dir_all(&d).unwrap();
     }

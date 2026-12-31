@@ -42,6 +42,8 @@ pub fn note_texts(language: &str) -> Vec<(&'static str, String)> {
         ("PC_NOTE_FSR_NAME", "AMD FSR".to_string()),
         ("PC_NOTE_RESTART", end(say(language, dsconfig::table::RESTART))),
         ("PC_NOTE_FG_OFF", end(say(language, "It stays off for now."))),
+        ("PC_NOTE_SAVES_GONE", end(capitals(language, "The save folder isn't there."))),
+        ("PC_NOTE_SAVES_DRIVE", end(say(language, "Connect its drive."))),
     ]
 }
 

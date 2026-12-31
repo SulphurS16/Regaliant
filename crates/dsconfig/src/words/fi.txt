@@ -199,6 +199,7 @@ While Playing	Pelin aikana
 By Hand	Käsin
 Before an Import	Ennen tuontia
 Before a Restore	Ennen palautusta
+Before a Move	Ennen siirtoa
 Restore	Palauta
 Back Up Now	Varmuuskopioi nyt
 All saves are backed up.	Kaikki tallennukset on varmuuskopioitu.
@@ -212,6 +213,10 @@ The saves are there already.	Tallennukset ovat jo siellä.
 The saves were copied there.	Tallennukset kopioitiin sinne.
 The saves in that folder are used from now on.	Kansion tallennuksia käytetään tästä lähtien.
 The saves can't be copied there.	Tallennuksia ei voi kopioida sinne.
+That folder has other saves already. Which ones do you want to use?	Kansiossa on jo muita tallennuksia. Kumpia haluat käyttää?
+The others aren't deleted.	Muita ei poisteta.
+Those in the Folder	Kansiossa olevat
+My Current Saves	Nykyiset tallennukset
 
 # Trophies, leaving the game
 The trophies you have and those to come.	Ansaitut pokaalit ja ne, jotka vielä puuttuvat.
@@ -402,6 +407,8 @@ Not Now	Ei nyt
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS tarvitsee NVIDIAn tiedoston. Haluatko ladata sen nyt? Samalla hyväksyt NVIDIAn lisenssin.
 Downloading DLSS, {} %	Ladataan DLSS, {} %
 DLSS is ready.	DLSS on valmis käyttöön.
+The save folder isn't there.	Tallennuskansiota ei ole.
+Connect its drive.	Kytke sen asema.
 {} couldn't start. Try it again at the next start?	{} ei käynnistynyt. Yritetäänkö uudelleen seuraavalla käynnistyksellä?
 DLSS couldn't start. Choose it again to try it once more.	DLSS ei käynnistynyt. Valitse se uudelleen, niin sitä yritetään vielä kerran.
 The file can't be saved. {}	Tiedostoa ei voi tallentaa. {}

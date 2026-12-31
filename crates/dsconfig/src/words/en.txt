@@ -199,6 +199,7 @@ While Playing
 By Hand
 Before an Import
 Before a Restore
+Before a Move
 Restore
 Back Up Now
 All saves are backed up.
@@ -212,6 +213,10 @@ The saves are there already.
 The saves were copied there.
 The saves in that folder are used from now on.
 The saves can't be copied there.
+That folder has other saves already. Which ones do you want to use?
+The others aren't deleted.
+Those in the Folder
+My Current Saves
 
 # Trophies, leaving the game
 The trophies you have and those to come.
@@ -402,6 +407,8 @@ Not Now
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.
 Downloading DLSS, {} %
 DLSS is ready.
+The save folder isn't there.
+Connect its drive.
 {} couldn't start. Try it again at the next start?
 DLSS couldn't start. Choose it again to try it once more.
 The file can't be saved. {}

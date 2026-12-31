@@ -146,7 +146,8 @@ pub const DEFS: &[Def] = &[
     now("InvertMouseY", "Invert Mouse Y", "Moving the mouse forward looks down.", Toggle(false)),
     now("ButtonPrompts", "Button Prompts", "The buttons the game shows. Automatic follows what you play with.", Choice(&[(0, "Automatic"), (3, "Keyboard & Mouse"), (2, "Xbox"), (1, "PlayStation")], 0)),
 
-    later("SaveFolder", "Save Folder", "Where your saves are kept.", Choice(&[(0, "Default"), (1, "Documents"), (2, "Saved Games Folder")], 0)),
+    // (The last is a folder of the player's own, picked in the launcher: the game's page has it by its path, once there is one. `savefolder`.)
+    later("SaveFolder", "Save Folder", "Where your saves are kept.", Choice(&[(0, "Default"), (1, "Documents"), (2, "Saved Games Folder"), (crate::savefolder::OWN, "Choose...")], 0)),
     now("SaveBackups", "Backups to Keep", "How many backups to keep.", Choice(&[(5, "5"), (10, "10"), (20, "20"), (50, "50"), (100, "100")], 20)),
     later("ImportSaves", "Import PS5 Saves", "Takes the saves in the PS5 Saves folder.", Toggle(false)),
 

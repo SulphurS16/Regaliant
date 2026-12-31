@@ -17,6 +17,7 @@ mod app;
 mod cachemove;
 mod carry;
 mod dlss;
+mod ended;
 mod font;
 mod game;
 mod http;
@@ -481,7 +482,7 @@ fn picture(app: &mut App, paper: &mut Paper, fonts: &dyn Words, (w, h): (u32, u3
 }
 
 /// The same without a window, by a file's lines, for tests: `size W H SCALE`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`, `page NAME`, `catch KEY` (an input given to the action that
-/// waits: `Shift+Mouse1`, `PadY`, `none`), `picked game|archive|compress|import|cache PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value SETTING`,
+/// waits: `Shift+Mouse1`, `PadY`, `none`), `picked game|archive|compress|import|cache|saves PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value SETTING`,
 /// `said`, `updated` (as after an update), `close` (the window's own cross), `shot FILE`. What it finds goes to `FILE.out`; a launcher that is to start again does so at the end. (`DS_LANGUAGE`: the language; the folder is the launcher's own, as ever.)
 fn script(own: PathBuf, file: &Path) {
     let text = files::read_text(file).ok().flatten().unwrap_or_default();
@@ -511,7 +512,7 @@ fn script(own: PathBuf, file: &Path) {
             },
             "picked" => {
                 let (w, p) = rest.split_once(' ').unwrap_or((rest, ""));
-                app.told(Told::Picked(match w { "archive" => For::Archive, "compress" => For::Compress, "import" => For::Import, "cache" => For::Cache, _ => For::Game }, Some(p.into())));
+                app.told(Told::Picked(match w { "archive" => For::Archive, "compress" => For::Compress, "import" => For::Import, "cache" => For::Cache, "saves" => For::Saves, _ => For::Game }, Some(p.into())));
             }
             "ended" => app.told(Told::Ended(rest.strip_prefix("0x").map_or_else(|| rest.parse().ok(), |h| u32::from_str_radix(h, 16).ok()).unwrap_or(1))),
             "updated" => app.updated(),

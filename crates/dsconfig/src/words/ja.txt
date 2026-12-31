@@ -199,6 +199,7 @@ While Playing	プレイ中
 By Hand	手動
 Before an Import	取り込み前
 Before a Restore	復元前
+Before a Move	移動前
 Restore	復元
 Back Up Now	今すぐバックアップ
 All saves are backed up.	すべてのセーブをバックアップしました。
@@ -212,6 +213,10 @@ The saves are there already.	セーブはすでにそのフォルダにありま
 The saves were copied there.	そのフォルダにセーブをコピーしました。
 The saves in that folder are used from now on.	今後はそのフォルダのセーブを使います。
 The saves can't be copied there.	そのフォルダにセーブをコピーできません。
+That folder has other saves already. Which ones do you want to use?	このフォルダーには別のセーブデータがあります。どちらを使用しますか？
+The others aren't deleted.	もう一方は削除されません。
+Those in the Folder	フォルダー内のセーブ
+My Current Saves	現在のセーブ
 
 # Trophies, leaving the game
 The trophies you have and those to come.	獲得済みと未獲得のトロフィー。
@@ -402,6 +407,8 @@ Not Now	今はしない
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSSにはNVIDIAのファイルが必要です。NVIDIAのライセンスに同意してダウンロードしますか？
 Downloading DLSS, {} %	DLSSをダウンロード中 ({} %)
 DLSS is ready.	DLSSの準備ができました。
+The save folder isn't there.	保存先フォルダーがありません。
+Connect its drive.	ドライブを接続してください。
 {} couldn't start. Try it again at the next start?	{}を開始できませんでした。次回の起動時にもう一度試しますか？
 DLSS couldn't start. Choose it again to try it once more.	DLSSを開始できませんでした。もう一度選ぶと再試行します。
 The file can't be saved. {}	ファイルを保存できません。{}

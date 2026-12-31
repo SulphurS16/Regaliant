@@ -199,6 +199,7 @@ While Playing	Under spel
 By Hand	Manuellt
 Before an Import	Före import
 Before a Restore	Före återställning
+Before a Move	Före flytt
 Restore	Återställ
 Back Up Now	Säkerhetskopiera nu
 All saves are backed up.	Alla sparfiler är säkerhetskopierade.
@@ -212,6 +213,10 @@ The saves are there already.	Sparfilerna finns redan där.
 The saves were copied there.	Sparfilerna kopierades dit.
 The saves in that folder are used from now on.	Sparfilerna i den mappen används från och med nu.
 The saves can't be copied there.	Sparfilerna kan inte kopieras dit.
+That folder has other saves already. Which ones do you want to use?	Det finns redan andra sparfiler i mappen. Vilka vill du använda?
+The others aren't deleted.	De andra tas inte bort.
+Those in the Folder	De i mappen
+My Current Saves	Mina nuvarande
 
 # Trophies, leaving the game
 The trophies you have and those to come.	Troféerna du har och de som återstår.
@@ -402,6 +407,8 @@ Not Now	Inte nu
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS behöver en fil från NVIDIA. Vill du ladda ner den nu? Då godkänner du NVIDIAs licens.
 Downloading DLSS, {} %	Laddar ner DLSS, {} %
 DLSS is ready.	DLSS är klart.
+The save folder isn't there.	Sparmappen finns inte.
+Connect its drive.	Anslut dess enhet.
 {} couldn't start. Try it again at the next start?	{} kunde inte starta. Försöka igen vid nästa start?
 DLSS couldn't start. Choose it again to try it once more.	DLSS kunde inte starta. Välj det igen för att försöka en gång till.
 The file can't be saved. {}	Filen kan inte sparas. {}

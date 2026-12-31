@@ -9,6 +9,7 @@ pub mod display;
 pub mod exit;
 pub mod game;
 pub mod paths;
+pub mod savefolder;
 pub mod saves;
 pub mod self_file;
 pub mod settings;

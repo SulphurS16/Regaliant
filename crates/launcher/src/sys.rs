@@ -194,8 +194,24 @@ pub fn wait_for(pid: u32) -> u32 {
 pub fn game_in(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        let own = system::job_processes();
-        system::processes_in(dir).iter().any(|(pid, n)| n.eq_ignore_ascii_case(dsconfig::paths::GAME_EXE) && !own.contains(pid))
+        // (Its own work is told by the job it is in. A process that begins or ends at this very moment is there already, or still, and not in the job: until 0.3.2 the launcher took its own question about the
+        // shaders for the game behind a download, and Update had to be pressed twice. So the game is what is there for longer and never was in the job.)
+        let mut games: Option<Vec<u32>> = None;
+        for look in 0..4 {
+            if look > 0 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let mut own = system::job_processes();
+            let there = system::processes_in(dir);
+            own.extend(system::job_processes());
+            let now: Vec<u32> = there.iter().filter(|(pid, n)| n.eq_ignore_ascii_case(dsconfig::paths::GAME_EXE) && !own.contains(pid)).map(|p| p.0).collect();
+            let kept: Vec<u32> = games.map_or(now.clone(), |g| g.into_iter().filter(|p| now.contains(p)).collect());
+            if kept.is_empty() {
+                return false;
+            }
+            games = Some(kept);
+        }
+        true
     }
     #[cfg(target_os = "linux")]
     {
@@ -636,6 +652,31 @@ mod tests {
         assert!(!game_runs(std::process::id()) && !game_in(me.parent().unwrap()));
         assert!(memory() > 1 << 30 && threads() > 0 && free_space(&me).is_some_and(|f| f > 0));
         assert_eq!((local("20261224-120000").len(), local("nonsense").as_str()), (16, "nonsense"));
+    }
+
+    /// The launcher's own question to the game's program is never the game, at whatever moment it is looked for; one somebody started is.
+    #[cfg(windows)]
+    #[test]
+    fn its_own_quiet_work_is_not_the_game() {
+        let d = std::env::temp_dir().join(format!("regaliant-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join(dsconfig::paths::GAME_EXE);
+        std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("where.exe"), &exe).unwrap();
+        let quiet = |c: &mut Command| -> Child { c.arg("nothing").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()); spawn_quiet(c).unwrap() };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) { let _ = quiet(&mut Command::new(&exe)).wait(); });
+            let wrong = (0..60).filter(|_| game_in(&d)).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(wrong, 0);
+        });
+        // (One that runs for longer than the look takes.)
+        std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("ping.exe"), &exe).unwrap();
+        let mut game = Command::new(&exe).args(["-n", "5", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(game_in(&d));
+        let _ = game.kill();
+        let _ = game.wait();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

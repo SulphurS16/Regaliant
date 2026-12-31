@@ -199,6 +199,7 @@ While Playing	ระหว่างเล่น
 By Hand	สำรองเอง
 Before an Import	ก่อนนำเข้า
 Before a Restore	ก่อนกู้คืน
+Before a Move	ก่อนย้าย
 Restore	กู้คืน
 Back Up Now	สำรองข้อมูลตอนนี้
 All saves are backed up.	สำรองไฟล์เซฟทั้งหมดแล้ว
@@ -212,6 +213,10 @@ The saves are there already.	ไฟล์เซฟอยู่ที่นั่
 The saves were copied there.	คัดลอกไฟล์เซฟไปที่นั่นแล้ว
 The saves in that folder are used from now on.	จะใช้ไฟล์เซฟในโฟลเดอร์นั้นตั้งแต่ตอนนี้เป็นต้นไป
 The saves can't be copied there.	คัดลอกไฟล์เซฟไปที่นั่นไม่ได้
+That folder has other saves already. Which ones do you want to use?	โฟลเดอร์นี้มีไฟล์เซฟอื่นอยู่แล้ว ต้องการใช้ไฟล์ไหน
+The others aren't deleted.	ไฟล์อื่นจะไม่ถูกลบ
+Those in the Folder	ไฟล์ในโฟลเดอร์
+My Current Saves	ไฟล์เซฟปัจจุบัน
 
 # Trophies, leaving the game
 The trophies you have and those to come.	ถ้วยรางวัลที่ได้รับแล้วและที่ยังไม่ได้รับ
@@ -402,6 +407,8 @@ Not Now	ไม่ใช่ตอนนี้
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS ต้องใช้ไฟล์จาก NVIDIA ดาวน์โหลดเลยหรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
 Downloading DLSS, {} %	กำลังดาวน์โหลด DLSS, {} %
 DLSS is ready.	DLSS พร้อมใช้งานแล้ว
+The save folder isn't there.	ไม่พบโฟลเดอร์เซฟ
+Connect its drive.	เชื่อมต่อไดรฟ์ของโฟลเดอร์
 {} couldn't start. Try it again at the next start?	เริ่ม {} ไม่ได้ ลองอีกครั้งเมื่อเปิดเกมครั้งหน้าหรือไม่
 DLSS couldn't start. Choose it again to try it once more.	เริ่ม DLSS ไม่ได้ เลือกอีกครั้งเพื่อลองใหม่
 The file can't be saved. {}	บันทึกไฟล์ไม่ได้ {}

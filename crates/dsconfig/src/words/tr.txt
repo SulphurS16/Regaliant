@@ -199,6 +199,7 @@ While Playing	Oynarken
 By Hand	Elle
 Before an Import	İçe Aktarmadan Önce
 Before a Restore	Geri Yüklemeden Önce
+Before a Move	Taşımadan Önce
 Restore	Geri Yükle
 Back Up Now	Şimdi Yedekle
 All saves are backed up.	Tüm kayıtlar yedeklendi.
@@ -212,6 +213,10 @@ The saves are there already.	Kayıtlar zaten orada.
 The saves were copied there.	Kayıtlar oraya kopyalandı.
 The saves in that folder are used from now on.	Artık o klasördeki kayıtlar kullanılıyor.
 The saves can't be copied there.	Kayıtlar oraya kopyalanamıyor.
+That folder has other saves already. Which ones do you want to use?	O klasörde zaten başka kayıtlar var. Hangilerini kullanmak istiyorsun?
+The others aren't deleted.	Diğerleri silinmez.
+Those in the Folder	Klasördekiler
+My Current Saves	Şu Anki Kayıtlarım
 
 # Trophies, leaving the game
 The trophies you have and those to come.	Kazandığın kupalar ve sırada bekleyenler.
@@ -402,6 +407,8 @@ Not Now	Şimdi Değil
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS için NVIDIA'dan bir dosya gerekiyor. İndirilsin mi? İndirerek NVIDIA lisansını kabul edersin.
 Downloading DLSS, {} %	DLSS indiriliyor, %{}
 DLSS is ready.	DLSS hazır.
+The save folder isn't there.	Kayıt klasörü yok.
+Connect its drive.	Sürücüsünü bağla.
 {} couldn't start. Try it again at the next start?	{} başlatılamadı. Oyunun bir sonraki açılışında yeniden denensin mi?
 DLSS couldn't start. Choose it again to try it once more.	DLSS başlatılamadı. Yeniden denemek için tekrar seç.
 The file can't be saved. {}	Dosya kaydedilemedi. {}
