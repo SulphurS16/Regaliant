@@ -4,7 +4,8 @@
 
 - Nobody has played the port from start to finish. Every area was reached by shortcuts and looked at for some minutes, and so were the bosses.
 - AMD and Intel graphics cards have not been tested with this version. On some AMD cards earlier versions drew a black sky or black shadows (issue #68).
-- The crashes on RX 5000, 6000 and 9070 cards and on the RTX 5060 Ti with 8 GB should be gone since 0.3.2, but nobody could try it on such a card yet.
+- RX 9070 cards can still crash, so far in 1-1 (issue #88). The cause isn't found yet.
+- An RX 6800 XT and an RTX 5060 Ti with 8 GB run well since 0.3.2, as players say. Other RX 5000 and 6000 cards should too.
 - Intel's built-in graphics from before Arc, such as UHD and Iris Xe, can't run the port yet. A newer driver doesn't help.
 - GTX 10 series cards have not been tested. Earlier versions could stop there at the start (issue #66).
 - With a 4 GB graphics card the game can stutter in large places, even at 1920x1080 with an upscaler.

@@ -32,7 +32,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - Low latency of the port's own, NVIDIA Reflex and AMD Anti-Lag 2.
 - 5.1 and 7.1 sound, and the game's 3D sound on headphones.
 - Trophies as achievements with a pop-up and a list.
-- Automatic backups of your saves, and import of decrypted PS5 saves.
+- Automatic backups of your saves in a folder of your choice, and import of decrypted PS5 saves.
 - All of the game's languages for texts, subtitles and voices, whatever region your copy is from. The port's own menus and launcher speak 22.
 - The game can also be one .zar archive that takes a third less room. The launcher makes one from your game folder.
 - A launcher that checks your game, prepares it for your graphics card and updates the port when you choose.

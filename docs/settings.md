@@ -29,11 +29,12 @@ HDR, Motion Blur, Film Grain and the volumes are on the game's own pages.
 ## Saves
 
 - Settings, saves and their backups are in `%APPDATA%\Regaliant`.
+- **Save Folder** in the launcher puts the saves and their backups into any folder you like, on another drive too. Your saves go along when you change it, and none is deleted.
 - Every save has backups. **Restore** on the launcher's page **Saves** puts one back.
 - **Import PS5 Saves** takes decrypted saves from a PS5 or from another program. What it replaces is backed up.
 
 ## Add-ons
 
-For the pre-order and Digital Deluxe items, put your own add-on packages into a folder named `Add-ons` in `%APPDATA%\Regaliant`. The game finds them at its next start and puts the items into Stockpile Thomas's storage. The Digital Deluxe items only come with a character made after that.
+For the pre-order and Digital Deluxe items, put your own add-on packages into a folder named `Add-ons` in `%APPDATA%\Regaliant`, or into your game folder. The game finds them at its next start and puts the items into Stockpile Thomas's storage. The Digital Deluxe items only come with a character made after that.
 
 NVIDIA, DLSS and Reflex are trademarks of NVIDIA Corporation. AMD, FSR and Anti-Lag are trademarks of Advanced Micro Devices, Inc. Intel and XeSS are trademarks of Intel Corporation.
