@@ -437,11 +437,26 @@ impl Builder {
                         let of = |m: u32| d.marked(m).unwrap_or_else(|| if m == 0 { "nothing".into() } else { format!("command {} of piece ..{:#x}, not of this submission", m & 0xF_FFFF, m >> 20) });
                         s += &format!("\n    its {q:?} queue: done with submission {done}, came to {}; through with {}", of(came), of(through));
                     }
-                    for (k, d) in l.iter().enumerate() {
-                        s += &format!("\n    {k}: {d}");
-                    }
-                    if n > 48 {
-                        s += &format!("\n    ({} more)", n - 48);
+                    // (Those around the last one the card got through, where that is known: what stopped it is among the next few. Until 2026-12-31 the first 48 were told all the same, of some 2,000.)
+                    let here = gpu.came_to().into_iter().find(|x| x.0 == d.queue).and_then(|x| d.around(x.2, 4, 72)).filter(|x| !x.0.is_empty());
+                    match &here {
+                        Some((l, programs)) => {
+                            l.iter().for_each(|(k, d)| s += &format!("\n    {k}: {d}"));
+                            // (By name too: where a program lies is another place in every session.)
+                            let named = |a: u64| {
+                                let mut w = vec![0; h.readable_dwords(a).min(crate::programs::MOST_DWORDS)];
+                                h.read(a, &mut w);
+                                let end = rdna::decode_program(&w).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(0);
+                                format!("{a:#x} {:016x}", (crate::programs::digest_of(&w[..end.min(w.len())]) >> 64) as u64)
+                            };
+                            s += &format!("\n    these programs: {}", programs.iter().map(|&a| named(a)).collect::<Vec<_>>().join(", "));
+                        }
+                        None => {
+                            l.iter().enumerate().for_each(|(k, d)| s += &format!("\n    {k}: {d}"));
+                            if n > 48 {
+                                s += &format!("\n    ({} more)", n - 48);
+                            }
+                        }
                     }
                     // SAFETY: the record's buffer is mapped and lives as long as the builder; the card may write it.
                     let r: Vec<u32> = (0..rdna::translate::WATCHDOG_DWORDS as usize).map(|k| unsafe { std::ptr::read_volatile((record as *const u32).add(k)) }).collect();
@@ -451,6 +466,7 @@ impl Builder {
                     h.say(2, &s);
                 };
                 let (mut told, mut stood) = (0, 0);
+                let mut asked = std::env::var("AGC_TELL").ok().and_then(|v| v.trim().parse::<u64>().ok());
                 let later = std::env::var("AGC_LATE").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|us| {
                     let (tx, rx) = mpsc::channel::<(std::time::Instant, Vec<u64>)>();
                     let share = share.clone();
@@ -463,6 +479,11 @@ impl Builder {
                     tx
                 });
                 while let Ok(d) = done_rx.recv() {
+                    // (`AGC_TELL=<n>`, tests: what would be said if the card were lost now, once, in the first submission of the drawing queue from the nth on that isn't over yet.)
+                    if asked.is_some_and(|n| d.queue == Side::Main && d.submission >= n && !gpu.done_within(d.queue, d.submission, 0)) {
+                        asked = None;
+                        tell(&d, "is asked");
+                    }
                     // (**A card that stands still says where before the system takes it away**, which it does after two seconds or ten and then nobody can ask it any more: 2026-12-26.)
                     if stood < 4 && !gpu.done_within(d.queue, d.submission, STANDS) {
                         stood += 1;

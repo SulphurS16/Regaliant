@@ -87,6 +87,7 @@ pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
             let (reflex, anti_lag) = crate::latency::offers();
             table::offered(table::low_latency(reflex, anti_lag), at)
         }
+        Kind::Choice(l, _) if d.id == "SaveFolder" => saves::offered(l),
         Kind::Choice(l, at) => table::offered(l, now.unwrap_or(at)),
         Kind::Share(l, at) => table::shares(l, now.map_or(at as f32 / 100.0, f32::from_bits)).into_iter().map(|(v, n)| (v.to_bits(), n)).collect(),
         Kind::Upscaling => upscalers().iter().map(|(c, n)| (*c, n.to_string())).collect(),
@@ -298,6 +299,7 @@ pub fn apply() {
     for (k, name) in ["sunShadowCascadeDistance0", "sunShadowCascadeDistance1", "sunShadowCascadeDistance2", "sunShadowCascadeDistance3", "sunShadowMaxDistance"].into_iter().enumerate() {
         convar::want_scaled(name, reach.filter(|r| *r < 1.0 || k >= 3));
     }
+    crate::dispmode::SUN_REACH.store(reach.unwrap_or(1.0).max(1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
     crate::dispmode::SHADOWS.store(SHADOW_SIZES.get(get("ShadowQuality").unwrap_or(0) as usize).copied().unwrap_or(1024), std::sync::atomic::Ordering::Relaxed);
     // Detail Distance: the picture's height by which the title picks how detailed a model is and how small a thing may be to be drawn at all: 1080 lines on the PS5, however large it draws.
     convar::want("r_forceViewportHeightForPixelSizeCalc", get("DetailDistance").filter(|p| *p != 100).map(|p| 1080 * p / 100));
@@ -484,6 +486,10 @@ pub fn hdr_allowed() -> bool {
     !SAFE.load(std::sync::atomic::Ordering::Relaxed)
 }
 static SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This start is the launcher's safe mode: every setting as it comes, but for the window's.
+pub fn safe() -> bool {
+    SAFE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How large the interface is drawn (1.0: the original's): Menu Size while a menu is open or on its way, else HUD Size.
 pub fn ui_size() -> f32 {
@@ -752,13 +758,16 @@ fn other_canvas() -> Option<(f32, f32)> {
     (!(0.99..=1.01).contains(&(c.0 / c.1 / (16.0 / 9.0)))).then_some(c)
 }
 
+/// The black screen between two screens (`wide::fade`).
+const FADE: &str = "/app0/cp11demonssouls/dvdroot/menu/fade.drb";
+
 fn ui_file(guest: &str) -> bool {
     guest.starts_with("/app0/ui/scripts/") && guest.ends_with(".cgpr")
 }
 
 /// Whether the port extends this guest path (a cheap test: every file lookup asks).
 fn extends(guest: &str) -> bool {
-    guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && other_canvas().is_some())
+    guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || ((ui_file(guest) || guest == FADE) && other_canvas().is_some())
 }
 
 static GENERATED: Mutex<Option<HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
@@ -797,7 +806,7 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
             prompts::extend_global(&orig)
         } else if ICON_FILES.contains(&guest) {
             prompts::extend_icons(&orig)
-        } else if ui_file(guest) {
+        } else if ui_file(guest) || guest == FADE {
             Ok(orig)
         } else {
             Ok(text(&orig, language_of(guest)))
@@ -812,6 +821,16 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
             }
             Err(e) => {
                 crate::warn!("wide screen: {guest} not adapted: {e}");
+                Ok(d)
+            }
+        },
+        (Ok(d), Some(k)) if guest == FADE => match wide::fade(&d, k) {
+            Ok(out) => {
+                crate::info!("wide screen: {guest}: the black screen between two screens is as large as the picture");
+                Ok(out)
+            }
+            Err(e) => {
+                crate::warn!("wide screen: {guest} not fitted: {e}");
                 Ok(d)
             }
         },

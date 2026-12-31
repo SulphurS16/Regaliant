@@ -802,6 +802,27 @@ impl Done {
         format!("{} {} {} {} {}x{} {}", n[0], n[1], n[2], n[3], size.0, size.1, did.first().map_or(String::new(), |d| d.said(states)))
     }
 
+    /// The commands around the one a mark stands for, in words, if it is one of these: `before` of them, itself, `after` more, each with its place among all this holds; and their programs.
+    pub fn around(&self, mark: u32, before: usize, after: usize) -> Option<(Vec<(usize, String)>, Vec<u64>)> {
+        let k = self.pieces.iter().position(|&p| p as u32 & 0xFFF == mark >> 20)?;
+        let at = self.did[..k.min(self.did.len())].iter().map(|d| d.0.len()).sum::<usize>() + (mark & 0xF_FFFF) as usize;
+        let mut programs = Vec::new();
+        let l = self.did.iter().flat_map(|(d, s)| d.iter().map(move |d| (d, s))).enumerate().skip(at.saturating_sub(before)).take(at.min(before) + 1 + after);
+        let l = l.map(|(n, (d, s))| {
+            let of = match *d {
+                Did::Dispatch { program, .. } | Did::Indirect { program } => [program, 0],
+                Did::Draw { vs, ps, .. } => [vs, ps],
+                _ => [0; 2],
+            };
+            programs.extend(of.into_iter().filter(|&a| a != 0));
+            (n, d.said(s))
+        });
+        let l = l.collect();
+        programs.sort_unstable();
+        programs.dedup();
+        Some((l, programs))
+    }
+
     /// What it holds in words, `most` commands from its end (`last`) or its beginning.
     pub fn said(&self, most: usize, last: bool) -> (usize, Vec<String>) {
         let all = self.did.iter().map(|d| d.0.len()).sum();
@@ -3426,6 +3447,9 @@ impl Recorder {
                 count
             }
         };
+        if r.depth.is_some() {
+            c.drawn(mark(self.recording, self.did.len()));
+        }
         self.tally.drawn += indirect.as_ref().map_or(1, |x| x.most as u64);
         if r.g.rect {
             self.count("(rect-list draws drawn)");

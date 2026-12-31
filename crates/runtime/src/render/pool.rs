@@ -5,7 +5,7 @@
 //! PC's card has memory of its own, often less than that, shared with other programs, and the system says at any time how much of it a program may have. So the
 //! budget is what that leaves for textures: the engine itself then keeps the ones that matter, instead of every one losing its largest level (as the renderer before did).
 //!
-//! Texture Detail: Automatic is this, Full leaves the engine its own 8 GiB, Reduced is at most `REDUCED`.
+//! Texture Detail: Automatic is this, Full leaves the engine its own 8 GiB as far as the card has them (`whole`), Reduced is at most `REDUCED`.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
@@ -52,6 +52,12 @@ fn share(held: u64, used: u64, budget: u64) -> u64 {
     left(budget * 16 / 100).max(left((budget / 12).max(384)).min(NEEDED)).clamp(LEAST, FULL)
 }
 
+/// The same with Texture Detail at Full: the engine's own 8 GiB, or all the rest leaves but the smaller part. (Until 0.3.2 it was 8 GiB on every card. One with 8 GB in all, or 12 at 4K, was filled far beyond what it has: the
+/// system moves memory to and fro then, and the game crawls. It gets worse wherever more is needed for a while, as in the menus, whose pages take some 700 MiB more at 4K.)
+fn whole(held: u64, used: u64, budget: u64) -> u64 {
+    budget.saturating_sub((budget / 12).max(384)).saturating_sub(used.saturating_sub(held)).clamp(LEAST, FULL)
+}
+
 /// The next budget after `now`, where `want` would be right: less at once, more only where it is worth the engine's trouble.
 fn next(now: u64, want: u64) -> u64 {
     let far = want + 64 < now || want >= now + 256 || want == FULL;
@@ -61,22 +67,17 @@ fn next(now: u64, want: u64) -> u64 {
 fn look(at_once: bool) {
     let option = CHOICE.load(Relaxed);
     let now = GIVEN.load(Relaxed);
-    let want = match option {
-        1 => FULL,
-        _ => {
-            let most = if option == 2 { REDUCED } else { FULL };
-            // (What rests goes to the next textures: it is none that others have.)
-            let seen = super::gpu().and_then(|g| g.memory_share().map(|(used, may)| (used.saturating_sub(g.memory_resting()), may))).zip(held());
-            match seen {
-                Some(((used, budget), held)) => {
-                    let v = [held, used, budget].map(|b| b / MIB);
-                    SEEN.iter().zip(v).for_each(|(s, v)| s.store(v, Relaxed));
-                    share(v[0], v[1], v[2]).min(most)
-                }
-                // (The device doesn't say: by its size, a third of it for everything else.)
-                None => super::gpu().map_or(FULL, |g| g.caps.video_memory / MIB * 2 / 3).clamp(LEAST, most),
-            }
+    let most = if option == 2 { REDUCED } else { FULL };
+    // (What rests goes to the next textures: it is none that others have.)
+    let seen = super::gpu().and_then(|g| g.memory_share().map(|(used, may)| (used.saturating_sub(g.memory_resting()), may))).zip(held());
+    let want = match seen {
+        Some(((used, budget), held)) => {
+            let v = [held, used, budget].map(|b| b / MIB);
+            SEEN.iter().zip(v).for_each(|(s, v)| s.store(v, Relaxed));
+            (if option == 1 { whole } else { share })(v[0], v[1], v[2]).min(most)
         }
+        // (The device doesn't say: by its size, a third of it for everything else.)
+        None => super::gpu().map_or(FULL, |g| g.caps.video_memory / MIB * 2 / 3).clamp(LEAST, most),
     };
     let n = if now == 0 || at_once { want } else { next(now, want) };
     if n != now {
@@ -148,6 +149,8 @@ mod tests {
         assert_eq!(share(5000, 10000, 7200), NEEDED);
         // (One of 6 GB: as much as the rest leaves with the smaller part free.)
         assert_eq!(share(1500, 5500, 5700), 5700 - 475 - 4000);
+        // (All of it with Texture Detail at Full, where the card has it; else what there is, never more.)
+        assert_eq!((whole(5000, 9000, 22000), whole(5000, 9000, 7200), whole(5000, 11000, 11000)), (FULL, 7200 - 600 - 4000, 11000 - 916 - 6000));
         // (Nothing left: the least.)
         assert_eq!(share(1000, 5000, 4000), LEAST);
     }

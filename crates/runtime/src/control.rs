@@ -144,6 +144,35 @@ pub fn poll(path: &Path, offset: &mut u64) {
                     _ => Err("usage: turntest <x> <ms 2000..60000> [name]".into()),
                 }
             }
+            // Tests: `shadowedges <0|1>`: the shadows' soft edges by the size of the sun's maps, or as wide as on the PS5 (`dispmode::hook_shadow_edges`).
+            "shadowedges" => {
+                dispmode::OWN_EDGES.store(parts.next() != Some("0"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            // Tests: `lamps <0|1>`: the lamps picked by Detail Distance's height, or by the PS5's (`dispmode::hook_lamps`).
+            // (`lamps`: how many of the 16 maps for their shadows views used since the last time.)
+            "lamps" => {
+                info!("lamps: views by the shadow maps they used: {}", dispmode::lamps_used());
+                if let Some(v) = parts.next() {
+                    dispmode::OWN_LAMPS.store(v != "0", std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            // Tests: `sunreach <times>`: how far things throw shadows into the sun's maps (`dispmode::SUN_REACH`; 1: as until 0.3.2).
+            "sunreach" => {
+                dispmode::SUN_REACH.store(parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            // Tests: `crisp <amount>`: how much an upscaler's picture is sharpened (`render::upscale::CRISP`).
+            "crisp" => {
+                render::upscale::test_crisp(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+                Ok(())
+            }
+            // Tests: `ownshift <0|1>`: the pictures between two frames shifted as their frame is, or each by a point of its own (`render::between`).
+            "ownshift" => {
+                render::between::OWN_SHIFT.store(parts.next() != Some("0"), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "upjit" => {
                 // Tests: `upjit <x> <y> <frames>` (1 1 0: as it is), `render::upscale::test_jitter`.
                 let v: Vec<f32> = parts.by_ref().filter_map(|x| x.parse().ok()).collect();

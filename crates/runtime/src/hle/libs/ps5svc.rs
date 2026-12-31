@@ -136,10 +136,13 @@ fn addon_labels() -> &'static Vec<String> {
             });
             found.extend(s.labels.into_iter().map(|(l, _)| l));
         }
-        // (And beside the game, where a dump of an add-on lies next to the game's own and its update's: by the names there and by what a folder's version card says.)
-        if let Some(near) = crate::game::source().path().parent().filter(|p| !p.as_os_str().is_empty() && p.is_dir()) {
+        // (And beside the game, where a dump of an add-on lies next to the game's own and its update's, and in the game's folder itself, where players copied theirs: issue #92. By the names there and by what a
+        // folder's version card says.)
+        let game = crate::game::source().path();
+        for (near, how) in [(game.parent(), "beside the game"), (Some(game), "in the game's folder")] {
+            let Some(near) = near.filter(|p| !p.as_os_str().is_empty() && p.is_dir()) else { continue };
             let l = near_the_game(near);
-            places.push(format!("{} ({})", near.display(), if l.is_empty() { "none beside the game".to_string() } else { l.join(", ") }));
+            places.push(format!("{} ({})", near.display(), if l.is_empty() { format!("none {how}") } else { l.join(", ") }));
             found.extend(l);
         }
         found.sort();
@@ -156,15 +159,23 @@ fn addon_labels() -> &'static Vec<String> {
     })
 }
 
-/// The game's own two labels among what lies in the folder the game lies in: in the names of files and folders, and in the version cards of folders, two levels down.
+/// The game's own two labels among what lies in the folder the game lies in, or in the game's: in the names of files and folders, in packages, and in the version cards of folders, two levels down.
 fn near_the_game(dir: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
+    /// A folder with more in it isn't one players put add-ons into (the game's own have hundreds of others): its names are enough.
+    const MANY: usize = 40;
+    let mut out: Vec<String> = Vec::new();
     let mut look = |d: &std::path::Path, deeper: &mut Vec<std::path::PathBuf>| {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten().take(1000) {
-            out.extend(addon_label(&e.file_name().to_string_lossy()));
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+        let all: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().take(1000).collect();
+        for e in &all {
+            let name = e.file_name().to_string_lossy().to_ascii_uppercase();
+            out.extend(TITLE_ADDONS.iter().filter(|l| name.contains(*l)).map(|l| l.to_string()));
+            let folder = e.file_type().is_ok_and(|t| t.is_dir());
+            if folder && all.len() <= MANY {
                 let card = e.path().join("sce_sys").join("param.json");
                 if card.is_file() { out.extend(labels_in(&card)) } else { deeper.push(e.path()) }
+            } else if !folder && (name.ends_with(".PKG") || name.starts_with("PARAM") && name.ends_with(".JSON")) {
+                // (Windows keeps a second version card beside the game's as `param (2).json`.)
+                out.extend(labels_in(&e.path()));
             }
         }
     };
@@ -603,7 +614,7 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{addon_label, labels_in_bytes};
+    use super::{addon_label, labels_in_bytes, near_the_game};
 
     /// Add-on labels from package names as players have them (2026-11-24: the pre-order GIFT1
     /// and GIFT2 packages, as a .pkg file or the folders unpacked from it).
@@ -628,6 +639,33 @@ mod tests {
 
     /// Add-on labels inside files of any name (2026-11-24: a package renamed, an unpacked
     /// folder's param.json).
+    #[test]
+    fn addons_beside_the_game_and_in_its_folder() {
+        let top = std::env::temp_dir().join(format!("regaliant-addons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let put = |p: &str, text: &str| {
+            let p = top.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let card = |label: &str| format!(r#"{{"contentId":"EP9000-PPSA01341_00-{label}"}}"#);
+        let (one, two) = ("DEMONSSOULSGIFT1", "DEMONSSOULSGIFT2");
+        put("game/sce_sys/param.json", &card("DEMONSSOULS00000"));
+        put("game/levels/a.bin", "");
+        assert!(near_the_game(&top).is_empty() && near_the_game(&top.join("game")).is_empty());
+        // Copied into the game's folder: under its own name, under another one, in a folder for them, as a package, and its version card beside the game's.
+        for (n, at) in [(1, format!("game/EP9000-PPSA01341_00-{one}/sce_sys/icon0.png")), (2, format!("game/{}/x", two.to_lowercase())), (1, "game/Pre-order/sce_sys/param.json".into()), (2, "game/DLC/Deluxe/sce_sys/param.json".into()), (1, "game/dlc.pkg".into()), (2, "game/sce_sys/param (2).json".into())] {
+            let l = if n == 1 { one } else { two };
+            put(&at, &card(l));
+            assert_eq!(near_the_game(&top.join("game")), [l], "{at}");
+            let first = top.join(at.split('/').take(if at.starts_with("game/sce_sys") { 3 } else { 2 }).collect::<Vec<_>>().join("/"));
+            if first.is_dir() { std::fs::remove_dir_all(&first).unwrap() } else { std::fs::remove_file(&first).unwrap() }
+        }
+        put(&format!("EP9000-PPSA01341_00-{two}/data"), "");
+        assert_eq!(near_the_game(&top), [two]);
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     #[test]
     fn addon_labels_inside_files() {
         let json = br#"{"contentId":"EP9000-PPSA01341_00-DEMONSSOULSGIFT2","titleId":"PPSA01341"}"#;

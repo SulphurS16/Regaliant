@@ -3,7 +3,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_image_load_formatted : require
 // The upscaler's picture where the frame's next passes read the game's own anti-aliased one: exposed as they want it, with what the
-// game's step left in the alpha (at the nearest of its points where the picture is larger).
+// game's step left in the alpha (at the nearest of its points where the picture is larger). And as crisp as the game's own: its step
+// sharpens what it makes, an upscaler gives a plain picture, which looked blurred beside it.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D images[];
 layout(set = 0, binding = 1) uniform writeonly image2D stores[];
@@ -11,12 +12,33 @@ layout(push_constant) uniform Constants {
     uvec2 size;          // of the picture
     vec2 scale;          // one of its points in the step's
     uint from, step_, to, exposure;
+    float crisp;         // how far a point moves away from its neighbours (0: not at all)
 };
+// Between 0 and 1, so that a bright point doesn't outweigh all around it, and back.
+vec3 squeezed(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+vec3 opened(vec3 c) {
+    return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4);
+}
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, ivec2(size)))) return;
     float e = texelFetch(images[exposure], ivec2(0), 0).r;
     vec3 c = texelFetch(images[from], p, 0).rgb * e;
+    if (crisp > 0.0) {
+        // Away from the mean of the four beside it, within what the five reach: no edge gets a rim.
+        const ivec2 AT[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        vec3 m = squeezed(c), lo = m, hi = m, sum = vec3(0.0);
+        for (int i = 0; i < 4; i++) {
+            vec3 n = squeezed(texelFetch(images[from], clamp(p + AT[i], ivec2(0), ivec2(size) - 1), 0).rgb * e);
+            sum += n;
+            lo = min(lo, n);
+            hi = max(hi, n);
+        }
+        c = opened(clamp(m + crisp * (m - sum * 0.25), lo, hi));
+    }
     float a = texelFetch(images[step_], ivec2((vec2(p) + 0.5) * scale), 0).a;
     imageStore(stores[to], p, vec4(max(c, vec3(0.0)), a));
 }

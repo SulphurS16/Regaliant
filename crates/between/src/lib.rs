@@ -35,6 +35,8 @@ pub const DWORDS: usize = 796;
 /// The times in it: now, and in the frame before (what sways by the time is worked out for both).
 pub const TIME: usize = 0x300 / 4;
 pub const TIME_BEFORE: usize = 0x304 / 4;
+/// How far the picture is shifted for the anti-aliasing.
+pub const SHIFT: usize = 0x1c0 / 4;
 
 /// Three rows of four: a turn and a way.
 pub type Rows = [[f32; 4]; 3];
@@ -154,6 +156,25 @@ pub fn zoom_rows(rows: &mut [f32], wider: f32) {
         let k = (0..3).map(|c| rows[4 * r + c] * ahead[c]).sum::<f32>() / long;
         for c in 0..4 {
             rows[4 * r + c] = (rows[4 * r + c] - k * ahead[c]) / wider + k * ahead[c];
+        }
+    }
+}
+
+/// Rows from the world through the view that have the shift for the anti-aliasing in them, `was`, shifted `by` as much more: the picture's own first two, or as a texture is read, where the shift counts half and up is
+/// down. Rows without it stay.
+pub fn shift_rows(rows: &mut [f32], was: [f32; 2], by: [f32; 2]) {
+    if rows.len() < 16 {
+        return;
+    }
+    let ahead: [f32; 4] = std::array::from_fn(|c| rows[12 + c]);
+    let long = ahead[..3].iter().map(|x| x * x).sum::<f32>().max(1e-12);
+    for r in 0..2 {
+        let k = (0..3).map(|c| rows[4 * r + c] * ahead[c]).sum::<f32>() / long;
+        let read = [0.5, -0.5][r];
+        // (A shift next to nothing can't be told from none, and matters as little.)
+        let more = if was[r].abs() < 4e-5 { 0.0 } else if (k - was[r]).abs() < 2e-5 { by[r] } else if (k - 0.5 - read * was[r]).abs() < 2e-5 { read * by[r] } else { 0.0 };
+        for c in 0..4 {
+            rows[4 * r + c] += more * ahead[c];
         }
     }
 }
@@ -1050,6 +1071,24 @@ mod tests {
             assert!(m.iter().zip(of(&b)).all(|(x, y)| (x - y).abs() < 2e-4 * y.abs().max(1.0)), "{m:?}");
         }
         assert!(!from_the_world(&[0.0; 16], &a) && !from_the_world(&[1.0; 16], &a));
+    }
+
+    #[test]
+    fn another_shift_for_the_anti_aliasing() {
+        let (a, b) = (camera_at([-206.4, 0.7, -98.6], 30.0, 5.0), camera_at([-206.3, 0.7, -98.4], 32.0, 4.0));
+        let (was, by) = ([0.0003, -0.0002], [-0.0005, 0.0004]);
+        // The picture's own, as a texture is read, and one that never had it.
+        let own = |s: [f64; 2]| -> Whole { [[1.4, 0.0, s[0], 0.0], [0.0, 2.5, s[1], 0.0], [0.0, 0.0, 0.0, 0.1], [0.0, 0.0, 1.0, 0.0]] };
+        let read = |s: [f64; 2]| -> Whole { [[0.7, 0.0, 0.5 + 0.5 * s[0], 0.0], [0.0, -1.25, 0.5 - 0.5 * s[1], 0.0], [0.0, 0.0, 0.0, 0.1], [0.0, 0.0, 1.0, 0.0]] };
+        let f = |s: [f32; 2]| [s[0] as f64, s[1] as f64];
+        let now = [was[0] + by[0], was[1] + by[1]];
+        let of = |x: &Whole, c: &Rows| -> Vec<f32> { times(x, &turned_back(&whole(c))).iter().flatten().map(|x| *x as f32).collect() };
+        for (x, y) in [(own(f(was)), own(f(now))), (read(f(was)), read(f(now))), (own([0.0; 2]), own([0.0; 2])), (read([0.0; 2]), read([0.0; 2]))] {
+            let mut m = of(&x, &a);
+            from_the_world_anew(&mut m, &a, &b);
+            shift_rows(&mut m, was, by);
+            assert!(m.iter().zip(of(&y, &b)).all(|(x, y)| (x - y).abs() < 3e-5 * y.abs().max(1.0)), "{m:?} {:?}", of(&y, &b));
+        }
     }
 
     #[test]

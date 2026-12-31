@@ -585,6 +585,8 @@ impl Gpu {
                 lanes_seen: vendor == 0x10DE && (0x1E00..0x2B80).contains(&device) && !without("lanes"),
                 // (`GPU_WITH=<name>[+<name>...]`: tried on another card.)
                 passes_clear: vendor == 0x1002 || with("passes_clear"),
+                // (By their numbers: 0x755x the RX 9070s, 0x759x the RX 9060s.)
+                ends_draws: (vendor == 0x1002 && (0x7550..0x75A0).contains(&device) && !without("ends_draws") || with("ends_draws")) && dhas(ash::amd::buffer_marker::NAME),
                 across: vendor == 0x10de && !without("across"),
                 // (Its newer drivers, for the RX 7000 and later, say LLPC there.)
                 one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || with("one_step"),
@@ -817,6 +819,7 @@ impl Gpu {
             }
             diary::ON.store(diary && matches!(fault::MARKS.load(Relaxed), 1 | 2), Relaxed);
             let mark = match fault::MARKS.load(Relaxed) {
+                0 if caps.ends_draws => Some((1, ash::amd::buffer_marker::NAME)),
                 0 => None,
                 2 => Some((2, ash::nv::device_diagnostic_checkpoints::NAME)),
                 _ => Some((1, ash::amd::buffer_marker::NAME)),
@@ -853,7 +856,7 @@ impl Gpu {
             if let Some((n, bytes)) = binaries.as_ref().map(|b| b.held()).or(apart.as_ref().map(|b| b.held())) {
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
             }
-            let fault = fault::Fault::new(&instance, &dev, faults, marks);
+            let fault = fault::Fault::new(&instance, &dev, faults, marks, caps.ends_draws);
             let timeline = || {
                 let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
                 err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))

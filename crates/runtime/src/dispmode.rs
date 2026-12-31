@@ -555,6 +555,100 @@ fn shadow_maps(at: u64) {
     SHADOWS_MADE.store(n, Ordering::Relaxed);
 }
 
+/// eboot+0x9e26ee, as the sun's shadows go into a view's block: how large their maps are (eax), by which every program that reads a shadow makes its soft edge as wide as it is meant. **The lamps' programs go by the same number**, and
+/// their own maps have the title's 1024 points a side whatever Shadow Quality says. With Max their edges were a quarter as soft until 0.3.2, so that every step of their maps showed (issue #91), with Low twice as soft. The title's
+/// own number is right for all of them: the sun's edges are as wide as on the PS5 too, out of finer maps.
+pub extern "sysv64" fn hook_shadow_edges(regs: *const u64, _arg: u32) {
+    // SAFETY: the registers the trampoline has put down and takes back afterwards.
+    unsafe {
+        let rax = regs as *mut u64;
+        if OWN_EDGES.load(Ordering::Relaxed) && rax.read() as u32 == SHADOWS_MADE.load(Ordering::Relaxed) {
+            rax.write(1024);
+        }
+    }
+}
+/// How many times as far as on the PS5 the sun's shadows go (a float's bits): Shadow Distance above 100 %.
+///
+/// Whether a thing throws one goes by two sizes, and neither knew of the setting (issue #91):
+/// - its size in the map. The last map is as many times as wide, so a thing was as many times as small in it: at 300 % things lost shadows they have at 100 %, from where the third map ends. It counts as large as in the PS5's
+///   map now (`last_map_code` for the models, `static_map_code` for the world that stands).
+/// - its size on the screen: whatever is too small there fades out, and its shadow with it, close by as well and while only the shadow is in sight. The models' shadows go on for as many times as far now (`shadow_fade_code`,
+///   `shadow_faded_code`). The standing world's still go with the things: its program works both out at once.
+pub static SUN_REACH: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// Before eboot+0xab4ab9, `vcmpltss xmm0,xmm0,xmm3`: xmm0 a model's size in the last map, xmm3 what it needs for a shadow.
+pub fn last_map_code(_: u64) -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    crate::bodies::with(&SUN_REACH, |a| a.vmulss(xmm0, xmm0, dword_ptr(rax)))
+}
+/// Before eboot+0xa1f6bd, `vmovss [rbp-144h],xmm1`: the last map's width, on its way to the program that goes through the standing world.
+pub fn static_map_code(_: u64) -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    crate::bodies::with(&SUN_REACH, |a| a.vdivss(xmm1, xmm1, dword_ptr(rax)))
+}
+/// Before eboot+0xab4a0f, `vsqrtss xmm1,xmm3,xmm3`: xmm4 how far away a model is large enough on the screen, xmm3 the square of how far away it is, xmm6 the way it fades over. The same for its shadows into xmm15, which
+/// nothing in that function uses.
+pub fn shadow_fade_code(_: u64) -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    crate::bodies::with(&SUN_REACH, |a| {
+        a.vmulss(xmm15, xmm4, dword_ptr(rax))?;
+        a.vsqrtss(xmm14, xmm3, xmm3)?;
+        a.vsubss(xmm15, xmm14, xmm15)?;
+        a.vdivss(xmm15, xmm15, xmm6)
+    })
+}
+/// Before eboot+0xab4a42, where the model's own fade (xmm1) is put away and goes on into its four shadows (xmm4: 1).
+pub fn shadow_faded_code(_: u64) -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    crate::bodies::with(&SUN_REACH, |a| {
+        a.vxorps(xmm14, xmm14, xmm14)?;
+        a.vmaxss(xmm15, xmm15, xmm14)?;
+        a.vminss(xmm15, xmm15, xmm4)?;
+        a.vsubss(xmm1, xmm4, xmm15)
+    })
+}
+
+/// (Off by the control command `shadowedges 0`: as until 0.3.2, to compare within one run.)
+pub static OWN_EDGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// eboot+0xaaec0c, where the engine picks the lamps of a view (rdi): rdx the view's numbers, at +0x14 of them how many pixels a thing as large as it is far away has. **A lamp goes by its size in pixels too**: small ones fade out, and
+/// those above a size get shadows, for no more than 16 maps a frame, in the order they come in. Detail Distance is the height those pixels are counted by. Above 100 % many more lamps got shadows, the 16 ran out, and which
+/// lamps shone through walls changed as the view turned (issue #91). So above it the lamps keep the PS5's height. (Below, a lamp still goes as early as it did: fewer of them for a weak PC.)
+pub extern "sysv64" fn hook_lamps(regs: *const u64, _arg: u32) {
+    const OWN_HEIGHT: i32 = 1080;
+    // (Several views' lamps may be picked at once: each has a place of its own for the moment until the instruction behind this one has read it.)
+    static NUMBERS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // (How many of those maps the view's last frame used.)
+    // SAFETY: the view's constants, which the function around this place fills.
+    unsafe {
+        let constants = *((*regs.add(7) + 0x40) as *const u64);
+        let used = *((constants + 0x1a20) as *const u32);
+        LAMPS_USED[used.min(16) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if !OWN_LAMPS.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's own view and numbers, which the instructions around this one read; the registers the trampoline has put down and takes back afterwards.
+    unsafe {
+        let (view, numbers) = (*regs.add(7), *regs.add(2));
+        let settings = *((view + 0x68) as *const u64);
+        let high = *((settings + 0xc54) as *const i32);
+        if high > OWN_HEIGHT {
+            let own = *((numbers + 0x14) as *const f32) * OWN_HEIGHT as f32 / high as f32;
+            let slot = &NUMBERS[NEXT.fetch_add(1, Ordering::Relaxed) as usize % NUMBERS.len()];
+            slot.store(own.to_bits(), Ordering::Relaxed);
+            (regs as *mut u64).add(2).write(slot as *const _ as u64 - 0x14);
+        }
+    }
+}
+/// Views by how many maps for lamps' shadows they used (`lamps`, a test).
+static LAMPS_USED: [AtomicU32; 17] = [const { AtomicU32::new(0) }; 17];
+pub fn lamps_used() -> String {
+    LAMPS_USED.iter().enumerate().map(|(n, c)| (n, c.swap(0, Ordering::Relaxed))).filter(|(_, c)| *c > 0).map(|(n, c)| format!("{n}: {c}")).collect::<Vec<_>>().join(", ")
+}
+/// (Off by the control command `lamps 0`: as until 0.3.2, to compare within one run.)
+pub static OWN_LAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// eboot+0x90a6fc, in set display mode after it built the sizes it hands the
 /// render resolution manager (eboot+0x90c430): the render size at
 /// [rbp-0x4C] (width) and [rbp-0x48] (height) becomes the chosen one; the

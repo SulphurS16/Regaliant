@@ -131,19 +131,33 @@ fn making(with: &[&std::ffi::CStr], make: &mut dyn FnMut()) {
         return make();
     }
     let _t = trial(Method::Dlss, "the device made with what DLSS asks for");
-    // (`DS_SIM_DLSS_DEVICE`, tests: `refuse`, as if the driver said no; `crash`, as if it ended the program; `hold`, time to end it from outside.)
+    // (`DS_SIM_DLSS_DEVICE`, tests: `refuse`, as if the driver said no; `refuse2`, twice and then yes; `crash`, as if it ended the program; `hold`, time to end it from outside.)
     match std::env::var("DS_SIM_DLSS_DEVICE").unwrap_or_default().as_str() {
         "refuse" => return,
+        "refuse2" if NOES.load(Relaxed) < 2 => return,
         "crash" => std::process::abort(),
         "hold" => std::thread::sleep(std::time::Duration::from_secs(30)),
         _ => {}
     }
     crate::mem::with_cuda_window("the device made with what DLSS asks for", make);
 }
+/// How often NVIDIA's driver has said no to the device with what DLSS asks for, and the pauses before it is asked again.
+static NOES: AtomicU32 = AtomicU32::new(0);
+const AGAIN_AFTER: [u64; 2] = [250, 1000];
 /// The device couldn't be made: the one that asks for the most is left out next, NVIDIA's, then Intel's.
+///
+/// NVIDIA's is asked for again first. Its driver says no now and then ("Initialization of an object has failed") where it said yes at the start before, with the same room for CUDA: issue 90, an RTX 5080 with driver
+/// 617.42, whose 0.3.0 had ended in that very call. Why isn't known, and none of the logs with later drivers has it. Until 0.3.2 one no was enough, and the player had FSR in place of DLSS for that session.
 fn less(why: &str) -> bool {
     let Some((k, m)) = [(Kind::Dlss, Method::Dlss), (Kind::Xess, Method::Xess)].into_iter().find(|x| upscale::asks(x.1)) else { return false };
     crate::info!("render: the addresses then: {}", crate::mem::low_map());
+    if m == Method::Dlss
+        && let Some(&ms) = AGAIN_AFTER.get(NOES.fetch_add(1, Relaxed) as usize)
+    {
+        crate::warn!("render: the graphics driver said no to the device with what DLSS asks for ({why}): it is asked again in {ms} ms");
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        return true;
+    }
     leave_out(k, m, why);
     true
 }
@@ -433,6 +447,14 @@ pub fn test_jitter(x: f32, y: f32, frames: i64) {
     crate::info!("render: the upscalers are told the jitter times {x}, {y}, of {frames} frames before");
 }
 
+/// How much DLSS's and XeSS's pictures are sharpened: about as much as the game's own step sharpens what it makes (docs/native/AGC.md 58). Against a picture drawn at twice the size the game's has 1.10 of the fine contrast
+/// and DLSS 0.95: it looked blurred to players who turned it on. With this it has 1.04, and comes nearer to that picture too. FSR has 1.11 by itself. (The setting Sharpening comes on top, over the whole picture.)
+static CRISP: AtomicU32 = AtomicU32::new(0.8f32.to_bits());
+/// Test (`crisp <amount>`).
+pub fn test_crisp(v: f32) {
+    CRISP.store(v.clamp(0.0, 4.0).to_bits(), Relaxed);
+}
+
 /// Whether the camera jumped between two frames: the past says nothing then.
 fn cut(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
     let far = (0..3).map(|i| (c.pos[i] - l.pos[i]).powi(2)).sum::<f32>().sqrt();
@@ -525,8 +547,8 @@ fn upscaled(g: &mut Option<State>, regs: &agc::regs::Regs, tag: u64, drawn: &[(u
 }
 
 /// The upscaler's work for picture `k` of `n` between the frame with this mark and the next one (`between`): the same step once more, over what is
-/// drawn anew for it. None: it had no part in that frame.
-pub fn between(k: usize, n: usize, tag: u64) -> Option<agc::build::Behind> {
+/// drawn anew for it, `shift`ed by another point of a pixel than the frame (None: by the same). None: it had no part in that frame.
+pub fn between(k: usize, n: usize, tag: u64, shift: Option<crate::jitter::Jitter>) -> Option<agc::build::Behind> {
     let (images, space) = (super::images()?, super::space()?);
     let mut g = STATE.lock();
     let s = g.as_mut()?;
@@ -539,6 +561,9 @@ pub fn between(k: usize, n: usize, tag: u64) -> Option<agc::build::Behind> {
     let (_, named, mut ask) = s.now.clone().filter(|x| x.0 == tag)?;
     // (All that moves is said to have gone from the frame's place to this picture's: the last picture between was on that way.)
     (ask.went, ask.reset, ask.again) = (1.0 / k as f32, false, true);
+    if let Some(j) = &shift {
+        ask.jitter = pixels(j, named.size);
+    }
     ask.dt_ms /= (n + 1) as f32;
     match s.with.behind(images, space, named, &ask) {
         Ok(b) => {
@@ -642,6 +667,7 @@ fn picture(g: &mut Option<State>, k: Kind, regs: &agc::regs::Regs, tag: u64, dra
         reset: !why.is_empty(),
         again: false,
         raw: RAW.load(Relaxed),
+        crisp: if m == Method::Fsr { 0.0 } else { f32::from_bits(CRISP.load(Relaxed)) },
         dt_ms: s.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0),
         near: c.map_or(0.05, |c| c.near),
         far: c.map_or(3000.0, |c| c.far),

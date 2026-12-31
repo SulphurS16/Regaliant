@@ -471,7 +471,41 @@ pub fn host_image() -> (u64, u64) {
     })
 }
 
+/// Every thread keeps so much of its stack back for the report of having used it up. Without it the handlers run on the page Windows leaves, fault there, and the program is gone without a word: a session on an RX
+/// 6750 XT ended so in 0.3.2, whatever its cause was. The threads the graphics driver starts are among them.
+const ROOM_FOR_THE_REPORT: u32 = 64 << 10;
+
+/// Windows calls this at the start of each thread, on it.
+#[cfg(target_env = "msvc")]
+#[used]
+#[unsafe(link_section = ".CRT$XLD")]
+static AT_A_THREADS_START: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void) = {
+    unsafe extern "system" fn begins(_: *mut std::ffi::c_void, why: u32, _: *mut std::ffi::c_void) {
+        const THREAD: u32 = 2;
+        if why == THREAD {
+            keep_room();
+        }
+    }
+    begins
+};
+
+/// (Not on small stacks: they were made for little, and have no use for it.)
+fn keep_room() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadStackLimits, SetThreadStackGuarantee};
+    let (mut low, mut high, mut room) = (0, 0, ROOM_FOR_THE_REPORT);
+    unsafe {
+        GetCurrentThreadStackLimits(&mut low, &mut high);
+        if high - low >= 8 * ROOM_FOR_THE_REPORT as usize {
+            SetThreadStackGuarantee(&mut room);
+        }
+    }
+}
+
 pub fn install() {
+    // (Named here, or the linker leaves it out.)
+    #[cfg(target_env = "msvc")]
+    std::hint::black_box(unsafe { std::ptr::read_volatile(&raw const AT_A_THREADS_START) });
+    keep_room();
     host_image();
     let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(unhandled)) };
@@ -1706,6 +1740,32 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// Threads of whatever start have the room for a report of a full stack, but for those with next to none.
+    #[test]
+    fn every_thread_keeps_room_for_the_report() {
+        use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, SetThreadStackGuarantee, WaitForSingleObject};
+        std::hint::black_box(unsafe { std::ptr::read_volatile(&raw const super::AT_A_THREADS_START) });
+        unsafe extern "system" fn asks(to: *mut std::ffi::c_void) -> u32 {
+            // (Asked with nothing: it says what there is.)
+            let mut n = 0;
+            unsafe {
+                SetThreadStackGuarantee(&mut n);
+                *(to as *mut u32) = n;
+            }
+            0
+        }
+        for (stack, least) in [(1 << 20, super::ROOM_FOR_THE_REPORT), (128 << 10, 0)] {
+            let mut n = u32::MAX;
+            unsafe {
+                // (0x10000: the size is what is put aside, not what is there at once.)
+                let t = CreateThread(std::ptr::null(), stack, Some(asks), &raw mut n as *mut _, 0x10000, std::ptr::null_mut());
+                assert!(!t.is_null());
+                WaitForSingleObject(t, INFINITE);
+            }
+            assert!(n >= least && (least > 0 || n < super::ROOM_FOR_THE_REPORT), "{stack}: {n}");
+        }
+    }
+
     use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS};
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
 

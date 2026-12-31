@@ -20,6 +20,8 @@ pub(crate) struct Fault {
     /// NVIDIA's own (`MARKS` 2).
     checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     marks: OnceLock<super::Buffer>,
+    /// `Caps::ends_draws`.
+    ends: bool,
 }
 
 /// Every command leaves two marks the device writes itself, when it comes to it and when it is through with it: to find the one it stands still in or was lost in (`Gpu::came_to`;
@@ -34,11 +36,11 @@ const APART: u64 = 64;
 
 impl Fault {
     /// `known`: the device tells (`VK_EXT_device_fault`).
-    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, marks: u32) -> Fault {
+    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, marks: u32, ends: bool) -> Fault {
         // SAFETY: the extension's own function by its name.
         let get = known.then(|| unsafe { instance.get_device_proc_addr(dev.handle(), c"vkGetDeviceFaultInfoEXT".as_ptr()) }).flatten();
         // SAFETY: the name's own type.
-        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), marker: (marks == 1).then(|| ash::amd::buffer_marker::Device::new(instance, dev)), checkpoints: (marks == 2).then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ..Default::default() }
+        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), marker: (marks == 1).then(|| ash::amd::buffer_marker::Device::new(instance, dev)), checkpoints: (marks == 2).then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ends, ..Default::default() }
     }
 
     /// A mark of queue `queue`: `over` once all before it is done, else as soon as the queue comes to it.
@@ -47,6 +49,10 @@ impl Fault {
         if let Some(m) = self.checkpoints.as_ref().filter(|_| !over) {
             // SAFETY: the recording is under way; the mark is only a number.
             unsafe { m.cmd_set_checkpoint(cmd, n as usize as *const std::ffi::c_void) };
+        }
+        // (Those cards keep what is written as they come to a command to themselves: after a loss there stood one of a hundred frames before, 2026-12-30.)
+        if self.ends && !over {
+            return;
         }
         if let (Some(f), Some(b)) = (&self.marker, self.marks.get()) {
             let stage = if over { vk::PipelineStageFlags::BOTTOM_OF_PIPE } else { vk::PipelineStageFlags::TOP_OF_PIPE };

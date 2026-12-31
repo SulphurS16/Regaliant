@@ -499,6 +499,66 @@ const FIXES: &[Fix] = &[
         why: "the UI's pages are 1920 units wide and lose their sides on a screen less wide than 16:9",
         only_with: None,
     },
+    // How large the sun's shadow maps are, on its way into a view's block (eboot+0x9e26d0): `vcvtsi2ss xmm0,xmm0,eax; vmovss [rbx+24Ch],xmm0`.
+    Fix {
+        name: "shadows' edges as wide as on the PS5",
+        offset: 0x9e26ee,
+        from: (12, 0x51c3_c0ce_2194_b961),
+        change: Change::Hook { at: 0, handler: crate::dispmode::hook_shadow_edges },
+        kind: "PC settings (Shadow Quality)",
+        why: "the lamps' shadows take their soft edges by the size of the sun's maps",
+        only_with: None,
+    },
+    // Which models throw shadows into the sun's maps, and how far away (eboot+0xab46f0's walk over them, `dispmode::SUN_REACH`): `vsqrtss xmm1,xmm3,xmm3; vmovd xmm3,edx`,
+    Fix {
+        name: "models' shadows as far as Shadow Distance says",
+        offset: 0xab4a0f,
+        from: (8, 0x0837_a091_a5ba_fd24),
+        change: Change::Insert { at: 0, code: crate::dispmode::shadow_fade_code },
+        kind: "PC settings (Shadow Distance)",
+        why: "a thing's shadow went as soon as the thing was too small on the screen, whatever the distance",
+        only_with: None,
+    },
+    // `vdivss xmm2,xmm0,[r12+10Ch]`,
+    Fix {
+        name: "models' shadows as far as Shadow Distance says (2)",
+        offset: 0xab4a42,
+        from: (10, 0x0a7f_b505_1ac9_9a5d),
+        change: Change::Insert { at: 0, code: crate::dispmode::shadow_faded_code },
+        kind: "PC settings (Shadow Distance)",
+        why: "the same, into its four shadows",
+        only_with: None,
+    },
+    // `vcmpltss xmm0,xmm0,xmm3`,
+    Fix {
+        name: "shadows far away for what has them on the PS5",
+        offset: 0xab4ab9,
+        from: (5, 0xd6ff_b097_618c_5b6c),
+        change: Change::Insert { at: 0, code: crate::dispmode::last_map_code },
+        kind: "PC settings (Shadow Distance)",
+        why: "a thing's shadow goes by its size in the map, which is wider with a longer distance",
+        only_with: None,
+    },
+    // and the standing world, whose program gets the maps' widths (eboot+0xa1f600): `vmovss [rbp-144h],xmm1`.
+    Fix {
+        name: "shadows far away for what has them on the PS5 (the standing world)",
+        offset: 0xa1f6bd,
+        from: (8, 0x3f16_fa95_0d93_1464),
+        change: Change::Insert { at: 0, code: crate::dispmode::static_map_code },
+        kind: "PC settings (Shadow Distance)",
+        why: "the same for what the card goes through by itself",
+        only_with: None,
+    },
+    // The height a view's lamps are picked by (eboot+0xaae980): `vmovss xmm1,[rdx+14h]`.
+    Fix {
+        name: "lamps by the PS5's height",
+        offset: 0xaaec0c,
+        from: (5, 0xf540_5d9b_6a98_d0ec),
+        change: Change::Hook { at: 0, handler: crate::dispmode::hook_lamps },
+        kind: "PC settings (Detail Distance)",
+        why: "a lamp goes by its size in pixels as well, and there are shadows for 16 at a time",
+        only_with: None,
+    },
     // The title menu's handler of a choice (eboot+0x7c9ae0): r12d the chosen item's hash, read
     // from the game values and compared with its items' from eboot+0x7c9d70, `cmp r12d,imm32`
     // (7 bytes; an unknown choice leaves the menu as it was). `quit::menu_hook` answers the

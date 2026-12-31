@@ -92,6 +92,8 @@ pub struct Caps {
     pub lanes_seen: bool,
     /// Depth is cleared as a pass begins, not by the command for it: on AMD's cards (`Commands::clear_depth`).
     pub passes_clear: bool,
+    /// The card is told of the end of every draw that is tested against depth: the RX 9000s (`Commands::drawn`).
+    pub ends_draws: bool,
     /// One queue sees what another wrote once that is done, without a wait that says so (NVIDIA's cards, whose memory has one cache for all): `Gpu::sent_to`.
     pub across: bool,
     /// AMD's older compiler makes the programs, that of its Windows drivers for the RX 5000 and 6000 and the cards before: it loses one of two subtractions (`rdna::translate::Spec::one_step`).

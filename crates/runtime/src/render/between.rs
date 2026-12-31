@@ -1584,6 +1584,9 @@ fn eye(back: &Rows, cam: &crate::jitter::Cam, wider: f32) -> between::marks::Eye
     between::marks::Eye { back: *back, scale: [cam.proj[0][0].abs() * shape / wider, cam.proj[1][1].abs() / wider] }
 }
 
+/// Each picture has a shift of its own (`make`). (Off by the control command `ownshift 0`: as until 0.3.2, to compare within one run.)
+pub static OWN_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// How much further than in the game's last step (`last` seconds) what moves by itself gets in the next one. The camera goes to where the next frame has it, whose step
 /// may be a longer or a shorter one: by the last step alone, figures ran ahead of the picture or stayed behind it, and stood double (found 2026-12-23).
 fn pace(last: f32, next: f32) -> f32 {
@@ -2180,10 +2183,13 @@ struct There {
     wider: f32,
     /// How much later than this frame, by the game's time.
     later: f32,
+    /// This frame's shift for the anti-aliasing, and how much further the picture is shifted.
+    was: [f32; 2],
+    by: [f32; 2],
 }
 
 /// `old` for a picture between.
-fn renewed(kind: Kind, old: &[f32], &There { ref from, ref to, f, wider, later }: &There) -> Vec<f32> {
+fn renewed(kind: Kind, old: &[f32], &There { ref from, ref to, f, wider, later, was, by }: &There) -> Vec<f32> {
     let mut v = old.to_vec();
     match kind {
         Kind::View => {
@@ -2197,6 +2203,10 @@ fn renewed(kind: Kind, old: &[f32], &There { ref from, ref to, f, wider, later }
                     // (What sways or flows by the time alone is worked out by the drawing itself, for both. Until 2026-12-23's evening it stood still in between.)
                     v[between::TIME_BEFORE] = v[between::TIME];
                     v[between::TIME] += later;
+                    // (One without the shift, or with another's, keeps what it has.)
+                    if v[between::SHIFT..between::SHIFT + 2] == was {
+                        (0..2).for_each(|k| v[between::SHIFT + k] += by[k]);
+                    }
                 }
             }
         }
@@ -2210,6 +2220,7 @@ fn renewed(kind: Kind, old: &[f32], &There { ref from, ref to, f, wider, later }
         Kind::Rows(_) => {
             between::from_the_world_anew(&mut v, from, to);
             between::zoom_rows(&mut v, wider);
+            between::shift_rows(&mut v, was, by);
         }
         Kind::Blur => v.iter_mut().for_each(|x| *x /= f),
     }
@@ -2358,6 +2369,22 @@ impl State {
         // (Each has the hand where it was in a moment of its own between those of the two views: `turn`.)
         let hands = crate::turn::view(p.view).zip(crate::turn::view(p.view + 1));
         let mut had = vec![None; p.n + 1];
+        // **Each picture has a shift for the anti-aliasing of its own** (`Jitter::between`). Until 0.3.2 they all had their frame's: an upscaler got the same points of the scene two to four times over, built up less
+        // detail from them, and held each odd frame's for that long. (After two other ports of the owner's: docs/PROVENANCE.md.)
+        let was: [f32; 2] = [main.1[between::SHIFT], main.1[between::SHIFT + 1]];
+        let shift = OWN_SHIFT.load(Relaxed).then(|| crate::jitter::marked(p.view + 1)).flatten().and_then(|j| {
+            let c = j.clip();
+            // (The block says so in its own way: up may be down there. One that says something else isn't this view's.)
+            let sign: [f32; 2] = std::array::from_fn(|k| if (c[k] - was[k]).abs() < 1e-6 { 1.0 } else if (c[k] + was[k]).abs() < 1e-6 { -1.0 } else { 0.0 });
+            if sign.contains(&0.0) {
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if SAID.fetch_add(1, Relaxed).is_power_of_two() {
+                    crate::info!("render: between: the view's shift is {was:?} where {c:?} was expected: the pictures keep their frame's");
+                }
+                return None;
+            }
+            Some((j, sign))
+        });
         let theres: Vec<There> = (0..=p.n)
             .map(|k| {
                 let f = part(k);
@@ -2367,7 +2394,8 @@ impl State {
                 {
                     (to, had[k]) = (n, Some(moment));
                 }
-                There { from, to, f, wider: 1.0 + (wider - 1.0) * f, later: step * f }
+                let by = shift.as_ref().filter(|_| k > 0).map_or([0.0; 2], |(j, sign)| { let c = j.between(k, p.n).clip(); std::array::from_fn(|a| sign[a] * c[a] - was[a]) });
+                There { from, to, f, wider: 1.0 + (wider - 1.0) * f, later: step * f, was, by }
             })
             .collect();
         // (What hangs on the world in the interface: where each of its pieces is in each picture. One that moves in any of them is put in its place in all.)
@@ -2469,7 +2497,7 @@ impl State {
                 })
                 .collect::<Result<Vec<(u64, Submission)>, String>>()?;
             schedule(number, p.of, f);
-            out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number, own: super::upscale::between(k, p.n, p.view + 1), apart: !signs.is_empty() });
+            out.push(Picture { first: c.finish(), views, shown: Some(shown), last: None, ticket: TICKET | number, own: super::upscale::between(k, p.n, p.view + 1, shift.as_ref().map(|(j, _)| j.between(k, p.n))), apart: !signs.is_empty() });
         }
         // After the last one everything is as the frame left it.
         if let Some(l) = out.last_mut() {

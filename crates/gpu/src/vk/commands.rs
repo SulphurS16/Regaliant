@@ -603,6 +603,19 @@ impl Commands {
         self.gpu.fault.mark(self.cmd, self.queue, over, n);
     }
 
+    /// A draw that is tested against depth was just recorded, and `n` is its mark: where `Caps::ends_draws` says so the card reports its end.
+    ///
+    /// The RX 9000s have a fault in their summaries of depth (HiZ and HiS), which can stop the card. Mesa's driver has every draw into such a depth followed by the event of a pipeline's end
+    /// (`BOTTOM_OF_PIPE_TS`, `radv_cmd_buffer.c`: "should workaround the hang"; a later change of theirs says it doesn't help in every case), and a mark of this kind is that event. Whether AMD's own driver does
+    /// something of the kind isn't known. All four losses players' RX 9070s had were in the pass with the most such draws, 1-1's surfaces. **Not proven to be their cause**: nobody here has such a card. If it isn't,
+    /// the mark says which draw the card had got through last, and the log which ones came next.
+    #[inline]
+    pub fn drawn(&mut self, n: u32) {
+        if self.gpu.caps.ends_draws {
+            self.gpu.fault.mark(self.cmd, self.queue, true, n);
+        }
+    }
+
     /// Runs a compute program of the port's own, with `words` as its constants.
     pub fn compute(&mut self, p: &Pipeline, words: &[u32], x: u32, y: u32, z: u32) {
         self.pipeline(p);

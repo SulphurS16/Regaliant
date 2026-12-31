@@ -181,6 +181,35 @@ pub fn adapt(d: &[u8], canvas: (f32, f32)) -> Result<(Vec<u8>, usize, usize), St
     Ok((cgpr::serialize(&f), moved, widened))
 }
 
+/// The black screen between two screens (`menu/fade.drb`, a layout of the older menu system the game still has inside: blocks of a name, a size and a count, its shape and its dialog 1280x720 units large): as large as the
+/// canvas, which has one and a half units for each of those. Until 0.3.2 it ended where a 16:9 picture does, and a strip of the last picture stayed below it at 16:10, or beside it on a wide screen (issue #88).
+pub fn fade(d: &[u8], canvas: (f32, f32)) -> Result<Vec<u8>, String> {
+    let mut out = d.to_vec();
+    let word = |at: usize| d.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let (mut at, mut fitted) = (0, 0);
+    while let (Some(name), Some(size)) = (d.get(at..at + 4), word(at + 4)) {
+        let body = at + 16;
+        // (Where the size stands in each.)
+        let place = match name {
+            b"SHPR" => Some(body + 4),
+            b"DLG\0" => Some(body + 48),
+            b"END\0" => break,
+            _ => None,
+        };
+        if let Some(p) = place.filter(|p| *p + 4 <= body.saturating_add(size)) {
+            if d.get(p..p + 4) != Some(&[0x00, 0x05, 0xD0, 0x02]) {
+                return Err("a size nobody expected".into());
+            }
+            let (w, h) = ((canvas.0 / 1.5).ceil() as u16, (canvas.1 / 1.5).ceil() as u16);
+            out[p..p + 2].copy_from_slice(&w.to_le_bytes());
+            out[p + 2..p + 4].copy_from_slice(&h.to_le_bytes());
+            fitted += 1;
+        }
+        at = body.checked_add(size).ok_or("a block without an end")?.next_multiple_of(16);
+    }
+    (fitted == 2).then_some(out).ok_or_else(|| format!("{fitted} sizes in it, not its shape's and its dialog's"))
+}
+
 /// The HUD scenes the PC tab's HUD Area keeps in the middle of a wide screen (issue #33): each
 /// lays its gauges, slots and counters out against the edges of a screen-sized scene (its
 /// `Viewport` without options: the safe area of the canvas). The scenes that follow points in
@@ -320,6 +349,28 @@ pub fn hud_area(d: &[u8], fraction: f32) -> Result<(Vec<u8>, Vec<String>), Strin
 mod tests {
     use super::*;
     use crate::pcsettings::value::Typed;
+
+    #[test]
+    fn the_black_screen_is_as_large_as_the_canvas() {
+        let block = |name: &[u8; 4], body: &[u16]| -> Vec<u8> {
+            let mut b = name.to_vec();
+            b.extend((2 * body.len() as u32).to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend([0; 4]);
+            b.extend(body.iter().flat_map(|x| x.to_le_bytes()));
+            b.resize(b.len().next_multiple_of(16), 0);
+            b
+        };
+        let file = |w: u16, h: u16| -> Vec<u8> {
+            let (mut shape, mut dialog) = ([0u16; 16], [0u16; 32]);
+            (shape[2], shape[3], dialog[24], dialog[25]) = (w, h, w, h);
+            [block(b"DRB\0", &[]), block(b"STR\0", &[98, 108, 97, 99, 107]), block(b"SHPR", &shape), block(b"CTRL", &[30; 8]), block(b"DLG\0", &dialog), block(b"END\0", &[])].concat()
+        };
+        assert_eq!(fade(&file(1280, 720), (1920.0, 1200.0)), Ok(file(1280, 800)));
+        assert_eq!(fade(&file(1280, 720), (2520.0, 1080.0)), Ok(file(1680, 720)));
+        // (Another edition's that isn't like this stays as it is.)
+        assert!(fade(&file(1920, 1080), (1920.0, 1200.0)).is_err() && fade(&[], (1920.0, 1200.0)).is_err());
+    }
 
     fn comp(class: &str, fields: Vec<(u32, Node)>) -> cgpr::Component {
         cgpr::Component { cat: 1, payload: Payload { value: Typed { hash: h(class), body: Body::Fields(fields) }, links: Default::default() }.ser() }

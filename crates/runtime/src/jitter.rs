@@ -49,6 +49,20 @@ pub struct Jitter {
     pub hand: f32,
 }
 
+impl Jitter {
+    /// The shift of picture `k` of `n` between this view and the next one: another point of the same sequence, as far from this view's as the pictures lie apart in it. With each picture on a point of its own an
+    /// upscaler, and the engine's own smoothing, gets as many of them as there are pictures.
+    pub fn between(&self, k: usize, n: usize) -> Jitter {
+        let all = self.phases.max(1) as u64;
+        let i = (self.index as u64 + k as u64 * all / (n as u64 + 1)) % all;
+        Jitter { x: halton(i + 1, 2) - 0.5, y: halton(i + 1, 3) - 0.5, index: i as u32, ..*self }
+    }
+    /// How far that moves the picture, in parts of its half width and height (as the title's function gives it).
+    pub fn clip(&self) -> [f32; 2] {
+        [2.0 * self.x * self.scale.0, 2.0 * self.y * self.scale.1]
+    }
+}
+
 /// A view's camera from its per-frame constants (`[view+0x40]`, two 8 KiB blocks taking turns;
 /// their layout read in the title's memory with `viewdump`): the unjittered projection at +0x0c
 /// (row major for row vectors, reversed depth: 1 in its third row's last column, 0 in its

@@ -172,6 +172,8 @@ pub struct Ask {
     pub again: bool,
     /// The scene's picture as it was drawn in place of the upscaler's (a test: how far each frame was moved).
     pub raw: bool,
+    /// How much the picture is sharpened (0: not at all).
+    pub crisp: f32,
     pub dt_ms: f32,
     /// The camera's planes and its vertical field of view (radians).
     pub near: f32,
@@ -574,7 +576,7 @@ impl Resolve {
         let m = self.made.as_mut().unwrap();
         let g = groups(key.output);
         let scale = (n.size.0 as f32 / key.output.0 as f32, n.size.1 as f32 / key.output.1 as f32);
-        c.compute(&self.merge, &[key.output.0, key.output.1, scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to, m.exposure.slots.first], g.0, g.1, 1);
+        c.compute(&self.merge, &[key.output.0, key.output.1, scale.0.to_bits(), scale.1.to_bits(), from, n.numbers[4], to, m.exposure.slots.first, if a.raw { 0 } else { a.crisp.to_bits() }], g.0, g.1, 1);
         c.buffers(Access::Work, Access::Work);
         c.barriers();
         c.label_end();
