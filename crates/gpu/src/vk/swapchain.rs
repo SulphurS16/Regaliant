@@ -4,6 +4,9 @@
 //! device ever waits for the window system (the released renderer met a driver that gave an image back only once another frame was
 //! handed over, while the queue that would have made it waited for that image). Handing a frame over (`Swapchain::present`) may
 //! keep its caller until the display has room: where the device has a queue to spare that happens there, and nobody else waits.
+//!
+//! **Intel's driver signals no such fence** (`Caps::window_by_card`; an Arc B390, 101.9175, GitHub issue 104: 2 images of 660 asked for; and another port of the owner's on another Arc, whose way this is). There, and
+//! wherever not one image came for two seconds, the card waits by itself: an image is ours as soon as the window names it, and the work that draws it, sent alone, waits for a semaphore (`gives`).
 
 use super::latency::{Latency, Shared};
 use super::resources::{Image, View};
@@ -76,6 +79,13 @@ pub struct Swapchain {
     /// Signalled once the window gave the image `asked` names back.
     given: vk::Fence,
     asked: Option<usize>,
+    /// The card waits for its images, not the processor: a semaphore nobody uses now, and the one each image came with last. (It is free again once the window names that image anew: what waited for it is over by then.)
+    by_card: bool,
+    spare: Option<vk::Semaphore>,
+    came: Vec<Option<vk::Semaphore>>,
+    /// Since when it has been asked without giving any; an image has come before.
+    since: Option<std::time::Instant>,
+    ever: bool,
     /// Images asked for and not handed over yet, and how many the window keeps for itself at least.
     out: usize,
     least: usize,
@@ -124,6 +134,11 @@ impl Gpu {
             ready: vec![],
             given,
             asked: None,
+            by_card: self.caps.window_by_card,
+            spare: None,
+            came: vec![],
+            since: None,
+            ever: false,
             out: 0,
             least: 0,
             width: 0,
@@ -159,7 +174,12 @@ impl Swapchain {
     /// Everything submitted and handed over so far is through: what the window's images were used for is over.
     fn quiet(&mut self) {
         let g = self.gpu;
-        if self.asked.take().is_some() {
+        if self.by_card {
+            // (One that was named and never drawn: its semaphore is left to itself.)
+            if let Some(i) = self.asked.take() {
+                self.came[i] = None;
+            }
+        } else if self.asked.take().is_some() {
             // SAFETY: the swapchain's own fence, asked for with that image. (Never given back: a fence of its own from here on.)
             unsafe {
                 if g.dev.wait_for_fences(&[self.given], true, 1_000_000_000).is_err() {
@@ -194,7 +214,8 @@ impl Swapchain {
             std::mem::forget(i); // (the swapchain's own)
         }
         // SAFETY: nothing uses them any more.
-        unsafe { self.ready.drain(..).for_each(|s| self.gpu.dev.destroy_semaphore(s, None)) };
+        unsafe { self.ready.drain(..).chain(self.came.drain(..).flatten()).chain(self.spare.take()).for_each(|s| self.gpu.dev.destroy_semaphore(s, None)) };
+        self.since = None;
     }
 
     /// The window as the driver saw it is gone (`Refusal::Lost`): seen anew. `resize` next.
@@ -307,6 +328,7 @@ impl Swapchain {
                 self.views.push(g.view(&i, &ViewDesc { kind: ViewKind::D2, format: d.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: IDENTITY, usage: usage::COLOR })?);
                 self.images.push(i);
                 self.ready.push(err("semaphore", g.dev.create_semaphore(&Default::default(), None))?);
+                self.came.push(None);
             }
             self.hdr = wide.map(|w| w.1);
             if let (Some(false), Some(x)) = (self.hdr, &g.hdr) {
@@ -336,14 +358,24 @@ impl Swapchain {
     /// the next frame wants it.
     pub fn take(&mut self) -> Result<Option<usize>, Refusal> {
         self.ask()?;
-        let Some(i) = self.asked else { return Ok(None) };
         let g = self.gpu;
+        if !self.by_card && !self.ever && self.there() && self.since.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_secs(2) {
+            gpu_log!(1, "the window gave no image for two seconds: the card waits for them by itself from now on");
+            self.by_card = true;
+            return Err(Refusal::Changed);
+        }
+        let Some(i) = self.asked else { return Ok(None) };
+        if self.by_card {
+            self.asked = None;
+            return Ok(Some(i));
+        }
         // SAFETY: the swapchain's own fence.
         match unsafe { g.dev.get_fence_status(self.given) } {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
+            Ok(true) if !super::without("given") => {}
+            Ok(_) => return Ok(None),
             Err(e) => return Err(refusal(e)),
         }
+        self.ever = true;
         // SAFETY: signalled, waited for by nobody.
         unsafe { g.dev.reset_fences(&[self.given]) }.map_err(refusal)?;
         self.asked = None;
@@ -356,11 +388,23 @@ impl Swapchain {
         if self.asked.is_some() || !self.there() || self.out + self.least > self.images.len() {
             return Ok(());
         }
-        // SAFETY: the fence is not in use: no image is asked for.
+        let s = match self.spare.take() {
+            _ if !self.by_card => vk::Semaphore::null(),
+            Some(s) => s,
+            // SAFETY: plain object creation.
+            None => unsafe { self.gpu.dev.create_semaphore(&Default::default(), None) }.map_err(refusal)?,
+        };
+        // SAFETY: the fence is not in use: no image is asked for. Nor is the semaphore. (A driver may name none to somebody who doesn't wait at all.)
         let got = {
             let _l = self.gpu.swap_calls.lock();
-            unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) }
+            unsafe { if self.by_card { self.gpu.swap.acquire_next_image(self.raw, 500_000, s, vk::Fence::null()) } else { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), self.given) } }
         };
+        if self.by_card {
+            self.spare = match got {
+                Ok((i, _)) => self.came[i as usize].replace(s),
+                Err(_) => Some(s),
+            };
+        }
         match got {
             Ok((i, _)) => {
                 self.asked = Some(i as usize);
@@ -375,6 +419,11 @@ impl Swapchain {
     /// An image to draw to (`take` gave it; its contents are nothing), and what the work that draws it has to signal.
     pub fn image(&self, i: usize) -> (&Image, &View, vk::Semaphore) {
         (&self.images[i], &self.views[i], self.ready[i])
+    }
+
+    /// What the work that draws this image has to wait for first (`Caps::window_by_card`).
+    pub fn gives(&self, i: usize) -> Option<vk::Semaphore> {
+        self.came.get(i).copied().flatten().filter(|_| self.by_card)
     }
 
     /// The window's frames for other threads: waiting until a present is shown, Reflex.

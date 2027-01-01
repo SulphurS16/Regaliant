@@ -7,7 +7,7 @@
 //! - **The port's own way** (On, for every card, `due`): how long each step takes is known from the last frames, and so is when the render thread, the card and the display's line will be ready for the
 //!   next one. It begins as late as still has it there in time.
 //! - **NVIDIA's Reflex and AMD's Anti-Lag 2**, choices where the driver has them: it says when a frame begins, and is told of each frame's steps. They know the card's line only, not the engine's
-//!   nor the limit's. (`gpu::Latency` and `gpu::Gpu::anti_lag`, from another port of the owner's, which has no card of AMD's either to try the last on.)
+//!   nor the limit's, so they come on top of the port's own. (`gpu::Latency` and `gpu::Gpu::anti_lag`, from another port of the owner's, which has no card of AMD's either to try the last on.)
 //!
 //! `latency` in the control file says how long each part of a frame's way takes, `latency test` times it from the mouse to the picture, `latency off|own|reflex|antilag|auto` compares in one run.
 
@@ -137,24 +137,26 @@ fn begun(came: Instant) {
     if crate::loading::on() {
         return frame(came);
     }
-    match way {
-        Way::Off => {}
-        Way::Own => {
-            if let Some(ms) = own(n, came) {
-                let until = came + Duration::from_secs_f64(ms / 1e3);
-                // (A longer wait, as at a frame rate limit: the engine's idle workers rest meanwhile.)
-                let rest = ms > 3.0;
-                if rest {
-                    crate::jobidle::quiet(true);
-                }
-                while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| *l > Duration::from_micros(50)) {
-                    crate::thread::short_sleep(left);
-                }
-                if rest {
-                    crate::jobidle::quiet(false);
-                }
-            }
+    // (**The makers' ways come on top of the port's own**: they know the card's line alone, and at a frame rate limit or with V-Sync that is empty while finished pictures wait for their moment. Until 2027-01-02 they
+    // stood for it, and at 60 a second what the player did came as late as without any: some 65 ms where the port's own way has 17 to 32, two players' reports with an RTX 5070 and an RTX 5080.)
+    if way != Way::Off
+        && let Some(ms) = own(n, came)
+    {
+        let until = came + Duration::from_secs_f64(ms / 1e3);
+        // (A longer wait, as at a frame rate limit: the engine's idle workers rest meanwhile.)
+        let rest = ms > 3.0;
+        if rest {
+            crate::jobidle::quiet(true);
         }
+        while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| *l > Duration::from_micros(50)) {
+            crate::thread::short_sleep(left);
+        }
+        if rest {
+            crate::jobidle::quiet(false);
+        }
+    }
+    match way {
+        Way::Off | Way::Own => {}
         Way::Reflex => {
             // (Should the driver not answer, as when nothing is presented, the next frames don't wait for it.)
             static MISSED: AtomicU64 = AtomicU64::new(0);

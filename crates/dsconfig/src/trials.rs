@@ -45,6 +45,11 @@ impl Trials {
         }
         r
     }
+    /// Whether anything speaks against `who` by now: a start that ended inside it, whichever version of it that was, or one that had to go without it.
+    pub fn doubted(&self, who: &str) -> bool {
+        ["trial", "ended", "lacks"].iter().any(|w| self.note(w, who).is_file())
+    }
+
     /// It works: what was counted against it is forgotten.
     pub fn works(&self, who: &str) {
         let _ = std::fs::remove_file(self.note("ended", who));

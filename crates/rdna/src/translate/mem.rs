@@ -282,6 +282,18 @@ fn addressed(tr: &T, var: Word) -> Option<usize> {
     tr.buffer_res.get(&var).copied()
 }
 
+/// The upper half of a device's address out of a dword that has something else above its 16 bits.
+fn high(tr: &mut T, v: Word) -> R<Word> {
+    if tr.spec.signed {
+        let (i, z, n) = (tr.t.i32, tr.u(0), tr.u(16));
+        let x = e(tr.b.bitcast(i, None, v))?;
+        let x = e(tr.b.bit_field_s_extract(i, None, x, z, n))?;
+        return e(tr.b.bitcast(tr.t.u32, None, x));
+    }
+    let m = tr.u(0xFFFF);
+    e(tr.b.bitwise_and(tr.t.u32, None, v, m))
+}
+
 /// The u64 of two dwords (low, high).
 pub(super) fn u64_of(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
@@ -745,7 +757,7 @@ fn window(tr: &mut T, lo: Word, hi: Word) -> R<(Word, Word)> {
     let e1 = e(tr.b.composite_extract(u, None, entry, [1]))?;
     let e0 = if tr.spec.heat { came(tr, w, e0)? } else { e0 };
     let m16 = tr.u(0xFFFF);
-    let dhi = e(tr.b.bitwise_and(u, None, e1, m16))?;
+    let dhi = high(tr, e1)?;
     let low = e(tr.b.bitwise_and(u, None, lo, m16))?;
     let dev = u64_of(tr, e0, dhi)?;
     let o = e(tr.b.u_convert(tr.t.u64, None, low))?;
@@ -1257,8 +1269,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
             tr.heat_turn = Some(e(tr.b.shift_right_logical(tr.t.u32, None, zhi, k))?);
         }
         // (Above the address: `lod_turn`.)
-        let m = tr.u(0xFFFF);
-        zhi = e(tr.b.bitwise_and(tr.t.u32, None, zhi, m))?;
+        zhi = high(tr, zhi)?;
     }
     tr.zero_addr = Some(u64_of(tr, zlo, zhi)?);
     if tr.spec.numbers {

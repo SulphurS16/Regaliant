@@ -635,8 +635,8 @@ pub(crate) struct Finished {
     /// When the last of its commands came, when it was cut, when it was recorded (`build::TRACE`).
     when: [Option<std::time::Instant>; 3],
     blocks: Vec<Arc<Block>>,
-    /// Signalled once it is done (`build::Shown`): the submission ends with it.
-    signals: Vec<gpu::Semaphore>,
+    /// The window's images it draws (`build::Shown`): the submission ends with it, and begins with it where it has to wait for one.
+    meets: gpu::Meets,
     /// It was a picture in between.
     again: bool,
     /// Its work, to be done again.
@@ -694,15 +694,15 @@ impl Finished {
 
     /// The work that shows a frame, recorded by the game's side; the flip's ticket goes with it.
     pub fn shown(number: u64, queue: Queue, before: u64, news: u64, s: crate::build::Shown, ticket: u64) -> Finished {
-        Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], signals: s.signals, ..Default::default() }
+        Finished { number, queue, before, work: vec![s.work], news, tickets: vec![ticket], meets: s.meets, ..Default::default() }
     }
 
     /// A picture in between, of `frame`, `last` its last: in the first queue, after piece `after` of the other. None: nothing goes there after all.
     pub fn picture(number: u64, before: u64, after: u64, news: u64, frame: (u64, u64), last: bool, p: Option<crate::build::Picture>) -> Finished {
         let Some(p) = p else { return Finished { number, before, news, ..Default::default() } };
-        let (shown, signals) = p.shown.map(|s| (s.work, s.signals)).unzip();
+        let (shown, meets) = p.shown.map(|s| (s.work, s.meets)).unzip();
         let (own, held_tex) = p.own.map(|b| (b.work, b.held)).unzip();
-        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], signals: signals.unwrap_or_default(), held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own, apart: p.apart }), ..Default::default() }
+        Finished { number, before, after, work: shown.into_iter().chain(p.last).collect(), news, tickets: vec![p.ticket], meets: meets.unwrap_or_default(), held_tex: held_tex.unwrap_or_default(), between: Some(Between { frame, last, first: p.first, views: p.views, own, apart: p.apart }), ..Default::default() }
     }
 }
 
@@ -1076,7 +1076,7 @@ impl Shared {
             let (queue, after) = (l[0].queue, l[0].after);
             g.last[queue as usize] = n;
             // (Those that come after nothing the first doesn't: one submission has one wait, and one signal at its end.)
-            while let Some(n) = g.ready.values().find(|f| f.queue == queue && l.last().is_some_and(|x| x.signals.is_empty())).filter(|f| g.may_go(f) && (f.after == 0 || g.went(f.after) <= g.went(after))).map(|f| f.number) {
+            while let Some(n) = g.ready.values().find(|f| f.queue == queue && l.last().is_some_and(|x| x.meets.signals.is_empty()) && f.meets.waits.is_empty()).filter(|f| g.may_go(f) && (f.after == 0 || g.went(f.after) <= g.went(after))).map(|f| f.number) {
                 l.extend(g.ready.remove(&n));
                 g.last[queue as usize] = n;
             }
@@ -1189,8 +1189,8 @@ impl Shared {
             work.insert(0, s);
         }
         let mut failed = None;
-        let signals = l.last().map(|f| f.signals.clone()).unwrap_or_default();
-        let sent = self.space.submit_to(queue, after, work, &mut follow, signals, &mut |e| failed = Some(e));
+        let meets = l.last().map(|f| f.meets.clone()).unwrap_or_default();
+        let sent = self.space.submit_to(queue, after, work, &mut follow, meets, &mut |e| failed = Some(e));
         if looked {
             self.followed.fetch_max(came, AcqRel);
         }

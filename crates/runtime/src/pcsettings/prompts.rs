@@ -80,7 +80,7 @@ const PAD_GLYPHS: [(Option<&str>, &str); 16] = [
 /// The pad button on a target (the layout's controller map: A on cross, B on circle, ...,
 /// unless remapped); None for sticks, d-pad pairs and share.
 fn pad_button(target: &str) -> Option<usize> {
-    input::pad_button_of(input::button_bit(target)?)
+    input::pad_button_shown(input::button_bit(target)?)
 }
 
 /// The Xbox glyph of a target: the pad button on it (None: the title's own glyph: sticks, a

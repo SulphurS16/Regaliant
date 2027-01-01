@@ -320,6 +320,17 @@ pub fn known(l: &[One], n: u32) -> bool {
     let of_themselves = || l.iter().filter(|o| o.0 >= 10 && leading(o.1) == Some(o.0)).map(|o| o.0);
     l.iter().any(|o| o.0 == n) || of_themselves().min().is_some_and(|least| n >= least) && of_themselves().max().is_some_and(|most| n <= most)
 }
+/// The most generated frames between two that a card can have, by its name: 3 (4x) for NVIDIA's RTX 50, 1 (2x) for all others, whose makers' libraries make no more. (Asked for more, AMD's driver ended the game on an RX 6600,
+/// as the window got more images for what never came: 0.3.3. An RTX 5000 of NVIDIA's for workstations is none of them.)
+pub fn generated_most(card: &str) -> u32 {
+    let fifty = card.split("RTX ").nth(1).is_some_and(|n| n.len() >= 4 && n.starts_with("50") && matches!(n.as_bytes()[2], b'5'..=b'9') && n.as_bytes()[3] == b'0');
+    if fifty { 3 } else { 1 }
+}
+/// Frame Generation's entries on that card.
+pub fn generated(l: &'static [One], card: &str) -> Vec<(u32, String)> {
+    offered(l, 0).into_iter().filter(|(c, _)| *c <= generated_most(card)).collect()
+}
+
 /// What a setting offers, with the player's own value at its place among numbers where it isn't one of them.
 pub fn offered(l: &'static [One], now: u32) -> Vec<(u32, String)> {
     let mut v: Vec<(u32, String)> = l.iter().map(|o| (o.0, o.1.to_string())).collect();
@@ -344,6 +355,13 @@ pub fn shares(l: &[u32], now: f32) -> Vec<(f32, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_card_can_generate() {
+        let of = generated_most;
+        assert_eq!([of("NVIDIA GeForce RTX 5090"), of("NVIDIA GeForce RTX 5060 Ti"), of("NVIDIA GeForce RTX 5070 Laptop GPU")], [3; 3]);
+        assert_eq!([of("NVIDIA GeForce RTX 4090"), of("AMD Radeon RX 6600"), of("NVIDIA RTX 5000 Ada Generation"), of("NVIDIA GeForce GTX 1060 6GB"), of("")], [1; 5]);
+    }
 
     #[test]
     fn every_setting_stands_on_one_page() {

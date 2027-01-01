@@ -14,7 +14,7 @@ pub use format::{Format, FormatClass};
 pub use vk::{
     TELL_WAITS, WAITS, WINDOW_TRY,
     IDLE_MS, KEEP_BEGUN, LOST_FILE, SHOWN_BY_FIRST, MARKS, WHOSE, PAGES_MOST,
-    BINARIES, VERSION, SAID_IN_PLAY, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
+    BINARIES, VERSION, SAID_IN_PLAY, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, HIGH_ENTRIES, Gpu, Grown, Image, LagStep, Latency, Mark, Sleep, Timing, MappedRange, SHARED_BUFFERS, Meets, Memory, Module, Pages, Part, Pass, Pipeline, Point, Present, Query, REST, Raw, Refusal, Semaphore, Showing, Slots, Submission, Surface, Swapchain, Unkept, View, vk_format,
 };
 
 /// How many threads the processor runs at once for this program: fewer than it has where the player, or a test, keeps the program to some of them.
@@ -96,6 +96,10 @@ pub struct Caps {
     pub ends_draws: bool,
     /// One queue sees what another wrote once that is done, without a wait that says so (NVIDIA's cards, whose memory has one cache for all): `Gpu::sent_to`.
     pub across: bool,
+    /// The device's addresses are 48 bits whose highest one goes on above them, as the processor's do: Intel's cards. Where only 48 are kept (`rdna::translate::Spec::signed`) the rest is filled in again.
+    pub signed: bool,
+    /// The card itself waits until the window has given an image back, not the processor by a fence: Intel's driver signals none (`Swapchain::ask`).
+    pub window_by_card: bool,
     /// AMD's older compiler makes the programs, that of its Windows drivers for the RX 5000 and 6000 and the cards before: it loses one of two subtractions (`rdna::translate::Spec::one_step`).
     pub one_step: bool,
     /// Bytes of group memory of a compute program.

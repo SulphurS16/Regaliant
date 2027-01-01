@@ -68,11 +68,15 @@ fn is_path(s: &[u8]) -> bool {
     s.starts_with(b"$/") || s.ends_with(b".ctxr")
 }
 
+/// Scenes of the HUD's whose 16:9 frame stands at the lower edge of a screen that is less wide: the subtitles of talks, and of scenes that fill the screen. (Those of films stay with the film's picture.)
+const LOW: [&[u8]; 2] = [b"ConversationSubtitle", b"RemoSubtitle"];
+
 struct Pass<'a> {
     f: &'a cgpr::File,
     classes: Vec<Option<u32>>,
-    /// Half of what is over beside and above a 16:9 frame, in UI units.
+    /// Half of what is over beside and above a 16:9 frame, in UI units; what is over above the one of this branch.
     over: (f32, f32),
+    above: f32,
     /// The canvas in UI units.
     canvas: (f32, f32),
     element: u32,
@@ -124,8 +128,8 @@ impl Pass<'_> {
                     } else if shift == (0.0, 0.0) {
                         // The outermost 16:9 frame of its branch: centred.
                         self.moved += 1;
-                        shift_kids = self.over;
-                        (self.over.0 == 0.0 || set_f32(&mut el, X, x + self.over.0)) && (self.over.1 == 0.0 || set_f32(&mut el, h("Y"), y + self.over.1))
+                        shift_kids = (self.over.0, self.above);
+                        (self.over.0 == 0.0 || set_f32(&mut el, X, x + self.over.0)) && (self.over.1 == 0.0 || set_f32(&mut el, h("Y"), y + self.above))
                     } else {
                         false
                     };
@@ -163,6 +167,7 @@ pub fn adapt(d: &[u8], canvas: (f32, f32)) -> Result<(Vec<u8>, usize, usize), St
         f: &f,
         classes,
         over: (over(canvas.0, 1920.0), over(canvas.1, 1080.0)),
+        above: 0.0,
         canvas,
         element: h("Element"),
         quad,
@@ -173,6 +178,9 @@ pub fn adapt(d: &[u8], canvas: (f32, f32)) -> Result<(Vec<u8>, usize, usize), St
         widened: 0,
     };
     for r in roots.iter_mut() {
+        // (What is said stands at the screen's lower edge, with the dark band behind it: in the middle of a screen that isn't as wide the band ended above that edge, and the picture went on below it. A player's pictures at
+        // 2560x1600, 2026-12-31.)
+        pass.above = pass.over.1 * if LOW.iter().any(|n| r.name.starts_with(n)) { 2.0 } else { 1.0 };
         pass.visit(r, (0.0, 0.0));
     }
     let (added, moved, widened) = (std::mem::take(&mut pass.added), pass.moved, pass.widened);

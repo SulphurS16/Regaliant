@@ -231,6 +231,13 @@ pub static WAITS: parking_lot::Mutex<std::collections::VecDeque<Waits>> = parkin
 pub static TELL_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 type Waits = (u64, usize, usize, Vec<(usize, u64)>);
 
+/// What a submission has to do with images of a window's (`Swapchain::image`): what it waits for until they are given back, where the card does that itself, and what says that they are drawn.
+#[derive(Clone, Default)]
+pub struct Meets {
+    pub waits: Vec<vk::Semaphore>,
+    pub signals: Vec<vk::Semaphore>,
+}
+
 impl Gpu {
     /// A recording for `queue` that `f` makes, again where the driver had no memory for it.
     pub fn surely(&'static self, queue: Queue, f: &dyn Fn(&mut Commands)) -> Result<Submission, String> {
@@ -380,8 +387,8 @@ impl Gpu {
     /// Submits recordings of `queue` in order as one, once submission `after` and all before it are done, as far as they went to
     /// other queues (of its own a queue begins them in their order: what waits for what there is said by barriers). `signal`: once
     /// they are done (`Swapchain::image`).
-    pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, signal: impl IntoIterator<Item = vk::Semaphore>) -> Result<u64, String> {
-        self.submitted_to(self.there(queue), l, after, &[], signal)
+    pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, meets: &Meets) -> Result<u64, String> {
+        self.submitted_to(self.there(queue), l, after, &meets.waits, meets.signals.iter().copied())
     }
 
     /// The same, for what work in every queue may need: whatever is submitted elsewhere after this comes after it.

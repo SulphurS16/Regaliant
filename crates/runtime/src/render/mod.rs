@@ -694,7 +694,7 @@ fn keeps_here() {
 
 /// The device, with what the upscalers' libraries ask of it where the player has them; with less of that where it can't be made so (a laptop's
 /// driver refused such a device, and the game ended at its start: GitHub issue 63), always on the same card before another one is taken.
-fn device(validate: bool) -> Result<&'static gpulayer::Gpu, String> {
+pub(crate) fn device(validate: bool) -> Result<&'static gpulayer::Gpu, String> {
     let wishes = upscale::wishes();
     gpulayer::Gpu::new(&[], validate, wishes).inspect(|_| upscale::made(wishes.is_some()))
 }

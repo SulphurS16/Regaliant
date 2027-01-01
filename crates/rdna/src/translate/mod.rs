@@ -509,6 +509,8 @@ pub struct Spec {
     pub tells: bool,
     /// Two packed halves are rounded by one subtraction (`alu::pack_rtz`): for a compiler that loses the second of two.
     pub one_step: bool,
+    /// The device's addresses go on above their 48 bits with the highest of them (Intel's cards): filled in where only those are kept (the table of windows, the header of the address block).
+    pub signed: bool,
 }
 
 /// One operand of one instruction whose value stands for a frame of the console's (`Spec::mends`).
@@ -5019,6 +5021,7 @@ pub(crate) mod tests {
             heat: false,
             tells: false,
             one_step: false,
+            signed: false,
             numbers: false,
             quads: false,
         }

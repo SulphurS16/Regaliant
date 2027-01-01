@@ -38,9 +38,14 @@ pub fn ask(paths: &Paths) {
 }
 
 fn picked(paths: &Paths) -> Result<String, String> {
+    once_more(paths, "--first-settings", MOST)
+}
+
+/// This program started once more with one argument, for something that doesn't belong into the game's own process: what it says, once it is done. Err: why not, its words with it.
+pub fn once_more(paths: &Paths, argument: &str, most: Duration) -> Result<String, String> {
     let told = |e: std::io::Error| e.to_string();
     let mut c = Command::new(std::env::current_exe().map_err(told)?);
-    c.arg("--first-settings").current_dir(&paths.exe_dir);
+    c.arg(argument).current_dir(&paths.exe_dir);
     if let Some(r) = &paths.root {
         c.arg("--root").arg(r);
     }
@@ -50,11 +55,11 @@ fn picked(paths: &Paths) -> Result<String, String> {
     let end = loop {
         match child.try_wait().map_err(told)? {
             Some(s) => break s,
-            None if begun.elapsed() < MOST => std::thread::sleep(Duration::from_millis(5)),
+            None if begun.elapsed() < most => std::thread::sleep(Duration::from_millis(5)),
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("no answer in {} s", MOST.as_secs()));
+                return Err(format!("no answer in {} s", most.as_secs()));
             }
         }
     };

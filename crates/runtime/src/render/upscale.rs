@@ -51,16 +51,58 @@ fn who(m: Method) -> String {
     format!("{m:?}")
 }
 
+/// This program is the one started for it alone (`try_alone`): nothing it does counts for the game's own starts.
+static ALONE: AtomicBool = AtomicBool::new(false);
+
 /// A step into a maker's library under way.
 struct Trial(Method);
 impl Drop for Trial {
     fn drop(&mut self) {
-        trials().over(&who(self.0));
+        if !ALONE.load(Relaxed) {
+            trials().over(&who(self.0));
+        }
     }
 }
 fn trial(m: Method, step: &str) -> Trial {
-    trials().begin(&who(m), step);
+    if !ALONE.load(Relaxed) {
+        trials().begin(&who(m), step);
+    }
     Trial(m)
+}
+
+/// `--try-dlss`: makes the device with what DLSS asks for as the game would, in a process of its own, and is done. 0: that works here. Else what the addresses were like then is said.
+///
+/// **Why in a process of its own**: where NVIDIA's driver ends the program in that very call, it ends this one, and not the game's start. Until 2027-01-02 DLSS was left out for good after two such starts, and choosing it again cost the
+/// player the next one (GitHub issue 90, an RTX 5080 with driver 617.42).
+pub fn try_alone() -> u32 {
+    ALONE.store(true, Relaxed);
+    let made = crate::render::device(false);
+    let ok = made.is_ok() && upscale::refused(Method::Dlss).is_none();
+    if !ok {
+        println!("{} ({})", upscale::refused(Method::Dlss).or(made.err()).unwrap_or_default(), crate::mem::low_map());
+    }
+    if ok { dsconfig::exit::FINE } else { dsconfig::exit::OUTSIDE }
+}
+
+/// Something spoke against DLSS at an earlier start: it is tried in a process of its own first, twice if need be. Err: why it is left out of this start. What was counted is forgotten once it works there.
+fn tried_alone() -> Result<(), String> {
+    const MOST: std::time::Duration = std::time::Duration::from_secs(20);
+    let begun = std::time::Instant::now();
+    let mut why = String::new();
+    for k in 0..2 {
+        match crate::first_settings::once_more(crate::paths(), "--try-dlss", MOST) {
+            Ok(_) => {
+                crate::info!("render: NVIDIA DLSS starts here, tried in a process of its own in {:.0} ms ({} of 2)", begun.elapsed().as_secs_f64() * 1e3, k + 1);
+                trials().again(&who(Method::Dlss));
+                return Ok(());
+            }
+            Err(e) => {
+                crate::warn!("render: NVIDIA DLSS doesn't start in a process of its own: {e}");
+                why = e;
+            }
+        }
+    }
+    Err(format!("the graphics driver doesn't start it ({})", why.split(" (").next().unwrap_or("").trim()))
 }
 
 /// An orderly end: a step under way was not what ended the game.
@@ -76,7 +118,9 @@ fn leave_out(k: Kind, m: Method, why: &str) {
     crate::warn!("render: {} is left out: {why}", m.vendor_name());
     upscale::refuse(m, why);
     LACK.lock()[k as usize] = Some(Lack::Start);
-    trials().lacks(&who(m), Some(why));
+    if !ALONE.load(Relaxed) {
+        trials().lacks(&who(m), Some(why));
+    }
 }
 
 /// What decides whether a library behaves: its files, the driver, and how the port uses it.
@@ -104,7 +148,18 @@ pub fn wishes() -> Option<&'static dyn gpulayer::Extras> {
             upscale::refuse(m, "turned off for this run");
             continue;
         }
-        let (times, step) = trials().ended(&who(m), &identity(files));
+        // (What the driver does with DLSS is found out where it does no harm.)
+        if m == Method::Dlss && !ALONE.load(Relaxed) && trials().doubted(&who(m)) {
+            match tried_alone() {
+                Ok(()) => {}
+                Err(why) => {
+                    trials().over(&who(m));
+                    leave_out(k, m, &why);
+                    continue;
+                }
+            }
+        }
+        let (times, step) = if ALONE.load(Relaxed) { (0, String::new()) } else { trials().ended(&who(m), &identity(files)) };
         if times >= 2 {
             leave_out(k, m, &format!("{times} starts in a row ended inside it ({step})"));
             continue;
@@ -167,7 +222,7 @@ pub fn made(asked: bool) {
     for (k, m, ..) in ALL {
         let with = m == Method::Fsr || asked && upscale::refused(m).is_none();
         MADE_FOR[k as usize].store(with, Relaxed);
-        if with {
+        if with && !ALONE.load(Relaxed) {
             trials().lacks(&who(m), None);
         }
     }
@@ -191,7 +246,7 @@ pub fn opened(g: &'static gpulayer::Gpu) {
     }
     KNOWN.store(true, Relaxed);
     crate::info!("render: upscalers here: {}", l.join("; "));
-    super::generate::opened();
+    super::generate::opened(g);
     // (What the player chose may be one that isn't here: another takes its place.)
     crate::pcsettings::apply();
 }
@@ -244,7 +299,7 @@ pub fn came() -> Result<bool, String> {
     for f in files {
         crate::render::chosen::check_signature(&crate::render::chosen::library(f).ok_or_else(|| format!("no {f}"))?, maker)?;
     }
-    super::generate::opened();
+    super::gpu().into_iter().for_each(super::generate::opened);
     Ok(again(k))
 }
 

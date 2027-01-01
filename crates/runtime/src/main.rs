@@ -111,6 +111,8 @@ pub struct Config {
     pub headless: bool,
     /// Only the settings a first start begins with are picked (`first_settings`).
     first_settings: bool,
+    /// Only the device with what DLSS asks for is made (`render::upscale::try_alone`).
+    try_dlss: bool,
 }
 
 static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -368,6 +370,7 @@ fn parse_args() -> Config {
     let mut progress = None;
     let mut safe_mode = false;
     let mut first_settings = false;
+    let mut try_dlss = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -387,6 +390,7 @@ fn parse_args() -> Config {
             "--progress" => progress = Some(PathBuf::from(args.next().expect("--progress needs a file"))),
             "--safe-mode" => safe_mode = true,
             "--first-settings" => first_settings = true,
+            "--try-dlss" => try_dlss = true,
             "--at-once" => render::ahead::AT_ONCE.store(true, std::sync::atomic::Ordering::Relaxed),
             // (The second names are those older launchers call them by: an update may be tried with one still open.)
             "--check" | "--translation-fingerprint" => check = true,
@@ -430,7 +434,7 @@ fn parse_args() -> Config {
         lenient,
         debug,
         // (Neither shows a window or a message box: the launcher speaks for them.)
-        headless: headless || check || prepare || first_settings,
+        headless: headless || check || prepare || first_settings || try_dlss,
         // (`DS_CONTROL=<file>`: the same for a game the launcher starts, in tests of a package.)
         control: control.or_else(|| std::env::var_os("DS_CONTROL").filter(|v| !v.is_empty()).map(PathBuf::from)),
         prepare,
@@ -438,6 +442,7 @@ fn parse_args() -> Config {
         progress,
         safe_mode,
         first_settings,
+        try_dlss,
     }
 }
 
@@ -1109,7 +1114,7 @@ fn main() {
     // can fail: no message box (`player_error`) and none of Windows' own error popups, which a hidden run would leave waiting for a
     // click (the review of 2026-11-20). The preparation keeps the PC from sleeping while it lasts.
     let named = |l: &[&str]| std::env::args().skip(1).any(|a| l.contains(&a.as_str()));
-    if named(&["--headless", "--check", "--translation-fingerprint", "--prepare", "--native-prepare", "--first-settings"]) {
+    if named(&["--headless", "--check", "--translation-fingerprint", "--prepare", "--native-prepare", "--first-settings", "--try-dlss"]) {
         HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -1148,6 +1153,10 @@ fn main() {
     // (Before its log and everything else the game needs: the one that waits for it has a log.)
     if cfg.first_settings {
         std::process::exit(first_settings::pick(&cfg.paths) as i32);
+    }
+    if cfg.try_dlss {
+        PATHS.set(cfg.paths.clone()).ok();
+        std::process::exit(render::upscale::try_alone() as i32);
     }
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where

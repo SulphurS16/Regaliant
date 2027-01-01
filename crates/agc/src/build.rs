@@ -46,8 +46,8 @@ pub struct Flip {
 /// Recorded for the first queue; it begins behind a barrier and ends with one of its own.
 pub struct Shown {
     pub work: gpu::Submission,
-    /// Signalled once it is done: one for each of the window's images it draws.
-    pub signals: Vec<gpu::Semaphore>,
+    /// Of the window's images it draws: one each.
+    pub meets: gpu::Meets,
 }
 
 /// A picture between two of the engine's frames: what comes again of the first (`Host::repeats`), for a camera on its way to the second's.
@@ -106,8 +106,17 @@ pub struct Around {
     pub after: Option<Snapshot>,
 }
 
-/// Dispatches of this many groups go over a whole picture (`Host::follows`): 57x36 of 8x8, an eighth of 1280x720's.
-const WIDE: u64 = 2048;
+/// Dispatches of this many groups, in rows, go over a whole picture (`Host::follows`, `depths::Twins::written`): 30x17 of 8x8 is half of a scene drawn at 480x270, the smallest there is (1280x720 at Ultra Performance, or a
+/// render scale of 50 %).
+///
+/// (**Until 2027-01-02 it was 2048**, and the step that makes the scene's depth half as large has 2,040 groups where the scene is drawn at 960x540, as at 1920x1080 with Performance, and fewer below that. What it wrote was lost there:
+/// effects at half size, which the engine draws so where they take the card long, stood before everything, bright and in blocks. Three players' cards, GitHub issues 100 and 103.)
+const WIDE: u64 = 400;
+
+/// Whether a dispatch may go over a whole picture (`WIDE`).
+fn wide(groups: [u32; 3]) -> bool {
+    groups[1] > 1 && groups[2] <= 1 && groups[0] as u64 * groups[1] as u64 >= WIDE
+}
 
 /// What the game's side gives the builder.
 pub trait Host: Send + Sync {
@@ -1969,7 +1978,7 @@ impl Walker {
                 return Do::Work(true);
             }
             Op::Draw { .. } | Op::DrawIndirect { .. } => return Do::Work(true),
-            Op::Dispatch { groups, .. } if groups[0] as u64 * groups[1] as u64 >= WIDE => {
+            Op::Dispatch { groups, .. } if wide(groups) => {
                 let r = self.queues[i].state.regs.compute();
                 if self.host.follows(r.address) {
                     return Do::Behind;
@@ -2241,7 +2250,7 @@ impl Stepper {
             l.insert(at, c.finish());
         }
         let mut failed = None;
-        let s = self.w.space.submit_to(Side::Main, 0, l, &mut || true, Vec::new(), &mut |e| failed = Some(e))?;
+        let s = self.w.space.submit_to(Side::Main, 0, l, &mut || true, Default::default(), &mut |e| failed = Some(e))?;
         if !gpu.wait(s) {
             return Err("the card stopped answering in work done again".into());
         }

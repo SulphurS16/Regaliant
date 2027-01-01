@@ -72,11 +72,37 @@ struct Port {
     format: u32,
     pcm: u64,
     latched: u64,
+    /// The last piece this port had, in short: to know one that comes again (`stale`).
+    last: u64,
     gains: [f32; 16],
     /// Object ports: the title's attribute 0x8 (0x40 + an index, one per
     /// port) and 0x9 (0 or 1), meaning not known yet (diagnostics).
     attr8: u32,
     attr9: u8,
+}
+
+/// Pieces left out for being the last one again.
+static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether what the title has at this port is the very piece it had there before, sample for sample: it has stopped mixing for the port and left its memory as it was. Played over and over, 188 times a second, that is a
+/// loud hum. Until 2027-01-02 it was, for as long as the game ran once Mono had been switched on and off again (the game mixes Mono into another port, GitHub issue 95). Silence is always the same, and stays what it is.
+fn stale(p: &mut Port, n: usize) -> bool {
+    let ch = channels(p.format);
+    let bytes = n * ch * if p.format & 0x7F == 0 { 4 } else { 2 };
+    if p.latched == 0 || bytes < 64 {
+        return false;
+    }
+    // SAFETY: the title's own piece, as long as the mixing reads it.
+    let w = unsafe { std::slice::from_raw_parts(p.latched as *const u32, bytes / 4) };
+    let (mut h, mut any) = (0xcbf2_9ce4_8422_2325u64, 0u32);
+    for &x in w {
+        any |= x;
+        h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    }
+    let again = any & 0x7FFF_FFFF != 0 && h == p.last;
+    p.last = h;
+    STALE.fetch_add(again as u64, Ordering::Relaxed);
+    again
 }
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -289,6 +315,7 @@ pub fn status() -> String {
         let mut v: Vec<_> = o.iter().collect();
         v.sort_by_key(|e| *e.0);
         let parts: Vec<String> = v.iter().map(|((a8, a9), (e, n, gr))| format!("{a8:#x}/{a9}: {:.4} ({gr})", (e / (*n).max(1) as f64).sqrt())).collect();
+        out.push_str(&format!("    AudioOut2: {} pieces left out, the same as the one before\n", STALE.load(Ordering::Relaxed)));
         out.push_str(&format!("    AudioOut2 object ports by attribute 0x8/0x9: rms (grains with signal) {}\n", parts.join(", ")));
     }
     out
@@ -827,7 +854,12 @@ sysv! {
             dump_ports(ctx, n);
         }
         {
-            let ports = PORTS.lock();
+            let mut ports = PORTS.lock();
+            for p in ports.iter_mut().flat_map(|m| m.values_mut()).filter(|p| p.ctx == ctx) {
+                if stale(p, n) {
+                    p.latched = 0;
+                }
+            }
             // (Diagnostics: W and Y of the first ambisonic set.)
             let (mut w, mut y, mut x): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new());
             let splitting = SPLIT.lock().is_some();
@@ -928,7 +960,7 @@ sysv! {
         }
         if !CONTEXTS.lock().get_or_insert_with(HashMap::new).contains_key(&ctx) { return ERR_INVALID_PARAM; }
         let h = NEXT.fetch_add(1, Ordering::Relaxed);
-        PORTS.lock().get_or_insert_with(HashMap::new).insert(h, Port { ctx, port_type, format, pcm: 0, latched: 0, gains: [1.0; 16], attr8: 0, attr9: 0 });
+        PORTS.lock().get_or_insert_with(HashMap::new).insert(h, Port { ctx, port_type, format, pcm: 0, latched: 0, gains: [1.0; 16], last: 0, attr8: 0, attr9: 0 });
         crate::debug!("sceAudioOut2PortCreate ctx {ctx} type {port_type:#x} format {format:#x} ({} ch) -> {h}", channels(format));
         *out = h;
         0

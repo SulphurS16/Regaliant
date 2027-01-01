@@ -57,7 +57,10 @@ pub fn setting(v: u32) {
         leaving();
         look();
     }
-    let held = std::env::var("DS_RENDER_GENERATE").ok().and_then(|v| v.trim().parse().ok());
+    let held: Option<u32> = std::env::var("DS_RENDER_GENERATE").ok().and_then(|v| v.trim().parse().ok());
+    if let Some(n) = held {
+        MOST.fetch_max(n.min(3), Relaxed);
+    }
     choose(held.unwrap_or(v));
 }
 
@@ -68,6 +71,7 @@ pub fn test(n: u32, maker: &str) {
         s.let_go();
     }
     OFF.store(false, Relaxed);
+    MOST.fetch_max(n.min(3), Relaxed);
     choose(n);
 }
 
@@ -76,9 +80,16 @@ pub fn on() -> bool {
     CHOICE.load(Relaxed) > 0 && !OFF.load(Relaxed)
 }
 
+/// The most there are between two here: by the card, then by the maker whose library really runs. (`DS_RENDER_GENERATE` and a test's `generate`: as many as they say.)
+static MOST: AtomicU32 = AtomicU32::new(1);
+
 /// Pictures to come before each one drawn, if all goes well.
 pub fn wanted() -> u32 {
-    if on() { CHOICE.load(Relaxed) } else { 0 }
+    if on() { CHOICE.load(Relaxed).min(MOST.load(Relaxed)) } else { 0 }
+}
+/// What the card can have at most, for the menu.
+pub fn most() -> u32 {
+    super::gpu().map_or(3, |g| dsconfig::table::generated_most(&g.caps.name))
 }
 
 /// Images the window needs beyond the usual, with `between` for the pictures between: all that are drawn ahead of their moment (`most_between`), and one.
@@ -113,7 +124,8 @@ pub fn offers() -> bool {
 static NEITHER: AtomicBool = AtomicBool::new(false);
 
 /// The device is open: which of them it runs.
-pub fn opened() {
+pub fn opened(g: &gpulayer::Gpu) {
+    MOST.store(dsconfig::table::generated_most(&g.caps.name), Relaxed);
     look();
 }
 
@@ -336,6 +348,11 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
             };
             let out = (0..by.most()).map(|_| Own::new(gpu, f.format, size, false)).collect::<Result<Vec<_>, String>>()?;
             crate::info!("render: generated pictures: {} makes up to {} between two, {}x{} {:?}, the scene's {}x{}", maker.name(), by.most(), size.0, size.1, key.format, render.0, render.1);
+            if by.most() < MOST.load(Relaxed) {
+                // (The other maker's, which makes fewer: the window needs no images for what never comes.)
+                MOST.store(by.most(), Relaxed);
+                crate::host::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             s.made = Some(Made { maker, key, by, whole: [Own::new(gpu, f.format, size, true)?, Own::new(gpu, f.format, size, true)?], out, fresh: true, pictures: 0 });
         }
         let m = s.made.as_mut().unwrap();
@@ -348,7 +365,7 @@ fn make(s: &mut State, c: &mut Commands, screen: &mut screen::Screen, f: &Finish
         let now = Instant::now();
         let last = s.last.replace((scene.camera, scene.part, now)).filter(|l| now - l.2 < std::time::Duration::from_millis(250));
         let before = last.filter(|l| !cut(&l.0, &scene.camera));
-        let n = if before.is_some() { (CHOICE.load(Relaxed) as usize).min(m.out.len()).min(room) } else { 0 };
+        let n = if before.is_some() { (wanted() as usize).min(m.out.len()).min(room) } else { 0 };
         let went = last.map_or(1.0, |l| went(l.1, scene.part));
         COUNTS[2].fetch_add((last.is_some() && before.is_none()) as u64, Relaxed);
         COUNTS[4].fetch_add((before.is_some() && room == 0) as u64, Relaxed);

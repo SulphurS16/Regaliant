@@ -17,7 +17,7 @@ mod swapchain;
 
 pub use anti_lag::Step as LagStep;
 pub use binary::{SAID_IN_PLAY, Unkept};
-pub use commands::{Commands, Pass, Submission};
+pub use commands::{Commands, Meets, Pass, Submission};
 pub use commands::{IDLE_MS, KEEP_BEGUN, SHOWN_BY_FIRST};
 pub use diary::LOST_FILE;
 pub use fault::{MARKS, WHOSE};
@@ -588,6 +588,8 @@ impl Gpu {
                 // (By their numbers: 0x755x the RX 9070s, 0x759x the RX 9060s.)
                 ends_draws: (vendor == 0x1002 && (0x7550..0x75A0).contains(&device) && !without("ends_draws") || with("ends_draws")) && dhas(ash::amd::buffer_marker::NAME),
                 across: vendor == 0x10de && !without("across"),
+                signed: vendor == 0x8086 || with("signed"),
+                window_by_card: vendor == 0x8086 || with("window_by_card"),
                 // (Its newer drivers, for the RX 7000 and later, say LLPC there.)
                 one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || with("one_step"),
                 group_memory: limits.max_compute_shared_memory_size,
@@ -687,7 +689,12 @@ impl Gpu {
             // (Another family that computes: work there goes on beside the drawing. And one that only copies.)
             let all = instance.get_physical_device_queue_family_properties(pdev);
             let of = |yes: vk::QueueFlags, no: vk::QueueFlags| all.iter().position(|q| q.queue_flags.contains(yes) && !q.queue_flags.intersects(no) && q.timestamp_valid_bits > 0).map(|f| f as u32);
-            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| !without("beside"));
+            //
+            // (**Not on NVIDIA's cards before the RTX 20 and GTX 16** (Turing, 0x1E00 and up). A GTX 1060, a GTX 1070 Ti and a Tesla V100 stood still with both queues in the middle of harmless work, after seconds or minutes, and the
+            // driver gave up without an address (0.3.3, GitHub issues 94, 98 and 103). On the V100 the processor also saw a label of the second queue's before all that was written ahead of it, which ended the game (issue 101,
+            // AGC.md 36). They gain little from a second queue. Not tried on one: nobody here has such a card.)
+            let old = vendor == 0x10de && device < 0x1E00 && !with("beside");
+            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| !without("beside") && !old);
             let copies = beside.and_then(|_| of(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).filter(|_| !without("copies"));
             caps.beside = beside.is_some();
             let sharing: Vec<u32> = [Some(family), beside, copies].into_iter().flatten().collect();

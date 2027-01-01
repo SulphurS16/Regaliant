@@ -81,6 +81,26 @@ fn api() -> Result<&'static Api, String> {
     .map_err(|e| e.clone())
 }
 
+/// So long the library may take to say what it wants of a device. It is a matter of milliseconds.
+const ANSWERS: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// What the library says, asked on a thread of its own: one that doesn't come back is left to itself, and there is no XeSS in this session. (On a PC with a Tesla V100 beside Intel's built-in graphics the library never
+/// answered, and the game stood still at its start until somebody took the file away: GitHub issue 98.)
+fn answer<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if crate::refused(crate::Method::Xess).is_some() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("xess-asks".into()).spawn(move || drop(tx.send(f()))).ok()?;
+    // (`DS_SIM_XESS_HANGS=1`, tests: as if it never answered.)
+    let r = if std::env::var("DS_SIM_XESS_HANGS").is_ok_and(|v| v == "1") { std::thread::sleep(ANSWERS); None } else { rx.recv_timeout(ANSWERS).ok() };
+    if r.is_none() {
+        gpu::say(1, &format!("upscaler: Intel's libxess.dll gave no answer for {} seconds: no XeSS this time", ANSWERS.as_secs()));
+        crate::refuse(crate::Method::Xess, "Intel's libxess.dll gave no answer");
+    }
+    r
+}
+
 fn list(p: *const *const c_char, n: u32) -> Vec<CString> {
     (0..n as usize).filter_map(|i| unsafe { p.add(i).as_ref() }.filter(|s| !s.is_null()).map(|&s| unsafe { std::ffi::CStr::from_ptr(s) }.to_owned())).collect()
 }
@@ -89,31 +109,36 @@ fn list(p: *const *const c_char, n: u32) -> Vec<CString> {
 /// empty without its library).
 pub fn instance_extensions() -> Vec<CString> {
     let Ok(a) = api() else { return Vec::new() };
-    let (mut n, mut p, mut ver) = (0u32, std::ptr::null(), 0u32);
-    if unsafe { (a.instance_extensions)(&mut n, &mut p, &mut ver) } != 0 {
-        return Vec::new();
-    }
-    list(p, n)
+    answer(move || {
+        let (mut n, mut p, mut ver) = (0u32, std::ptr::null(), 0u32);
+        // SAFETY: the library's own question, with room for its answers.
+        if unsafe { (a.instance_extensions)(&mut n, &mut p, &mut ver) } != 0 { Vec::new() } else { list(p, n) }
+    })
+    .unwrap_or_default()
 }
 
 /// The device extensions XeSS asks for on this physical device.
 pub fn device_extensions(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<CString> {
     let Ok(a) = api() else { return Vec::new() };
-    let (mut n, mut p) = (0u32, std::ptr::null());
-    if unsafe { (a.device_extensions)(instance, pdev, &mut n, &mut p) } != 0 {
-        return Vec::new();
-    }
-    list(p, n)
+    answer(move || {
+        let (mut n, mut p) = (0u32, std::ptr::null());
+        // SAFETY: as above.
+        if unsafe { (a.device_extensions)(instance, pdev, &mut n, &mut p) } != 0 { Vec::new() } else { list(p, n) }
+    })
+    .unwrap_or_default()
 }
 
 /// The device features XeSS asks for, as the structure types of the chain
 /// it builds (logged; the port enables what it can of them itself).
 pub fn device_features(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const c_void)> {
     let Ok(a) = api() else { return Vec::new() };
-    let mut chain: *mut c_void = std::ptr::null_mut();
-    if unsafe { (a.device_features)(instance, pdev, &mut chain) } != 0 {
-        return Vec::new();
-    }
+    // (The address alone goes from one thread to the other: what lies there is the library's for the session.)
+    let chain = answer(move || {
+        let mut chain: *mut c_void = std::ptr::null_mut();
+        // SAFETY: as above.
+        if unsafe { (a.device_features)(instance, pdev, &mut chain) } != 0 { 0 } else { chain as usize }
+    })
+    .unwrap_or(0);
     let mut out = Vec::new();
     let mut p = chain as *const vk::BaseOutStructure;
     while let Some(s) = unsafe { p.as_ref() } {

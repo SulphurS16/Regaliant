@@ -367,7 +367,7 @@ impl Window {
             }
             over[k] = Some(b.at);
         }
-        let (mut signals, mut drawn) = (Vec::new(), Vec::new());
+        let (mut meets, mut drawn) = (gpulayer::Meets::default(), Vec::new());
         for (k, from) in from.into_iter().enumerate() {
             let own = k as u64 == generated;
             let (number, i) = (NUMBER.fetch_add(1, Relaxed) + 1, self.hand[k]);
@@ -411,7 +411,8 @@ impl Window {
                 }
                 c.image(image, Access::Color, Access::Present);
             }
-            signals.push(signal);
+            meets.signals.push(signal);
+            meets.waits.extend(self.swap.gives(i));
             drawn.push(Drawn { number, version: self.swap.version, image: i, generated: if own { generated } else { 0 }, frame: 0 });
         }
         c.barriers();
@@ -439,7 +440,7 @@ impl Window {
         }
         c.label_end();
         self.hand.drain(..drawn.len());
-        Ok((agc::build::Shown { work: c.finish(), signals }, drawn))
+        Ok((agc::build::Shown { work: c.finish(), meets }, drawn))
     }
 }
 
@@ -835,7 +836,8 @@ pub fn notice(c: &crate::textbox::Content) -> bool {
             cmd.image(image, Access::Color, Access::Present);
         }
         cmd.barriers();
-        let n = gpu.submit(vec![cmd.finish()], &[], Some(signal))?;
+        let first = w.swap.gives(i);
+        let n = gpu.submit(vec![cmd.finish()], first.as_slice(), Some(signal))?;
         gpu.wait(n);
         gpu.collect();
         if let Some(b) = back {

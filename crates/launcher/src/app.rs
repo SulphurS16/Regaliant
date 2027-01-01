@@ -1141,6 +1141,7 @@ impl App {
                 let l = table::low_latency(maker == sys::VENDOR_NVIDIA, maker == sys::VENDOR_AMD);
                 of(table::offered(l, now as u32))
             }
+            Kind::Choice(l, _) if id == "FrameGeneration" => of(table::generated(l, &sys::gpu().map_or(String::new(), |g| g.name.clone()))),
             Kind::Choice(l, _) if id == LIMIT => {
                 // With the screen's rate. A number of the player's own stands among the others at its place, and last the way to another one.
                 let hz = self.monitors.get(self.screen()).and_then(|m| display::current_mode(&m.device)).map_or(0, |m| m.hz);

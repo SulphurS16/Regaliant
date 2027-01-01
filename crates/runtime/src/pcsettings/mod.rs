@@ -88,6 +88,7 @@ pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
             table::offered(table::low_latency(reflex, anti_lag), at)
         }
         Kind::Choice(l, _) if d.id == "SaveFolder" => saves::offered(l),
+        Kind::Choice(l, _) if d.id == "FrameGeneration" && crate::render::gpu().is_some() => table::generated(l, &crate::render::gpu().unwrap().caps.name),
         Kind::Choice(l, at) => table::offered(l, now.unwrap_or(at)),
         Kind::Share(l, at) => table::shares(l, now.map_or(at as f32 / 100.0, f32::from_bits)).into_iter().map(|(v, n)| (v.to_bits(), n)).collect(),
         Kind::Upscaling => upscalers().iter().map(|(c, n)| (*c, n.to_string())).collect(),
@@ -100,7 +101,7 @@ pub fn offered(d: &'static Def) -> &'static [(u32, String)] {
     }
     let l: List = l.leak();
     // (While the menus are only looked at by the port itself, before there is a graphics card, nothing is kept.)
-    if d.id == "LowLatency" || d.kind == Kind::Upscaling {
+    if d.id == "LowLatency" || d.id == "FrameGeneration" || d.kind == Kind::Upscaling {
         if crate::render::gpu().is_none() {
             return l;
         }
@@ -374,7 +375,8 @@ pub fn apply() {
     crate::render::present::V_SYNC.store(get("VSync").unwrap_or(2), std::sync::atomic::Ordering::Relaxed);
     crate::render::upscale::set_model(get("DlssModel").unwrap_or(0));
     crate::render::between::choose(get("InBetweenFrames").unwrap_or(1));
-    crate::render::generate::setting(get("FrameGeneration").unwrap_or(0));
+    // (More than the card can have, from another one or an older version: what it has.)
+    crate::render::generate::setting(get("FrameGeneration").unwrap_or(0).min(crate::render::generate::most()));
     crate::latency::MODE.store(get("LowLatency").unwrap_or(1).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only

@@ -34,6 +34,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
+/// The bits an entry of the table has for an address of the device's.
+const LOW: u64 = (1 << 48) - 1;
 
 /// Bytes the zero page's buffer holds: the page, programs' LOD statistics past it
 /// (`rdna::translate::native::NATIVE_LOD_STATS_AT`), rounded up; and which of the card's own buffers they came to (`HEAT_AT`), where they tell.
@@ -480,7 +482,7 @@ impl Space {
                 // (How many windows from this one on lie in one piece: `rdna::translate::NUMBERS_WINDOWS`.)
                 let more = if shift == WINDOW_SHIFT { (n - k).min(WINDOWS_MOST) << 48 } else { 0 };
                 // SAFETY: the staging buffer, mapped, with room for every entry (`settle`), not yet in use.
-                unsafe { (from.ptr() as *mut u64).add((*at + k) as usize).write(first + (k << shift) | more) };
+                unsafe { (from.ptr() as *mut u64).add((*at + k) as usize).write(first + (k << shift) & LOW | more) };
             }
             c.copy_buffer(from, *at * 8, table, to, n * 8);
             *at += n;
@@ -491,13 +493,13 @@ impl Space {
     /// back what the changes before it put there), and all that was submitted before comes before it. What of that failed goes to
     /// `say`.
     pub fn submit(&self, l: Vec<Submission>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
-        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, &mut || true, Vec::new(), say)
+        self.submit_to(Queue::Main, self.gpu.next_submission() - 1, l, &mut || true, Default::default(), say)
     }
 
     /// The same for a queue of the card's, once submission `after` is done as far as the others go. `follow` (asked with nobody else submitting): what the processor
     /// wrote into the twins' memory goes over (looked for in all of it: a third of a millisecond). Without it the caller knows that
-    /// nothing `l` reads there is newer than the last time. `signals`: once `l` is done.
-    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: &mut dyn FnMut() -> bool, signals: Vec<gpu::Semaphore>, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
+    /// nothing `l` reads there is newer than the last time. `meets`: of the window's images `l` draws.
+    pub fn submit_to(&self, queue: Queue, after: u64, mut l: Vec<Submission>, follow: &mut dyn FnMut() -> bool, meets: gpu::Meets, say: &mut dyn FnMut(Said)) -> Result<u64, Said> {
         let _order = self.order.lock();
         if !self.gpu.caps.beside {
             // (One queue: all in one go.)
@@ -513,7 +515,7 @@ impl Space {
                 Ok(None) => {}
                 Err(e) => say(e),
             }
-            return self.gpu.submit(l, &[], signals);
+            return self.gpu.submit(l, &meets.waits, meets.signals);
         }
         // (What changes in the table comes after all work so far, in whatever queue, and before all that is submitted from now on.)
         match self.settle() {
@@ -528,7 +530,7 @@ impl Space {
             Ok(None) => {}
             Err(e) => say(e),
         }
-        self.gpu.submit_on(queue, l, after, signals)
+        self.gpu.submit_on(queue, l, after, &meets)
     }
 
     /// `Space::hold`.
@@ -827,8 +829,10 @@ impl Space {
     /// Bytes [at, at + size) of the span show `imp` from `offset` on. False: the table can't say so.
     fn show(&self, at: u64, size: u64, imp: &Arc<Import>, offset: u64) -> bool {
         let grain = 1u64 << self.table().1;
-        // (An entry has 48 bits for the device's address.)
-        if (at | size) % grain != 0 || imp.buffer.address + offset + size > 1 << 48 {
+        // (An entry has 48 bits for the device's address. Intel's go on above them with the highest one, which programs fill in again: until 2027-01-02 nothing of the game's could be shown to such a card, and the
+        // screen stayed black, GitHub issue 104.)
+        let fits = |a: u64| if self.gpu.caps.signed { (a << 16) as i64 >> 16 == a as i64 } else { a <= LOW };
+        if (at | size) % grain != 0 || !fits(imp.buffer.address + offset) || !fits(imp.buffer.address + offset + size - 1) {
             self.counts[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -899,7 +903,7 @@ impl Space {
             c.buffers(Access::CopyTo, if c.queue() == Queue::Main { Access::Work } else { Access::CopyTo });
             c.barriers();
         })?;
-        self.gpu.submit_on(Queue::Copies, vec![s], 0, None)
+        self.gpu.submit_on(Queue::Copies, vec![s], 0, &Default::default())
     }
 
     /// The same for what may need `size` bytes and hardly ever does (a list as long as its longest): only the first `first` have memory of their own, until `grow`. (`gpu::Gpu::buffer_in_pages`.)

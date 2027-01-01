@@ -615,6 +615,20 @@ pub fn pad_connected() -> bool {
     PAD_CONNECTED.load(Relaxed)
 }
 
+/// What each button of the pad does now, those held among them (`held`, a bit each): in play what the player put on it, in a menu what it does from the start, since a menu's Select, Back and pages are
+/// where every game has them. A button keeps what it did when it was pressed until it is let go, whatever opens or closes meanwhile. (Until 2027-01-02 the player's own held in menus too: a player's report, 0.3.3.)
+fn targets_now(held: u32, own: &[u32; PAD_BUTTONS.len()], menu: bool) -> [u32; PAD_BUTTONS.len()] {
+    static PRESSED: Mutex<(u32, [u32; PAD_BUTTONS.len()])> = Mutex::new((0, [0; PAD_BUTTONS.len()]));
+    let mut g = PRESSED.lock();
+    for i in 0..PAD_BUTTONS.len() {
+        if g.0 & held & (1 << i) == 0 {
+            g.1[i] = if menu { PAD_DEFAULT[i] } else { own[i] };
+        }
+    }
+    g.0 = held;
+    g.1
+}
+
 /// The XInput pad into `st`; returns its buttons held (bit i: PAD_BUTTONS[i]) and its left stick
 /// (XInput's range, y up) for the system text box.
 fn xinput(st: &mut PadState) -> (u32, i16, i16) {
@@ -655,8 +669,8 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     let swallowed = PAD_SWALLOW.load(Relaxed) & phys;
     PAD_SWALLOW.store(swallowed, Relaxed);
     let phys = phys & !swallowed;
-    let l = layout();
-    for (i, &t) in l.pad.iter().enumerate() {
+    let targets = targets_now(phys, &layout().pad, crate::pcsettings::pointer::menu_open());
+    for (i, &t) in targets.iter().enumerate() {
         // A trigger on its own target keeps its travel (below).
         if phys & (1 << i) != 0 && !(i == PAD_LT && t == BTN_L2) && !(i == PAD_RT && t == BTN_R2) {
             st.buttons |= t;
@@ -664,15 +678,15 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     }
     // A PlayStation controller's touch pad click (View here) on the touch pad: the half its
     // finger is on, as the console reads it; an Xbox pad's View or a key keeps its binding's half.
-    if phys & (1 << PAD_VIEW) != 0 && l.pad[PAD_VIEW] & BTN_TOUCHPAD != 0
+    if phys & (1 << PAD_VIEW) != 0 && targets[PAD_VIEW] & BTN_TOUCHPAD != 0
         && let Some(right) = crate::pspad::finger_right()
     {
         st.buttons = (st.buttons & !TOUCH_SIDES) | if right { TOUCH_RIGHT } else { TOUCH_LEFT };
     }
-    if l.pad[PAD_LT] == BTN_L2 && swallowed & (1 << PAD_LT) == 0 {
+    if targets[PAD_LT] == BTN_L2 && swallowed & (1 << PAD_LT) == 0 {
         st.l2 = st.l2.max(g.bLeftTrigger);
     }
-    if l.pad[PAD_RT] == BTN_R2 && swallowed & (1 << PAD_RT) == 0 {
+    if targets[PAD_RT] == BTN_R2 && swallowed & (1 << PAD_RT) == 0 {
         st.r2 = st.r2.max(g.bRightTrigger);
     }
     st.lx = axis(g.sThumbLX, false);
@@ -1009,6 +1023,11 @@ pub fn pad_button_of(target: u32) -> Option<usize> {
     layout().pad.iter().position(|&t| t == target)
 }
 
+/// The same for a button prompt on the screen: in a menu the buttons do what they do from the start (`targets_now`).
+pub fn pad_button_shown(target: u32) -> Option<usize> {
+    if crate::pcsettings::pointer::menu_open() { PAD_DEFAULT.iter().position(|&t| t == target) } else { pad_button_of(target) }
+}
+
 /// Pad button `button`'s target now.
 pub fn pad_target(button: usize) -> u32 {
     layout().pad.get(button).copied().unwrap_or(0)
@@ -1297,7 +1316,9 @@ pub fn raw_mouse_look() -> bool {
 
 /// The layout's change count (`LAYOUT_GEN`).
 pub fn layout_gen() -> u32 {
-    LAYOUT_GEN.load(Relaxed)
+    // (With buttons of the player's own a menu's prompts are others than those in play.)
+    let other = layout().pad != PAD_DEFAULT && crate::pcsettings::pointer::menu_open();
+    (other as u32) << 31 | LAYOUT_GEN.load(Relaxed)
 }
 
 /// Raw mouse look with the mouse captured.
@@ -1578,6 +1599,19 @@ mod tests {
         assert_eq!(find(Src::Key(0x1B), 0), Some(Dst::Button(BTN_OPTIONS)));
         assert_eq!(find(Src::Key(b'W'), 0), Some(Dst::Stick(Stick::LUp)));
         assert_eq!(find(Src::WheelDown, MOD_SHIFT), Some(Dst::Button(BTN_LEFT)));
+    }
+
+    #[test]
+    fn a_menus_buttons_are_the_ones_from_the_start() {
+        let mut own = PAD_DEFAULT;
+        own.swap(0, 1);
+        assert_eq!(targets_now(0, &own, false)[0], BTN_CIRCLE);
+        assert_eq!(targets_now(0, &own, true)[0], BTN_CROSS);
+        // Pressed in play, held as a menu opens, let go and pressed there.
+        assert_eq!(targets_now(1, &own, false)[0], BTN_CIRCLE);
+        assert_eq!(targets_now(1, &own, true)[0], BTN_CIRCLE);
+        assert_eq!(targets_now(0, &own, true)[0], BTN_CROSS);
+        assert_eq!(targets_now(1, &own, true)[0], BTN_CROSS);
     }
 
     #[test]
