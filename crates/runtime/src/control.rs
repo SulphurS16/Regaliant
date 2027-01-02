@@ -190,6 +190,11 @@ pub fn poll(path: &Path, offset: &mut u64) {
                 let value = parts.next().unwrap_or("");
                 pcsettings::store::set_by_name(name, value)
             }
+            // `titleset <Setting_...> <0|1>`: one of the title's own switches, as if its menu had set it.
+            "titleset" => {
+                let name = parts.next().unwrap_or("").to_string();
+                pcsettings::store::title_set(&name, parts.next() == Some("1")).map(|n| info!("titleset: {name} in {n} places"))
+            }
             "rsize" => {
                 // Diagnosis: `rsize <w>x<h>` (0x0: the title's own) in a run without a window.
                 let v = parts.next().unwrap_or("");

@@ -297,6 +297,9 @@ static BACKED_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// of them kept (`backups`): a session that damages or deletes a save leaves the state
 /// before it, restored by copying that folder back over the save's.
 fn backup_once(dir: &Path) {
+    backup_once_of(dir, backups());
+}
+fn backup_once_of(dir: &Path, most: usize) {
     let Some(root) = ROOT.get() else { return };
     let Ok(rel) = dir.strip_prefix(root) else { return };
     if !dir.is_dir() {
@@ -323,7 +326,7 @@ fn backup_once(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(&base) {
         let mut old: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         old.sort();
-        let n = old.len().saturating_sub(backups());
+        let n = old.len().saturating_sub(most);
         for p in &old[..n] {
             let _ = std::fs::remove_dir_all(p);
         }
@@ -1325,15 +1328,17 @@ mod tests {
         std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
         std::fs::write(dir.join("USR-DATA"), "before").unwrap();
         let backups = root.parent().unwrap().join("save-backups").join("1").join("PPSA01341").join("SAVEDATA0PlayerProfile0");
-        for k in 0..super::backups() + 2 {
+        // (A number of its own: the settings another test loads meanwhile have another one.)
+        let most = 20;
+        for k in 0..most + 2 {
             std::fs::create_dir_all(backups.join(format!("20000101-0000{k:02}"))).unwrap();
         }
-        backup_once(&dir);
+        super::backup_once_of(&dir, most);
         std::fs::write(dir.join("USR-DATA"), "after").unwrap();
-        backup_once(&dir);
+        super::backup_once_of(&dir, most);
         let mut kept: Vec<String> = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         kept.sort();
-        assert_eq!(kept.len(), super::backups());
+        assert_eq!(kept.len(), most);
         assert_eq!(std::fs::read_to_string(backups.join(kept.last().unwrap()).join("USR-DATA")).unwrap(), "before");
         assert!(backups.join(kept.last().unwrap()).join("sce_sys").is_dir());
         let _ = std::fs::remove_dir_all(&base);

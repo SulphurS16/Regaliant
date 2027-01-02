@@ -15,7 +15,8 @@
 - Cards with 8 GB keep more memory free when a place is too large for them.
 - DLSS is tried again at the next start when it failed before (issue #90).
 - Frame Generation offers 3x and 4x only on RTX 50 cards. Other cards could crash with them.
-- Low Latency on NVIDIA Reflex or AMD Anti-Lag is at least as quick as On.
+- NVIDIA Reflex and AMD Anti-Lag are about as quick as On. With a frame limit they were as slow as
+  Off.
 - Moving actions to other controller buttons leaves the buttons in the menus as they were.
 - Subtitles stand at the lower edge of 16:10 screens.
 - The game goes on without XeSS when its file doesn't answer (issue #98).

@@ -374,6 +374,25 @@ pub fn title_int(name: &str) -> Option<u32> {
     (begin..end).step_by(12).find(|&e| unsafe { (e as *const u32).read_volatile() } == key).map(|e| unsafe { ((e + 8) as *const u32).read_volatile() })
 }
 
+/// One of the title's own switches in its store, as if its menu had set it (`titleset`, tests). How many entries it had.
+pub fn title_set(name: &str, on: bool) -> Result<usize, String> {
+    let store = TITLE_STORE.load(Ordering::Relaxed);
+    let key = super::setting_hash(name);
+    // SAFETY: the title's store, whose list of switches (12 bytes each: the setting, its part, its value) is checked first.
+    unsafe {
+        if store < 0x10000 {
+            return Err("the title's store isn't known yet".into());
+        }
+        let (begin, end) = (((store + 0x18) as *const u64).read_volatile(), ((store + 0x20) as *const u64).read_volatile());
+        if begin < 0x10000 || end < begin || end - begin > 12 * 4096 || (end - begin) % 12 != 0 {
+            return Err("the title's switches don't lie as known".into());
+        }
+        let l: Vec<u64> = (begin..end).step_by(12).filter(|&e| (e as *const u32).read_volatile() == key).collect();
+        l.iter().for_each(|&e| ((e + 8) as *mut u8).write_volatile(on as u8));
+        Ok(l.len())
+    }
+}
+
 /// A scan of the store for `key` (with `sub` its sub-key) in register `store_reg`: for a PC key
 /// the register is pointed at a one-entry store with the port's value. (Before that, the
 /// register holds the title's own store: noted for `title_int`.)
@@ -392,12 +411,6 @@ fn answer(regs: *const u64, key: u32, sub: u32, store_reg: usize, stat: usize) {
 /// r13 the store): the achievement pop-up's visibility (`popup`).
 pub extern "sysv64" fn eval_bool_hook(regs: *const u64, _arg: u32) {
     let (key, by) = (reg(regs, 12) as u32, reg(regs, 3) as u32);
-    // (`DS_SHOW=<setting>`, tests: one of the title's own switches is on for the interface, as with a player who has it on.)
-    static SHOWN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    if *SHOWN.get_or_init(|| std::env::var("DS_SHOW").ok().map(|n| super::setting_hash(&n))) == Some(key) {
-        set_reg(regs, 13, one_entry(key, by, 1));
-        return;
-    }
     answer(regs, key, by, 13, 0);
 }
 

@@ -1425,6 +1425,9 @@ fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], late: b
             {
                 LAYER.store(a, Relaxed);
             }
+            if UNLIT.load(Relaxed) & 4 != 0 && color != 0 && c(cx::CB_COLOR0_BASE + 0xF) != 0 && c(cx::CB_COLOR0_BASE + 2 * 0xF) != 0 && c(cx::CB_TARGET_MASK) & 0xFF0 != 0 {
+                return false;
+            }
             // (What goes to the display is of the picture, whatever its shape.)
             if color != 0 && s.size.0 != 0 && crate::hle::libs::videoout::is_display_buffer(color) {
                 true
@@ -1937,9 +1940,9 @@ static LEFT_OUT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn leave_out(l: &str) {
     *LEFT_OUT.lock() = Some(l.to_string());
-    UNLIT.store(["soft", "light"].iter().enumerate().fold(0, |m, (k, w)| m | (l.split('+').any(|x| x.trim() == *w) as u32) << k), Relaxed);
+    UNLIT.store(["soft", "light", "shapes"].iter().enumerate().fold(0, |m, (k, w)| m | (l.split('+').any(|x| x.trim() == *w) as u32) << k), Relaxed);
 }
-/// Of `between::lit_by`'s two sorts of steps those left out now (bits 0 and 1).
+/// Of `between::lit_by`'s two sorts of steps those left out now (bits 0 and 1), and the scene's surfaces (bit 2: draws into several targets at once).
 static UNLIT: AtomicU32 = AtomicU32::new(0);
 
 // --- Making them -------------------------------------------------------------------------------------------------------------

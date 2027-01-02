@@ -34,7 +34,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - Trophies as achievements with a pop-up and a list.
 - Automatic backups of your saves in a folder of your choice, and import of decrypted PS5 saves.
 - All of the game's languages for texts, subtitles and voices, whatever region your copy is from. The port's own menus and launcher speak 22.
-- The game can also be one .zar archive that takes a third less room. The launcher makes one from your game folder.
+- The game can also be one .zar archive that takes a third less room. The launcher makes one from your game folder, and a folder from the archive again.
 - A launcher that checks your game, prepares it for your graphics card and updates the port when you choose.
 
 ## Performance
@@ -45,8 +45,8 @@ Before you play, the launcher prepares the game's shaders on your PC, once, and 
 
 ## Known issues
 
-- Nobody has played the port from start to finish yet. It was tested by scripts on one PC.
-- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested with this version.
+- This version was tested by scripts on one PC with an NVIDIA card. AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested with it.
+- RX 9070 cards can still crash.
 - Intel's built-in graphics from before Arc can't run the port yet.
 - Only the European release of the game was tested. The American, Japanese and Asian ones should work.
 - Online features are not available. The game plays offline.
