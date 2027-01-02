@@ -1112,6 +1112,17 @@ impl Images {
         Some((l.len(), there))
     }
 
+    /// Textures from files do without their `drop` largest levels from now on (`without`), those that are there as well. How many gave some up.
+    pub fn lessen(&self, drop: u32) -> usize {
+        self.without.store(drop, Relaxed);
+        let most = self.most.load(Relaxed);
+        let file = |x: &Arc<Tex>| x.filled.load(Relaxed) && !x.written && !x.target && x.slices.is_none() && !x.t.three_d();
+        self.all().into_iter().filter(file).filter(|x| {
+            let to = left_out(&x.t, false, drop, most);
+            to > x.drop && self.shrink(x, to).drop > x.drop
+        }).count()
+    }
+
     /// The engine lets go of a file texture's largest levels: those from `drop` on stay, and nothing reads the others any
     /// more. The image goes back to the smaller one it grew from, as long as that holds them all.
     pub fn shrink(&self, tex: &Arc<Tex>, drop: u32) -> Arc<Tex> {

@@ -1101,7 +1101,11 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
     let src = e(tr.b.bitwise_or(u, None, rowbase, src_l))?;
     let raw = tr.vreg(bits(d, 0, 8))?;
     // Source lane enabled (EXEC bit of the emulated lane) unless fetch-inactive.
-    let (val, live) = if fi { tr.lane_fetch(raw, src)? } else { tr.lane_fetch_active(raw, src)? };
+    let (val, live) = match fi {
+        false if ctrl < 0x100 && tr.spec.quad_slopes && tr.spec.quads && tr.spec.stage == super::Stage::Fragment => tr.from_quad(raw, ctrl)?,
+        false => tr.lane_fetch_active(raw, src)?,
+        true => tr.lane_fetch(raw, src)?,
+    };
     let valid = e(tr.b.logical_and(bt, None, in_range, live))?;
     let z = tr.u(0);
     let val = e(tr.b.select(u, None, valid, val, z))?;

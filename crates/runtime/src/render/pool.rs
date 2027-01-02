@@ -5,6 +5,10 @@
 //! PC's card has memory of its own, often less than that, shared with other programs, and the system says at any time how much of it a program may have. So the
 //! budget is what that leaves for textures: the engine itself then keeps the ones that matter, instead of every one losing its largest level (as the renderer before did).
 //!
+//! **The budget alone isn't enough on a small card** (`Fewer`): what is in sight the engine keeps whatever the budget says, 3.7 GB in 1-1 where 1.5 were given. An RX 6600 was 300 MB over its 8 GB with that, and the game
+//! fell from 40 to 13 frames a second, as the system moved memory to and fro (a player's report, 0.3.3, whose `DS_RENDER_DROP=1` showed the way). So a card with less than 12 GB makes its textures without their largest level
+//! where the player asks for little, and wherever the program has more than it may for some seconds.
+//!
 //! Texture Detail: Automatic is this, Full leaves the engine its own 8 GiB as far as the card has them (`whole`), Reduced is at most `REDUCED`.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -64,6 +68,51 @@ fn next(now: u64, want: u64) -> u64 {
     if far { want } else { now }
 }
 
+/// How many of their largest levels the textures from files do without on a small card.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fewer {
+    drop: u32,
+    /// Looks in a row at which the program had more of the card's memory than it may.
+    over: u32,
+}
+/// So many looks, a second apart, before there is less; and the most that goes.
+const LOOKS: u32 = 4;
+const MOST: u32 = 2;
+
+impl Fewer {
+    /// `least`: what the player's choice leaves out anyway; `used`, `budget`: in MiB. More comes back only where a place begins (`begins`): the engine loads its textures anew there, and nothing goes to and fro in play.
+    fn next(self, least: u32, used: u64, budget: u64, begins: bool) -> Fewer {
+        let drop = if begins { least } else { self.drop.max(least) };
+        let over = if used > budget - budget / 50 { self.over + 1 } else { 0 };
+        if over >= LOOKS && drop < MOST { Fewer { drop: drop + 1, over: 0 } } else { Fewer { drop, over } }
+    }
+}
+
+/// `option`: the player's Texture Detail.
+fn fewer(option: u32, used: u64, budget: u64) {
+    static NOW: parking_lot::Mutex<Fewer> = parking_lot::Mutex::new(Fewer { drop: 0, over: 0 });
+    // (`DS_RENDER_DROP`: a test's own.)
+    static TOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let small = super::gpu().is_some_and(super::little);
+    if !small || *TOLD.get_or_init(|| std::env::var_os("DS_RENDER_DROP").is_some()) {
+        return;
+    }
+    let mut g = NOW.lock();
+    let was = *g;
+    *g = was.next((option == 2) as u32, used, budget, crate::loading::on());
+    let (drop, why) = (g.drop, if g.drop > was.drop && option != 2 { ", the card's memory was full" } else { "" });
+    // (None was ever asked for: the first look sets what the player's choice says.)
+    if let Some(im) = super::images().filter(|im| im.without.load(Relaxed) != drop) {
+        im.without.store(drop, Relaxed);
+        crate::info!("render: textures from files go without their {drop} largest levels from now on{why} ({used} MiB of {budget} in use)");
+        let _ = std::thread::Builder::new().name("render-lessen".into()).spawn(move || {
+            crate::log::set_thread_name("render-lessen");
+            let n = im.lessen(drop);
+            crate::info!("render: {n} textures gave up their largest levels");
+        });
+    }
+}
+
 fn look(at_once: bool) {
     let option = CHOICE.load(Relaxed);
     let now = GIVEN.load(Relaxed);
@@ -74,6 +123,7 @@ fn look(at_once: bool) {
         Some(((used, budget), held)) => {
             let v = [held, used, budget].map(|b| b / MIB);
             SEEN.iter().zip(v).for_each(|(s, v)| s.store(v, Relaxed));
+            fewer(option, v[1], v[2]);
             (if option == 1 { whole } else { share })(v[0], v[1], v[2]).min(most)
         }
         // (The device doesn't say: by its size, a third of it for everything else.)
@@ -140,6 +190,20 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_card_gives_up_levels_when_it_is_full() {
+        let at = |f: Fewer, n: u32, used: u64| (0..n).fold(f, |f, _| f.next(0, used, 7000, false));
+        assert_eq!(at(Fewer::default(), 20, 6500).drop, 0);
+        assert_eq!(at(Fewer::default(), LOOKS - 1, 7300).drop, 0);
+        let less = at(Fewer::default(), LOOKS, 7300);
+        assert_eq!(less.drop, 1);
+        // Room again changes nothing in play, the next place begins with all of them, and what the player asked for holds always.
+        assert_eq!(at(less, 50, 4000).drop, 1);
+        assert_eq!(less.next(0, 4000, 7000, true).drop, 0);
+        assert_eq!(Fewer::default().next(1, 4000, 7000, false).drop, 1);
+        assert_eq!(at(less, 50, 7300).drop, MOST);
+    }
 
     #[test]
     fn textures_get_what_the_rest_leaves() {

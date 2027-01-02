@@ -23,6 +23,7 @@ Audio device and speakers.
 HUD, menus and overlay.
 Mouse and button prompts.
 Save folder, backups and PS5 saves.
+Brightness and HDR. HDR has to be on in Windows too.
 
 # Display
 Window Mode
@@ -365,6 +366,14 @@ Making the archive, {} %
 The archive is ready, {} instead of {}. Play from it from now on?
 Stopped. No archive was kept.
 The archive can't be made. The disk may be full.
+Unpack...
+The game's files in a folder again, for mods for example.
+Unpack the game? It needs about {}, and the .zar file stays as it is.
+Unpacking the game, {} %
+The folder is ready. Play from it from now on?
+Stopped. No folder was kept.
+The game can't be unpacked. The disk may be full.
+There is a folder with that name already. Choose another place.
 There isn't enough room there.
 Shaders and Logs
 Move...

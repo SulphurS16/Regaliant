@@ -813,6 +813,16 @@ pub const REPEATS: &[&str] = &[
     "utility/cs_generatemips",
 ];
 
+/// Of the steps that come again those that work out what is soft (`soft`: occlusion, the light from everywhere, figures' and the sun's soft shadows, reflections) or the light itself (`light`): for the
+/// measurements of what it costs to do them anew for each picture (docs/native/SPEED.md).
+pub fn lit_by(step: &str, what: &str) -> bool {
+    match what {
+        "soft" => ["ambientshadow", "hbao", "saoblur", "girender_ambient", "giindirectprep", "sunshadowresolve", "ssr"].iter().any(|n| step.starts_with(n)),
+        "light" => ["runtimelighting", "iblfullscreen", "cluster", "pertiledepthrange"].iter().any(|n| step.starts_with(n)),
+        _ => false,
+    }
+}
+
 /// Whether the work of the program with this name (`<folder>/<function>...`) comes again: which of them it is.
 pub fn repeats(name: &str) -> Option<usize> {
     let (folder, function) = name.split_once('/').unwrap_or((name, ""));

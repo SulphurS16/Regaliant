@@ -4408,7 +4408,7 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
-    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let v = tr.vreg(ins.ds_addr() as u32)?;
     let lane = tr.subgroup_lane()?;
     let src = if off & 0x8000 != 0 {
         let three = tr.u(3);

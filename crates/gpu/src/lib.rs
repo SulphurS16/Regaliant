@@ -98,6 +98,8 @@ pub struct Caps {
     pub across: bool,
     /// The device's addresses are 48 bits whose highest one goes on above them, as the processor's do: Intel's cards. Where only 48 are kept (`rdna::translate::Spec::signed`) the rest is filled in again.
     pub signed: bool,
+    /// A ballot doesn't count the pixels outside a triangle, as Vulkan allows: pixel programs read their neighbours by slopes (`rdna::translate::Spec::quad_slopes`). NVIDIA's cards count them.
+    pub quad_slopes: bool,
     /// The card itself waits until the window has given an image back, not the processor by a fence: Intel's driver signals none (`Swapchain::ask`).
     pub window_by_card: bool,
     /// AMD's older compiler makes the programs, that of its Windows drivers for the RX 5000 and 6000 and the cards before: it loses one of two subtractions (`rdna::translate::Spec::one_step`).

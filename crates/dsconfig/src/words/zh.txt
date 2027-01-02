@@ -23,6 +23,7 @@ Audio device and speakers.	音訊裝置與喇叭。
 HUD, menus and overlay.	HUD、選單與 Overlay。
 Mouse and button prompts.	滑鼠與按鍵提示。
 Save folder, backups and PS5 saves.	存檔資料夾、備份與 PS5 存檔。
+Brightness and HDR. HDR has to be on in Windows too.	亮度和 HDR。Windows 中也需要开启 HDR。
 
 # Display
 Window Mode	顯示模式
@@ -365,6 +366,14 @@ Making the archive, {} %	正在製作封存檔，{} %
 The archive is ready, {} instead of {}. Play from it from now on?	封存檔已完成，{}，原為 {}。今後改用它來遊玩嗎？
 Stopped. No archive was kept.	已停止。未保留封存檔。
 The archive can't be made. The disk may be full.	無法製作封存檔。磁碟可能已滿。
+Unpack...	解压...
+The game's files in a folder again, for mods for example.	把游戏文件还原成文件夹，例如用于模组。
+Unpack the game? It needs about {}, and the .zar file stays as it is.	要解压游戏吗？约需 {}，.zar 文件保持不变。
+Unpacking the game, {} %	正在解压游戏，{} %
+The folder is ready. Play from it from now on?	文件夹已完成。今后改用它来游玩吗？
+Stopped. No folder was kept.	已停止。未保留文件夹。
+The game can't be unpacked. The disk may be full.	无法解压游戏。磁盘可能已满。
+There is a folder with that name already. Choose another place.	已有同名的文件夹。请选择其他位置。
 There isn't enough room there.	該位置空間不足。
 Shaders and Logs	Shader 與記錄檔
 Move...	移動...

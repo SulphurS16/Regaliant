@@ -23,6 +23,7 @@ Audio device and speakers.	อุปกรณ์เสียงและลำ�
 HUD, menus and overlay.	HUD เมนู และ Overlay
 Mouse and button prompts.	เมาส์และสัญลักษณ์ปุ่ม
 Save folder, backups and PS5 saves.	โฟลเดอร์เซฟ ข้อมูลสำรอง และเซฟของ PS5
+Brightness and HDR. HDR has to be on in Windows too.	ความสว่างและ HDR ต้องเปิด HDR ใน Windows ด้วย
 
 # Display
 Window Mode	โหมดหน้าต่าง
@@ -365,6 +366,14 @@ Making the archive, {} %	กำลังบีบอัดเกม {} %
 The archive is ready, {} instead of {}. Play from it from now on?	ไฟล์บีบอัดพร้อมแล้ว {} จากเดิม {} จะเล่นจากไฟล์นี้ต่อไปหรือไม่
 Stopped. No archive was kept.	หยุดแล้ว ไม่ได้เก็บไฟล์บีบอัดไว้
 The archive can't be made. The disk may be full.	สร้างไฟล์บีบอัดไม่ได้ ดิสก์อาจเต็ม
+Unpack...	แตกไฟล์...
+The game's files in a folder again, for mods for example.	ไฟล์ของเกมกลับมาอยู่ในโฟลเดอร์ เช่นสำหรับใช้ม็อด
+Unpack the game? It needs about {}, and the .zar file stays as it is.	ต้องการแตกไฟล์เกมหรือไม่ ต้องใช้พื้นที่ราว {} และไฟล์ .zar เดิมจะยังอยู่
+Unpacking the game, {} %	กำลังแตกไฟล์เกม {} %
+The folder is ready. Play from it from now on?	โฟลเดอร์พร้อมแล้ว จะเล่นจากโฟลเดอร์นี้ต่อไปหรือไม่
+Stopped. No folder was kept.	หยุดแล้ว ไม่ได้เก็บโฟลเดอร์ไว้
+The game can't be unpacked. The disk may be full.	แตกไฟล์เกมไม่ได้ ดิสก์อาจเต็ม
+There is a folder with that name already. Choose another place.	มีโฟลเดอร์ชื่อนี้อยู่แล้ว เลือกที่อื่น
 There isn't enough room there.	ที่นั่นมีพื้นที่ไม่พอ
 Shaders and Logs	Shaders และบันทึก
 Move...	ย้าย...

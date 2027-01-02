@@ -23,6 +23,7 @@ Audio device and speakers.	Audioapparaat en speakers.
 HUD, menus and overlay.	HUD, menu's en overlay.
 Mouse and button prompts.	Muis en knopiconen.
 Save folder, backups and PS5 saves.	Opslagmap, back-ups en PS5-saves.
+Brightness and HDR. HDR has to be on in Windows too.	Helderheid en HDR. HDR moet ook in Windows aanstaan.
 
 # Display
 Window Mode	Weergavemodus
@@ -365,6 +366,14 @@ Making the archive, {} %	Archief maken, {} %
 The archive is ready, {} instead of {}. Play from it from now on?	Het archief is klaar, {} in plaats van {}. Voortaan daaruit spelen?
 Stopped. No archive was kept.	Gestopt. Er is geen archief bewaard.
 The archive can't be made. The disk may be full.	Het archief kan niet worden gemaakt. De schijf is misschien vol.
+Unpack...	Uitpakken...
+The game's files in a folder again, for mods for example.	De bestanden van de game weer in een map, bijvoorbeeld voor mods.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	De game uitpakken? Dat kost ongeveer {}, en het .zar-bestand blijft zoals het is.
+Unpacking the game, {} %	Game wordt uitgepakt, {} %
+The folder is ready. Play from it from now on?	De map is klaar. Vanaf nu daaruit spelen?
+Stopped. No folder was kept.	Gestopt. Er is geen map bewaard.
+The game can't be unpacked. The disk may be full.	De game kan niet worden uitgepakt. Misschien is de schijf vol.
+There is a folder with that name already. Choose another place.	Er is al een map met die naam. Kies een andere plek.
 There isn't enough room there.	Daar is niet genoeg ruimte.
 Shaders and Logs	Shaders en logs
 Move...	Verplaatsen...

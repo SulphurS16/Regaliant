@@ -20,8 +20,9 @@ pub enum For {
     /// The game's folder, or its archive.
     Game,
     Archive,
-    /// Where the archive of it is to be.
+    /// Where the archive of it is to be, and the folder its archive is made into again.
     Compress,
+    Unpack,
     Import,
     /// Where shaders and logs are kept.
     Cache,
@@ -33,6 +34,7 @@ pub enum For {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Doing {
     Compress,
+    Unpack,
     Move,
     /// The shaders of the version before, from another folder.
     Carry,
@@ -59,6 +61,7 @@ pub enum Told {
     Preparing(f32),
     Prepared(Result<i32, String>),
     Compressed(PathBuf, Result<(u64, u64), Failed>),
+    Unpacked(PathBuf, Result<(u64, u64), Failed>),
     Moved(Result<Moved, Failed>),
     Carried(Result<(), String>),
     Dlss(Result<(), Failed>),
@@ -173,6 +176,13 @@ impl Work {
             let tell = std::sync::Mutex::new(t.clone());
             let r = crate::game::compress(&from, &to, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k)), &stop);
             t.tell(Told::Compressed(to, r));
+        });
+    }
+    pub fn unpack(&self, from: PathBuf, to: PathBuf, stop: Arc<AtomicBool>) {
+        self.on(move |t| {
+            let tell = std::sync::Mutex::new(t.clone());
+            let r = crate::game::unpack(&from, &to, &|k| tell.lock().unwrap_or_else(|e| e.into_inner()).tell(Told::Far(k)), &stop);
+            t.tell(Told::Unpacked(to, r));
         });
     }
     pub fn move_cache(&self, p: &Paths, picked: &Path, stop: Arc<AtomicBool>) {

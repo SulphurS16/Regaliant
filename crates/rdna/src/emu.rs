@@ -1904,7 +1904,8 @@ impl<'a, E: Env> Group<'a, E> {
         let active: Vec<usize> = (0..lanes).filter(|&l| exec >> l & 1 != 0).collect();
         match name {
             "ds_swizzle_b32" => {
-                let src: Vec<u32> = (0..64).map(|l| self.waves[w].v[d0][l]).collect();
+                // (Out of the register of the address; the one for data isn't used.)
+                let src: Vec<u32> = (0..64).map(|l| self.waves[w].v[addr][l]).collect();
                 for &l in &active {
                     let s = if off16 & 0x8000 != 0 {
                         (l & !3) | ((off16 >> (2 * (l & 3))) & 3) as usize

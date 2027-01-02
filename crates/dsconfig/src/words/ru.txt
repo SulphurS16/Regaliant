@@ -23,6 +23,7 @@ Audio device and speakers.	Аудиоустройство и динамики.
 HUD, menus and overlay.	HUD, меню и Overlay.
 Mouse and button prompts.	Мышь и значки кнопок.
 Save folder, backups and PS5 saves.	Папка сохранений, резервные копии и сохранения с PS5.
+Brightness and HDR. HDR has to be on in Windows too.	Яркость и HDR. HDR должен быть включён и в Windows.
 
 # Display
 Window Mode	Режим отображения
@@ -365,6 +366,14 @@ Making the archive, {} %	Создание архива, {} %
 The archive is ready, {} instead of {}. Play from it from now on?	Архив готов, {} вместо {}. Играть теперь из него?
 Stopped. No archive was kept.	Остановлено. Архив не сохранен.
 The archive can't be made. The disk may be full.	Архив не удается создать. Возможно, диск заполнен.
+Unpack...	Распаковать...
+The game's files in a folder again, for mods for example.	Файлы игры снова в папке, например для модов.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	Распаковать игру? Нужно около {}, а файл .zar останется как есть.
+Unpacking the game, {} %	Распаковка игры, {} %
+The folder is ready. Play from it from now on?	Папка готова. Играть теперь из нее?
+Stopped. No folder was kept.	Остановлено. Папка не сохранена.
+The game can't be unpacked. The disk may be full.	Игру не удается распаковать. Возможно, диск заполнен.
+There is a folder with that name already. Choose another place.	Папка с таким именем уже есть. Выберите другое место.
 There isn't enough room there.	Там не хватает места.
 Shaders and Logs	Shaders и логи
 Move...	Переместить...

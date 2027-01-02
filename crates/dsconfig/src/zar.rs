@@ -779,6 +779,81 @@ impl Source {
 }
 
 // ---------------------------------------------------------------------------
+// An archive made into a folder again
+
+/// Whether a path of an archive's names a place under the folder it is unpacked into, and nothing a system reads as something else. (An archive comes from anywhere.)
+fn plain_path(p: &str) -> bool {
+    !p.is_empty() && p.split('/').all(|n| !n.is_empty() && n != "." && n != ".." && !n.contains(['\\', ':', '\0']) && !n.ends_with(['.', ' ']))
+}
+
+/// Writes the files of archive `from` into the folder `to`, which isn't there yet, on `threads` threads: how many, and their bytes. `progress(done, total)` is told the bytes written and returns false to stop (an `Interrupted`
+/// error then). They are written beside it first, and the folder has its name only once everything is there; what there is of it when it is stopped or fails is removed.
+pub fn unpack(from: &Path, to: &Path, threads: usize, progress: &(dyn Fn(u64, u64) -> bool + Sync)) -> io::Result<(u64, u64)> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    let a = Archive::open(from)?;
+    let root = a.lookup("").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the archive has no root"))?;
+    let files: Vec<(String, u32)> = a.files_under(root).into_iter().filter_map(|p| a.lookup(&p).map(|n| (p, n))).collect();
+    if let Some((p, _)) = files.iter().find(|f| !plain_path(&f.0)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the archive holds a name that can't be a file's: {p:?}")));
+    }
+    if to.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is there already", to.display())));
+    }
+    let total: u64 = files.iter().map(|f| a.file_size(f.1)).sum();
+    let part = to.with_file_name(format!("{}.partial", to.file_name().map_or_else(|| "game".into(), |n| n.to_string_lossy().into_owned())));
+    // (What an unpacking left that was cut off, by the PC's end for one. No other program makes a folder of this name.)
+    if part.is_dir() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    std::fs::create_dir_all(&part)?;
+    let (next, done, stop) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let first: Mutex<Option<io::Error>> = Mutex::new(None);
+    let work = || -> io::Result<()> {
+        let mut buf = vec![0u8; 4 << 20];
+        while let Some((p, n)) = files.get(next.fetch_add(1, Relaxed)).filter(|_| !stop.load(Relaxed)) {
+            let out = p.split('/').fold(part.clone(), |d, n| d.join(n));
+            if let Some(d) = out.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let (size, mut at) = (a.file_size(*n), 0);
+            let mut f = File::create(&out)?;
+            while at < size {
+                let want = (size - at).min(buf.len() as u64) as usize;
+                let got = a.read_at(*n, at, &mut buf[..want])?;
+                if got == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{p} ends too early in the archive")));
+                }
+                f.write_all(&buf[..got])?;
+                at += got as u64;
+                if !progress(done.fetch_add(got as u64, Relaxed) + got as u64, total) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                }
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, 16) {
+            s.spawn(|| {
+                if let Err(e) = work() {
+                    stop.store(true, Relaxed);
+                    first.lock().unwrap().get_or_insert(e);
+                }
+            });
+        }
+    });
+    let r = match first.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => std::fs::rename(&part, to),
+    };
+    if let Err(e) = r {
+        let _ = std::fs::remove_dir_all(&part);
+        return Err(e);
+    }
+    Ok((files.len() as u64, total))
+}
+
+// ---------------------------------------------------------------------------
 // Writing an archive from a folder
 
 /// The zstd level `write_folder` is given by the launcher.

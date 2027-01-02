@@ -511,6 +511,8 @@ pub struct Spec {
     pub one_step: bool,
     /// The device's addresses go on above their 48 bits with the highest of them (Intel's cards): filled in where only those are kept (the table of windows, the header of the address block).
     pub signed: bool,
+    /// A pixel program reads the others of its block of 2x2 by slopes, not by a lane's number or the quad's own operations: for cards that leave out the pixels outside the triangle there (`T::from_quad`).
+    pub quad_slopes: bool,
 }
 
 /// One operand of one instruction whose value stands for a frame of the console's (`Spec::mends`).
@@ -2354,6 +2356,20 @@ impl<'a> T<'a> {
     /// Whether `c` holds for any of the four pixels of the block of 2x2 this one belongs to. (Those outside the triangle take part. One that isn't running any more gives
     /// anything; its own answer counts in any case.)
     pub fn any_of_quad(&mut self, c: Word) -> R<Word> {
+        if self.spec.quad_slopes {
+            // (By slopes, as `across_quad` says: 0 and 1 differ across or not, then the pairs down.)
+            self.b.capability(Capability::DerivativeControl);
+            let f = self.t.f32;
+            let (zero, one) = (self.f(0.0), self.f(1.0));
+            let mut any = c;
+            for down in [false, true] {
+                let mine = e(self.b.select(f, None, any, one, zero))?;
+                let d = e(if down { self.b.d_pdy_fine(f, None, mine) } else { self.b.d_pdx_fine(f, None, mine) })?;
+                let other = e(self.b.f_ord_not_equal(self.t.bool_, None, d, zero))?;
+                any = e(self.b.logical_or(self.t.bool_, None, any, other))?;
+            }
+            return Ok(any);
+        }
         self.b.capability(Capability::GroupNonUniform);
         self.b.capability(Capability::GroupNonUniformQuad);
         let (u, sg) = (self.t.u32, self.u(spirv::Scope::Subgroup as u32));
@@ -2366,6 +2382,67 @@ impl<'a> T<'a> {
             any = e(self.b.bitwise_or(u, None, any, other))?;
         }
         e(self.b.i_not_equal(self.t.bool_, None, any, zero))
+    }
+
+    /// What `v` holds in the pixel of this one's block of 2x2 that `ctrl` picks (two bits for each of the four: `dpp`'s quad forms), and whether that one's EXEC bit is set. By slopes (`across_quad`): the
+    /// pixels outside the triangle take part. (The sky's program finds the seam of its picture by how far its neighbours are off, and got 0 from those along every triangle's edge: a net of thin lines over
+    /// the whole sky on an RX 6800 XT, 2027-01-01.) The four are together there: `held_together`.
+    pub fn from_quad(&mut self, v: Word, ctrl: u32) -> R<(Word, Word)> {
+        let u = self.t.u32;
+        let (zero, one, three) = (self.u(0), self.u(1), self.u(3));
+        let act = self.active()?;
+        let lane = self.subgroup_lane()?;
+        let q = e(self.b.bitwise_and(u, None, lane, three))?;
+        // (Its bit in the upper of three parts of the number: a float holds each part, and the difference of two, without a loss.)
+        let on = e(self.b.select(u, None, act, one, zero))?;
+        let (sixteen, low) = (self.u(16), self.u(0xFFFF));
+        let parts = [e(self.b.bitwise_and(u, None, v, low))?, e(self.b.shift_right_logical(u, None, v, sixteen))?, on];
+        let f = self.t.f32;
+        let mut own = [zero; 3];
+        for (o, p) in own.iter_mut().zip(parts) {
+            *o = e(self.b.convert_u_to_f(f, None, p))?;
+        }
+        let who = |way: u32| (0..4).filter(|k| ctrl >> (2 * k) & 3 ^ k == way).fold(0u32, |m, k| m | 1 << k);
+        let mut got = own;
+        let down = if who(2) | who(3) != 0 { self.across_quad(own, q, true)? } else { own };
+        for way in (1..4u32).filter(|&w| who(w) != 0) {
+            // (Across, down, or both.)
+            let other = match way { 1 => self.across_quad(own, q, false)?, 2 => down, _ => self.across_quad(down, q, false)? };
+            let m = self.u(who(way));
+            let m = e(self.b.shift_right_logical(u, None, m, q))?;
+            let m = e(self.b.bitwise_and(u, None, m, one))?;
+            let m = e(self.b.i_not_equal(self.t.bool_, None, m, zero))?;
+            for k in 0..3 {
+                got[k] = e(self.b.select(f, None, m, other[k], got[k]))?;
+            }
+        }
+        let mut n = [zero; 3];
+        for k in 0..3 {
+            n[k] = e(self.b.convert_f_to_u(u, None, got[k]))?;
+        }
+        let hi = e(self.b.shift_left_logical(u, None, n[1], sixteen))?;
+        let x = e(self.b.bitwise_or(u, None, hi, n[0]))?;
+        let there = e(self.b.i_not_equal(self.t.bool_, None, n[2], zero))?;
+        Ok((e(self.b.select(u, None, there, x, zero))?, there))
+    }
+
+    /// Whole numbers below 2^16, as floats, of the pixel beside this one in its block of 2x2 (`q`: which of the four this is), or of the one below or above it: this one's and the slope between them. What Vulkan
+    /// has for a quad says the same, but AMD's compiler for the RX 5000 and 6000 takes pixels outside the triangle for absent there, as in a ballot, and gives 0. Slopes are worked out with them everywhere.
+    fn across_quad(&mut self, own: [Word; 3], q: Word, down: bool) -> R<[Word; 3]> {
+        self.b.capability(Capability::DerivativeControl);
+        let (u, f) = (self.t.u32, self.t.f32);
+        let bit = self.u(if down { 2 } else { 1 });
+        let second = e(self.b.bitwise_and(u, None, q, bit))?;
+        let z = self.u(0);
+        let second = e(self.b.i_not_equal(self.t.bool_, None, second, z))?;
+        let mut o = own;
+        for x in o.iter_mut() {
+            let d = e(if down { self.b.d_pdy_fine(f, None, *x) } else { self.b.d_pdx_fine(f, None, *x) })?;
+            let back = e(self.b.f_negate(f, None, d))?;
+            let d = e(self.b.select(f, None, second, back, d))?;
+            *x = e(self.b.f_add(f, None, *x, d))?;
+        }
+        Ok(o)
     }
 
     /// Emits `f` in a block executed only when `cond` holds.
@@ -5022,6 +5099,7 @@ pub(crate) mod tests {
             tells: false,
             one_step: false,
             signed: false,
+            quad_slopes: false,
             numbers: false,
             quads: false,
         }

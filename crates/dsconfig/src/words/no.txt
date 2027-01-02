@@ -23,6 +23,7 @@ Audio device and speakers.	Lydenhet og høyttalere.
 HUD, menus and overlay.	HUD, menyer og overlay.
 Mouse and button prompts.	Mus og knappeikoner.
 Save folder, backups and PS5 saves.	Lagringsmappe, backuper og PS5-lagringer.
+Brightness and HDR. HDR has to be on in Windows too.	Lysstyrke og HDR. HDR må også være slått på i Windows.
 
 # Display
 Window Mode	Skjermmodus
@@ -365,6 +366,14 @@ Making the archive, {} %	Lager arkivet, {} %
 The archive is ready, {} instead of {}. Play from it from now on?	Arkivet er klart, {} i stedet for {}. Spille fra det fra nå av?
 Stopped. No archive was kept.	Stoppet. Ingen arkiv ble beholdt.
 The archive can't be made. The disk may be full.	Arkivet kan ikke lages. Disken kan være full.
+Unpack...	Pakk ut...
+The game's files in a folder again, for mods for example.	Spillets filer i en mappe igjen, for eksempel for modder.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	Vil du pakke ut spillet? Det trenger omtrent {}, og .zar-filen blir som den er.
+Unpacking the game, {} %	Pakker ut spillet, {} %
+The folder is ready. Play from it from now on?	Mappen er klar. Vil du spille fra den fra nå av?
+Stopped. No folder was kept.	Stoppet. Ingen mappe ble beholdt.
+The game can't be unpacked. The disk may be full.	Spillet kan ikke pakkes ut. Disken er kanskje full.
+There is a folder with that name already. Choose another place.	Det finnes allerede en mappe med det navnet. Velg et annet sted.
 There isn't enough room there.	Det er ikke nok plass der.
 Shaders and Logs	Shadere og loggfiler
 Move...	Flytt...

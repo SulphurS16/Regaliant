@@ -998,6 +998,7 @@ impl Programs {
     pub fn new(gpu: &'static Gpu, windows: bool, dump: (Vec<u64>, Option<std::path::PathBuf>)) -> Programs {
         rdna::translate::native::ONE_STEP.store(gpu.caps.one_step, Relaxed);
         rdna::translate::native::SIGNED.store(gpu.caps.signed, Relaxed);
+        rdna::translate::native::QUAD_SLOPES.store(gpu.caps.quad_slopes, Relaxed);
         Programs {
             gpu,
             probed: Mutex::new(None),
@@ -2190,6 +2191,7 @@ pub fn plain_spec(stage: Stage) -> Spec {
         tells: rdna::translate::native::HEAT.load(Relaxed) && stage == Stage::Vertex,
         one_step: rdna::translate::native::ONE_STEP.load(Relaxed),
         signed: rdna::translate::native::SIGNED.load(Relaxed),
+        quad_slopes: rdna::translate::native::QUAD_SLOPES.load(Relaxed),
         numbers: true,
     }
 }

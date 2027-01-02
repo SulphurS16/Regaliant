@@ -55,4 +55,6 @@ The launcher can pack the game folder into one .zar archive, which the game read
 2. When it is done, the launcher offers to play from it. Prepared shaders, settings and saves stay.
 3. Delete the game folder yourself once the game runs from the archive. Keep it if you want to switch back.
 
+While the game runs from an archive, **Unpack...** in the same place makes a folder of it again. That drive needs room for the whole game.
+
 Areas load about as fast from the archive as from the folder, and the frame rate is the same.

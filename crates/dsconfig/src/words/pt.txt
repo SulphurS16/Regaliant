@@ -23,6 +23,7 @@ Audio device and speakers.	Dispositivo de áudio e colunas.
 HUD, menus and overlay.	HUD, menus e overlay.
 Mouse and button prompts.	Rato e ícones dos botões.
 Save folder, backups and PS5 saves.	Pasta dos saves, backups e saves da PS5.
+Brightness and HDR. HDR has to be on in Windows too.	Brilho e HDR. O HDR também tem de estar ligado no Windows.
 
 # Display
 Window Mode	Modo de ecrã
@@ -365,6 +366,14 @@ Making the archive, {} %	A criar o arquivo, {} %
 The archive is ready, {} instead of {}. Play from it from now on?	O arquivo está pronto, {} em vez de {}. Jogar a partir dele daqui em diante?
 Stopped. No archive was kept.	Parado. Nenhum arquivo foi guardado.
 The archive can't be made. The disk may be full.	Não é possível criar o arquivo. O disco pode estar cheio.
+Unpack...	Extrair...
+The game's files in a folder again, for mods for example.	Os ficheiros do jogo de novo numa pasta, para mods por exemplo.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	Extrair o jogo? São necessários cerca de {}, e o ficheiro .zar fica como está.
+Unpacking the game, {} %	A extrair o jogo, {} %
+The folder is ready. Play from it from now on?	A pasta está pronta. Jogar a partir dela de agora em diante?
+Stopped. No folder was kept.	Parado. Nenhuma pasta foi mantida.
+The game can't be unpacked. The disk may be full.	Não é possível extrair o jogo. O disco pode estar cheio.
+There is a folder with that name already. Choose another place.	Já existe uma pasta com esse nome. Escolhe outro lugar.
 There isn't enough room there.	Não há espaço suficiente aí.
 Shaders and Logs	Shaders e logs
 Move...	Mover...

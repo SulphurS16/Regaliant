@@ -41,6 +41,38 @@ pub fn compress(from: &dsconfig::game::Game, to: &Path, far: &(dyn Fn(f32) + Syn
     })
 }
 
+/// The folder an archive is unpacked into: one with its name, in the one that was chosen.
+pub fn folder_of(archive: &Path, chosen: &Path) -> PathBuf {
+    chosen.join(archive.file_stem().map_or_else(|| "Demon's Souls".into(), |n| n.to_string_lossy().trim_end_matches(['.', ' ']).to_string()))
+}
+/// The bytes its files take in a folder.
+pub fn unpacked(archive: &Path) -> Option<u64> {
+    let a = dsconfig::zar::Archive::open(archive).ok()?;
+    Some(a.files_under(a.lookup("")?).iter().filter_map(|p| a.lookup(p)).map(|n| a.file_size(n)).sum())
+}
+
+/// Makes a folder of the game's archive again, which stays as it is. `far` and `stop` as in `compress`.
+pub fn unpack(archive: &Path, to: &Path, far: &(dyn Fn(f32) + Sync), stop: &AtomicBool) -> Result<(u64, u64), Failed> {
+    if unpacked(archive).zip(sys::free_space(to.parent().unwrap_or(to))).is_some_and(|(need, free)| free < need) {
+        return Err(Failed("There isn't enough room there.", format!("{} has too little room", to.display())));
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 8);
+    sys::keep_awake(true);
+    let shown = std::sync::atomic::AtomicU32::new(0);
+    let r = dsconfig::zar::unpack(archive, to, threads, &|d, t| {
+        let k = (d as f32 / t.max(1) as f32 * 1000.0) as u32;
+        if shown.swap(k, Relaxed) != k {
+            far(k as f32 / 1000.0);
+        }
+        !stop.load(Relaxed)
+    });
+    sys::keep_awake(false);
+    r.map_err(|e| match e.kind() {
+        std::io::ErrorKind::Interrupted => Failed("Stopped. No folder was kept.", "stopped".into()),
+        _ => Failed("The game can't be unpacked. The disk may be full.", e.to_string()),
+    })
+}
+
 /// What this PC brings: a name and what it is, a line each.
 pub fn this_pc() -> Vec<(&'static str, String)> {
     let mut l = Vec::new();

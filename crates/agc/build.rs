@@ -21,6 +21,8 @@ const SAME: &[(&str, &str)] = &[
     // (Behind 0.3.1: 2 compute programs and 38 for pixels are new, and those are looked for by another number (`known::again`, `asks`); the other 15,561 of 15,641 modules are the same in both forms, for cards
     // with much and with little memory, and all the renderer is told of them. What AMD's older compiler gets is new too, and that is in the mark. 2026-12-30.)
     ("31e4cfb0d2add57871bd833afe9fef84", "9adaf3903361d6fb3cffc82241dda65a"),
+    // (Behind 0.3.3: Intel's addresses and what pixels ask of their neighbours on AMD's and Intel's cards, both in the mark. All 15,642 modules for NVIDIA's are the same in both forms. 2027-01-02.)
+    ("587154339697058f25c02779ed504109", "9adaf3903361d6fb3cffc82241dda65a"),
 ];
 
 fn main() {

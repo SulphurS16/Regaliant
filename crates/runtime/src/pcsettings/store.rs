@@ -391,7 +391,14 @@ fn answer(regs: *const u64, key: u32, sub: u32, store_reg: usize, stat: usize) {
 /// `UISetting_bool::Evaluate` before its scan (eboot+0xc3a8e5: r12d the key, ebx the sub-key,
 /// r13 the store): the achievement pop-up's visibility (`popup`).
 pub extern "sysv64" fn eval_bool_hook(regs: *const u64, _arg: u32) {
-    answer(regs, reg(regs, 12) as u32, reg(regs, 3) as u32, 13, 0);
+    let (key, by) = (reg(regs, 12) as u32, reg(regs, 3) as u32);
+    // (`DS_SHOW=<setting>`, tests: one of the title's own switches is on for the interface, as with a player who has it on.)
+    static SHOWN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if *SHOWN.get_or_init(|| std::env::var("DS_SHOW").ok().map(|n| super::setting_hash(&n))) == Some(key) {
+        set_reg(regs, 13, one_entry(key, by, 1));
+        return;
+    }
+    answer(regs, key, by, 13, 0);
 }
 
 /// `UISetting_int::Evaluate` before its scan (eboot+0xc24245; the same registers).

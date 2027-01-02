@@ -13,7 +13,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     }
-    link_icon(&dir.join("../../assets/regaliant.ico"));
+    link_icon(&dir.join("../../assets/regaliant.ico"), "Regaliant Launcher", "regaliant-launcher", env!("CARGO_PKG_VERSION"));
 
     let real = dir.join("update-public-key.pem");
     println!("cargo:rerun-if-changed={}", real.display());

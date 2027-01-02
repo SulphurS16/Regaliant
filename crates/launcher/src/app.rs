@@ -116,6 +116,8 @@ enum Then {
     Fault,
     /// Make this archive of the game's folder; play from it.
     Compress(dsconfig::game::Game, PathBuf),
+    /// Make this folder of the game's archive.
+    Unpack(PathBuf, PathBuf),
     PlayFrom(PathBuf),
     Restore(Backup),
     /// Stop what is being done and close.
@@ -738,6 +740,7 @@ impl App {
             Told::Picked(_, None) => {}
             Told::Picked(For::Game | For::Archive, Some(p)) => self.choose(&p),
             Told::Picked(For::Compress, Some(p)) => self.compress(p),
+            Told::Picked(For::Unpack, Some(p)) => self.unpack(&p),
             Told::Picked(For::Import, Some(p)) => self.import(&p),
             Told::Picked(For::Saves, Some(p)) => self.saves_picked(&p),
             Told::Picked(For::Cache, Some(p)) if self.job.is_none() && !self.running => {
@@ -809,6 +812,18 @@ impl App {
                         self.ask = Some(Ask { text: put("The archive is ready, {} instead of {}. Play from it from now on?", &[&sys::gb(new), &sys::gb(old)]), buttons: vec!["Yes", "No"], tick: None, then: Then::PlayFrom(to) });
                     }
                     Err(e) => self.failed("compress", e),
+                }
+            }
+            Told::Unpacked(to, r) => {
+                if self.end() {
+                    return;
+                }
+                match r {
+                    Ok((files, bytes)) => {
+                        log(&self.paths, &format!("unpack: {files} files, {bytes} bytes"));
+                        self.ask = Some(Ask { text: t("The folder is ready. Play from it from now on?"), buttons: vec!["Yes", "No"], tick: None, then: Then::PlayFrom(to) });
+                    }
+                    Err(e) => self.failed("unpack", e),
                 }
             }
             Told::Moved(r) => {
@@ -1055,6 +1070,16 @@ impl App {
         }
         let need = game::sizes(&from.source.folders()).map_or(0, |s| s.1);
         self.ask = Some(Ask { text: put("Make an archive of the game? It needs about {}, and the folder stays as it is.", &[&sys::gb(need)]), buttons: vec!["Start", "Cancel"], tick: None, then: Then::Compress(from, to) });
+    }
+    /// A folder of the game's archive again, in the one that was chosen.
+    fn unpack(&mut self, chosen: &Path) {
+        let Some(from) = self.game.clone().filter(|g| g.source.is_archive()).map(|g| g.source.path().to_path_buf()) else { return };
+        let to = game::folder_of(&from, chosen);
+        if to.exists() {
+            return self.fail("There is a folder with that name already. Choose another place.");
+        }
+        let need = game::unpacked(&from).unwrap_or(0);
+        self.ask = Some(Ask { text: put("Unpack the game? It needs about {}, and the .zar file stays as it is.", &[&sys::gb(need)]), buttons: vec!["Start", "Cancel"], tick: None, then: Then::Unpack(from, to) });
     }
     /// The saves in a folder. What they replace is backed up.
     fn import(&mut self, from: &Path) {
@@ -1340,6 +1365,7 @@ impl App {
         Some(match j.what {
             _ if j.stopping() => t("Please wait."),
             Doing::Compress => put("Making the archive, {} %", &[&k]),
+            Doing::Unpack => put("Unpacking the game, {} %", &[&k]),
             Doing::Move => put("Moving shaders and logs, {} %", &[&k]),
             Doing::Carry => put("Taking over the shaders, {} %", &[&k]),
             Doing::Dlss => put("Downloading DLSS, {} %", &[&k]),
@@ -1544,6 +1570,10 @@ impl App {
             (Then::Compress(from, to), 0) => {
                 let stop = self.begin(Doing::Compress);
                 self.work.compress(&from, &to, stop);
+            }
+            (Then::Unpack(from, to), 0) => {
+                let stop = self.begin(Doing::Unpack);
+                self.work.unpack(from, to, stop);
             }
             (Then::PlayFrom(p), 0) => self.choose(&p),
             (Then::Restore(b), 0) => {
@@ -1800,6 +1830,11 @@ impl App {
                     self.acts.push(Act::Pick(For::Compress, Some(game::archive_of(&from))));
                 }
                 y += 34.0;
+            } else if let Some(from) = self.game.as_ref().filter(|g| g.source.is_archive()).map(|g| g.source.path().to_path_buf()) {
+                if self.work_row(ui, y, Doing::Unpack, "Archive", &t("The game's files in a folder again, for mods for example."), "Unpack...", free) {
+                    self.acts.push(Act::Pick(For::Unpack, from.parent().map(|p| p.to_path_buf())));
+                }
+                y += 34.0;
             }
         }
         // (A portable copy keeps them beside it.)
@@ -2034,6 +2069,8 @@ mod tests {
             // Work: how it stands lies between its name and its button.
             let room = LEFT + WIDE - (of("Compress...") + 20.0).max(96.0) - LEFT - (of("Archive") + 12.0).max(100.0) - 8.0;
             fits("the archive's line", of("A .zar file of the game takes a third less room."), room);
+            let room = LEFT + WIDE - (of("Unpack...") + 20.0).max(96.0) - LEFT - (of("Archive") + 12.0).max(100.0) - 8.0;
+            fits("the unpacking's line", of("The game's files in a folder again, for mods for example."), room);
             // Every sentence but those that are only said where there is room for several lines.
             let several = [
                 "The game isn't in this", "The archive can't be read", "This is {}", "The folder {}", "The game's program is version", "Update {} is missing", "{} is still encrypted", "{} can't be read", "{} is untested",

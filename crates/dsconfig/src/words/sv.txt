@@ -23,6 +23,7 @@ Audio device and speakers.	Ljudenhet och högtalare.
 HUD, menus and overlay.	HUD, menyer och overlay.
 Mouse and button prompts.	Mus och knappikoner.
 Save folder, backups and PS5 saves.	Sparmapp, backuper och PS5-sparfiler.
+Brightness and HDR. HDR has to be on in Windows too.	Ljusstyrka och HDR. HDR måste också vara på i Windows.
 
 # Display
 Window Mode	Skärmläge
@@ -365,6 +366,14 @@ Making the archive, {} %	Skapar arkivet, {} %
 The archive is ready, {} instead of {}. Play from it from now on?	Arkivet är klart, {} i stället för {}. Spela från det från och med nu?
 Stopped. No archive was kept.	Stoppat. Inget arkiv behölls.
 The archive can't be made. The disk may be full.	Arkivet kan inte skapas. Disken kan vara full.
+Unpack...	Packa upp...
+The game's files in a folder again, for mods for example.	Spelets filer i en mapp igen, till exempel för moddar.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	Packa upp spelet? Det behöver ungefär {}, och .zar-filen förblir som den är.
+Unpacking the game, {} %	Packar upp spelet, {} %
+The folder is ready. Play from it from now on?	Mappen är klar. Spela från den från och med nu?
+Stopped. No folder was kept.	Stoppat. Ingen mapp sparades.
+The game can't be unpacked. The disk may be full.	Spelet kan inte packas upp. Disken kan vara full.
+There is a folder with that name already. Choose another place.	Det finns redan en mapp med det namnet. Välj en annan plats.
 There isn't enough room there.	Det finns inte tillräckligt med plats där.
 Shaders and Logs	Shaders och loggar
 Move...	Flytta...

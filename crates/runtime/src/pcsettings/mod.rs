@@ -1543,10 +1543,30 @@ fn text(orig: &[u8], language: &str) -> Vec<u8> {
     if !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
     }
+    // (A PC's HDR is Windows' own switch first: without it the game's entry is grey, as on a console with a display that has none. GitHub issue 97.)
+    replace(&mut out, "SETTINGS_TOOLTIP_DISPLAY_BRIGHTNESS_ADJ", &say(language, HDR_TIP));
     for (k, v) in lines(language) {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
+}
+
+const HDR_TIP: &str = "Brightness and HDR. HDR has to be on in Windows too.";
+
+/// Another text for one of the title's own keys, where the file has it: a line `<key>:<number>=<text>`.
+fn replace(file: &mut Vec<u8>, key: &str, text: &str) {
+    let begins = format!("{key}:");
+    let mut at = 0;
+    while at < file.len() {
+        let end = file[at..].iter().position(|&b| b == b'\n').map_or(file.len(), |n| at + n);
+        if file[at..end].starts_with(begins.as_bytes()) {
+            let Some(from) = file[at..end].iter().position(|&b| b == b'=').map(|n| at + n + 1) else { return };
+            let end = if file[from..end].ends_with(b"\r") { end - 1 } else { end };
+            file.splice(from..end, text.bytes());
+            return;
+        }
+        at = end + 1;
+    }
 }
 
 /// Those lines: each text's key and what the player reads. (Headings in capitals, as the title writes its own.)
@@ -1592,6 +1612,16 @@ fn lines(language: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    /// One of the title's own texts is another one, the lines around it stay.
+    #[test]
+    fn a_text_of_the_title_s_own_is_replaced() {
+        let mut f = b"A:1=one\nB:2=two\r\nBC:3=three".to_vec();
+        super::replace(&mut f, "B", "other");
+        super::replace(&mut f, "BC", "last");
+        super::replace(&mut f, "D", "none");
+        assert_eq!(f, b"A:1=one\nB:2=other\r\nBC:3=last");
+    }
+
     /// Nothing of the PC tab's page is pushed off its end: the lists' openers, Save and Quit to Desktop.
     #[test]
     fn the_page_shows_all_its_rows() {

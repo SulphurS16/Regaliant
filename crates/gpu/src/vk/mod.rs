@@ -437,7 +437,12 @@ impl Gpu {
             let mut f_loose = Switch::new(1000499000);
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
             // (`GPU_COLD=1` tries a first start: nothing kept is used.)
-            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && BINARIES.lock().is_some() && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
+            // **Not on AMD's RX 9000s**, where each pipeline has a cache of its own in its place, as on cards whose driver hands no binaries out (`binary::Apart`). All six losses of such cards came while prepared pipelines drew, and a player who
+            // didn't have them prepared never lost the card (GitHub issue 88, 2027-01-01): so what AMD's newer compiler makes is no fault, and what its driver makes again out of handed-over binaries may be. Nobody here has such a card: **a
+            // guess that fits, not proven**. The RX 5000 and 6000, which have AMD's older compiler, play from binaries without harm.
+            let p_device = instance.get_physical_device_properties(pdev);
+            let doubted = p_device.vendor_id == 0x1002 && (0x7550..0x75A0).contains(&p_device.device_id) && !with("binaries") || without("binaries");
+            let keep = !doubted && dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && BINARIES.lock().is_some() && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             if ids {
                 f2 = f2.push_next(&mut f_ids);
@@ -589,6 +594,7 @@ impl Gpu {
                 ends_draws: (vendor == 0x1002 && (0x7550..0x75A0).contains(&device) && !without("ends_draws") || with("ends_draws")) && dhas(ash::amd::buffer_marker::NAME),
                 across: vendor == 0x10de && !without("across"),
                 signed: vendor == 0x8086 || with("signed"),
+                quad_slopes: vendor != 0x10de || with("quad_slopes"),
                 window_by_card: vendor == 0x8086 || with("window_by_card"),
                 // (Its newer drivers, for the RX 7000 and later, say LLPC there.)
                 one_step: vendor == 0x1002 && p_driver.driver_info_as_c_str().is_ok_and(|i| i.to_string_lossy().contains("proprietary shader compiler")) || with("one_step"),

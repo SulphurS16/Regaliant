@@ -23,6 +23,7 @@ Audio device and speakers.	オーディオ機器とスピーカーを設定し�
 HUD, menus and overlay.	HUD、メニュー、Overlayを設定します。
 Mouse and button prompts.	マウスとボタンアイコンを設定します。
 Save folder, backups and PS5 saves.	保存先、バックアップ、PS5セーブデータを設定します。
+Brightness and HDR. HDR has to be on in Windows too.	明るさとHDR。WindowsでもHDRをオンにする必要があります。
 
 # Display
 Window Mode	画面モード
@@ -365,6 +366,14 @@ Making the archive, {} %	アーカイブを作成中、{} %
 The archive is ready, {} instead of {}. Play from it from now on?	アーカイブができました、{}、元は{}。今後はこれで遊びますか？
 Stopped. No archive was kept.	停止しました。アーカイブは残していません。
 The archive can't be made. The disk may be full.	アーカイブを作れません。ディスクがいっぱいの可能性があります。
+Unpack...	展開...
+The game's files in a folder again, for mods for example.	ゲームのファイルをフォルダに戻します。MODを使うときなどに。
+Unpack the game? It needs about {}, and the .zar file stays as it is.	ゲームを展開しますか？約{}必要で、.zarファイルはそのまま残ります。
+Unpacking the game, {} %	ゲームを展開中、{} %
+The folder is ready. Play from it from now on?	フォルダができました。今後はこれで遊びますか？
+Stopped. No folder was kept.	停止しました。フォルダは残していません。
+The game can't be unpacked. The disk may be full.	ゲームを展開できません。ディスクがいっぱいの可能性があります。
+There is a folder with that name already. Choose another place.	同じ名前のフォルダがすでにあります。別の場所を選んでください。
 There isn't enough room there.	その場所には十分な空きがありません。
 Shaders and Logs	Shaderとログ
 Move...	移動...

@@ -23,6 +23,7 @@ Audio device and speakers.	Ses aygıtı ve hoparlörler.
 HUD, menus and overlay.	HUD, menüler ve overlay.
 Mouse and button prompts.	Fare ve tuş simgeleri.
 Save folder, backups and PS5 saves.	Kayıt klasörü, yedekler ve PS5 kayıtları.
+Brightness and HDR. HDR has to be on in Windows too.	Parlaklık ve HDR. HDR, Windows'ta da açık olmalıdır.
 
 # Display
 Window Mode	Ekran Modu
@@ -365,6 +366,14 @@ Making the archive, {} %	Arşiv oluşturuluyor, %{}
 The archive is ready, {} instead of {}. Play from it from now on?	Arşiv hazır, {}, eskisi {}. Bundan sonra oradan oynansın mı?
 Stopped. No archive was kept.	Durduruldu. Arşiv saklanmadı.
 The archive can't be made. The disk may be full.	Arşiv oluşturulamıyor. Disk dolu olabilir.
+Unpack...	Çıkart...
+The game's files in a folder again, for mods for example.	Oyunun dosyaları yeniden bir klasörde, örneğin modlar için.
+Unpack the game? It needs about {}, and the .zar file stays as it is.	Oyun çıkartılsın mı? Yaklaşık {} gerekir ve .zar dosyası olduğu gibi kalır.
+Unpacking the game, {} %	Oyun çıkartılıyor, %{}
+The folder is ready. Play from it from now on?	Klasör hazır. Bundan sonra ondan oynansın mı?
+Stopped. No folder was kept.	Durduruldu. Hiçbir klasör saklanmadı.
+The game can't be unpacked. The disk may be full.	Oyun çıkartılamıyor. Disk dolu olabilir.
+There is a folder with that name already. Choose another place.	Bu adda bir klasör zaten var. Başka bir yer seç.
 There isn't enough room there.	Orada yeterli yer yok.
 Shaders and Logs	Shader'lar ve Loglar
 Move...	Taşı...

@@ -50,6 +50,8 @@ pub fn mark(c: &gpu::Caps, windows: bool) -> [u8; 16] {
     let s = if rdna::translate::native::HEAT.load(std::sync::atomic::Ordering::Relaxed) { s + " heat" } else { s };
     let s = if c.one_step { s + " one step, spare 2" } else { s };
     let s = if c.signed { s + " signed" } else { s };
+    // (2,064 of 2,540 pixel programs are others then: every one that branches where its texture's level needs all four.)
+    let s = if c.quad_slopes { s + " quads by slopes" } else { s };
     crate::programs::digest(s.as_bytes()).to_le_bytes()
 }
 

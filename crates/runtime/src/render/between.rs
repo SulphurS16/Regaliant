@@ -1380,6 +1380,8 @@ fn comes_again(p: &Programs, queue: u32, regs: &Regs, op: Op, w: &[u32], late: b
                     }
                     again
                 }
+                // (To see the most that taking them over from the frame could bring: the picture is wrong without them.)
+                What::Again(which, _) if UNLIT.load(Relaxed) != 0 && ["soft", "light"].iter().enumerate().any(|(k, w)| UNLIT.load(Relaxed) >> k & 1 != 0 && between::lit_by(between::REPEATS[which as usize], w)) => false,
                 What::Again(which, step) => {
                     let taken = between::lights_fog(which as usize) && takes(s);
                     if watched {
@@ -1935,7 +1937,10 @@ static LEFT_OUT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn leave_out(l: &str) {
     *LEFT_OUT.lock() = Some(l.to_string());
+    UNLIT.store(["soft", "light"].iter().enumerate().fold(0, |m, (k, w)| m | (l.split('+').any(|x| x.trim() == *w) as u32) << k), Relaxed);
 }
+/// Of `between::lit_by`'s two sorts of steps those left out now (bits 0 and 1).
+static UNLIT: AtomicU32 = AtomicU32::new(0);
 
 // --- Making them -------------------------------------------------------------------------------------------------------------
 

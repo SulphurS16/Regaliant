@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.4
+
+- Smoke and dust are soft again and no longer show through walls with an upscaler or a low Render
+  Scale (issues #100 and #103).
+- The thin lines all over the sky on AMD cards should be gone. Not yet seen on such a card.
+- GTX 10 and other older NVIDIA cards should no longer stop after some minutes (issues #94, #98,
+  #101 and #103). Not yet seen on such a card.
+- RX 9070 cards may still crash (issue #88). This version makes their shaders another way, which
+  couldn't be tested on such a card.
+- Intel Arc B390 graphics should show a picture (issue #104). Not yet seen on such a card.
+- The launcher can unpack a .zar archive back into a folder (issue #96).
+- Mono can be switched on and off without distorting the sound (issue #95).
+- Cards with 8 GB keep more memory free when a place is too large for them.
+- DLSS is tried again at the next start when it failed before (issue #90).
+- Frame Generation offers 3x and 4x only on RTX 50 cards. Other cards could crash with them.
+- Low Latency on NVIDIA Reflex or AMD Anti-Lag is at least as quick as On.
+- Moving actions to other controller buttons leaves the buttons in the menus as they were.
+- Subtitles stand at the lower edge of 16:10 screens.
+- The game goes on without XeSS when its file doesn't answer (issue #98).
+- The game's Brightness page says that HDR has to be on in Windows too (issue #97).
+- AMD and Intel cards need their shaders prepared once more after this update.
+
 ## 0.3.3
 
 - Save Folder can be any folder on any drive. Your saves go along when you pick one, and none is
