@@ -469,3 +469,34 @@ mod tests {
         assert!(seen.insert(area.guid) && area.comps.iter().all(|(c, _)| seen.insert(*c)));
     }
 }
+
+#[cfg(test)]
+mod own_file {
+    use super::*;
+
+    /// Where a scene's pieces stand in the player's own HUD file, before and at 16:10 (`DS_HUD_FILE=<uihud.cgpr>`, `-- --ignored --nocapture`).
+    #[test]
+    #[ignore = "reads the game's file"]
+    fn subtitles_stand_at_the_lower_edge() {
+        let d = std::fs::read(std::env::var("DS_HUD_FILE").expect("DS_HUD_FILE")).unwrap();
+        let (new, ..) = adapt(&d, (1920.0, 1200.0)).unwrap();
+        for (what, d) in [("16:9", &d), ("16:10", &new)] {
+            let f = cgpr::parse(d).unwrap();
+            for r in f.roots.iter().filter(|r| LOW.iter().any(|n| r.name.starts_with(n))) {
+                println!("{what} {}", String::from_utf8_lossy(&r.name));
+                told(&f, r, 1);
+            }
+        }
+    }
+
+    fn told(f: &cgpr::File, e: &cgpr::Entity, deep: usize) {
+        for (_, i) in &e.comps {
+            let Some(p) = Payload::parse(&f.comps[*i as usize].payload) else { continue };
+            if p.value.hash == h("Element") {
+                let n = |k: u32| get_f32(&p, k).map_or("-".to_string(), |v| v.to_string());
+                println!("{:w$}{}: x {} y {} w {} h {}", "", String::from_utf8_lossy(&e.name), n(X), n(h("Y")), n(h("Width")), n(h("Height")), w = 2 * deep);
+            }
+        }
+        e.kids.iter().for_each(|k| told(f, k, deep + 1));
+    }
+}
