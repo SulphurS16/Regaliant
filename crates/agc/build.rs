@@ -22,8 +22,15 @@ const SAME: &[(&str, &str)] = &[
     // with much and with little memory, and all the renderer is told of them. What AMD's older compiler gets is new too, and that is in the mark. 2026-12-30.)
     ("31e4cfb0d2add57871bd833afe9fef84", "9adaf3903361d6fb3cffc82241dda65a"),
     // (Behind 0.3.3: Intel's addresses and what pixels ask of their neighbours on AMD's and Intel's cards, both in the mark. All 15,642 modules for NVIDIA's are the same in both forms. 2027-01-02.)
-    ("587154339697058f25c02779ed504109", "9adaf3903361d6fb3cffc82241dda65a"),
+    ("1e7f9b300e60218fbe577398349cac25", "9adaf3903361d6fb3cffc82241dda65a"),
 ];
+
+/// A lock file without the versions of the packages made here: those that name no source.
+fn others(whole: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(whole).replace('\r', "");
+    let blocks = text.split("[[package]]").map(|b| if b.contains("\nsource = ") { b.to_string() } else { b.lines().filter(|l| !l.starts_with("version = \"")).collect::<Vec<_>>().join("\n") });
+    blocks.collect::<Vec<_>>().join("[[package]]").into_bytes()
+}
 
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -38,12 +45,11 @@ fn main() {
         println!("cargo:rerun-if-changed={}", f.display());
         let whole = std::fs::read(f).unwrap_or_default();
         // (What is only said about it makes no other program: lines that are a comment or empty don't count, nor do line ends, which Git writes as each system has them. Nor does the port's own version, which
-        // Cargo.lock names for each of its parts: until 0.3.1 every new version would have had everybody prepare all shaders again.)
-        let own = format!("version = \"{}\"", std::env::var("CARGO_PKG_VERSION").unwrap());
-        let counts = |l: &&[u8]| match f.extension() {
-            Some(x) if x == "rs" => !(l.trim_ascii().is_empty() || l.trim_ascii().starts_with(b"//")),
-            _ => l.trim_ascii() != own.as_bytes(),
-        };
+        // Cargo.lock names for each of its parts: until 0.3.1 every new version would have had everybody prepare all shaders again. Its parts are those without a source. Told by the number alone, as until
+        // 0.3.3, 0.3.4 left a library's line out as well that has the same one.)
+        let lock = f.file_name().is_some_and(|n| n == "Cargo.lock");
+        let whole = if lock { others(&whole) } else { whole };
+        let counts = |l: &&[u8]| !f.extension().is_some_and(|x| x == "rs") || !(l.trim_ascii().is_empty() || l.trim_ascii().starts_with(b"//"));
         for b in whole.split_inclusive(|&b| b == b'\n').filter(counts).flatten().copied().filter(|&b| b != b'\r').chain([0]) {
             h[0] = (h[0] ^ b as u64).wrapping_mul(0x100_0000_01b3);
             h[1] = (h[1].rotate_left(5) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
